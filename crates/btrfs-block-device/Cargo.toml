@@ -1,6 +1,6 @@
 [package]
 name = "btrfs-block-device"
-description = "Read-only file and block device handles for the Btrfs driver"
+description = "Image files and read-only block device handles for the Btrfs driver"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -16,7 +16,7 @@ windows = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_Fil
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dev-dependencies]
 tempfile.workspace = true
 
-# Mirror the workspace lints, but allow the native geometry queries to use FFI.
+# Mirror the workspace lints, but allow individual native handle operations to use FFI.
 [lints.rust]
 missing_docs = "deny"
 unsafe_code = "deny"

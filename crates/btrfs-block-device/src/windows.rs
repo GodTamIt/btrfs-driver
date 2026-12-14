@@ -1,15 +1,20 @@
 use std::{
+    ffi::OsStr,
     fs::File,
     io,
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::{AsRawHandle, FromRawHandle},
+    },
     path::{Component, Path, Prefix, absolute},
 };
 
 use windows::Win32::{
-    Foundation::HANDLE,
+    Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE},
     Storage::FileSystem::{
-        FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_TYPE_DISK, GetFileType,
+        FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_NO_BUFFERING,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType, ReOpenFile,
     },
     System::{
         IO::DeviceIoControl,
@@ -49,6 +54,82 @@ pub(super) fn open(path: &Path) -> io::Result<(File, Geometry)> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok((file, Geometry::image(metadata.len())))
+}
+
+/// Inspect the file itself before requesting data access. Not all reparse
+/// points appear as symbolic links in `Metadata`.
+pub(super) fn open_image_for_update(path: &Path) -> io::Result<File> {
+    let path = absolute(path)?;
+    if !update_path(&path) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let pinned = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let metadata = pinned.metadata()?;
+    let special = FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT;
+    if !is_disk_file(&pinned) || !metadata.is_file() || metadata.file_attributes() & special.0 != 0
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    reopen_for_update(&pinned)
+}
+
+#[allow(
+    unsafe_code,
+    reason = "ReOpenFile changes access rights without resolving the path again"
+)]
+fn reopen_for_update(pinned: &File) -> io::Result<File> {
+    // SAFETY: pinned owns the original handle throughout the call. On success
+    // ReOpenFile returns a new synchronous handle owned solely by the File.
+    unsafe {
+        let handle = ReOpenFile(
+            HANDLE(pinned.as_raw_handle()),
+            (GENERIC_READ | GENERIC_WRITE).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )?;
+        Ok(File::from_raw_handle(handle.0))
+    }
+}
+
+fn update_path(path: &Path) -> bool {
+    file_path(path)
+        && path.file_name().is_some()
+        && path.components().all(|part| match part {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    image_name(server) && image_name(share)
+                }
+                _ => true,
+            },
+            Component::RootDir => true,
+            Component::Normal(name) => image_name(name),
+            _ => false,
+        })
+}
+
+/// Exclude streams and DOS device aliases even on verbatim paths, where
+/// `absolute` leaves the supplied name unchanged.
+fn image_name(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.contains(['/', ':', '*', '?', '"', '<', '>', '|'])
+        || name.bytes().any(|b| b < 32)
+    {
+        return false;
+    }
+    let stem = name.split_once('.').map_or(name.as_ref(), |(stem, _)| stem);
+    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) && !stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']) || matches!(n, "¹" | "²" | "³"))
 }
 
 fn file_path(path: &Path) -> bool {
@@ -160,6 +241,53 @@ fn geometry(file: &File) -> io::Result<Geometry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updates_reject_file_symlinks() -> io::Result<()> {
+        use std::os::windows::fs::symlink_file;
+
+        use windows::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("disk.img");
+        let link = dir.path().join("link");
+        File::create_new(&image)?;
+        if let Err(error) = symlink_file(&image, &link) {
+            if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD.0 as i32) {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        assert!(open_image_for_update(&link).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn updates_reject_devices_and_streams() {
+        for name in [
+            r"\\.\PhysicalDrive0",
+            r"\\?\X:",
+            r"\\?\GLOBALROOT\Device\Harddisk0\Partition1",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}",
+            r"\\server\PIPE\disk.img",
+            r"\\?\UNC\server\mailslot\disk.img",
+            r"C:\images\disk.img:data",
+            r"\\?\C:\images\disk.img::$DATA",
+            r"C:\images\NuL.img",
+            r"\\?\C:\images\com1 .img",
+            r"C:\images\LPT²",
+            r"C:\images\CONOUT$",
+        ] {
+            assert!(!update_path(Path::new(name)), "{name}");
+        }
+        for name in [
+            r"C:\images\disk.img",
+            r"\\?\C:\images\disk.img",
+            r"\\server\share\disk.img",
+        ] {
+            assert!(update_path(Path::new(name)), "{name}");
+        }
+    }
 
     #[test]
     fn raw_names_require_an_exact_disk_or_volume() {

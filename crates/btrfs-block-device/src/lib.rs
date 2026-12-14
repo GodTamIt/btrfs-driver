@@ -1,4 +1,4 @@
-//! Read-only access to explicit image files, disks and partitions.
+//! Access to explicit image files and read-only access to disks and partitions.
 #![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{fs::File, io, path::Path};
@@ -76,6 +76,35 @@ pub fn open(path: &Path) -> io::Result<(File, Geometry)> {
     host::open(path)
 }
 
+/// Opens an existing regular image file for reading and writing without
+/// truncating it.
+///
+/// The final component must not be a symbolic link or Windows reparse point.
+/// The file is checked before requesting write access, and replacing its path
+/// cannot redirect the writable open. The caller is responsible for locking
+/// the file before use.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be opened or verified. Linux requires
+/// `/proc/self/fd`. Windows rejects device names and alternate data streams.
+///
+/// # Examples
+///
+/// ```
+/// let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("disk.img");
+/// assert!(btrfs_block_device::open_image_for_update(&path).is_err());
+/// std::fs::write(&path, [0; 512])?;
+/// let file = btrfs_block_device::open_image_for_update(&path)?;
+/// file.try_lock()?;
+/// assert_eq!(file.metadata()?.len(), 512);
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn open_image_for_update(path: &Path) -> io::Result<File> {
+    host::open_image_for_update(path)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -90,6 +119,31 @@ mod tests {
         let (_, geometry) = open(&image).unwrap();
         assert_eq!(geometry, Geometry::image(513));
         assert!(open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn updates_preserve_existing_data_and_leave_locking_to_the_caller() {
+        use std::io::{Read, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("disk.img");
+        fs::write(&image, b"abc").unwrap();
+        let mut file = open_image_for_update(&image).unwrap();
+        let mut first = [0];
+        file.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"a");
+        file.write_all(b"x").unwrap();
+        assert_eq!(fs::read(&image).unwrap(), b"axc");
+        File::open(&image).unwrap().try_lock().unwrap();
+    }
+
+    #[test]
+    fn updates_require_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("missing.img");
+        assert!(open_image_for_update(&image).is_err());
+        assert!(!image.exists());
+        assert!(open_image_for_update(dir.path()).is_err());
     }
 
     #[test]
