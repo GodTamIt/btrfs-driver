@@ -16,6 +16,7 @@ use super::{
 use crate::{
     Error, InodeId, Kind, Metadata,
     namespace::{Namespace, Record, name_hash},
+    tree::Order,
 };
 
 /// A name's stable index and target. Changing the name allocates a new index.
@@ -48,6 +49,7 @@ pub(super) struct Names {
     handles: BTreeMap<InodeId, u64>,
     last: u64,
     count: usize,
+    buckets: BTreeMap<Order, usize>,
     pub(super) removed: BTreeSet<u64>,
 }
 
@@ -68,6 +70,7 @@ impl Names {
             handles: BTreeMap::new(),
             last: ROOT,
             count: 0,
+            buckets: BTreeMap::new(),
             removed: BTreeSet::new(),
         };
         let mut metadata = BTreeMap::new();
@@ -134,6 +137,9 @@ impl Names {
                 dir.last = index;
                 names.count += 1;
                 *counts.entry(number).or_default() += 1;
+            }
+            if kind != KeyType::DirIndex as u8 {
+                names.buckets.insert(k, bytes.len());
             }
             original.insert(k, bytes);
         }
@@ -258,20 +264,67 @@ impl Names {
         Ok(number)
     }
 
+    /// Includes all hash buckets, backreferences (including the root's)
+    /// and directory indexes omitted from the staged inode records.
+    pub(super) fn items(&self) -> usize {
+        self.count + self.buckets.len()
+    }
+
+    fn buckets(parent: u64, number: u64, name: &[u8]) -> [(Order, usize); 2] {
+        [
+            (
+                (parent, KeyType::DirItem as u8, name_hash(name)),
+                size_of::<DirItem>() + name.len(),
+            ),
+            (
+                (number, KeyType::InodeRef as u8, parent),
+                size_of::<InodeRef>() + name.len(),
+            ),
+        ]
+    }
+
+    /// A packed hash or backreference item cannot straddle leaves. Credit
+    /// removed names before sizing a replacement or same-directory rename.
+    pub(super) fn check_insert(
+        &self,
+        parent: u64,
+        number: u64,
+        name: &[u8],
+        removed: &[(u64, u64, &[u8])],
+        capacity: usize,
+    ) -> Result<usize> {
+        let mut new_items = 1;
+        for (key, len) in Self::buckets(parent, number, name) {
+            let mut existing = self.buckets.get(&key).copied().unwrap_or(0);
+            new_items += usize::from(existing == 0);
+            for &(dir, child, old) in removed {
+                for (prior, size) in Self::buckets(dir, child, old) {
+                    if prior == key {
+                        existing = existing.checked_sub(size).ok_or(Error::Corrupt)?;
+                    }
+                }
+            }
+            if existing + len > capacity {
+                return Err(WriteError::NoSpace);
+            }
+        }
+        Ok(new_items)
+    }
+
     pub(super) fn vacant(&self, parent: u64, name: &[u8]) -> Result<u64> {
         validate(name)?;
         let directory = self.directory(parent)?;
         if directory.entries.contains_key(name) {
             return Err(WriteError::Exists);
         }
-        if self.count >= 32768 {
-            return Err(WriteError::NoSpace);
-        }
         directory.next_index()
     }
 
     /// Apply a fully validated insertion. A directory move also changes `..`.
     pub(super) fn insert(&mut self, parent: u64, name: &[u8], link: Link) {
+        for (key, len) in Self::buckets(parent, link.number, name) {
+            *self.buckets.entry(key).or_default() += len;
+        }
         if link.number > self.last {
             self.handles.insert(Self::id(link.number), link.number);
             self.last = link.number;
@@ -287,9 +340,20 @@ impl Names {
     }
 
     pub(super) fn detach(&mut self, parent: u64, name: &[u8]) {
-        if let Some(dir) = self.directories.get_mut(&parent) {
-            dir.entries.remove(name);
+        if let Some(link) = self
+            .directories
+            .get_mut(&parent)
+            .and_then(|dir| dir.entries.remove(name))
+        {
             self.count -= 1;
+            for (key, len) in Self::buckets(parent, link.number, name) {
+                if let Some(total) = self.buckets.get_mut(&key) {
+                    *total -= len;
+                    if *total == 0 {
+                        self.buckets.remove(&key);
+                    }
+                }
+            }
         }
     }
 

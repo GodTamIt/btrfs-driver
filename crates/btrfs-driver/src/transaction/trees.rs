@@ -40,6 +40,19 @@ impl Catalog {
     /// Accept only clean, matching superblocks. Read recovery can choose one
     /// good mirror, but the writer must not overwrite a divergent generation.
     pub(super) async fn primary(device: &dyn ReadDevice, sb: &SuperBlock) -> Result<Vec<u8>> {
+        let (primary, stale) = Self::mirrors(device, sb).await?;
+        if !stale.is_empty() {
+            return Err(Error::Corrupt.into());
+        }
+        Ok(primary)
+    }
+
+    /// Recognizes only a prefix of matching newest copies starting with the
+    /// primary, followed by a suffix at one identical previous generation.
+    pub(super) async fn mirrors(
+        device: &dyn ReadDevice,
+        sb: &SuperBlock,
+    ) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
         let required = CompatRoFlags::FREE_SPACE_TREE | CompatRoFlags::FREE_SPACE_TREE_VALID;
         let flags = CompatRoFlags::from_bits_retain(sb.compat_ro_flags.get());
         if sb.num_devices.get() != 1
@@ -49,13 +62,14 @@ impl Catalog {
             || sb.incompat_flags.get() & IncompatFlags::SKINNY_METADATA.bits() == 0
             || sb.total_bytes.get() != device.len_bytes()
             || sb.dev_item.total_bytes != sb.total_bytes
-            || sb.root_level != 0
+            || sb.root_level > 1
             || sb.chunk_root_level != 0
             || sb.generation.get() == u64::MAX
         {
             return Err(WriteError::Unsupported);
         }
         let mut primary = Vec::new();
+        let mut stale: Vec<Vec<u8>> = Vec::new();
         let start = std::mem::offset_of!(SuperBlock, flags);
         for location in SuperblockLocation::candidates(device.len_bytes()) {
             let mut bytes = vec![0; SuperblockLocation::BYTE_LEN];
@@ -65,20 +79,35 @@ impl Catalog {
             let copy = SuperBlock::try_read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
             if copy.bytenr.get() != location.byte_offset()
                 || copy.fsid != sb.fsid
-                || copy.generation != sb.generation
+                || { copy.csum_type } != { sb.csum_type }
                 || !crate::checksum::Checksum(sb.csum_type).metadata(&bytes)
-                || !primary.is_empty() && primary[start..] != bytes[start..]
             {
                 return Err(Error::Corrupt.into());
             }
             if primary.is_empty() {
+                if copy.generation != sb.generation {
+                    return Err(Error::Corrupt.into());
+                }
                 primary = bytes;
+            } else if copy.generation == sb.generation {
+                if !stale.is_empty() || primary[start..] != bytes[start..] {
+                    return Err(Error::Corrupt.into());
+                }
+            } else {
+                if copy.generation.get().checked_add(1) != Some(sb.generation.get())
+                    || stale
+                        .first()
+                        .is_some_and(|other| other[start..] != bytes[start..])
+                {
+                    return Err(Error::Corrupt.into());
+                }
+                stale.push(bytes);
             }
         }
         if SuperblockLocation::candidates(device.len_bytes()).count() < 2 {
             return Err(WriteError::Unsupported);
         }
-        Ok(primary)
+        Ok((primary, stale))
     }
 
     /// Reconstructs the complete live extent set independently of the extent
@@ -101,18 +130,17 @@ impl Catalog {
                         && header.generation == sb.generation
                         && header.logical_address == sb.root
                         && header.tree_id.get() == ROOT_TREE_OBJECTID
-                        && header.level == 0)
+                        && header.level == sb.root_level)
                         .then_some(header)
                 },
             )
             .await?;
         let mut live = Allocation::default();
-        live.metadata(
-            Logical(sb.root.get()),
-            ROOT_TREE_OBJECTID,
-            sb.generation.get(),
-            0,
-        )?;
+        let mut retired = Vec::new();
+        for (addr, generation, level) in root.compact_blocks(store).await? {
+            live.metadata(addr, ROOT_TREE_OBJECTID, generation, level)?;
+            retired.push((addr.0, KeyType::MetadataItem as u8, u64::from(level)));
+        }
         live.metadata(
             Logical(sb.chunk_root.get()),
             CHUNK_TREE_OBJECTID,
@@ -120,7 +148,6 @@ impl Catalog {
             0,
         )?;
         let mut trees = BTreeMap::new();
-        let mut retired = vec![(sb.root.get(), KeyType::MetadataItem as u8, 0)];
         for &(owner, kind, offset) in roots.keys() {
             if kind != KeyType::RootItem as u8 {
                 if !matches!(
@@ -150,7 +177,7 @@ impl Catalog {
                 || item.parent_uuid != [0; 16]
                 || item.drop_level != 0
                 || item.last_snapshot.get() != 0
-                || item.level != 0 && !matches!(owner, FS_TREE_OBJECTID | CSUM_TREE_OBJECTID)
+                || item.level > 1
             {
                 return Err(WriteError::Unsupported);
             }
@@ -305,8 +332,11 @@ pub(super) struct TreeImage {
 
 impl TreeImage {
     /// Packs sorted leaf items from the end of each block. A single internal
-    /// root suffices for the supported filesystem and checksum trees.
+    /// root suffices for the supported compact trees.
     pub(super) fn pack(records: Records, node: usize) -> Result<Vec<Vec<u8>>> {
+        if records.len() > 65536 {
+            return Err(WriteError::NoSpace);
+        }
         let mut leaves = Vec::new();
         let mut leaf = vec![0; node];
         let capacity = node - size_of::<Header>();

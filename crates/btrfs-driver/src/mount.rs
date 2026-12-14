@@ -1,8 +1,14 @@
 //! Native mount operations across committed generations.
 
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-use async_lock::RwLock;
+use async_lock::{Mutex, RwLock};
 
 use crate::{
     AclKind, Credentials, Entry, Error, InodeId, Kind, Metadata, OpenOptions, Permissions, Result,
@@ -80,8 +86,9 @@ pub enum WritePosition {
 /// # }).unwrap();
 /// ```
 pub struct Mount {
-    current: RwLock<Option<Generation>>,
-    device: Option<ExclusiveDevice>,
+    current: RwLock<Arc<Volume>>,
+    writer: Option<Writer>,
+    fenced: AtomicBool,
     root: InodeId,
     label: String,
     uuid: [u8; 16],
@@ -89,23 +96,29 @@ pub struct Mount {
     subvolume: u64,
 }
 
-enum Generation {
-    ReadOnly(Box<Volume>),
-    Writable(Box<Transaction>),
+struct Writer {
+    device: ExclusiveDevice,
+    transaction: Mutex<Option<Box<Transaction>>>,
 }
 
-impl Generation {
-    fn view(&self) -> &Volume {
-        match self {
-            Self::ReadOnly(volume) => volume,
-            Self::Writable(tx) => tx.base(),
+/// If publication is cancelled the worker may still own the device. Prevent
+/// all new operations even though the old generation is still in memory.
+struct Publication<'a> {
+    fenced: &'a AtomicBool,
+    installed: bool,
+}
+
+impl Drop for Publication<'_> {
+    fn drop(&mut self) {
+        if !self.installed {
+            self.fenced.store(true, Ordering::Release);
         }
     }
 }
 
 impl From<Volume> for Mount {
     fn from(volume: Volume) -> Self {
-        Self::new(Generation::ReadOnly(Box::new(volume)), None)
+        Self::new(Arc::new(volume), None)
     }
 }
 
@@ -117,7 +130,8 @@ macro_rules! readers {
         #[doc = "\n# Errors\nPropagates reader errors. Returns [`Error::Io`] after an uncertain commit."]
         pub async fn $name(&self, $($arg: $ty),*) -> Result<$out> {
             let generation = self.current.read().await;
-            generation.as_ref().ok_or(Error::Io)?.view().$name($($arg),*).await
+            if self.fenced.load(Ordering::Acquire) { return Err(Error::Io); }
+            generation.$name($($arg),*).await
         }
     )*};
 }
@@ -128,16 +142,16 @@ enum Change<'a> {
 }
 
 impl Mount {
-    fn new(generation: Generation, device: Option<ExclusiveDevice>) -> Self {
-        let volume = generation.view();
+    fn new(volume: Arc<Volume>, writer: Option<Writer>) -> Self {
         Self {
             root: volume.root(),
             total: volume.total_bytes(),
             label: volume.label().to_owned(),
             uuid: volume.uuid(),
             subvolume: volume.subvolume_id(),
-            device,
-            current: RwLock::new(Some(generation)),
+            writer,
+            fenced: AtomicBool::new(false),
+            current: RwLock::new(volume),
         }
     }
 
@@ -149,6 +163,26 @@ impl Mount {
     /// and allocation indexes before submitting any write.
     pub async fn open_path(path: impl AsRef<Path>) -> std::result::Result<Self, MountError> {
         Self::writable(ExclusiveDevice::mount(path.as_ref()).await?)
+            .await
+            .map_err(MountError::Filesystem)
+    }
+
+    /// Finishes a publication interrupted between complete superblock writes.
+    /// Returns the primary generation. An already synchronized image is not written.
+    ///
+    /// Work on a disposable copy. The primary must be valid and newest, and
+    /// stale secondary copies must agree at exactly the preceding generation.
+    /// Both layouts, the superblock transition and every current data checksum
+    /// must verify before the first repair write. This never repairs a bad
+    /// primary, a torn mirror, a damaged extent or a pending log.
+    ///
+    /// # Errors
+    /// Returns a device or validation error without changing media if the
+    /// history cannot be verified. Treat interruption during publication as
+    /// indeterminate. Normal writable opens never perform this operation.
+    pub async fn repair_mirrors(path: impl AsRef<Path>) -> std::result::Result<u64, MountError> {
+        let device = ExclusiveDevice::mount(path.as_ref()).await?;
+        Transaction::repair(device)
             .await
             .map_err(MountError::Filesystem)
     }
@@ -166,12 +200,18 @@ impl Mount {
 
     async fn writable(device: ExclusiveDevice) -> std::result::Result<Self, WriteError> {
         let tx = Transaction::begin(OpenOptions::new(), device.clone()).await?;
-        Ok(Self::new(Generation::Writable(Box::new(tx)), Some(device)))
+        Ok(Self::new(
+            tx.mounted_view(),
+            Some(Writer {
+                device,
+                transaction: Mutex::new(Some(Box::new(tx))),
+            }),
+        ))
     }
 
     /// Whether this mount was opened for existing-file mutations.
     pub fn is_writable(&self) -> bool {
-        self.device.is_some()
+        self.writer.is_some()
     }
     /// Returns the stable handle of the selected directory root.
     pub fn root(&self) -> InodeId {
@@ -235,7 +275,9 @@ impl Mount {
     /// # Errors
     /// Returns [`WriteError::Indeterminate`] when the generation is uncertain.
     pub async fn sync(&self) -> std::result::Result<(), WriteError> {
-        if self.current.read().await.is_none() {
+        if let Some(writer) = &self.writer
+            && writer.transaction.lock().await.is_none()
+        {
             return Err(WriteError::Indeterminate);
         }
         Ok(())
@@ -246,9 +288,9 @@ impl Mount {
         id: InodeId,
         change: Change<'_>,
     ) -> std::result::Result<usize, WriteError> {
-        let device = self.device.as_ref().ok_or(WriteError::Unsupported)?;
-        let mut state = self.current.write().await;
-        let Some(Generation::Writable(tx)) = state.as_mut() else {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let mut state = writer.transaction.lock().await;
+        let Some(tx) = state.as_mut() else {
             return Err(WriteError::Indeterminate);
         };
         let meta = tx.metadata(id)?;
@@ -276,16 +318,18 @@ impl Mount {
                 0
             }
         };
-        // Taking the generation before the first cancellable publication step
-        // makes cancellation fail closed, even if the worker is still running.
-        let Some(Generation::Writable(tx)) = state.take() else {
-            return Err(WriteError::Indeterminate);
+        // CoW writes use only previously free space. Keep the current generation
+        // readable while building, flushing and verifying its successor.
+        let tx = state.take().ok_or(WriteError::Indeterminate)?;
+        let mut publication = Publication {
+            fenced: &self.fenced,
+            installed: false,
         };
         let result = tx.commit().await;
         if result == Err(WriteError::Indeterminate) {
             return Err(WriteError::Indeterminate);
         }
-        let next = Transaction::begin(OpenOptions::new(), device.clone())
+        let next = Transaction::begin(OpenOptions::new(), writer.device.clone())
             .await
             .map_err(|_| WriteError::Indeterminate)?;
         if let Ok(number) = result
@@ -293,7 +337,11 @@ impl Mount {
         {
             return Err(WriteError::Indeterminate);
         }
-        *state = Some(Generation::Writable(Box::new(next)));
+        // Drain old readers before releasing the writer lock. The next
+        // allocator may reclaim any block retired by this publication.
+        *self.current.write().await = next.mounted_view();
+        *state = Some(Box::new(next));
+        publication.installed = true;
         result.map(|_| count)
     }
 }

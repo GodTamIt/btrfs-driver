@@ -65,6 +65,52 @@ async fn concurrent_appends_use_the_committed_eof_and_keep_existing_handles() {
     assert_eq!(&buf[..2], b"12");
 }
 
+#[tokio::test]
+async fn only_a_verified_interrupted_publication_can_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let disk = File::options().read(true).write(true).open(&path).unwrap();
+    let mirror = btrfs_driver::SuperblockLocation::candidates(disk.metadata().unwrap().len())
+        .nth(1)
+        .unwrap()
+        .byte_offset();
+    let mut previous = [0; 4096];
+    disk.read_exact_at(&mut previous, mirror).unwrap();
+    let mut tx = btrfs_driver::Transaction::open_image(&path).await.unwrap();
+    let id = tx.lookup(tx.base().root(), b"log").unwrap();
+    tx.write(id, 0, &[0x79; 8192]).await.unwrap();
+    let generation = tx.commit().await.unwrap();
+    let mut published = [0; 4096];
+    disk.read_exact_at(&mut published, mirror).unwrap();
+    disk.write_all_at(&previous, mirror).unwrap();
+    assert!(Mount::open_path(&path).await.is_err());
+
+    let mut sector = [0; 4096];
+    let offset = (0..disk.metadata().unwrap().len())
+        .step_by(4096)
+        .find(|&at| {
+            disk.read_exact_at(&mut sector, at).unwrap();
+            sector == [0x79; 4096]
+        })
+        .unwrap();
+    disk.write_all_at(&[0x78], offset).unwrap();
+    assert!(Mount::repair_mirrors(&path).await.is_err());
+    disk.read_exact_at(&mut sector, mirror).unwrap();
+    assert_eq!(sector, previous);
+    disk.write_all_at(&[0x79], offset).unwrap();
+    assert_eq!(Mount::repair_mirrors(&path).await.unwrap(), generation);
+    disk.read_exact_at(&mut sector, mirror).unwrap();
+    assert_eq!(sector, published);
+    let mount = Mount::open_path(&path).await.unwrap();
+    let id = mount.lookup(mount.root(), b"log").await.unwrap();
+    mount.set_len(id, 2).await.unwrap();
+    drop(mount);
+    disk.write_all_at(&previous, mirror).unwrap();
+    assert!(Mount::repair_mirrors(&path).await.is_err());
+    disk.read_exact_at(&mut sector, mirror).unwrap();
+    assert_eq!(sector, previous);
+}
+
 struct Callback {
     file: File,
     barriers: AtomicUsize,
@@ -133,6 +179,11 @@ async fn cancellation_during_publication_fences_readers_until_remount() {
             },
             async {
                 paused.recv().await.unwrap();
+                // Even after the primary write, the mount exposes the old
+                // generation until the whole publication has finished.
+                let mut old = [0; 3];
+                assert_eq!(mount.read(id, 0, &mut old).await, Ok(3));
+                assert_eq!(&old, b"old");
             },
         ),
     )

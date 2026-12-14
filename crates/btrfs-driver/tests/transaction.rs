@@ -231,6 +231,64 @@ async fn packed_names_and_attributes_survive_independent_removal() {
 }
 
 #[tokio::test]
+async fn an_oversized_backreference_fails_before_changing_the_directory() {
+    let (_dir, image) = fixture(&["-s", "4096", "-n", "16384"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.lookup(root, b"hello").unwrap();
+    let mut names = Vec::new();
+    for i in 0..64 {
+        let name = format!("{i:0255}");
+        let before = tx.metadata(file).unwrap().nlink;
+        match tx.hard_link(file, root, name.as_bytes()) {
+            Ok(()) => names.push(name),
+            Err(WriteError::NoSpace) => {
+                assert_eq!(tx.metadata(file).unwrap().nlink, before);
+                assert_eq!(
+                    tx.lookup(root, name.as_bytes()),
+                    Err(WriteError::Base(Error::NotFound))
+                );
+                tx.unlink(root, names[0].as_bytes()).unwrap();
+                tx.hard_link(file, root, name.as_bytes()).unwrap();
+                tx.commit().await.unwrap();
+                check(&image);
+                return;
+            }
+            Err(error) => panic!("unexpected link error: {error}"),
+        }
+    }
+    panic!("packed inode references exceeded a 16 KiB leaf");
+}
+
+#[tokio::test]
+async fn allocation_trees_grow_and_shrink_on_four_kib_nodes() {
+    let (_dir, image) = fixture(&["-s", "4096", "-n", "4096"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    for i in 0..100 {
+        let id = tx
+            .create_file(root, format!("data{i}").as_bytes(), 10, 20, 0o600)
+            .await
+            .unwrap();
+        tx.write(id, 0, &[i; 4096]).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let id = tx.lookup(root, b"data99").unwrap();
+    let mut byte = [0];
+    assert_eq!(tx.read(id, 4095, &mut byte).await.unwrap(), 1);
+    assert_eq!(byte, [99]);
+    for i in 0..100 {
+        tx.unlink(root, format!("data{i}").as_bytes()).unwrap();
+    }
+    tx.commit().await.unwrap();
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(tx.entries(root).unwrap().len(), 4);
+}
+
+#[tokio::test]
 async fn splits_and_reopens_multileaf_trees() {
     let (_dir, image) = fixture(&["--csum", "sha256"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

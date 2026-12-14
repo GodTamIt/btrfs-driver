@@ -15,7 +15,7 @@ use crate::{
 
 /// The committed free ranges and the next generation's extent references.
 /// Retired extents never enter the reservation pool of the retiring transaction.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Allocation {
     pub(super) extents: Records,
     available: Vec<(u64, Range<u64>)>,

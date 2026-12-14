@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use btrfs_diskformat::{DirItem, Header, Item, KeyType};
+use btrfs_diskformat::{DirItem, KeyType};
 use zerocopy::IntoBytes;
 
 use super::{
@@ -144,11 +144,10 @@ impl Transaction {
             return Err(Error::NotFound.into());
         }
         let total = self.catalog.attr_bytes - old.len() + bytes.len();
-        if total > self.catalog.attr_limit
-            || self.catalog.files.len() >= 65536 && old.is_empty()
-            || bytes.len() + size_of::<Header>() + size_of::<Item>()
-                > self.base.data.store.node_size as usize
-        {
+        if old.is_empty() {
+            self.check_items(1)?;
+        }
+        if total > self.catalog.attr_limit || bytes.len() > self.item_capacity() {
             return Err(WriteError::NoSpace);
         }
         if bytes.is_empty() {

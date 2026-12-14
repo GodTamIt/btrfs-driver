@@ -6,7 +6,9 @@ use btrfs_diskformat::{
 use zerocopy::{FromBytes, FromZeros, TryFromBytes};
 
 use super::{
-    Result, WriteError, now,
+    Result, WriteError,
+    allocation::Allocation,
+    now,
     trees::{Catalog, Records, TreeImage},
 };
 use crate::{Error, SuperblockLocation, device::CommitTarget, storage::Logical, tree::Store};
@@ -54,9 +56,72 @@ impl Plan {
     }
 }
 
+/// A stable assignment of metadata blocks, including those that describe
+/// the assignment itself.
+struct Layout {
+    reservations: BTreeMap<u64, Vec<Logical>>,
+    used: u64,
+}
+
+impl Layout {
+    /// Allocating an extent-tree leaf adds its own backreference and can
+    /// split a free-space item. Start each attempt from the same free pool.
+    /// A cycle or exhausted budget fails before publication.
+    fn solve(
+        base: Allocation,
+        store: &Store,
+        generation: u64,
+        trees: &mut BTreeMap<u64, Vec<Vec<u8>>>,
+    ) -> Result<Self> {
+        let node = store.node_size as usize;
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..16 {
+            let shape: Vec<_> = trees.values().map(|leaves| leaves.len().max(1)).collect();
+            if !seen.insert(shape) {
+                break;
+            }
+            let mut allocation = base.clone();
+            let mut reservations = BTreeMap::new();
+            for (&owner, leaves) in trees.iter() {
+                let level = u8::from(leaves.len() > 1);
+                let count = leaves.len().max(1) + usize::from(level);
+                let mut addresses = Vec::with_capacity(count);
+                for i in 0..count {
+                    let addr = allocation.reserve(
+                        &store.storage,
+                        AllocationType::METADATA,
+                        node as u64,
+                        node as u64,
+                    )?;
+                    allocation.metadata(addr, owner, generation, if i == 0 { level } else { 0 })?;
+                    addresses.push(addr);
+                }
+                reservations.insert(owner, addresses);
+            }
+            let (groups, free, used) =
+                allocation.account(&store.storage, node as u64, store.sector)?;
+            if let Some(leaves) = trees.get_mut(&BLOCK_GROUP_TREE_OBJECTID) {
+                *leaves = TreeImage::pack(groups, node)?;
+            } else {
+                allocation.extents.extend(groups);
+            }
+            trees.insert(
+                EXTENT_TREE_OBJECTID,
+                TreeImage::pack(allocation.extents, node)?,
+            );
+            trees.insert(FREE_SPACE_TREE_OBJECTID, TreeImage::pack(free, node)?);
+            if trees.iter().all(|(owner, leaves)| {
+                reservations[owner].len() == leaves.len() + usize::from(leaves.len() > 1)
+            }) {
+                return Ok(Self { reservations, used });
+            }
+        }
+        Err(WriteError::NoSpace)
+    }
+}
+
 impl Catalog {
-    /// Reserves every metadata block before encoding the self-referential
-    /// extent and free-space trees. Those two trees must fit one leaf each.
+    /// Build a complete commit, reserving only blocks free at transaction start.
     pub(super) fn plan(mut self, store: &Store, edits: BTreeMap<u64, Vec<u8>>) -> Result<Plan> {
         let generation = self.generation() + 1;
         let mut plan = Plan {
@@ -103,46 +168,16 @@ impl Catalog {
             (CSUM_TREE_OBJECTID, TreeImage::pack(sums, node)?),
             (FREE_SPACE_TREE_OBJECTID, Vec::new()),
             (EXTENT_TREE_OBJECTID, Vec::new()),
-            (ROOT_TREE_OBJECTID, Vec::new()),
+            (
+                ROOT_TREE_OBJECTID,
+                TreeImage::pack(self.roots.clone(), node)?,
+            ),
         ]);
         if self.separate_groups {
             trees.insert(BLOCK_GROUP_TREE_OBJECTID, Vec::new());
         }
-        let mut reservations = BTreeMap::new();
-        for (&owner, leaves) in &trees {
-            let level = u8::from(leaves.len() > 1);
-            let count = leaves.len().max(1) + usize::from(level);
-            let mut addresses = Vec::new();
-            for i in 0..count {
-                let addr = self.allocation.reserve(
-                    &store.storage,
-                    AllocationType::METADATA,
-                    node as u64,
-                    node as u64,
-                )?;
-                self.allocation.metadata(
-                    addr,
-                    owner,
-                    generation,
-                    if i == 0 { level } else { 0 },
-                )?;
-                addresses.push(addr);
-            }
-            reservations.insert(owner, addresses);
-        }
-        let (groups, free, used) =
-            self.allocation
-                .account(&store.storage, node as u64, store.sector)?;
-        if self.separate_groups {
-            trees.insert(BLOCK_GROUP_TREE_OBJECTID, TreeImage::pack(groups, node)?);
-        } else {
-            self.allocation.extents.extend(groups);
-        }
-        trees.insert(
-            EXTENT_TREE_OBJECTID,
-            TreeImage::pack(self.allocation.extents, node)?,
-        );
-        trees.insert(FREE_SPACE_TREE_OBJECTID, TreeImage::pack(free, node)?);
+        let Layout { reservations, used } =
+            Layout::solve(self.allocation, store, generation, &mut trees)?;
         trees.remove(&ROOT_TREE_OBJECTID);
         for (owner, leaves) in trees {
             let tree =
@@ -175,22 +210,7 @@ impl Catalog {
         for (addr, bytes) in root.blocks {
             plan.add(store, addr, AllocationType::METADATA, bytes)?;
         }
-        let primary =
-            SuperBlock::try_mut_from_bytes(&mut self.primary).map_err(|_| Error::Corrupt)?;
-        primary.root = root.root.0.into();
-        primary.generation = generation.into();
-        primary.bytes_used = used.into();
-        if primary.uuid_tree_generation == sb.generation {
-            primary.uuid_tree_generation = generation.into();
-        }
-        let index = primary
-            .super_roots
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, r)| r.tree_root_gen.get())
-            .map(|(i, _)| i)
-            .ok_or(Error::Corrupt)?;
-        primary.super_roots[index] = backup(primary, &self.roots)?;
+        advance(&mut self.primary, root.root, root.level, used, &self.roots)?;
         for location in SuperblockLocation::candidates(sb.total_bytes.get()) {
             let mut bytes = self.primary.clone();
             let copy = SuperBlock::try_mut_from_bytes(&mut bytes).map_err(|_| Error::Corrupt)?;
@@ -201,6 +221,28 @@ impl Catalog {
         }
         Ok(plan)
     }
+}
+
+/// The only superblock fields an ordinary transaction changes, apart from
+/// address and checksum. Recovery replays this exact transition in memory.
+fn advance(bytes: &mut [u8], root: Logical, level: u8, used: u64, roots: &Records) -> Result<()> {
+    let primary = SuperBlock::try_mut_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+    if primary.uuid_tree_generation == primary.generation {
+        primary.uuid_tree_generation = (primary.generation.get() + 1).into();
+    }
+    primary.root = root.0.into();
+    primary.root_level = level;
+    primary.generation = (primary.generation.get() + 1).into();
+    primary.bytes_used = used.into();
+    let index = primary
+        .super_roots
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, r)| r.tree_root_gen.get())
+        .map(|(i, _)| i)
+        .ok_or(Error::Corrupt)?;
+    primary.super_roots[index] = backup(primary, roots)?;
+    Ok(())
 }
 
 fn backup(sb: &SuperBlock, roots: &Records) -> Result<RootBackup> {
@@ -238,6 +280,72 @@ fn backup(sb: &SuperBlock, roots: &Records) -> Result<RootBackup> {
         bytes_used: sb.bytes_used,
         ..RootBackup::new_zeroed()
     })
+}
+
+impl super::Transaction {
+    /// Checks both generations and all current data before rewriting any
+    /// stale mirror. Never touch the primary or repair an ambiguous history.
+    pub(crate) async fn repair(device: crate::device::ExclusiveDevice) -> Result<u64> {
+        use crate::{OpenOptions, members::Members, storage::ReadMode};
+
+        let (members, sb) = Members::assemble(vec![Box::new(device.clone())]).await?;
+        let (primary, stale) = Catalog::mirrors(&device, &sb).await?;
+        let volume = OpenOptions::new()
+            .assemble(members, sb, ReadMode::RequireAgreement)
+            .await?;
+        let store = &volume.data.store;
+        let catalog = Box::pin(Catalog::load(primary, &sb, store)).await?;
+        let Some(previous) = stale.first() else {
+            return Ok(sb.generation.get());
+        };
+        let old = SuperBlock::try_read_from_bytes(previous).map_err(|_| Error::Corrupt)?;
+        let mut predicted = previous.clone();
+        advance(
+            &mut predicted,
+            Logical(sb.root.get()),
+            sb.root_level,
+            sb.bytes_used.get(),
+            &catalog.roots,
+        )?;
+        let start = std::mem::offset_of!(SuperBlock, flags);
+        if predicted[start..] != catalog.primary[start..] || old.root == sb.root {
+            return Err(Error::Corrupt.into());
+        }
+        // The old roots must still be valid: no later transaction could have
+        // reused their blocks between two superblock writes in this commit.
+        Box::pin(Catalog::load(previous.clone(), &old, store)).await?;
+        let mut sector = vec![0; store.sector as usize];
+        for (&address, checksum) in &catalog.checksums {
+            store
+                .storage
+                .read(
+                    Logical(address),
+                    AllocationType::DATA,
+                    &mut sector,
+                    |bytes| store.checksum.matches(bytes, checksum).then_some(()),
+                )
+                .await?;
+        }
+        let mut plan = Plan {
+            generation: sb.generation.get(),
+            ..Plan::default()
+        };
+        for mut bytes in stale {
+            let offset = SuperBlock::try_read_from_bytes(&bytes)
+                .map_err(|_| Error::Corrupt)?
+                .bytenr
+                .get();
+            bytes[start..].copy_from_slice(&catalog.primary[start..]);
+            let (sum, body) = bytes.split_at_mut(CSUM_SIZE);
+            sum.copy_from_slice(&store.checksum.digest(body));
+            plan.superblocks.push((offset, bytes));
+        }
+        drop(volume);
+        device
+            .commit(move |target| plan.publish(target))
+            .await
+            .map_err(|_| WriteError::Indeterminate)?
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

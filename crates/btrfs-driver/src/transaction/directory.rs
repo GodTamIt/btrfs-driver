@@ -219,12 +219,14 @@ impl Transaction {
             return Err(WriteError::InvalidInput);
         }
         let parent = self.number(parent)?;
+        let index = self.catalog.names.vacant(parent, name)?;
+        let number = self.catalog.names.fresh()?;
+        let added =
+            self.catalog
+                .names
+                .check_insert(parent, number, name, &[], self.item_capacity())?;
+        self.check_items(added + 1 + usize::from(target.is_some()))?;
         let catalog = &mut self.catalog;
-        let index = catalog.names.vacant(parent, name)?;
-        if catalog.files.len() >= 65535 {
-            return Err(WriteError::NoSpace);
-        }
-        let number = catalog.names.fresh()?;
         let generation = catalog.generation() + 1;
         let time = now()?;
         let directory = catalog.parent_update(parent, 0, name.len(), time)?;
@@ -281,8 +283,13 @@ impl Transaction {
             return Err(WriteError::Unsupported);
         }
         let parent = self.number(parent)?;
+        let index = self.catalog.names.vacant(parent, name)?;
+        let added =
+            self.catalog
+                .names
+                .check_insert(parent, number, name, &[], self.item_capacity())?;
+        self.check_items(added)?;
         let catalog = &mut self.catalog;
-        let index = catalog.names.vacant(parent, name)?;
         let time = now()?;
         let directory = catalog.parent_update(parent, 0, name.len(), time)?;
         let mut inode = catalog.changed(number, time)?;
@@ -403,6 +410,18 @@ impl Transaction {
             }
         }
         let index = destination.next_index()?;
+        let mut removed = vec![(from, source.number, old_name)];
+        if let Some(entry) = replaced {
+            removed.push((to, entry.number, new_name));
+        }
+        let added = self.catalog.names.check_insert(
+            to,
+            source.number,
+            new_name,
+            &removed,
+            self.item_capacity(),
+        )?;
+        self.check_items(added.saturating_sub(removed.len()))?;
         let generation = self.catalog.generation() + 1;
         let time = now()?;
         let moved = self.catalog.changed(source.number, time)?;

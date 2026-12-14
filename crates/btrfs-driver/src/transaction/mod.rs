@@ -95,7 +95,7 @@ const INLINE: usize = 2048;
 /// ```
 pub struct Transaction {
     image: ExclusiveDevice,
-    base: Volume,
+    base: std::sync::Arc<Volume>,
     catalog: Catalog,
     edits: BTreeMap<u64, Vec<u8>>,
 }
@@ -126,10 +126,16 @@ impl Transaction {
         base.namespace.register(catalog.names.links())?;
         Ok(Self {
             image,
-            base,
+            base: std::sync::Arc::new(base),
             catalog,
             edits: BTreeMap::new(),
         })
+    }
+
+    /// Only the mount may retain this reader through publication. It drains
+    /// all readers before allowing a later generation to reuse old blocks.
+    pub(crate) fn mounted_view(&self) -> std::sync::Arc<Volume> {
+        self.base.clone()
     }
 
     /// The generation used to verify a mount's post-commit reopen.
@@ -168,6 +174,23 @@ impl Transaction {
         self.catalog.names.number(id)
     }
 
+    /// Reserve one possible replacement extent per edit, in addition to the
+    /// live name indexes. Actual leaf packing is still checked at commit.
+    fn check_items(&self, additional: usize) -> Result<()> {
+        if self.catalog.files.len() + self.catalog.names.items() + self.edits.len() + additional
+            > 65536
+        {
+            return Err(WriteError::NoSpace);
+        }
+        Ok(())
+    }
+
+    fn item_capacity(&self) -> usize {
+        self.base.data.store.node_size as usize
+            - size_of::<btrfs_diskformat::Header>()
+            - size_of::<btrfs_diskformat::Item>()
+    }
+
     /// Reads the staged contents, or the original file when unmodified.
     /// Returns zero at or beyond EOF.
     ///
@@ -200,6 +223,7 @@ impl Transaction {
                     return Err(WriteError::Unsupported);
                 }
                 self.catalog.editable(number)?;
+                self.check_items(1)?;
                 usize::try_from(meta.size).map_err(|_| WriteError::NoSpace)?
             }
         };
