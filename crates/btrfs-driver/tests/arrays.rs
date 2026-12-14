@@ -121,11 +121,18 @@ fn redundant_members_return_bad_data_after_superblock_selection() {
 #[ignore = "requires BTRFS_ARRAYS from scripts/array-fixtures.sh"]
 fn assembly_rejects_missing_duplicate_and_unrelated_members() {
     block_on(async {
+        // Recovering stripes after assembly does not permit a missing member.
+        for (profile, members) in [("raid1", 2), ("raid5", 3), ("raid6", 4)] {
+            let incomplete = (1..members).map(|i| image(&format!("{profile}-{i}")));
+            assert!(
+                matches!(
+                    OpenOptions::new().open_paths(incomplete).await,
+                    Err(Error::Unsupported)
+                ),
+                "{profile}"
+            );
+        }
         let first = image("raid1-1");
-        assert!(matches!(
-            Volume::open_image(&first).await,
-            Err(Error::Unsupported)
-        ));
         for other in [first.clone(), image("raid0-2")] {
             assert!(matches!(
                 OpenOptions::new().open_paths([&first, &other]).await,
