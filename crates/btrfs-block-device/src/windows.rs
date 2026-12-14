@@ -76,14 +76,18 @@ pub(super) fn open_for_update(path: &Path) -> io::Result<(File, Geometry)> {
     if !is_disk_file(&file) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let disk = partition_disk(&file)?;
-    volume_control(&file, FSCTL_LOCK_VOLUME)?;
-    volume_control(&file, IOCTL_DISK_IS_WRITABLE)?;
-    let geometry = geometry(&file)?;
-    check_extent(&file, disk, geometry)?;
+    let context = |operation: &'static str| {
+        move |error: io::Error| io::Error::new(error.kind(), format!("{operation}: {error}"))
+    };
+    let disk = partition_disk(&file).map_err(context("partition identity"))?;
+    volume_control(&file, FSCTL_LOCK_VOLUME).map_err(context("lock volume"))?;
+    volume_control(&file, IOCTL_DISK_IS_WRITABLE).map_err(context("write protection"))?;
+    let geometry = geometry(&file).map_err(context("volume geometry"))?;
+    check_extent(&file, disk, geometry).map_err(context("partition bounds"))?;
     // The last sectors reported by GET_LENGTH_INFO require this per-handle
     // mode. The partition driver still enforces the device boundary.
-    volume_control(&file, FSCTL_ALLOW_EXTENDED_DASD_IO)?;
+    volume_control(&file, FSCTL_ALLOW_EXTENDED_DASD_IO)
+        .map_err(context("extended volume access"))?;
     Ok((file, geometry))
 }
 
@@ -272,7 +276,13 @@ fn partition_disk(file: &File) -> io::Result<u32> {
         || device.DeviceNumber == u32::MAX
         || matches!(device.PartitionNumber, 0 | u32::MAX)
     {
-        return Err(io::ErrorKind::Unsupported.into());
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "invalid device number: type {}, disk {}, partition {}, {returned} output bytes",
+                device.DeviceType, device.DeviceNumber, device.PartitionNumber
+            ),
+        ));
     }
     Ok(device.DeviceNumber)
 }

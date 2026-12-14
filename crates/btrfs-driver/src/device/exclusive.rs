@@ -89,20 +89,21 @@ impl ExclusiveDevice {
     }
 
     /// Opens only the explicitly requested path. Never scans or dismounts a device.
-    pub(crate) async fn mount(path: &Path) -> Result<Self> {
+    pub(crate) async fn mount(path: &Path) -> std::result::Result<Self, crate::MountError> {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             let pool = FilePool::new()?;
             let path = path.to_owned();
             let (file, geometry) = pool
-                .run(move |_| btrfs_block_device::open_for_update(&path))
-                .await?;
+                .run(move |_| Ok(btrfs_block_device::open_for_update(&path)))
+                .await?
+                .map_err(crate::MountError::Device)?;
             if geometry.sector_bytes > 4096
                 || !geometry
                     .len_bytes
                     .is_multiple_of(geometry.sector_bytes as u64)
             {
-                return Err(Error::Unsupported);
+                return Err(Error::Unsupported.into());
             }
             Ok(Self::file(Image {
                 file: Arc::new(file),
@@ -113,7 +114,7 @@ impl ExclusiveDevice {
             }))
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        Self::open(path).await
+        Self::open(path).await.map_err(Into::into)
     }
 
     pub(super) fn file(image: Image) -> Self {

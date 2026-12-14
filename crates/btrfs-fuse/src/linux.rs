@@ -44,7 +44,7 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
         runtime
             .block_on(options.open_paths(members))
             .map(Mount::from)
-            .map_err(WriteError::Base)
+            .map_err(btrfs_driver::MountError::from)
     }
     .map_err(|e| format!("{}: {e}", args.image.display()))?;
     let slots = Arc::new(Semaphore::new(MAX_TRANSFERS as usize));

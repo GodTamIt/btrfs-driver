@@ -9,6 +9,39 @@ use crate::{
     Transaction, Volume, WriteDevice, WriteError, device::ExclusiveDevice,
 };
 
+/// Failure to acquire a native device lease or validate its filesystem.
+#[derive(Debug)]
+pub enum MountError {
+    /// The host refused the exclusive open or a required geometry query.
+    Device(std::io::Error),
+    /// The driver could not assemble a writable generation.
+    Filesystem(WriteError),
+}
+
+impl From<Error> for MountError {
+    fn from(error: Error) -> Self {
+        Self::Filesystem(error.into())
+    }
+}
+
+impl std::fmt::Display for MountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Device(error) => write!(f, "exclusive device open: {error}"),
+            Self::Filesystem(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for MountError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Device(error) => error,
+            Self::Filesystem(error) => error,
+        })
+    }
+}
+
 /// A byte placement policy evaluated under the same lock as the write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WritePosition {
@@ -37,13 +70,13 @@ pub enum WritePosition {
 /// # Examples
 ///
 /// ```no_run
-/// use btrfs_driver::{Mount, WriteError, WritePosition};
+/// use btrfs_driver::{Mount, WritePosition};
 /// # futures_lite::future::block_on(async {
 /// let mount = Mount::open_path("disposable.img").await?;
 /// let id = mount.lookup(mount.root(), b"log").await?;
 /// mount.write(id, WritePosition::Append, b"record\n").await?;
 /// mount.sync().await?;
-/// # Ok::<(), WriteError>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// # }).unwrap();
 /// ```
 pub struct Mount {
@@ -114,8 +147,10 @@ impl Mount {
     /// # Errors
     /// Rejects unavailable or busy devices and unsupported geometry, layouts
     /// and allocation indexes before submitting any write.
-    pub async fn open_path(path: impl AsRef<Path>) -> std::result::Result<Self, WriteError> {
-        Self::writable(ExclusiveDevice::mount(path.as_ref()).await?).await
+    pub async fn open_path(path: impl AsRef<Path>) -> std::result::Result<Self, MountError> {
+        Self::writable(ExclusiveDevice::mount(path.as_ref()).await?)
+            .await
+            .map_err(MountError::Filesystem)
     }
 
     /// Takes ownership of an exclusive device supplied by a host adapter.

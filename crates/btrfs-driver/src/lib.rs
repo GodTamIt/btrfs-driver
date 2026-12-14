@@ -45,7 +45,7 @@ mod volume;
 pub use acl::{AclKind, Credentials, Permissions};
 pub use compression::{Codec, Compression, Decoded};
 pub use device::{ReadDevice, WriteDevice};
-pub use mount::{Mount, WritePosition};
+pub use mount::{Mount, MountError, WritePosition};
 pub use namespace::{Entry, InodeId, Kind, Metadata, Timestamp};
 pub use superblock::SuperblockLocation;
 pub use transaction::{Transaction, WriteError};
