@@ -1,0 +1,21 @@
+# btrfs-driver
+
+- Work in the worktree named for the branch. Create branches with `git worktree add -b <name> <name> main` from the bare parent. Never switch an existing worktree to another branch.
+- Enter `nix develop path:./nix` or use direnv. Run `just fmt` after edits and `just check` before committing. `cargo test --workspace` includes the Rustdoc examples.
+- Keep dependency versions in `[workspace.dependencies]`. Inherit them and the workspace lints in each crate.
+
+## Interfaces
+
+- Read [the architecture](docs/ARCHITECTURE.md) before adding a layer. Identify its caller, what the caller can rely on, and what an alternative implementation can change.
+- Keep platform types, callback lifetimes, native errors, FFI and OS conditionals in adapters. Implement filesystem semantics once. Give every replaceable service a documented contract and run the same conformance tests against each implementation.
+- Use distinct types for distinct address spaces, identities and units. Treat disk bytes as untrusted. Reject unsupported writes before changing any device.
+- Extend `btrfs-diskformat` for on-disk layouts and format constants. Respect its clean-room rules: use published specifications and observations from test images, not Linux Btrfs source.
+- Keep default tests unprivileged. Use disposable images, never real disks, for integration tests.
+
+## Rust
+
+- Prefer trait implementations, then inherent methods, over free functions. Use typed library errors and translate them at the boundary. No panicking `unwrap` or `expect` outside tests, examples and obvious static initialization.
+- Document every `pub` and `pub(crate)` item and significant private interfaces. Start with the caller's contract. Use intra-doc links and cover units, ownership, failure modes and edge cases where relevant.
+- Give common operations runnable `# Examples` showing ordinary use and meaningful boundaries or failures. Keep setup out of the reader's way with hidden Rustdoc lines. Avoid `ignore` and `no_run` when a small in-memory example works.
+- Explain non-obvious constraints in comments, not the mechanics. Justify individual Clippy exceptions; no blanket allows.
+- Put unit tests in a trailing `#[cfg(test)] mod tests` and integration tests in the crate's `tests/` directory. Test observable behavior, not implementation details.

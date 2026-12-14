@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/btrfs-driver"]
+
+[workspace.package]
+edition = "2024"
+version = "0.0.1"
+repository = "https://github.com/GodTamIt/btrfs-driver"
+publish = false
+
+[workspace.dependencies]
+btrfs-diskformat = "0.5.1"
+
+[workspace.lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"

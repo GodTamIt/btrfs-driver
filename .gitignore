@@ -1,0 +1,6 @@
+/target/
+/.direnv/
+/.envrc.local
+/result
+/result-*
+.DS_Store
