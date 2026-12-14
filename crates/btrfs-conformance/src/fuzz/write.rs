@@ -1,0 +1,170 @@
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    os::unix::fs::{FileExt, MetadataExt},
+    path::Path,
+};
+
+use btrfs_conformance::Result;
+use btrfs_driver::{Error, Transaction, Volume};
+
+use super::Rng;
+
+#[derive(Debug)]
+enum Edit {
+    Write { offset: u64, len: usize, seed: u64 },
+    Truncate(u64),
+}
+
+impl Edit {
+    fn random(rng: &mut Rng) -> Self {
+        let boundary = rng.pick(&[
+            0,
+            1,
+            2047,
+            2048,
+            2049,
+            4095,
+            4096,
+            65535,
+            131072,
+            rng.0 % 131072,
+        ]);
+        if rng.next().is_multiple_of(4) {
+            Self::Truncate(boundary)
+        } else {
+            Self::Write {
+                offset: boundary,
+                len: rng.pick(&[0, 1, 37, 2048, 4095, 4096, 16385, 65537]),
+                seed: rng.next(),
+            }
+        }
+    }
+
+    fn payload(len: usize, seed: u64) -> Vec<u8> {
+        let mut rng = Rng(seed);
+        let mut bytes = Vec::with_capacity(len);
+        while bytes.len() < len {
+            bytes.extend_from_slice(&rng.next().to_le_bytes());
+        }
+        bytes.truncate(len);
+        bytes
+    }
+
+    fn replay(&self, file: &File) -> Result<()> {
+        match *self {
+            Self::Write { offset, len, seed } => {
+                file.write_all_at(&Self::payload(len, seed), offset)?
+            }
+            Self::Truncate(len) => file.set_len(len)?,
+        }
+        Ok(())
+    }
+}
+
+/// Apply each committed batch through independent Linux filesystem calls on a
+/// different Btrfs filesystem. Aborted batches must leave no observable trace.
+pub(super) async fn run(image: &Path, oracle: &Path, seed: u64, steps: usize) -> Result<()> {
+    let mut rng = Rng(seed);
+    let mut step = 0;
+    let mut batches = 0;
+    while step < steps {
+        let count = (steps - step).min(1 + rng.next() as usize % 12);
+        let abort = batches != 0 && rng.next().is_multiple_of(5);
+        let mut tx = Transaction::open_image(image).await?;
+        let root = tx.base().root();
+        let mut edits = Vec::new();
+        let mut handles = BTreeMap::new();
+        for i in step..step + count {
+            let name = format!("file-{:02}", rng.next() % 16);
+            let edit = Edit::random(&mut rng);
+            println!("seed={seed} batch={batches} step={i} abort={abort} {name} {edit:?}");
+            let id = match handles.get(&name) {
+                Some(&id) => id,
+                None => {
+                    let id = match tx.base().lookup(root, name.as_bytes()).await {
+                        Ok(id) => id,
+                        Err(Error::NotFound) => {
+                            tx.create_file(root, name.as_bytes(), 0, 0, 0o644).await?
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    handles.insert(name.clone(), id);
+                    id
+                }
+            };
+            match edit {
+                Edit::Write { offset, len, seed } => {
+                    tx.write(id, offset, &Edit::payload(len, seed)).await?
+                }
+                Edit::Truncate(len) => tx.set_len(id, len).await?,
+            }
+            edits.push((name, edit));
+        }
+        if abort {
+            tx.abort();
+        } else {
+            tx.commit().await?;
+            for (name, edit) in edits {
+                let file = File::options()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(oracle.join(name))?;
+                edit.replay(&file)?;
+            }
+        }
+        compare(image, oracle)
+            .await
+            .map_err(|e| format!("seed={seed} batch={batches}: {e}"))?;
+        step += count;
+        batches += 1;
+    }
+    println!(
+        "seed {seed}: {steps} edits in {batches} batches matched the independent Linux filesystem"
+    );
+    Ok(())
+}
+
+async fn compare(image: &Path, oracle: &Path) -> Result<()> {
+    let volume = Volume::open_image(image).await?;
+    let names = fs::read_dir(oracle)?.collect::<std::io::Result<Vec<_>>>()?;
+    if volume.entries(volume.root()).await?.len() != names.len() {
+        return Err("unexpected directory size".into());
+    }
+    for entry in names {
+        let path = entry.path();
+        let id = volume
+            .lookup(volume.root(), entry.file_name().as_encoded_bytes())
+            .await?;
+        let linux = entry.metadata()?;
+        let actual = volume.metadata(id).await?;
+        if (
+            linux.len(),
+            linux.mode(),
+            linux.uid(),
+            linux.gid(),
+            linux.nlink(),
+        ) != (
+            actual.size,
+            actual.mode,
+            actual.uid,
+            actual.gid,
+            u64::from(actual.nlink),
+        ) {
+            return Err(format!("{path:?}: metadata differs from Linux").into());
+        }
+        let expected = fs::read(&path)?;
+        let mut bytes = vec![0; expected.len() + 1];
+        let len = volume.read(id, 0, &mut bytes).await?;
+        if bytes[..len] != expected {
+            let offset = bytes[..len]
+                .iter()
+                .zip(&expected)
+                .position(|(a, b)| a != b)
+                .unwrap_or(len.min(expected.len()));
+            return Err(format!("{path:?}: contents differ at byte {offset}").into());
+        }
+    }
+    Ok(())
+}

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Generate disposable Btrfs sets on x86_64 NixOS. See docs/ARRAY_FIXTURES.md.
+# Generate disposable Btrfs sets on x86_64 NixOS. See docs/{ARRAY_FIXTURES,FUZZING}.md.
 set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...]\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write]\n' "$0" >&2
     exit 1
 fi
 
@@ -15,6 +15,18 @@ export PATH=/run/current-system/sw/bin LC_ALL=C
 reader=
 if [[ -n ${BTRFS_GUEST_READER:-} ]]; then
     reader=$(realpath "$BTRFS_GUEST_READER")
+fi
+tools=(btrfs mkfs.btrfs setfacl getfacl)
+fuzz_args=
+if [[ $# == 2 && ( $2 == fuzz || $2 == fuzz-zstd || $2 == fuzz-zlib || $2 == fuzz-write ) ]]; then
+    seed=${BTRFS_FUZZ_SEED:-1}
+    steps=${BTRFS_FUZZ_STEPS:-256}
+    if [[ -z $reader || ! $seed =~ ^[0-9]{1,20}$ || ! $steps =~ ^[1-9][0-9]{0,3}$ ]] || (( steps > 1024 )); then
+        printf 'Set BTRFS_GUEST_READER, BTRFS_FUZZ_SEED (u64) and BTRFS_FUZZ_STEPS (1..1024); see docs/FUZZING.md\n' >&2
+        exit 1
+    fi
+    tools+=(setfattr getfattr)
+    fuzz_args=" $seed $steps"
 fi
 system=/run/current-system
 modules=$system/kernel-modules
@@ -34,14 +46,15 @@ mkdir -p "$root"/{bin,dev,proc,sys,mnt,tmp}
 cp "$busybox" "$root/bin/busybox"
 ln -s busybox "$root/bin/sh"
 install -m755 "$init" "$root/init"
-if [[ -n ${reader:-} ]]; then
-    install -m755 "$reader" "$root/bin/btrfs-conformance"
-fi
-for cmd in btrfs mkfs.btrfs setfacl getfacl; do
+for cmd in "${tools[@]}"; do
     cp "$(command -v "$cmd")" "$root/bin/$cmd"
 done
-for cmd in "$root"/bin/{btrfs*,mkfs.btrfs,setfacl,getfacl}; do
-    ldd "$cmd" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^\//) print $i}'
+if [[ -n $reader ]]; then
+    install -m755 "$reader" "$root/bin/btrfs-conformance"
+    tools+=(btrfs-conformance)
+fi
+for cmd in "${tools[@]}"; do
+    ldd "$root/bin/$cmd" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^\//) print $i}'
 done | sort -u | while read -r library; do
     install -D "$library" "$root$library"
 done
@@ -66,6 +79,9 @@ done < "$work/modules"
 
 for profile in "$@"; do
     case $profile in
+        fuzz|fuzz-zstd|fuzz-zlib|fuzz-write)
+            [[ -n $fuzz_args ]] || { printf 'Run fuzz separately\n' >&2; exit 1; }
+            images=("$profile.img") ;;
         snapshot|deleted) images=("$profile.img") ;;
         raid0|raid1) images=("$profile"-{1,2}.img) ;;
         raid1c3|raid5) images=("$profile"-{1,2,3}.img) ;;
@@ -81,7 +97,7 @@ for profile in "$@"; do
     printf 'Generating %s\n' "${images[*]}"
     timeout 180 "$qemu" -machine accel=kvm:tcg -m 768 -smp 2 -nodefaults -no-reboot \
         -display none -serial stdio -nic none -kernel "$system/kernel" -initrd "$work/initrd" \
-        -append "console=ttyS0 quiet panic=1 -- $profile ${#images[@]}" "${drives[@]}" \
+        -append "console=ttyS0 quiet panic=1 -- $profile ${#images[@]}$fuzz_args" "${drives[@]}" \
         </dev/null | tee "$profile.log"
     grep -q "^VERIFIED $profile" "$profile.log"
 done

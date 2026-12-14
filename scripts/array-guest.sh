@@ -15,6 +15,10 @@ done < /modules
 
 profile=$1
 count=$2
+seed=
+case $profile in
+    fuzz|fuzz-zstd|fuzz-zlib|fuzz-write) seed=$3; steps=$4 ;;
+esac
 set -- /dev/vd[a-d]
 [ "$#" = "$count" ] && [ -b /dev/vda ] || exit 1
 if [ "$count" = 1 ]; then
@@ -22,6 +26,39 @@ if [ "$count" = 1 ]; then
 else
     mkfs.btrfs -K -L "$profile" -d "$profile" -m "$profile" "$@"
     btrfs device scan "$@"
+fi
+if [ -n "$seed" ]; then
+    printf 'FUZZ profile=%s seed=%s steps=%s\n' "$profile" "$seed" "$steps"
+    options=nodiscard
+    if [ "$profile" = fuzz-zstd ] || [ "$profile" = fuzz-zlib ]; then
+        options=nodiscard,compress-force=${profile#fuzz-}
+    elif [ "$profile" = fuzz-write ]; then
+        truncate -s 256M /tmp/work.img
+        mkfs.btrfs -K -d single -m dup /tmp/work.img
+    fi
+    mount -t btrfs -o "$options" /dev/vda /mnt
+    status=0
+    btrfs-conformance fuzz-populate "$seed" "$steps" || status=$?
+    sync
+    umount /mnt
+    if [ "$profile" = fuzz-write ]; then
+        # Keep the driver's image, not the independently populated oracle,
+        # on the private virtual disk for remount and failure reproduction.
+        dd if=/tmp/work.img of=/dev/vda bs=1M conv=fsync
+        rm /tmp/work.img
+    fi
+    [ "$status" = 0 ] || exit "$status"
+    blockdev --setro /dev/vda
+    [ "$(blockdev --getro /dev/vda)" = 1 ]
+    btrfs inspect-internal dump-super /dev/vda > /super
+    grep '^log_root[[:space:]]*0$' /super
+    btrfs check --readonly --check-data-csum /dev/vda
+    mount -t btrfs -o ro,noatime /dev/vda /mnt
+    btrfs-conformance compare-mount /dev/vda /mnt "$seed" || status=$?
+    umount /mnt
+    [ "$status" = 0 ] || exit "$status"
+    printf 'VERIFIED %s\n' "$profile"
+    exit 0
 fi
 mount -t btrfs -o nodiscard /dev/vda /mnt
 awk 'BEGIN {for (i=0; i<65536; i++) printf "%015d\n", i}' > /payload.bin

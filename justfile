@@ -30,6 +30,13 @@ compat-images dir="target/compat":
 check-compat dir="target/compat":
     cargo run --locked -p btrfs-conformance -- check-compat "$1"
 
+# Replay a Linux Btrfs differential workload in a private QEMU guest (x86_64 NixOS).
+[linux]
+fuzz dir profile="fuzz-write" seed="1" steps="256":
+    cargo build --locked -p btrfs-conformance
+    BTRFS_GUEST_READER="$PWD/target/debug/btrfs-conformance" BTRFS_FUZZ_SEED="$3" BTRFS_FUZZ_STEPS="$4" \
+        nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$1" "$2"
+
 # Mount verified private copies. Outside Linux, set BTRFS_FIXTURES first.
 test-mount:
     cargo test --locked --workspace --test mount -- --ignored --nocapture
