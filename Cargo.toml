@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/btrfs-driver"]
+members = ["crates/btrfs-driver", "crates/btrfs-fuse"]
 
 [workspace.package]
 edition = "2024"
@@ -9,11 +9,14 @@ repository = "https://github.com/GodTamIt/btrfs-driver"
 publish = false
 
 [workspace.dependencies]
+btrfs-driver = { path = "crates/btrfs-driver" }
 # DirItem and FileExtentItemHeader have not been released on crates.io yet.
 btrfs-diskformat = { git = "https://github.com/GodTamIt/btrfs-diskformat", rev = "38a9f5e84265ff5e38d5f7841361f76bc30936eb" }
 crc = "3"
 zerocopy = "0.8"
 tempfile = "3"
+fuser = "0.20"
+libc = "0.2"
 
 [workspace.lints.rust]
 missing_docs = "deny"
