@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-namespace] | NEW_DIRECTORY fuse-write\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-namespace] | NEW_DIRECTORY fuse-write\n' "$0" >&2
     exit 1
 fi
 
@@ -51,7 +51,7 @@ mkdir -- "$1"
 cd -- "$1"
 shift
 if (( $# == 0 )); then
-    set -- snapshot deleted raid1 raid0 raid10 raid1c3 raid1c4 raid5 raid6
+    set -- snapshot deleted legacy raid1 raid0 raid10 raid1c3 raid1c4 raid5 raid6
 fi
 
 work=$(mktemp -d /tmp/btrfs-arrays.XXXX)
@@ -104,7 +104,7 @@ for profile in "$@"; do
         fuse-write)
             [[ -n $fuse ]] || { printf 'Run fuse-write separately\n' >&2; exit 1; }
             images=("$profile.img") ;;
-        snapshot|deleted) images=("$profile.img") ;;
+        snapshot|deleted|legacy) images=("$profile.img") ;;
         raid0|raid1) images=("$profile"-{1,2}.img) ;;
         raid1c3|raid5) images=("$profile"-{1,2,3}.img) ;;
         raid10|raid1c4|raid6) images=("$profile"-{1,2,3,4}.img) ;;

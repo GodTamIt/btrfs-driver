@@ -55,7 +55,9 @@ if [ "$profile" = fuse-write ]; then
     printf 'VERIFIED %s\n' "$profile"
     exit 0
 fi
-if [ "$count" = 1 ]; then
+if [ "$profile" = legacy ]; then
+    mkfs.btrfs -K -L "$profile" -n 4096 -O ^skinny-metadata -d single -m dup "$@"
+elif [ "$count" = 1 ]; then
     mkfs.btrfs -K -L "$profile" -d single -m dup "$@"
 else
     mkfs.btrfs -K -L "$profile" -d "$profile" -m "$profile" "$@"
@@ -114,6 +116,12 @@ if [ "$count" = 1 ]; then
     done
     btrfs subvolume snapshot -r /mnt/source /mnt/ro
     btrfs subvolume snapshot /mnt/source /mnt/rw
+    if [ "$profile" = legacy ]; then
+        # Overflow the inline reference area on 4 KiB metadata blocks.
+        for n in $(seq 1 150); do
+            btrfs subvolume snapshot -r /mnt/source "/mnt/copy$n" >/dev/null
+        done
+    fi
     printf 'new\n' > /mnt/source/version.txt
     printf 'branch\n' > /mnt/rw/branch.txt
     btrfs subvolume list -qu /mnt
@@ -124,7 +132,7 @@ if [ "$count" = 1 ]; then
         [ "$(stat -c %i "$path")" = 2 ]
         [ ! -e "$path/child.txt" ]
     done
-    if [ "$profile" = deleted ]; then
+    if [ "$profile" = deleted ] || [ "$profile" = legacy ]; then
         btrfs subvolume delete -c /mnt/source/nested /mnt/source
         btrfs subvolume sync /mnt 256 257
     fi
@@ -149,6 +157,10 @@ if [ "$count" = 1 ]; then
         printf 'new\n' | cmp - /tmp/source/version.txt
         printf 'child\n' | cmp - /tmp/source/nested/child.txt
         cmp /payload.bin /tmp/source/payload.bin
+    fi
+    if [ "$profile" = legacy ]; then
+        btrfs inspect-internal dump-tree --noscan -t 2 /dev/vda > /tree
+        grep -q 'item .* TREE_BLOCK_REF 409) .*itemsize 0$' /tree
     fi
     for id in 258 259; do
         btrfs inspect-internal dump-tree --noscan -t "$id" /dev/vda > /tree

@@ -154,6 +154,10 @@ impl Extents {
         }
         let end = offset.checked_add(out.len() as u64).ok_or(Error::Corrupt)?;
         out.fill(0);
+        // A reflink or partial overwrite can leave several slices of one
+        // compressed allocation. Keep just the last stream for this read.
+        let mut previous = None;
+        let mut decoded = Vec::new();
         let first = self.items.partition_point(|extent| extent.end <= offset);
         for extent in self.items[first..]
             .iter()
@@ -172,9 +176,13 @@ impl Extents {
                     encoding,
                     slice,
                 } => {
-                    let mut input = vec![0; *stored];
-                    read(data, *addr, &mut input).await?;
-                    let decoded = encoding.decode(&input, encoding.sector, &self.codecs)?;
+                    let stream = (*addr, *stored, encoding);
+                    if previous != Some(stream) {
+                        let mut input = vec![0; *stored];
+                        read(data, *addr, &mut input).await?;
+                        decoded = encoding.decode(&input, encoding.sector, &self.codecs)?;
+                        previous = Some(stream);
+                    }
                     let bytes = decoded.get(slice.clone()).ok_or(Error::Corrupt)?;
                     let start = skip as usize;
                     let part_bytes = bytes.get(start..start + part.len()).ok_or(Error::Corrupt)?;
@@ -250,6 +258,7 @@ impl Source {
 }
 
 /// Bounds for one compressed stream, not just the slice used by this file.
+#[derive(PartialEq)]
 struct Encoding {
     codec: CompressionType,
     ram: usize,
@@ -529,6 +538,45 @@ mod tests {
         assert_eq!(&out, b"\0xy");
         let failure = extents.read_with(&(), offset, &mut out, async |_, _, _| Err(Error::Io));
         assert_eq!(block_on(failure), Err(Error::Io));
+    }
+
+    #[test]
+    fn shared_compressed_slices_reuse_one_verified_stream_per_read() {
+        let mut extents = Extents::default();
+        for offset in [0, 2 * SECTOR] {
+            let item = FileExtentItem {
+                compression: CompressionType::Zlib,
+                ram_bytes: (3 * SECTOR).into(),
+                offset: offset.into(),
+                ..regular()
+            };
+            extents
+                .push(offset, 3 * SECTOR, item.as_bytes(), SECTOR)
+                .unwrap();
+        }
+        let mut data = vec![1; 3 * SECTOR as usize];
+        data[2 * SECTOR as usize..].fill(2);
+        let mut input = vec![0; SECTOR as usize];
+        let mut encoder = zlib_rs::Deflate::new(6, true, 15);
+        assert_eq!(
+            encoder.compress(&data, &mut input, zlib_rs::DeflateFlush::Finish),
+            Ok(zlib_rs::Status::StreamEnd)
+        );
+        let reads = std::cell::Cell::new(0);
+        let mut out = vec![0; data.len()];
+        block_on(extents.read_with(&(), 0, &mut out, async |_, _, buf| {
+            reads.set(reads.get() + 1);
+            buf.copy_from_slice(&input);
+            Ok(())
+        }))
+        .unwrap();
+        assert_eq!(reads.get(), 1);
+        data[SECTOR as usize..2 * SECTOR as usize].fill(0);
+        assert!(out == data);
+        assert_eq!(
+            block_on(extents.read_with(&(), 0, &mut out, async |_, _, _| Err(Error::Io))),
+            Err(Error::Io)
+        );
     }
 
     #[test]

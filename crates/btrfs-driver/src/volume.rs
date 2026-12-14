@@ -251,6 +251,17 @@ impl Volume {
         self.data.store.storage.members.len()
     }
 
+    /// Returns the number of logical ranges successfully verified after a
+    /// mirror or parity retry, including metadata reads during open. A range
+    /// may span several sectors. Concurrent reads can advance this counter.
+    ///
+    /// A nonzero value indicates a failed transfer or verification, not a
+    /// repair. Zero does not establish that untried replicas are healthy.
+    /// Superblock selection and failed recovery attempts do not contribute.
+    pub fn recovered_reads(&self) -> u64 {
+        self.data.store.storage.recovered_reads()
+    }
+
     /// Returns total formatted member capacity in bytes, including redundancy and metadata.
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes

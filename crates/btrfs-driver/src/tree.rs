@@ -5,7 +5,7 @@ use std::{
 
 use btrfs_diskformat::{
     AllocationType, ExtentFlags, ExtentInlineRefHeader, ExtentInlineRefType, ExtentItem, Header,
-    Item, Key, KeyPointer, KeyType, RootItem, SuperBlock,
+    Item, Key, KeyPointer, KeyType, RootItem, SuperBlock, TreeBlockInfo,
     constants::{
         CHUNK_TREE_OBJECTID, EXTENT_TREE_OBJECTID, FIRST_FREE_OBJECTID, FS_TREE_OBJECTID,
         LAST_FREE_OBJECTID, ROOT_TREE_OBJECTID, UUID_TREE_OBJECTID,
@@ -47,8 +47,8 @@ struct Expected {
 }
 
 enum Block {
-    Node(Vec<KeyPointer>),
-    Leaf { items: Vec<Item>, body: Vec<u8> },
+    Node(Box<[KeyPointer]>),
+    Leaf { items: Box<[Item]>, body: Box<[u8]> },
 }
 
 impl Expected {
@@ -128,7 +128,7 @@ impl Expected {
                 }
                 pointers.push(pointer);
             }
-            Ok(Block::Node(pointers))
+            Ok(Block::Node(pointers.into_boxed_slice()))
         } else {
             let mut items = Vec::new();
             let mut rest = body;
@@ -147,9 +147,14 @@ impl Expected {
                 end = start;
                 items.push(item);
             }
+            // Keep only the packed payloads: the parsed table replaces its
+            // on-disk copy and both allocations fit the cache's node charge.
+            for item in &mut items {
+                item.offset = (item.offset.get() - end as u32).into();
+            }
             Ok(Block::Leaf {
-                items,
-                body: body.to_vec(),
+                items: items.into_boxed_slice(),
+                body: body[end..].into(),
             })
         }
     }
@@ -248,8 +253,21 @@ impl Store {
             KeyType::MetadataItem as u8,
             u64::from(expected.level),
         );
-        let Some(record) = extents.get(self, key).await? else {
-            return Ok(false);
+        let (record, skinny) = match extents.get(self, key).await? {
+            Some(record) => (record, true),
+            None => {
+                // Filesystems upgraded to skinny metadata may retain older
+                // tree-block extent items until those blocks are replaced.
+                let key = (
+                    expected.addr.0,
+                    KeyType::ExtentItem as u8,
+                    u64::from(self.node_size),
+                );
+                let Some(record) = extents.get(self, key).await? else {
+                    return Ok(false);
+                };
+                (record, false)
+            }
         };
         let (extent, mut tail) =
             ExtentItem::read_from_prefix(&record).map_err(|_| Error::Corrupt)?;
@@ -259,8 +277,17 @@ impl Store {
         {
             return Err(Error::Corrupt);
         }
+        if !skinny {
+            let (info, rest) = TreeBlockInfo::read_from_prefix(tail).map_err(|_| Error::Corrupt)?;
+            if info.level != expected.level {
+                return Err(Error::Corrupt);
+            }
+            tail = rest;
+        }
         let mut found = false;
+        let mut remaining = extent.refs.get();
         while !tail.is_empty() {
+            remaining = remaining.checked_sub(1).ok_or(Error::Corrupt)?;
             let (backref, rest) =
                 ExtentInlineRefHeader::try_read_from_prefix(tail).map_err(|_| Error::Corrupt)?;
             found |= match backref.ref_type {
@@ -270,7 +297,26 @@ impl Store {
             };
             tail = rest;
         }
-        Ok(found)
+        if found || remaining == 0 {
+            return Ok(found);
+        }
+        // Keyed tree references carry the owner or parent in the offset
+        // and have no payload. Never accept a reference to another root.
+        for (kind, offset) in [
+            (KeyType::TreeBlockRef, expected.owner),
+            (KeyType::SharedBlockRef, parent.0),
+        ] {
+            if let Some(payload) = extents
+                .get(self, (expected.addr.0, kind as u8, offset))
+                .await?
+            {
+                if !payload.is_empty() {
+                    return Err(Error::Corrupt);
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn load(&self, expected: Expected) -> Result<Arc<Block>> {

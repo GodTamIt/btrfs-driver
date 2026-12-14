@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use btrfs_diskformat::{
     AllocationType, Chunk, Key, KeyType, ReplicationPolicy, Stripe, SuperBlock,
@@ -202,6 +205,7 @@ pub(crate) struct Storage {
     pub(crate) members: Members,
     chunks: ChunkMap,
     mode: ReadMode,
+    recovered: AtomicU64,
 }
 
 impl Storage {
@@ -212,7 +216,13 @@ impl Storage {
             members,
             chunks,
             mode,
+            recovered: AtomicU64::new(0),
         })
+    }
+
+    /// Counts verified logical ranges recovered by a mirror or parity retry.
+    pub(crate) fn recovered_reads(&self) -> u64 {
+        self.recovered.load(Ordering::Relaxed)
     }
 
     /// Installs the complete map only if it agrees with the bootstrap mappings.
@@ -318,6 +328,9 @@ impl Storage {
                 .is_ok()
             {
                 if let Some(value) = verify(buf) {
+                    if copy != 0 {
+                        self.recovered.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Ok(value);
                 }
                 failure = Error::Corrupt;
@@ -327,7 +340,9 @@ impl Storage {
         // Verification applies to the entire request. The checksum reader
         // retries a failed multi-stripe batch as individual sectors.
         if layout.parity == 2 && at % layout.unit + buf.len() as u64 <= layout.unit {
-            return self.recover_two(mapping, at, buf, verify).await;
+            let value = self.recover_two(mapping, at, buf, verify).await?;
+            self.recovered.fetch_add(1, Ordering::Relaxed);
+            return Ok(value);
         }
         Err(failure)
     }

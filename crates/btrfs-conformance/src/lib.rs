@@ -49,6 +49,7 @@ pub fn check_members(paths: &[std::ffi::OsString]) -> Result<()> {
     match volume.label() {
         "FSREAD" => return Fixture::Populated.check(&volume),
         "snapshot" | "deleted" => volume.expect_file("ro/version.txt", b"old\n")?,
+        "legacy" => volume.expect_file("copy150/version.txt", b"old\n")?,
         "raid0" | "raid1" | "raid1c3" | "raid1c4" | "raid10" | "raid5" | "raid6" => {
             volume.expect_file("hello.txt", b"hello\n")?
         }

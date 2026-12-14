@@ -25,7 +25,7 @@ nix shell nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c \
 (cd "$scratch/images" && sha256sum -c SHA256SUMS)
 ```
 
-Omit the profile arguments for both snapshot variants and all seven RAID sets.
+Omit the profile arguments for all three snapshot variants and all seven RAID sets.
 To check the raw Linux device backend as well, pass the dynamically linked
 conformance binary to the generator. The guest runs it against the virtual
 block devices after unmount, not against regular files:
@@ -38,7 +38,7 @@ BTRFS_GUEST_READER="$PWD/target/debug/btrfs-conformance" \
 ```
 
 Each file has a logical length of 256 MiB. The default set occupies about
-125 MiB on a sparse filesystem, but a dense copy takes 6 GiB. Keep every
+130 MiB on a sparse filesystem, but a dense copy takes 6.25 GiB. Keep every
 member of a set together. UUIDs, timestamps, generations and physical layouts
 may differ between runs. `SHA256SUMS` covers the images from this run only;
 it does not authenticate images from another source. If generation fails,
@@ -46,15 +46,15 @@ inspect the profile's `.log` and use a new directory for the next run.
 
 ## Expected contents
 
-The label is the profile name. All filesystems use 4 KiB sectors, 16 KiB
-nodes and CRC32C. Each RAID set uses its named profile for system, metadata
-and data chunks. The stripe length is 65,536 bytes. The number in a filename
+The label is the profile name. All filesystems use 4 KiB sectors and CRC32C.
+Nodes are 16 KiB except in `legacy.img`, which uses 4 KiB nodes. Each RAID set
+uses its named profile for system, metadata and data chunks. The stripe length is 65,536 bytes. The number in a filename
 is the device ID, starting at 1. RAID5 and RAID6 are for disposable tests only;
 `mkfs.btrfs` warns about known problems with these profiles.
 
 | Profiles | Images per set | Example |
 | --- | ---: | --- |
-| `snapshot`, `deleted` | 1 | `snapshot.img` |
+| `snapshot`, `deleted`, `legacy` | 1 | `snapshot.img` |
 | `raid0`, `raid1` | 2 | `raid1-1.img`, `raid1-2.img` |
 | `raid1c3`, `raid5` | 3 | `raid5-1.img` through `raid5-3.img` |
 | `raid10`, `raid1c4`, `raid6` | 4 | `raid6-1.img` through `raid6-4.img` |
@@ -94,7 +94,11 @@ Both snapshots have internal nodes and retain leaves owned by 256. The
 not a path to `child.txt`. The copied directory items name root 257, but
 only root 256 has a `ROOT_REF` to it. `deleted.img` removes 257 and 256
 after snapshotting and waits for deletion. Roots 258 and 259 retain their
-original IDs and leaves owned by 256.
+original IDs and leaves owned by 256. `legacy.img` repeats this case without
+skinny metadata, so shared blocks have ordinary extent items with tree-block
+information instead of metadata items. It adds 150 read-only snapshots to
+exhaust the inline reference space. The guest checks for separate tree-block
+references to `copy150` (root 409) and the reader checks its inherited data.
 
 `btrfs restore` 7.3 follows the copied items even without a root reference.
 It extracts `nested/child.txt` from `snapshot.img` and reports a missing

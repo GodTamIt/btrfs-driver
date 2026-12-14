@@ -78,10 +78,10 @@ do not establish that an operating system mounted the filesystem.
 **All members are required at open.** The driver checks each candidate against
 the original checksum or metadata constraints. RAID6 double recovery requires
 the requested range to fit one stripe unit; failed multi-sector data reads
-retry by sector. Reconstruction returns verified bytes without repairing the
-device. There is no degraded assembly, parity writing, parity scrub, rebuild,
-device add/remove/replace or hotplug. System, metadata and data chunks can
-use different profiles. See [array fixtures](docs/ARRAY_FIXTURES.md).
+retry by sector. `Volume::recovered_reads()` counts verified mirror and parity
+recoveries. Reconstruction does not repair the device. There is no degraded
+assembly, parity writing, parity scrub, rebuild, device add/remove/replace or
+hotplug. System, metadata and data chunks can use different profiles. See [array fixtures](docs/ARRAY_FIXTURES.md).
 
 ### Filesystem operations and formats
 
@@ -110,7 +110,7 @@ use different profiles. See [array fixtures](docs/ARRAY_FIXTURES.md).
 | Special files and inode flags  | 🟡     | List FIFO, socket, device and NODATASUM metadata. No device activation, unchecked file reads or flag changes.                               |
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
 | Quotas and replication         | ⬜     | No qgroup or simple-quota accounting, send or receive.                                                                                      |
-| Maintenance                    | ⬜     | No scrub, repair, balance, relocation, defragmentation, resize, filesystem conversion or label changes.                                     |
+| Maintenance                    | ⬜     | No scrub, data repair, balance, relocation, defragmentation, resize, filesystem conversion or label changes.                                     |
 | Additional storage formats     | ⬜     | No mixed data/metadata chunks, zoned allocation, seed/sprout handling, extent tree v2, RAID stripe tree or discard.                         |
 
 See [read-only filesystem requirements](docs/BRINGUP.md) and
@@ -130,8 +130,8 @@ cargo run --locked -p btrfs-conformance -- check target/fixtures
 [Native validation](docs/VALIDATION.md) covers prerequisites, native mount commands
 and what CI verifies. The same suite checks names, file sizes, byte ranges and EOF
 through the Rust reader and each mount. Read-only tests require unchanged
-hashes. Writable tests use separate disposable copies and reopen committed data. The separate
-[compatibility matrix](docs/READ_COMPATIBILITY.md) covers all 16 combinations
+hashes. Writable tests use disposable copies and reopen committed data.
+The [compatibility matrix](docs/READ_COMPATIBILITY.md) covers all 16 combinations
 of checksum and compression settings. [Array fixtures](docs/ARRAY_FIXTURES.md)
 exercise populated RAID sets and snapshots, including a deleted source.
 [Differential fuzzing](docs/FUZZING.md) compares seeded read, write and

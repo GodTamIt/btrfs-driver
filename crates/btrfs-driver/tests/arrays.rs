@@ -51,6 +51,7 @@ fn striped_and_mirrored_payloads() {
                 contents(&volume, volume.root(), b"payload.bin").await == expected,
                 "{profile}"
             );
+            assert_eq!(volume.recovered_reads(), 0, "{profile}");
         }
     });
 }
@@ -112,6 +113,14 @@ fn redundant_members_return_bad_data_after_superblock_selection() {
                     contents(&volume, volume.root(), b"payload.bin").await == expected,
                     "{profile} damaged mask {damaged:b}"
                 );
+                // A bad unused mirror need not cause a retry. The payload
+                // spans full rotations of both parity layouts.
+                if matches!(profile, "raid5" | "raid6") {
+                    assert!(
+                        volume.recovered_reads() > 0,
+                        "{profile} damaged mask {damaged:b}"
+                    );
+                }
             }
         }
     });
@@ -143,20 +152,26 @@ fn assembly_rejects_missing_duplicate_and_unrelated_members() {
 }
 
 #[test]
-#[ignore = "requires the deleted profile in BTRFS_ARRAYS"]
+#[ignore = "requires the deleted and legacy profiles in BTRFS_ARRAYS"]
 fn deleted_snapshot_source_is_not_required_for_shared_blocks() {
     block_on(async {
-        let volume = Volume::open_image(image("deleted")).await.unwrap();
-        assert_eq!(
-            volume.lookup(volume.root(), b"source").await,
-            Err(Error::NotFound)
-        );
-        for name in [b"ro", b"rw"] {
-            let parent = volume.lookup(volume.root(), name).await.unwrap();
-            assert_eq!(contents(&volume, parent, b"version.txt").await, b"old\n");
-            let files = volume.lookup(parent, b"files").await.unwrap();
-            assert_eq!(contents(&volume, files, b"511").await, b"file 511\n");
-            assert!(contents(&volume, parent, b"payload.bin").await == payload());
+        for profile in ["deleted", "legacy"] {
+            let volume = Volume::open_image(image(profile)).await.unwrap();
+            assert_eq!(
+                volume.lookup(volume.root(), b"source").await,
+                Err(Error::NotFound)
+            );
+            let mut snapshots: Vec<&[u8]> = vec![b"ro", b"rw"];
+            if profile == "legacy" {
+                snapshots.push(b"copy150");
+            }
+            for name in snapshots {
+                let parent = volume.lookup(volume.root(), name).await.unwrap();
+                assert_eq!(contents(&volume, parent, b"version.txt").await, b"old\n");
+                let files = volume.lookup(parent, b"files").await.unwrap();
+                assert_eq!(contents(&volume, files, b"511").await, b"file 511\n");
+                assert!(contents(&volume, parent, b"payload.bin").await == payload());
+            }
         }
     });
 }

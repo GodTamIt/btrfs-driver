@@ -63,9 +63,10 @@ The `Positional` interface performs one transfer on a worker-owned buffer or
 one durability barrier. The caller handles alignment, short transfers and
 transaction ordering. Linux workers probe `io_uring` once at startup. Each
 worker retains one ring and waits for its completion before releasing the
-buffer. Different workers can submit concurrently. An unavailable ring or a
-definitively unsupported operation selects ordinary positional I/O. An
-ambiguous write or flush failure is not replayed through a different backend.
+buffer. Different workers can submit concurrently. An unavailable ring,
+resource pressure before submission, or a definitively unsupported operation
+selects ordinary positional I/O. An ambiguous write or flush failure is not
+replayed through a different backend.
 Windows and macOS use their native file operations. FSKit block callbacks and
 caller-provided devices do not require a file descriptor.
 
@@ -106,7 +107,9 @@ a node. Concurrent requests for the same key share a load. A failed load
 publishes no value. Cancelling the loader allows another waiter to retry.
 
 `OpenOptions::cache_bytes` sets a target measured in on-disk node bytes
-(default 32 MiB, zero to bypass). This is not a process memory limit. A walk
+(default 32 MiB, zero to bypass). Each cached block stores either the parsed
+pointers or the item table and packed payloads, not another copy of the raw
+block. This is not a process memory limit. A walk
 holds references to at most one tree path, even if that path exceeds the
 cache target. The chunk map, discovered inode handles, decoded objects, active
 directory listings, and in-flight I/O also consume memory.
@@ -129,9 +132,11 @@ Select a snapshot like any other subvolume. A root item can carry a nonzero
 creation transaction in its key. The snapshot root must name its own tree.
 An inherited child can name a source tree only through the generation at
 which the snapshot forked. The UUID tree links each live source to its root
-item. If a source has been deleted, a shared child needs a matching skinny
-metadata backreference to the snapshot or parent block. Unverifiable sharing
-fails the read. The reader accepts at most 256 live ancestors.
+item. If a source has been deleted, a shared child needs an allocation
+record with the right generation and level, plus an inline or keyed reference
+to the snapshot or parent block. The proof accepts both skinny metadata and
+ordinary tree-block extent items. Unverifiable sharing fails the read. The
+reader accepts at most 256 live ancestors.
 
 Snapshotting a directory does not recursively snapshot its nested subvolumes.
 A copied subvolume entry without either root reference exposes an empty
@@ -170,7 +175,8 @@ Holes and unwritten preallocation require no file data I/O.
 Compressed extents require all stored sectors, including padding. The decoder
 bounds the input and decoded lengths to 128 KiB and applies the extent's
 slice offset to decoded bytes. Independent file ranges may refer to different
-slices of one stored extent.
+slices of one stored extent. A read reuses its most recently decoded stream
+when the logical address, stored length, codec and decoding bounds all match.
 
 `Compression` decodes one complete stream into a caller-sized slice. Install an
 implementation per format with `OpenOptions::compression`. The built-in `Codec`
