@@ -33,6 +33,7 @@ mod device;
 mod extent;
 mod file;
 mod members;
+mod mount;
 mod namespace;
 pub mod priority;
 mod storage;
@@ -43,7 +44,8 @@ mod volume;
 
 pub use acl::{AclKind, Credentials, Permissions};
 pub use compression::{Codec, Compression, Decoded};
-pub use device::ReadDevice;
+pub use device::{ReadDevice, WriteDevice};
+pub use mount::{Mount, WritePosition};
 pub use namespace::{Entry, InodeId, Kind, Metadata, Timestamp};
 pub use superblock::SuperblockLocation;
 pub use transaction::{Transaction, WriteError};

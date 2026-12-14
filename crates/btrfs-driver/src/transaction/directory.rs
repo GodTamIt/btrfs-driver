@@ -1,0 +1,449 @@
+//! Namespace operations prepare every fallible inode update before changing names.
+
+use btrfs_diskformat::{
+    CompressionType, FileExtentItemHeader, FileExtentType, InodeItem, KeyType, Time,
+};
+use zerocopy::{FromZeros, IntoBytes};
+
+use super::{
+    Result, Transaction, WriteError,
+    files::{inode_key, touch},
+    names::{self, Link, Names},
+    now,
+    trees::Catalog,
+};
+use crate::{Entry, Error, InodeId, Kind, Metadata, extent::Extents};
+
+impl Catalog {
+    /// Refuse metadata changes whose security or inheritance rules the
+    /// offline editor cannot preserve.
+    pub(super) fn editable(&self, number: u64) -> Result<InodeItem> {
+        let inode = self.inode(number)?;
+        if inode.flags.get() != 0 || inode.mode.get() & 0o6000 != 0 || self.protected(number)? {
+            return Err(WriteError::Unsupported);
+        }
+        Ok(inode)
+    }
+
+    pub(super) fn save(&mut self, number: u64, inode: InodeItem) {
+        self.files
+            .insert(inode_key(number), inode.as_bytes().to_vec());
+        self.dirty = true;
+    }
+
+    fn parent_update(
+        &self,
+        number: u64,
+        removed: usize,
+        added: usize,
+        time: Time,
+    ) -> Result<InodeItem> {
+        self.names.directory(number)?;
+        let mut inode = self.editable(number)?;
+        inode.size = inode
+            .size
+            .get()
+            .checked_sub(2 * removed as u64)
+            .and_then(|size| size.checked_add(2 * added as u64))
+            .ok_or(Error::Corrupt)?
+            .into();
+        touch(&mut inode, time, self.generation() + 1)?;
+        Ok(inode)
+    }
+
+    /// Link and attribute changes update ctime but not file contents or mtime.
+    pub(super) fn changed(&self, number: u64, time: Time) -> Result<InodeItem> {
+        let mut inode = self.editable(number)?;
+        let modified = inode.mtime;
+        touch(&mut inode, time, self.generation() + 1)?;
+        inode.mtime = modified;
+        Ok(inode)
+    }
+
+    fn find(&self, parent: u64, name: &[u8]) -> Result<Link> {
+        names::validate(name)?;
+        self.names
+            .directory(parent)?
+            .entries
+            .get(name)
+            .copied()
+            .ok_or(Error::NotFound.into())
+    }
+
+    fn decrement(&self, entry: Link, time: Time) -> Result<InodeItem> {
+        if entry.kind == Kind::Directory && !self.names.directory(entry.number)?.entries.is_empty()
+        {
+            return Err(WriteError::NotEmpty);
+        }
+        let mut inode = self.changed(entry.number, time)?;
+        inode.nlink = inode
+            .nlink
+            .get()
+            .checked_sub(1)
+            .ok_or(Error::Corrupt)?
+            .into();
+        Ok(inode)
+    }
+}
+
+impl Transaction {
+    /// Looks up one raw name in the staged directory, including `.` and `..`.
+    /// Does not follow symbolic links. A moved directory sees its new parent.
+    ///
+    /// # Errors
+    /// Returns a base lookup error for a missing name, stale handle or
+    /// non-directory. Rejects invalid components.
+    pub fn lookup(&self, parent: InodeId, name: &[u8]) -> Result<InodeId> {
+        let number = self.number(parent)?;
+        let directory = self.catalog.names.directory(number)?;
+        match name {
+            b"." => Ok(parent),
+            b".." => Ok(Names::id(directory.parent)),
+            _ => Ok(Names::id(self.catalog.find(number, name)?.number)),
+        }
+    }
+
+    /// Lists staged children in bytewise name order, without dot entries.
+    ///
+    /// # Errors
+    /// Rejects stale handles and non-directories.
+    pub fn entries(&self, parent: InodeId) -> Result<Vec<Entry>> {
+        let dir = self.catalog.names.directory(self.number(parent)?)?;
+        Ok(dir
+            .entries
+            .iter()
+            .map(|(name, link)| Entry {
+                id: Names::id(link.number),
+                name: name.clone(),
+            })
+            .collect())
+    }
+
+    /// Returns staged ownership, mode, length and link count. For dirty files
+    /// allocation is the planned charge; data timestamps are finalized at commit.
+    ///
+    /// # Errors
+    /// Rejects an unknown or retired handle and invalid inode data.
+    pub fn metadata(&self, id: InodeId) -> Result<Metadata> {
+        let number = self.number(id)?;
+        let mut meta = Metadata::decode(
+            self.catalog
+                .files
+                .get(&inode_key(number))
+                .ok_or(Error::Corrupt)?,
+        )?;
+        if let Some(bytes) = self.edits.get(&number) {
+            meta.size = bytes.len() as u64;
+            meta.allocated = if bytes.len() <= super::INLINE {
+                meta.size
+            } else {
+                meta.size.next_multiple_of(self.base.data.store.sector)
+            };
+        }
+        Ok(meta)
+    }
+
+    /// Creates an empty directory with the supplied owner, group and low
+    /// nine permission bits. Its handle accepts new children immediately.
+    ///
+    /// # Errors
+    /// See [`Self::create_file`].
+    pub fn create_dir(
+        &mut self,
+        parent: InodeId,
+        name: &[u8],
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> Result<InodeId> {
+        if mode > 0o777 {
+            return Err(WriteError::InvalidInput);
+        }
+        self.create(parent, name, uid, gid, 0o040000 | mode, None)
+    }
+
+    /// Creates an inline Unix symbolic link with mode `0777`. The target is
+    /// stored verbatim, without resolution or a trailing NUL.
+    ///
+    /// # Errors
+    /// Rejects an empty target, embedded NUL or more than 2,048 bytes.
+    /// See [`Self::create_file`] for directory and name requirements.
+    pub fn symlink(
+        &mut self,
+        parent: InodeId,
+        name: &[u8],
+        target: &[u8],
+        uid: u32,
+        gid: u32,
+    ) -> Result<InodeId> {
+        if target.is_empty() || target.contains(&0) || target.len() > super::INLINE {
+            return Err(WriteError::InvalidInput);
+        }
+        self.create(parent, name, uid, gid, 0o120777, Some(target))
+    }
+
+    /// Returns the raw target of an existing or newly staged symbolic link.
+    ///
+    /// # Errors
+    /// Rejects a stale handle, a non-link or malformed inline data.
+    pub fn read_link(&self, id: InodeId) -> Result<Vec<u8>> {
+        let number = self.number(id)?;
+        let meta = self.metadata(id)?;
+        if meta.kind != Kind::Symlink {
+            return Err(WriteError::Unsupported);
+        }
+        let bytes = self
+            .catalog
+            .files
+            .get(&(number, KeyType::ExtentData as u8, 0))
+            .ok_or(Error::Corrupt)?;
+        let store = &self.base.data.store;
+        Ok(Extents::link(
+            bytes,
+            meta.size,
+            store.sector,
+            &store.codecs,
+        )?)
+    }
+
+    pub(super) fn create(
+        &mut self,
+        parent: InodeId,
+        name: &[u8],
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        target: Option<&[u8]>,
+    ) -> Result<InodeId> {
+        if uid == u32::MAX || gid == u32::MAX {
+            return Err(WriteError::InvalidInput);
+        }
+        let parent = self.number(parent)?;
+        let catalog = &mut self.catalog;
+        let index = catalog.names.vacant(parent, name)?;
+        if catalog.files.len() >= 65535 {
+            return Err(WriteError::NoSpace);
+        }
+        let number = catalog.names.fresh()?;
+        let generation = catalog.generation() + 1;
+        let time = now()?;
+        let directory = catalog.parent_update(parent, 0, name.len(), time)?;
+        let mut inode = InodeItem::new_zeroed();
+        inode.uid = uid.into();
+        inode.gid = gid.into();
+        inode.mode = mode.into();
+        inode.generation = generation.into();
+        inode.nlink = 1.into();
+        inode.otime = time;
+        inode.atime = time;
+        touch(&mut inode, time, generation)?;
+        let kind = Metadata::decode(inode.as_bytes())?.kind;
+        if let Some(target) = target {
+            inode.size = (target.len() as u64).into();
+            inode.nbytes = inode.size;
+            let header = FileExtentItemHeader {
+                generation: generation.into(),
+                ram_bytes: inode.size,
+                compression: CompressionType::None,
+                encryption: 0,
+                other_encoding: 0.into(),
+                extent_type: FileExtentType::Inline,
+            };
+            catalog.files.insert(
+                (number, KeyType::ExtentData as u8, 0),
+                [header.as_bytes(), target].concat(),
+            );
+        }
+        catalog.save(parent, directory);
+        catalog.save(number, inode);
+        catalog.names.insert(
+            parent,
+            name,
+            Link {
+                number,
+                kind,
+                generation,
+                index,
+            },
+        );
+        Ok(Names::id(number))
+    }
+
+    /// Adds a name for a regular file. All aliases observe the same staged
+    /// data, user attributes and link count.
+    ///
+    /// # Errors
+    /// Rejects non-files, existing names, protected inodes, invalid components
+    /// and exhausted link counts or directory indexes.
+    pub fn hard_link(&mut self, source: InodeId, parent: InodeId, name: &[u8]) -> Result<()> {
+        let number = self.number(source)?;
+        if self.metadata(source)?.kind != Kind::File {
+            return Err(WriteError::Unsupported);
+        }
+        let parent = self.number(parent)?;
+        let catalog = &mut self.catalog;
+        let index = catalog.names.vacant(parent, name)?;
+        let time = now()?;
+        let directory = catalog.parent_update(parent, 0, name.len(), time)?;
+        let mut inode = catalog.changed(number, time)?;
+        inode.nlink = inode
+            .nlink
+            .get()
+            .checked_add(1)
+            .filter(|n| *n <= 65535)
+            .ok_or(WriteError::NoSpace)?
+            .into();
+        let generation = catalog.generation() + 1;
+        catalog.save(parent, directory);
+        catalog.save(number, inode);
+        catalog.names.insert(
+            parent,
+            name,
+            Link {
+                number,
+                kind: Kind::File,
+                generation,
+                index,
+            },
+        );
+        Ok(())
+    }
+
+    /// Removes one regular file or symlink name without following the link.
+    /// Removing the last link invalidates its handle in this transaction.
+    ///
+    /// # Errors
+    /// Rejects directories, missing or invalid names and protected objects.
+    pub fn unlink(&mut self, parent: InodeId, name: &[u8]) -> Result<()> {
+        self.remove(parent, name, false)
+    }
+
+    /// Removes an empty directory. Does not remove children recursively.
+    ///
+    /// # Errors
+    /// Returns [`WriteError::NotEmpty`] for a nonempty directory. Rejects
+    /// non-directories, protected objects and missing or invalid names.
+    pub fn remove_dir(&mut self, parent: InodeId, name: &[u8]) -> Result<()> {
+        self.remove(parent, name, true)
+    }
+
+    fn remove(&mut self, parent: InodeId, name: &[u8], directory: bool) -> Result<()> {
+        let parent = self.number(parent)?;
+        let link = self.catalog.find(parent, name)?;
+        if (link.kind == Kind::Directory) != directory {
+            return Err(if directory {
+                Error::NotDirectory
+            } else {
+                Error::IsDirectory
+            }
+            .into());
+        }
+        let time = now()?;
+        let updated = self.catalog.parent_update(parent, name.len(), 0, time)?;
+        let victim = self.catalog.decrement(link, time)?;
+        self.catalog.names.detach(parent, name);
+        self.catalog.save(parent, updated);
+        self.drop_link(link.number, victim);
+        Ok(())
+    }
+
+    fn drop_link(&mut self, number: u64, inode: InodeItem) {
+        if inode.nlink.get() == 0 {
+            self.catalog.names.retire(number);
+            self.edits.remove(&number);
+        } else {
+            self.catalog.save(number, inode);
+        }
+    }
+
+    /// Moves one name, replacing a compatible destination atomically. Two
+    /// names for the same inode are a no-op. Neither endpoint follows links.
+    ///
+    /// # Errors
+    /// Rejects cycles, invalid names, nonempty destination directories,
+    /// file/directory mismatches and protected objects. A failed move leaves
+    /// both names and all earlier successful edits intact.
+    pub fn rename(
+        &mut self,
+        old_parent: InodeId,
+        old_name: &[u8],
+        new_parent: InodeId,
+        new_name: &[u8],
+    ) -> Result<()> {
+        let from = self.number(old_parent)?;
+        let to = self.number(new_parent)?;
+        let source = self.catalog.find(from, old_name)?;
+        names::validate(new_name)?;
+        let destination = self.catalog.names.directory(to)?;
+        let replaced = destination.entries.get(new_name).copied();
+        if let Some(entry) = replaced {
+            if source.number == entry.number {
+                return Ok(());
+            }
+            if (source.kind == Kind::Directory) != (entry.kind == Kind::Directory) {
+                return Err(if entry.kind == Kind::Directory {
+                    Error::IsDirectory
+                } else {
+                    Error::NotDirectory
+                }
+                .into());
+            }
+        }
+        if source.kind == Kind::Directory {
+            let mut cursor = to;
+            loop {
+                if cursor == source.number {
+                    return Err(WriteError::InvalidInput);
+                }
+                let parent = self.catalog.names.directory(cursor)?.parent;
+                if parent == cursor {
+                    break;
+                }
+                cursor = parent;
+            }
+        }
+        let index = destination.next_index()?;
+        let generation = self.catalog.generation() + 1;
+        let time = now()?;
+        let moved = self.catalog.changed(source.number, time)?;
+        let victim = replaced
+            .map(|link| {
+                self.catalog
+                    .decrement(link, time)
+                    .map(|inode| (link.number, inode))
+            })
+            .transpose()?;
+        let removed = if replaced.is_some() {
+            new_name.len()
+        } else {
+            0
+        };
+        let destination = self.catalog.parent_update(
+            to,
+            removed + if from == to { old_name.len() } else { 0 },
+            new_name.len(),
+            time,
+        )?;
+        if from != to {
+            let original = self.catalog.parent_update(from, old_name.len(), 0, time)?;
+            self.catalog.save(from, original);
+        }
+        self.catalog.save(to, destination);
+        self.catalog.save(source.number, moved);
+        self.catalog.names.detach(from, old_name);
+        if let Some((number, inode)) = victim {
+            self.catalog.names.detach(to, new_name);
+            self.drop_link(number, inode);
+        }
+        self.catalog.names.insert(
+            to,
+            new_name,
+            Link {
+                index,
+                generation,
+                ..source
+            },
+        );
+        Ok(())
+    }
+}

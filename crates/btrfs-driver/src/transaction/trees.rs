@@ -6,7 +6,7 @@ use btrfs_diskformat::{
 };
 use zerocopy::{FromBytes, TryFromBytes};
 
-use super::{Result, WriteError, allocation::Allocation};
+use super::{Result, WriteError, allocation::Allocation, names::Names};
 use crate::{
     Error, ReadDevice, SuperblockLocation,
     storage::Logical,
@@ -23,6 +23,10 @@ pub(super) struct Catalog {
     pub(super) header: Header,
     pub(super) roots: Records,
     pub(super) files: Records,
+    pub(super) names: Names,
+    pub(super) dirty: bool,
+    pub(super) attr_limit: usize,
+    pub(super) attr_bytes: usize,
     pub(super) checksums: BTreeMap<u64, Vec<u8>>,
     pub(super) allocation: Allocation,
     pub(super) separate_groups: bool,
@@ -171,7 +175,7 @@ impl Catalog {
         let separate_groups =
             sb.compat_ro_flags.get() & CompatRoFlags::BLOCK_GROUP_TREE.bits() != 0;
         let mut take = |id| trees.remove(&id).ok_or(Error::Corrupt);
-        let files = take(FS_TREE_OBJECTID)?;
+        let mut files = take(FS_TREE_OBJECTID)?;
         let mut extents = take(EXTENT_TREE_OBJECTID)?;
         let sums = take(CSUM_TREE_OBJECTID)?;
         let space = take(FREE_SPACE_TREE_OBJECTID)?;
@@ -186,6 +190,8 @@ impl Catalog {
             return Err(Error::Corrupt.into());
         }
         let checksums = Self::verify_data(&files, sums, &mut live, store)?;
+        let names = Names::load(&mut files, sb.generation.get())?;
+        let attr_bytes = Self::verify_attributes(&files)?;
         let (groups, free, used) = live.account(&store.storage, node, store.sector)?;
         if let Some(records) = group_records {
             if groups != records {
@@ -210,6 +216,10 @@ impl Catalog {
             header,
             roots,
             files,
+            names,
+            dirty: false,
+            attr_limit: attr_bytes + super::LIMIT,
+            attr_bytes,
             checksums,
             allocation: live,
             separate_groups,

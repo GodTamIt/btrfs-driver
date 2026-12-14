@@ -211,6 +211,7 @@ name = "btrfs-driver"
 version = "0.0.1"
 dependencies = [
  "async-channel",
+ "async-lock",
  "async-trait",
  "blake2",
  "btrfs-block-device",

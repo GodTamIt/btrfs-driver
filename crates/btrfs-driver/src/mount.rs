@@ -1,0 +1,264 @@
+//! Native mount operations across committed generations.
+
+use std::path::Path;
+
+use async_lock::RwLock;
+
+use crate::{
+    AclKind, Credentials, Entry, Error, InodeId, Kind, Metadata, OpenOptions, Permissions, Result,
+    Transaction, Volume, WriteDevice, WriteError, device::ExclusiveDevice,
+};
+
+/// A byte placement policy evaluated under the same lock as the write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WritePosition {
+    /// Overwrite at a byte offset and extend with zeros if needed.
+    Offset(u64),
+    /// Start at the file's current length.
+    Append,
+    /// Overwrite at most the bytes between the offset and EOF.
+    Within(u64),
+}
+
+/// A native adapter's view of an open filesystem.
+///
+/// Convert a [`Volume`] with `Mount::from` for a read-only mount. Explicit
+/// writable opens take an exclusive lease on one device and support regular
+/// file content changes only. They require the same compact, clean layout as
+/// [`Transaction`]. Keep all other software off the device. Use disposable
+/// media only. Writable access is privileged and uses no translated identity.
+///
+/// Each read holds one committed generation until it returns. A successful
+/// mutation is durable and visible to subsequent reads, including through
+/// handles opened before the mutation. An uncertain commit, a failure to load
+/// the published generation or cancellation during publication disables I/O
+/// until the mount is dropped. Inspect the device before reopening it.
+///
+/// # Examples
+///
+/// ```no_run
+/// use btrfs_driver::{Mount, WriteError, WritePosition};
+/// # futures_lite::future::block_on(async {
+/// let mount = Mount::open_path("disposable.img").await?;
+/// let id = mount.lookup(mount.root(), b"log").await?;
+/// mount.write(id, WritePosition::Append, b"record\n").await?;
+/// mount.sync().await?;
+/// # Ok::<(), WriteError>(())
+/// # }).unwrap();
+/// ```
+pub struct Mount {
+    current: RwLock<Option<Generation>>,
+    device: Option<ExclusiveDevice>,
+    root: InodeId,
+    label: String,
+    uuid: [u8; 16],
+    total: u64,
+    subvolume: u64,
+}
+
+enum Generation {
+    ReadOnly(Box<Volume>),
+    Writable(Box<Transaction>),
+}
+
+impl Generation {
+    fn view(&self) -> &Volume {
+        match self {
+            Self::ReadOnly(volume) => volume,
+            Self::Writable(tx) => tx.base(),
+        }
+    }
+}
+
+impl From<Volume> for Mount {
+    fn from(volume: Volume) -> Self {
+        Self::new(Generation::ReadOnly(Box::new(volume)), None)
+    }
+}
+
+// Do not expose an Arc<Volume>: a later commit can reuse an older generation's
+// blocks. Even an asynchronous read must keep its lease through the final await.
+macro_rules! readers {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {$(
+        #[doc = concat!("Calls [`Volume::", stringify!($name), "`] on the current generation.")]
+        #[doc = "\n# Errors\nPropagates reader errors. Returns [`Error::Io`] after an uncertain commit."]
+        pub async fn $name(&self, $($arg: $ty),*) -> Result<$out> {
+            let generation = self.current.read().await;
+            generation.as_ref().ok_or(Error::Io)?.view().$name($($arg),*).await
+        }
+    )*};
+}
+
+enum Change<'a> {
+    Write(WritePosition, &'a [u8]),
+    Resize(u64),
+}
+
+impl Mount {
+    fn new(generation: Generation, device: Option<ExclusiveDevice>) -> Self {
+        let volume = generation.view();
+        Self {
+            root: volume.root(),
+            total: volume.total_bytes(),
+            label: volume.label().to_owned(),
+            uuid: volume.uuid(),
+            subvolume: volume.subvolume_id(),
+            device,
+            current: RwLock::new(Some(generation)),
+        }
+    }
+
+    /// Opens an existing image or an exclusively claimable local device for
+    /// content changes. Never mounts, dismounts or scans other devices.
+    ///
+    /// # Errors
+    /// Rejects unavailable or busy devices and unsupported geometry, layouts
+    /// and allocation indexes before submitting any write.
+    pub async fn open_path(path: impl AsRef<Path>) -> std::result::Result<Self, WriteError> {
+        Self::writable(ExclusiveDevice::mount(path.as_ref()).await?).await
+    }
+
+    /// Takes ownership of an exclusive device supplied by a host adapter.
+    ///
+    /// # Errors
+    /// See [`Self::open_path`]. The caller must satisfy [`WriteDevice`]'s
+    /// exclusivity and durability requirements throughout the lease.
+    pub async fn open_device(
+        device: impl WriteDevice + 'static,
+    ) -> std::result::Result<Self, WriteError> {
+        Self::writable(ExclusiveDevice::callback(device)?).await
+    }
+
+    async fn writable(device: ExclusiveDevice) -> std::result::Result<Self, WriteError> {
+        let tx = Transaction::begin(OpenOptions::new(), device.clone()).await?;
+        Ok(Self::new(Generation::Writable(Box::new(tx)), Some(device)))
+    }
+
+    /// Whether this mount was opened for existing-file mutations.
+    pub fn is_writable(&self) -> bool {
+        self.device.is_some()
+    }
+    /// Returns the stable handle of the selected directory root.
+    pub fn root(&self) -> InodeId {
+        self.root
+    }
+    /// Returns the filesystem label, stable across data commits.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+    /// Returns the filesystem UUID.
+    pub fn uuid(&self) -> [u8; 16] {
+        self.uuid
+    }
+    /// Returns the filesystem capacity in bytes, not the available space.
+    pub fn total_bytes(&self) -> u64 {
+        self.total
+    }
+    /// Returns the selected tree's on-disk object ID.
+    pub fn subvolume_id(&self) -> u64 {
+        self.subvolume
+    }
+
+    readers! {
+        metadata(id: InodeId) -> Metadata;
+        lookup(parent: InodeId, name: &[u8]) -> InodeId;
+        entries(parent: InodeId) -> Vec<Entry>;
+        read(id: InodeId, offset: u64, buf: &mut [u8]) -> usize;
+        read_link(id: InodeId) -> Vec<u8>;
+        get_xattr(id: InodeId, name: &[u8]) -> Option<Vec<u8>>;
+        list_xattrs(id: InodeId) -> Vec<Vec<u8>>;
+        acl(id: InodeId, kind: AclKind) -> Option<Vec<u8>>;
+        permissions(id: InodeId, user: &Credentials) -> Permissions;
+        check_read(id: InodeId) -> ();
+        check_search(id: InodeId) -> ();
+    }
+
+    /// Writes and commits one byte range. An empty range never extends a file.
+    ///
+    /// # Errors
+    /// Rejects read-only mounts and non-files. Propagates [`Transaction::write`]
+    /// and [`Transaction::commit`] errors. Do not retry an indeterminate append.
+    pub async fn write(
+        &self,
+        id: InodeId,
+        position: WritePosition,
+        bytes: &[u8],
+    ) -> std::result::Result<usize, WriteError> {
+        self.change(id, Change::Write(position, bytes)).await
+    }
+
+    /// Changes the length in bytes and commits the result. Growth is zero-filled.
+    ///
+    /// # Errors
+    /// See [`Self::write`] and [`Transaction::set_len`].
+    pub async fn set_len(&self, id: InodeId, len: u64) -> std::result::Result<(), WriteError> {
+        self.change(id, Change::Resize(len)).await.map(drop)
+    }
+
+    /// Waits for the current publication. All acknowledged writes are durable.
+    ///
+    /// # Errors
+    /// Returns [`WriteError::Indeterminate`] when the generation is uncertain.
+    pub async fn sync(&self) -> std::result::Result<(), WriteError> {
+        if self.current.read().await.is_none() {
+            return Err(WriteError::Indeterminate);
+        }
+        Ok(())
+    }
+
+    async fn change(
+        &self,
+        id: InodeId,
+        change: Change<'_>,
+    ) -> std::result::Result<usize, WriteError> {
+        let device = self.device.as_ref().ok_or(WriteError::Unsupported)?;
+        let mut state = self.current.write().await;
+        let Some(Generation::Writable(tx)) = state.as_mut() else {
+            return Err(WriteError::Indeterminate);
+        };
+        let meta = tx.metadata(id)?;
+        if meta.kind != Kind::File {
+            return Err(WriteError::Unsupported);
+        }
+        let count = match change {
+            Change::Write(position, bytes) => {
+                let (offset, count) = match position {
+                    WritePosition::Offset(offset) => (offset, bytes.len()),
+                    WritePosition::Append => (meta.size, bytes.len()),
+                    WritePosition::Within(offset) => (
+                        offset,
+                        meta.size.saturating_sub(offset).min(bytes.len() as u64) as usize,
+                    ),
+                };
+                if count == 0 {
+                    return Ok(0);
+                }
+                tx.write(id, offset, &bytes[..count]).await?;
+                count
+            }
+            Change::Resize(len) => {
+                tx.set_len(id, len).await?;
+                0
+            }
+        };
+        // Taking the generation before the first cancellable publication step
+        // makes cancellation fail closed, even if the worker is still running.
+        let Some(Generation::Writable(tx)) = state.take() else {
+            return Err(WriteError::Indeterminate);
+        };
+        let result = tx.commit().await;
+        if result == Err(WriteError::Indeterminate) {
+            return Err(WriteError::Indeterminate);
+        }
+        let next = Transaction::begin(OpenOptions::new(), device.clone())
+            .await
+            .map_err(|_| WriteError::Indeterminate)?;
+        if let Ok(number) = result
+            && next.generation() != number
+        {
+            return Err(WriteError::Indeterminate);
+        }
+        *state = Some(Generation::Writable(Box::new(next)));
+        result.map(|_| count)
+    }
+}

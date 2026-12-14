@@ -1,28 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use btrfs_diskformat::{
-    AllocationType, CompressionType, DirItem, FileExtentItem, FileExtentItemHeader, FileExtentType,
-    InodeItem, InodeRef, KeyType, Time,
-    constants::{EXTENT_CSUM_OBJECTID, FIRST_FREE_OBJECTID, FS_TREE_OBJECTID, LAST_FREE_OBJECTID},
+    AllocationType, CompressionType, FileExtentItem, FileExtentItemHeader, FileExtentType,
+    InodeItem, KeyType, Time,
+    constants::{EXTENT_CSUM_OBJECTID, FIRST_FREE_OBJECTID, LAST_FREE_OBJECTID},
 };
-use zerocopy::{FromBytes, FromZeros, IntoBytes, TryFromBytes};
+use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
 use super::{
     Result, WriteError,
     allocation::Allocation,
     commit::Plan,
-    now,
-    trees::{Catalog, Records, key},
+    trees::{Catalog, Records},
 };
-use crate::{
-    AclKind, Error, InodeId, extent::Extents, namespace::name_hash, storage::Logical, tree::Store,
-};
+use crate::{Error, Kind, Metadata, extent::Extents, file::Data, storage::Logical, tree::Store};
 
-fn inode_key(number: u64) -> (u64, u8, u64) {
+pub(super) fn inode_key(number: u64) -> (u64, u8, u64) {
     (number, KeyType::InodeItem as u8, 0)
 }
 
-fn touch(inode: &mut InodeItem, time: Time, generation: u64) -> Result<()> {
+pub(super) fn touch(inode: &mut InodeItem, time: Time, generation: u64) -> Result<()> {
     inode.sequence = inode
         .sequence
         .get()
@@ -41,130 +38,30 @@ impl Catalog {
             .map_err(|_| Error::Corrupt.into())
     }
 
-    /// Do not retain privilege-bearing xattrs or silently drop unknown security
-    /// metadata on a modified inode. Ordinary user attributes and ACLs survive.
-    pub(super) fn protected(&self, number: u64) -> Result<bool> {
-        let attr = |hash| (number, KeyType::XattrItem as u8, hash);
-        for (_, bytes) in self.files.range(attr(0)..=attr(u64::MAX)) {
-            let mut tail = bytes.as_slice();
-            while !tail.is_empty() {
-                let (item, rest) = DirItem::read_from_prefix(tail).map_err(|_| Error::Corrupt)?;
-                let (name, rest) = rest
-                    .split_at_checked(item.name_len.get().into())
-                    .ok_or(Error::Corrupt)?;
-                if !name.starts_with(b"user.") && name != AclKind::Access.name() {
-                    return Ok(true);
-                }
-                tail = rest
-                    .get(usize::from(item.data_len.get())..)
-                    .ok_or(Error::Corrupt)?;
-            }
-        }
-        Ok(false)
-    }
-
-    /// Installs all three name indexes together. Hash collisions are rejected
-    /// rather than replacing an existing bucket or losing a sibling name.
-    pub(super) fn create(
-        &mut self,
-        parent: u64,
-        name: &[u8],
-        uid: u32,
-        gid: u32,
-        mode: u32,
-    ) -> Result<(InodeId, u64)> {
-        if name.is_empty()
-            || name.len() > 255
-            || matches!(name, b"." | b"..")
-            || name.contains(&b'/')
-            || name.contains(&0)
-            || mode > 0o777
-            || uid == u32::MAX
-            || gid == u32::MAX
-        {
-            return Err(WriteError::InvalidInput);
-        }
-        let mut directory = self.inode(parent)?;
-        if directory.mode.get() & 0o170000 != 0o040000 {
-            return Err(Error::NotDirectory.into());
-        }
-        if directory.flags.get() != 0
-            || directory.mode.get() & 0o2000 != 0
-            || self.protected(parent)?
-        {
+    /// Reads unchanged extents by inode, independently of the current names.
+    /// A rename can hide the only original path to this file.
+    pub(super) async fn read(
+        &self,
+        data: &Data,
+        number: u64,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        let meta = Metadata::decode(self.files.get(&inode_key(number)).ok_or(Error::Corrupt)?)?;
+        if meta.kind != Kind::File {
             return Err(WriteError::Unsupported);
         }
-        let bucket = (parent, KeyType::DirItem as u8, name_hash(name));
-        if self.files.contains_key(&bucket) {
-            return Err(WriteError::Exists);
+        let len = meta.size.saturating_sub(offset).min(out.len() as u64) as usize;
+        if len == 0 {
+            return Ok(0);
         }
-        if self.files.len() > 65532 {
-            return Err(WriteError::NoSpace);
+        let extent = |at| (number, KeyType::ExtentData as u8, at);
+        let mut extents = Extents::for_range(offset..offset + len as u64, &data.store.codecs);
+        for (&(_, _, start), item) in self.files.range(extent(0)..=extent(u64::MAX)) {
+            extents.push(start, meta.size, item, data.store.sector)?;
         }
-        let number = self
-            .files
-            .last_key_value()
-            .ok_or(Error::Corrupt)?
-            .0
-            .0
-            .checked_add(1)
-            .filter(|n| *n <= LAST_FREE_OBJECTID)
-            .ok_or(WriteError::NoSpace)?;
-        let id = InodeId::child(FS_TREE_OBJECTID, number, false);
-        if self.files.keys().any(|&(n, kind, _)| {
-            kind == KeyType::InodeItem as u8 && InodeId::child(FS_TREE_OBJECTID, n, false) == id
-        }) {
-            return Err(WriteError::Unsupported);
-        }
-        let index_key = |i| (parent, KeyType::DirIndex as u8, i);
-        let index = self
-            .files
-            .range(index_key(0)..=index_key(u64::MAX))
-            .next_back()
-            .map_or(Ok(2), |(k, _)| {
-                k.2.checked_add(1).ok_or(WriteError::NoSpace)
-            })?;
-        let time = now()?;
-        let generation = self.generation() + 1;
-        let mut inode = InodeItem::new_zeroed();
-        inode.uid = uid.into();
-        inode.gid = gid.into();
-        inode.mode = (0o100000 | mode).into();
-        inode.generation = generation.into();
-        inode.nlink = 1.into();
-        inode.otime = time;
-        inode.atime = time;
-        directory.size = directory
-            .size
-            .get()
-            .checked_add(2 * name.len() as u64)
-            .ok_or(Error::Corrupt)?
-            .into();
-        touch(&mut directory, time, generation)?;
-        let name_len = (name.len() as u16).into();
-        let entry = DirItem {
-            location: key(inode_key(number)),
-            transid: generation.into(),
-            data_len: 0.into(),
-            name_len,
-            item_type: 1,
-        };
-        let reference = InodeRef {
-            index: index.into(),
-            name_len,
-        };
-        let bytes = [entry.as_bytes(), name].concat();
-        self.files
-            .insert(inode_key(parent), directory.as_bytes().to_vec());
-        self.files
-            .insert(inode_key(number), inode.as_bytes().to_vec());
-        self.files.insert(bucket, bytes.clone());
-        self.files.insert(index_key(index), bytes);
-        self.files.insert(
-            (number, KeyType::InodeRef as u8, parent),
-            [reference.as_bytes(), name].concat(),
-        );
-        Ok((id, number))
+        extents.read(data, offset, &mut out[..len]).await?;
+        Ok(len)
     }
 
     /// Proves a one-to-one correspondence between stored sectors, file extent
@@ -279,16 +176,9 @@ impl Catalog {
         Ok(sectors)
     }
 
-    /// Replaces all extents of one staged inode. Old data remains reachable
-    /// through the old root until all new data and metadata are durable.
-    pub(super) fn replace(
-        &mut self,
-        store: &Store,
-        plan: &mut Plan,
-        number: u64,
-        mut data: Vec<u8>,
-        time: Time,
-    ) -> Result<()> {
+    /// Retires data only in the new allocation map. The old root still owns
+    /// the data until publication, even after a last-link deletion.
+    pub(super) fn retire_data(&mut self, number: u64, sector: u64) -> Result<()> {
         let extent = |offset| (number, KeyType::ExtentData as u8, offset);
         let old: Vec<_> = self
             .files
@@ -312,18 +202,32 @@ impl Catalog {
                 .extents
                 .remove(&(addr, KeyType::ExtentItem as u8, len))
                 .ok_or(Error::Corrupt)?;
-            for index in 0..len / store.sector {
+            for index in 0..len / sector {
                 self.checksums
-                    .remove(&(addr + index * store.sector))
+                    .remove(&(addr + index * sector))
                     .ok_or(Error::Corrupt)?;
             }
         }
+        Ok(())
+    }
+
+    /// Replaces all extents of one staged regular file.
+    pub(super) fn replace(
+        &mut self,
+        store: &Store,
+        plan: &mut Plan,
+        number: u64,
+        mut data: Vec<u8>,
+        time: Time,
+    ) -> Result<()> {
+        self.retire_data(number, store.sector)?;
+        let extent = |offset| (number, KeyType::ExtentData as u8, offset);
         let generation = self.generation() + 1;
         let mut inode = self.inode(number)?;
         touch(&mut inode, time, generation)?;
         inode.size = (data.len() as u64).into();
         inode.nbytes = inode.size;
-        if !data.is_empty() && data.len() <= 2048 {
+        if !data.is_empty() && data.len() <= super::INLINE {
             let header = FileExtentItemHeader {
                 generation: generation.into(),
                 ram_bytes: inode.size,

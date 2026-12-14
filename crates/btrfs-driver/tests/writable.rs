@@ -1,0 +1,156 @@
+//! Generation handoff and callback lifetime on disposable writable resources.
+#![cfg(target_os = "linux")]
+
+use std::{
+    fs::{self, File},
+    io,
+    os::unix::fs::FileExt,
+    path::Path,
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
+
+use async_channel::{Receiver, Sender, bounded};
+use btrfs_driver::{Error, Mount, ReadDevice, Volume, WriteDevice, WriteError, WritePosition};
+use futures_lite::future::{or, zip};
+use tokio::time::timeout;
+
+fn fixture(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("test.img");
+    let root = dir.join("seed");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("log"), b"old").unwrap();
+    fs::hard_link(root.join("log"), root.join("other")).unwrap();
+    File::create_new(&path).unwrap().set_len(256 << 20).unwrap();
+    let status = Command::new("mkfs.btrfs")
+        .args(["-q", "-m", "dup", "--rootdir"])
+        .arg(root)
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    path
+}
+
+#[tokio::test]
+async fn concurrent_appends_use_the_committed_eof_and_keep_existing_handles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let mount = Mount::open_path(&path).await.unwrap();
+    let file = mount.lookup(mount.root(), b"log").await.unwrap();
+    let alias = mount.lookup(mount.root(), b"other").await.unwrap();
+    assert!(Mount::open_path(&path).await.is_err());
+    let (a, b) = zip(
+        mount.write(file, WritePosition::Append, b"aa"),
+        mount.write(alias, WritePosition::Append, b"bb"),
+    )
+    .await;
+    assert_eq!((a, b), (Ok(2), Ok(2)));
+    assert_eq!(mount.metadata(file).await.unwrap().size, 7);
+    let mut buf = [0; 7];
+    assert_eq!(mount.read(alias, 0, &mut buf).await, Ok(buf.len()));
+    assert!(matches!(&buf, b"oldaabb" | b"oldbbaa"));
+    assert_eq!(
+        mount.write(alias, WritePosition::Within(5), b"1234").await,
+        Ok(2)
+    );
+    assert_eq!(mount.set_len(file, 1 << 30).await, Err(WriteError::NoSpace));
+    assert_eq!(mount.metadata(alias).await.unwrap().size, 7);
+    mount.sync().await.unwrap();
+    drop(mount);
+    let volume = Volume::open_image(&path).await.unwrap();
+    let id = volume.lookup(volume.root(), b"log").await.unwrap();
+    assert_eq!(volume.read(id, 5, &mut buf).await, Ok(2));
+    assert_eq!(&buf[..2], b"12");
+}
+
+struct Callback {
+    file: File,
+    barriers: AtomicUsize,
+    stop: usize,
+    entered: Sender<()>,
+    resume: Receiver<()>,
+    released: Sender<()>,
+}
+
+impl Drop for Callback {
+    fn drop(&mut self) {
+        let _ = self.released.try_send(());
+    }
+}
+
+#[async_trait::async_trait]
+impl ReadDevice for Callback {
+    fn len_bytes(&self) -> u64 {
+        self.file.metadata().unwrap().len()
+    }
+    async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.file.read_exact_at(buf, offset).map_err(|_| Error::Io)
+    }
+}
+
+impl WriteDevice for Callback {
+    fn sector_bytes(&self) -> u32 {
+        4096
+    }
+    fn write_all_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        assert!(offset.is_multiple_of(4096) && data.len().is_multiple_of(4096));
+        self.file.write_all_at(data, offset)
+    }
+    fn sync_all(&self) -> io::Result<()> {
+        if self.barriers.fetch_add(1, Ordering::Relaxed) + 1 == self.stop {
+            self.entered.send_blocking(()).unwrap();
+            self.resume.recv_blocking().map_err(io::Error::other)?;
+        }
+        self.file.sync_all()
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_publication_fences_readers_until_remount() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let (entered, paused) = bounded(1);
+    let (resume, wait) = bounded(1);
+    let (released, done) = bounded(1);
+    let device = Callback {
+        file: File::options().read(true).write(true).open(&path).unwrap(),
+        barriers: AtomicUsize::new(0),
+        stop: 2,
+        entered,
+        resume: wait,
+        released,
+    };
+    let mount = Mount::open_device(device).await.unwrap();
+    let id = mount.lookup(mount.root(), b"log").await.unwrap();
+    timeout(
+        Duration::from_secs(5),
+        or(
+            async {
+                let result = mount.write(id, WritePosition::Offset(0), b"new").await;
+                panic!("commit returned before the blocked publication: {result:?}");
+            },
+            async {
+                paused.recv().await.unwrap();
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mount.sync().await, Err(WriteError::Indeterminate));
+    assert_eq!(mount.metadata(id).await, Err(Error::Io));
+    assert_eq!(mount.set_len(id, 0).await, Err(WriteError::Indeterminate));
+    drop(mount);
+    assert!(done.is_empty());
+    resume.send(()).await.unwrap();
+    timeout(Duration::from_secs(5), done.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mount = Mount::open_path(path).await.unwrap();
+    let mut buf = [0; 3];
+    let id = mount.lookup(mount.root(), b"other").await.unwrap();
+    assert_eq!(mount.read(id, 0, &mut buf).await, Ok(3));
+    assert_eq!(&buf, b"new");
+}

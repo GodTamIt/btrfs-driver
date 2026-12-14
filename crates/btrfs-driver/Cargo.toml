@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 async-channel.workspace = true
+async-lock.workspace = true
 async-trait.workspace = true
 futures-lite.workspace = true
 btrfs-diskformat.workspace = true

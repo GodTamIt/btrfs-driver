@@ -167,7 +167,8 @@ pub(crate) struct Store {
     pub(crate) sector: u64,
     fsid: [u8; 16],
     roots: Tree,
-    node_size: u32,
+    /// Size of each complete leaf or internal node, in bytes.
+    pub(crate) node_size: u32,
     cache: Option<Cache<Expected, Arc<Block>>>,
     loads: crate::priority::Loads<Expected>,
     writable_uuid: Option<OnceLock<[u8; 16]>>,

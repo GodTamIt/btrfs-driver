@@ -133,6 +133,104 @@ async fn abort_and_failed_planning_leave_the_image_identical() {
 }
 
 #[tokio::test]
+async fn moves_replacements_and_last_unlink_preserve_the_live_graph() {
+    let (_dir, image) = fixture(&[]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let left = tx.create_dir(root, b"left", 20, 30, 0o755).unwrap();
+    let nested = tx.create_dir(left, b"nested", 20, 30, 0o750).unwrap();
+    let right = tx.create_dir(root, b"right", 20, 30, 0o755).unwrap();
+    let victim = tx.lookup(root, b"large").unwrap();
+    tx.write(victim, 1024, b"discarded").await.unwrap();
+    let old = tx.lookup(root, b"hello").unwrap();
+    tx.hard_link(old, nested, b"third").unwrap();
+    tx.rename(root, b"hello", root, b"alias").unwrap();
+    assert_eq!(tx.lookup(root, b"hello").unwrap(), old);
+    assert_eq!(tx.metadata(old).unwrap().nlink, 3);
+    assert_eq!(
+        tx.rename(root, b"left", nested, b"cycle"),
+        Err(WriteError::InvalidInput)
+    );
+    assert_eq!(
+        tx.rename(root, b"right", root, b"left"),
+        Err(WriteError::NotEmpty)
+    );
+    assert_eq!(tx.remove_dir(root, b"left"), Err(WriteError::NotEmpty));
+    tx.rename(left, b"nested", root, b"right").unwrap();
+    assert_eq!(tx.lookup(nested, b"..").unwrap(), root);
+    assert!(tx.metadata(right).is_err());
+    tx.remove_dir(root, b"left").unwrap();
+    tx.rename(root, b"hello", root, b"large").unwrap();
+    assert!(tx.write(victim, 0, b"bad").await.is_err());
+    tx.unlink(root, b"alias").unwrap();
+    tx.write(old, 0, b"Hello").await.unwrap();
+    let link = tx.symlink(nested, b"target", b"../large", 20, 30).unwrap();
+    assert_eq!(tx.read_link(link).unwrap(), b"../large");
+    let gone = tx.create_file(root, b"tmp", 1, 2, 0o600).await.unwrap();
+    tx.unlink(root, b"tmp").unwrap();
+    let next = tx.create_file(root, b"tmp", 1, 2, 0o600).await.unwrap();
+    assert_ne!(gone, next);
+    assert!(tx.set_len(gone, 4).await.is_err());
+    tx.commit().await.unwrap();
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(tx.lookup(root, b"large").unwrap(), old);
+    assert_eq!(tx.lookup(nested, b"third").unwrap(), old);
+    assert_eq!(tx.metadata(old).unwrap().nlink, 2);
+    assert_eq!(tx.read_link(link).unwrap(), b"../large");
+    assert_eq!(
+        tx.lookup(root, b"left"),
+        Err(WriteError::Base(Error::NotFound))
+    );
+    let mut bytes = [0; 5];
+    tx.read(old, 0, &mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"Hello");
+}
+
+#[tokio::test]
+async fn packed_names_and_attributes_survive_independent_removal() {
+    let (_dir, image) = fixture(&[]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let first = b"user.07f1fdde41e53057";
+    let second = b"user.5f45dbd7d975f825";
+    let file = tx.lookup(root, b"hello").unwrap();
+    tx.hard_link(file, root, first).unwrap();
+    let sibling = tx.create_dir(root, second, 10, 20, 0o700).unwrap();
+    tx.set_xattr(file, first, b"").unwrap();
+    tx.set_xattr(file, second, b"\0\xff").unwrap();
+    tx.set_xattr(file, first, b"new").unwrap();
+    assert_eq!(
+        tx.set_xattr(file, second, &[1; 65536]),
+        Err(WriteError::NoSpace)
+    );
+    assert_eq!(
+        tx.set_xattr(file, b"system.posix_acl_access", b"bad"),
+        Err(WriteError::InvalidInput)
+    );
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(tx.base().lookup(root, first).await.unwrap(), file);
+    assert_eq!(tx.base().lookup(root, second).await.unwrap(), sibling);
+    assert_eq!(tx.get_xattr(file, second).unwrap().unwrap(), b"\0\xff");
+    tx.unlink(root, first).unwrap();
+    tx.remove_xattr(file, first).unwrap();
+    assert_eq!(tx.get_xattr(file, first).unwrap(), None);
+    tx.commit().await.unwrap();
+    check(&image);
+    let volume = Volume::open_image(&image).await.unwrap();
+    assert_eq!(volume.lookup(root, first).await, Err(Error::NotFound));
+    assert_eq!(volume.lookup(root, second).await.unwrap(), sibling);
+    let id = volume.lookup(root, b"alias").await.unwrap();
+    assert_eq!(volume.get_xattr(id, first).await.unwrap(), None);
+    assert_eq!(
+        volume.get_xattr(id, second).await.unwrap().unwrap(),
+        b"\0\xff"
+    );
+}
+
+#[tokio::test]
 async fn splits_and_reopens_multileaf_trees() {
     let (_dir, image) = fixture(&["--csum", "sha256"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

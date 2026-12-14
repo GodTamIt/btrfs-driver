@@ -1,8 +1,11 @@
 //! Offline edits of a single committed image generation.
 
 mod allocation;
+mod attributes;
 mod commit;
+mod directory;
 mod files;
+mod names;
 mod trees;
 
 use std::{collections::BTreeMap, fmt, path::Path};
@@ -11,7 +14,7 @@ use btrfs_diskformat::Time;
 
 use self::trees::Catalog;
 use crate::{
-    Error, InodeId, Kind, OpenOptions, Volume, device::ExclusiveImage, members::Members,
+    Error, InodeId, Kind, OpenOptions, Volume, device::ExclusiveDevice, members::Members,
     storage::ReadMode,
 };
 
@@ -25,6 +28,8 @@ pub enum WriteError {
     Unsupported,
     /// A file with this name already exists.
     Exists,
+    /// A directory must be empty before removal or replacement.
+    NotEmpty,
     /// A byte offset, file size, name or mode is invalid.
     InvalidInput,
     /// The transaction exceeds a staging, tree or free space limit.
@@ -48,6 +53,7 @@ impl fmt::Display for WriteError {
             Self::Base(error) => return error.fmt(f),
             Self::Unsupported => "unsupported Btrfs write operation or image layout",
             Self::Exists => "file already exists",
+            Self::NotEmpty => "directory not empty",
             Self::InvalidInput => "invalid file name, range or metadata",
             Self::NoSpace => "insufficient transaction space",
             Self::Io => "failed to persist new blocks",
@@ -60,6 +66,7 @@ impl std::error::Error for WriteError {}
 
 type Result<T> = std::result::Result<T, WriteError>;
 const LIMIT: usize = 8 * 1024 * 1024;
+const INLINE: usize = 2048;
 
 /// An exclusive, copy-on-write transaction on a disposable regular image file.
 ///
@@ -87,10 +94,9 @@ const LIMIT: usize = 8 * 1024 * 1024;
 /// # }).unwrap();
 /// ```
 pub struct Transaction {
-    image: ExclusiveImage,
+    image: ExclusiveDevice,
     base: Volume,
     catalog: Catalog,
-    created: BTreeMap<InodeId, u64>,
     edits: BTreeMap<u64, Vec<u8>>,
 }
 
@@ -106,20 +112,29 @@ impl Transaction {
 
     /// Opens an eligible image after checking the requested mount policy.
     pub(crate) async fn open_with(options: OpenOptions, path: &Path) -> Result<Self> {
-        let image = ExclusiveImage::open(path).await?;
-        let (members, sb) = Members::assemble(vec![Box::new(image.reader())]).await?;
-        let primary = Catalog::primary(&image.reader(), &sb).await?;
+        Self::begin(options, ExclusiveDevice::open(path).await?).await
+    }
+
+    /// Validates a fresh generation without releasing the device lease.
+    pub(crate) async fn begin(options: OpenOptions, image: ExclusiveDevice) -> Result<Self> {
+        let (members, sb) = Members::assemble(vec![Box::new(image.clone())]).await?;
+        let primary = Catalog::primary(&image, &sb).await?;
         let base = options
             .assemble(members, sb, ReadMode::RequireAgreement)
             .await?;
         let catalog = Catalog::load(primary, &sb, &base.data.store).await?;
+        base.namespace.register(catalog.names.links())?;
         Ok(Self {
             image,
             base,
             catalog,
-            created: BTreeMap::new(),
             edits: BTreeMap::new(),
         })
+    }
+
+    /// The generation used to verify a mount's post-commit reopen.
+    pub(crate) fn generation(&self) -> u64 {
+        self.catalog.generation()
     }
 
     /// Returns the immutable starting generation. Use its lookup operations
@@ -143,34 +158,29 @@ impl Transaction {
         gid: u32,
         mode: u32,
     ) -> Result<InodeId> {
-        let directory = self.base.namespace.object(parent)?.number;
-        match self.base.lookup(parent, name).await {
-            Ok(_) => return Err(WriteError::Exists),
-            Err(Error::NotFound) => (),
-            Err(e) => return Err(e.into()),
+        if mode > 0o777 {
+            return Err(WriteError::InvalidInput);
         }
-        let (id, number) = self.catalog.create(directory, name, uid, gid, mode)?;
-        self.created.insert(id, number);
-        self.edits.insert(number, Vec::new());
-        Ok(id)
+        self.create(parent, name, uid, gid, 0o100000 | mode, None)
     }
 
     fn number(&self, id: InodeId) -> Result<u64> {
-        match self.created.get(&id) {
-            Some(&number) => Ok(number),
-            None => Ok(self.base.namespace.object(id)?.number),
-        }
+        self.catalog.names.number(id)
     }
 
     /// Reads the staged contents, or the original file when unmodified.
     /// Returns zero at or beyond EOF.
     ///
     /// # Errors
-    /// Propagates errors from [`Volume::read`] for unstaged files and rejects
-    /// unknown handles.
+    /// Rejects retired or unknown handles and non-files. Propagates errors
+    /// reading or verifying unstaged data.
     pub async fn read(&self, id: InodeId, offset: u64, out: &mut [u8]) -> Result<usize> {
-        let Some(data) = self.edits.get(&self.number(id)?) else {
-            return Ok(self.base.read(id, offset, out).await?);
+        let number = self.number(id)?;
+        let Some(data) = self.edits.get(&number) else {
+            return self
+                .catalog
+                .read(&self.base.data, number, offset, out)
+                .await;
         };
         let start = offset.min(data.len() as u64) as usize;
         let count = out.len().min(data.len() - start);
@@ -185,17 +195,11 @@ impl Transaction {
         let old = match self.edits.get(&number) {
             Some(data) => data.len(),
             None => {
-                let meta = self.base.metadata(id).await?;
+                let meta = self.metadata(id)?;
                 if meta.kind != Kind::File {
                     return Err(WriteError::Unsupported);
                 }
-                let inode = self.catalog.inode(number)?;
-                if inode.flags.get() != 0
-                    || meta.mode & 0o6000 != 0
-                    || self.catalog.protected(number)?
-                {
-                    return Err(WriteError::Unsupported);
-                }
+                self.catalog.editable(number)?;
                 usize::try_from(meta.size).map_err(|_| WriteError::NoSpace)?
             }
         };
@@ -222,7 +226,13 @@ impl Transaction {
                     .try_reserve_exact(size)
                     .map_err(|_| WriteError::NoSpace)?;
                 bytes.resize(old.min(size), 0);
-                if !bytes.is_empty() && self.base.read(id, 0, &mut bytes).await? != bytes.len() {
+                if !bytes.is_empty()
+                    && self
+                        .catalog
+                        .read(&self.base.data, number, 0, &mut bytes)
+                        .await?
+                        != bytes.len()
+                {
                     return Err(Error::Corrupt.into());
                 }
                 entry.insert(bytes)
@@ -282,7 +292,7 @@ impl Transaction {
     /// its flush fails, returns [`WriteError::Indeterminate`]. Reopen the image
     /// after this error or a cancelled commit; do not assume rollback.
     pub async fn commit(self) -> Result<u64> {
-        if self.edits.is_empty() {
+        if self.edits.is_empty() && !self.catalog.dirty {
             return Ok(self.catalog.generation());
         }
         let plan = self.catalog.plan(&self.base.data.store, self.edits)?;

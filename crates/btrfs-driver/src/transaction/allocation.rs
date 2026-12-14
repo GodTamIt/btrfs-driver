@@ -99,6 +99,10 @@ impl Allocation {
         let mut total = 0_u64;
         let mut seen = 0;
         for (start, len, flags) in storage.groups() {
+            // File extent address zero encodes a hole, never a data allocation.
+            if start.0 == 0 {
+                return Err(WriteError::Unsupported);
+            }
             let mut cursor = start.0;
             let mut used = 0;
             let mut gaps = 0_u32;
@@ -130,6 +134,8 @@ impl Allocation {
                     || !size.is_multiple_of(sector)
                     || !address.is_multiple_of(sector)
                     || flags & class.bits() == 0
+                    || superblock_overlap(storage.replicas(Logical(address), size, &class)?, size)
+                        != 0
                 {
                     return Err(Error::Corrupt.into());
                 }
@@ -211,15 +217,7 @@ impl Allocation {
                 continue;
             };
             while addr <= gap.end && size <= gap.end - addr {
-                let mut skip = 0;
-                for physical in storage.replicas(Logical(addr), size, &class)? {
-                    for sb in SuperblockLocation::candidates(u64::MAX) {
-                        let end = sb.byte_offset() + 65536;
-                        if physical < end && physical + size > sb.byte_offset() {
-                            skip = skip.max(end - physical);
-                        }
-                    }
-                }
+                let skip = superblock_overlap(storage.replicas(Logical(addr), size, &class)?, size);
                 if skip == 0 {
                     gap.start = addr + size;
                     return Ok(Logical(addr));
@@ -231,5 +229,39 @@ impl Allocation {
             }
         }
         Err(WriteError::NoSpace)
+    }
+}
+
+/// Distance to skip if any replica intersects a reserved superblock stripe.
+/// Publication must not overwrite an existing extent, even on a second copy.
+fn superblock_overlap(replicas: Vec<u64>, size: u64) -> u64 {
+    let mut skip = 0;
+    for physical in replicas {
+        for sb in SuperblockLocation::candidates(u64::MAX) {
+            let end = sb.byte_offset() + 65536;
+            if physical < end && physical + size > sb.byte_offset() {
+                skip = skip.max(end - physical);
+            }
+        }
+    }
+    skip
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_replica_must_clear_the_whole_superblock_stripe() {
+        let mirror = 64 << 20;
+        assert_eq!(
+            superblock_overlap(vec![1 << 20, mirror - 4096], 8192),
+            65536 + 4096
+        );
+        assert_eq!(superblock_overlap(vec![mirror + 4096], 4096), 65536 - 4096);
+        assert_eq!(
+            superblock_overlap(vec![mirror - 4096, mirror + 65536], 4096),
+            0
+        );
     }
 }

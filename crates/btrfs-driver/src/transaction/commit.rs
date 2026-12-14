@@ -34,7 +34,7 @@ impl Plan {
     }
 
     /// Flushes new blocks, then publishes each superblock independently.
-    pub(super) fn publish(&self, mut target: impl CommitTarget) -> Result<u64> {
+    pub(super) fn publish(&self, target: &mut dyn CommitTarget) -> Result<u64> {
         for (offsets, bytes) in &self.blocks {
             for &offset in offsets {
                 target.put(offset, bytes).map_err(|_| WriteError::Io)?;
@@ -64,6 +64,14 @@ impl Catalog {
             ..Plan::default()
         };
         let time = now()?;
+        let removed = std::mem::take(&mut self.names.removed);
+        for &number in &removed {
+            self.retire_data(number, store.sector)?;
+        }
+        if !removed.is_empty() {
+            self.files.retain(|key, _| !removed.contains(&key.0));
+        }
+        self.names.encode(&mut self.files);
         for (number, data) in edits {
             self.replace(store, &mut plan, number, data, time)?;
         }
@@ -249,7 +257,7 @@ mod tests {
         durable: BTreeMap<u64, Vec<u8>>,
     }
 
-    impl CommitTarget for &mut Cut {
+    impl CommitTarget for Cut {
         fn put(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
             if self.remaining == 0 {
                 let len = if self.tear { 128 } else { bytes.len() };

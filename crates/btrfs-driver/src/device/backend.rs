@@ -2,7 +2,7 @@
 
 use std::{fs::File, io};
 
-use super::{CommitTarget, Job};
+use super::{CommitTarget, Image, Job};
 use crate::priority::Priority;
 
 /// Performs one positional transfer at a byte offset. Short transfers are
@@ -124,7 +124,22 @@ impl Worker {
 
     /// Borrows the same handle for the entire job, including every barrier.
     pub(super) fn file<'a>(&'a mut self, file: &'a File) -> FileIo<'a> {
-        FileIo { worker: self, file }
+        FileIo {
+            worker: self,
+            file,
+            sector: 1,
+            alignment: 1,
+        }
+    }
+
+    /// Raw handles require whole sectors and an aligned source address.
+    pub(super) fn target<'a>(&'a mut self, image: &'a Image) -> FileIo<'a> {
+        FileIo {
+            worker: self,
+            file: &image.file,
+            sector: image.sector,
+            alignment: image.alignment,
+        }
     }
 }
 
@@ -132,6 +147,8 @@ impl Worker {
 pub(crate) struct FileIo<'a> {
     worker: &'a mut Worker,
     file: &'a File,
+    sector: usize,
+    alignment: usize,
 }
 
 impl FileIo<'_> {
@@ -155,12 +172,27 @@ impl FileIo<'_> {
 }
 
 impl CommitTarget for FileIo<'_> {
-    fn put(&mut self, mut offset: u64, mut bytes: &[u8]) -> io::Result<()> {
+    fn put(&mut self, mut offset: u64, bytes: &[u8]) -> io::Result<()> {
+        if !offset.is_multiple_of(self.sector as u64) || !bytes.len().is_multiple_of(self.sector) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut aligned;
+        let mut bytes = if bytes.as_ptr().align_offset(self.alignment) == 0 {
+            bytes
+        } else {
+            aligned = vec![0; bytes.len() + self.alignment - 1];
+            let start = aligned.as_ptr().align_offset(self.alignment);
+            aligned[start..start + bytes.len()].copy_from_slice(bytes);
+            &aligned[start..start + bytes.len()]
+        };
         while !bytes.is_empty() {
             match self
                 .submit(|backend, file, priority| backend.write_at(file, bytes, offset, priority))
             {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) if self.sector > 1 && n != bytes.len() => {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
                 Ok(n) => {
                     bytes = &bytes[n..];
                     offset += n as u64;

@@ -96,7 +96,8 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    /// Decodes an inode item for committed and staged namespace views.
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let item = InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
         let mode = item.mode.get();
         let kind = match mode & 0o170000 {
@@ -146,14 +147,18 @@ pub(crate) fn name_hash(name: &[u8]) -> u64 {
 }
 
 /// A packed directory or attribute record borrowed from a hash bucket.
-struct Record<'a> {
-    item: DirItem,
-    name: &'a [u8],
-    value: &'a [u8],
+pub(crate) struct Record<'a> {
+    /// Location, generation, lengths and type from the packed item.
+    pub(crate) item: DirItem,
+    /// Validated raw component or attribute name.
+    pub(crate) name: &'a [u8],
+    /// Attribute payload, empty for a directory entry.
+    pub(crate) value: &'a [u8],
 }
 
 impl<'a> Record<'a> {
-    fn take(bytes: &mut &'a [u8]) -> Result<Self> {
+    /// Consumes one record, leaving the rest of the hash bucket in `bytes`.
+    pub(crate) fn take(bytes: &mut &'a [u8]) -> Result<Self> {
         let (item, rest) = DirItem::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
         let (name, rest) = rest
             .split_at_checked(item.name_len.get().into())
@@ -166,6 +171,30 @@ impl<'a> Record<'a> {
         }
         *bytes = tail;
         Ok(Self { item, name, value })
+    }
+
+    /// Consumes one attribute, checking its type, hash and empty location.
+    pub(crate) fn attribute(bytes: &mut &'a [u8], hash: u64) -> Result<Self> {
+        let record = Self::take(bytes)?;
+        let loc = record.item.location;
+        if record.item.item_type != 8
+            || loc.objectid.get() != 0
+            || loc.key_type != 0
+            || loc.offset.get() != 0
+            || name_hash(record.name) != hash
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(record)
+    }
+
+    /// Resolves a non-subvolume entry in a writable filesystem tree.
+    pub(crate) fn inode(&self) -> Result<(u64, Kind)> {
+        let target = self.target()?;
+        if target.subvolume {
+            return Err(Error::Unsupported);
+        }
+        Ok((target.number, target.kind))
     }
 
     fn target(&self) -> Result<Target> {
@@ -308,16 +337,7 @@ impl Object {
                     return Err(Error::Corrupt);
                 }
                 while !bytes.is_empty() {
-                    let r = Record::take(&mut bytes)?;
-                    let loc = r.item.location;
-                    if r.item.item_type != 8
-                        || loc.objectid.get() != 0
-                        || loc.key_type != 0
-                        || loc.offset.get() != 0
-                        || name_hash(r.name) != key.offset.get()
-                    {
-                        return Err(Error::Corrupt);
-                    }
+                    let r = Record::attribute(&mut bytes, key.offset.get())?;
                     if (r.name.starts_with(b"user.")
                         || name == Some(r.name)
                             && matches!(
@@ -446,6 +466,30 @@ impl Namespace {
             .get(&id)
             .cloned()
             .ok_or(Error::NotFound)
+    }
+
+    /// Registers the cross-checked single-root graph of a writable generation.
+    /// Host file handles can outlive a data commit and need not repeat lookup.
+    pub(crate) fn register(&self, links: impl Iterator<Item = (InodeId, u64, Kind)>) -> Result<()> {
+        let mut handles = self.handles.lock().map_err(|_| Error::Io)?;
+        let root = handles.get(&Self::ROOT).ok_or(Error::Corrupt)?.root.clone();
+        if root.id != FS_TREE_OBJECTID || root.directory != FIRST_FREE_OBJECTID {
+            return Err(Error::Unsupported);
+        }
+        for (parent, number, kind) in links {
+            let id = InodeId::child(root.id, number, false);
+            handles.entry(id).or_insert_with(|| {
+                Arc::new(Object {
+                    root: root.clone(),
+                    number,
+                    kind,
+                    parent,
+                    stub: false,
+                    verified_extents: AtomicBool::new(false),
+                })
+            });
+        }
+        Ok(())
     }
 
     fn directory(&self, id: InodeId) -> Result<Arc<Object>> {

@@ -5,7 +5,11 @@ use async_trait::async_trait;
 
 mod backend;
 
-use self::backend::{FileIo, Worker};
+mod exclusive;
+pub(crate) use exclusive::ExclusiveDevice;
+pub use exclusive::WriteDevice;
+
+use self::backend::Worker;
 use crate::{Error, OpenOptions, Result, Volume, priority};
 
 type Job = Box<dyn FnOnce(&mut Worker) + Send>;
@@ -242,10 +246,7 @@ pub(crate) trait CommitTarget {
     fn flush_device(&mut self) -> io::Result<()>;
 }
 
-/// An exclusive regular file. Reads and commit jobs retain the same lock.
-pub(crate) struct ExclusiveImage(Image);
-
-impl ExclusiveImage {
+impl ExclusiveDevice {
     /// Never create, truncate or follow an explicit device path for a transaction.
     pub(crate) async fn open(path: &Path) -> Result<Self> {
         let pool = FilePool::new()?;
@@ -276,29 +277,13 @@ impl ExclusiveImage {
                 Ok((file, metadata.len()))
             })
             .await?;
-        Ok(Self(Image {
+        Ok(Self::file(Image {
             file: Arc::new(file),
             len,
             sector: 1,
             alignment: 1,
             pool,
         }))
-    }
-
-    /// The private reader shares the locked handle, not a reopened path.
-    pub(crate) fn reader(&self) -> impl ReadDevice + use<> {
-        self.0.clone()
-    }
-
-    /// Once started, a commit runs to completion even if its waiter disappears.
-    pub(crate) async fn commit<T: Send + 'static>(
-        self,
-        job: impl FnOnce(FileIo<'_>) -> T + Send + 'static,
-    ) -> Result<T> {
-        self.0
-            .pool
-            .run(move |worker| Ok(job(worker.file(&self.0.file))))
-            .await
     }
 }
 
