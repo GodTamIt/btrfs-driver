@@ -21,6 +21,15 @@ fixtures dir="target/fixtures":
 check-images dir="target/fixtures":
     cargo run --locked -p btrfs-conformance -- check "$1"
 
+# Generate and independently verify the 16 compatibility images (Linux only).
+[linux]
+compat-images dir="target/compat":
+    cargo run --locked -p btrfs-conformance -- generate-compat "$1"
+
+# Check all checksum and compression combinations through the Rust API.
+check-compat dir="target/compat":
+    cargo run --locked -p btrfs-conformance -- check-compat "$1"
+
 # Mount verified private copies. Outside Linux, set BTRFS_FIXTURES first.
 test-mount:
     cargo test --locked --workspace --test mount -- --ignored --nocapture

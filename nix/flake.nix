@@ -34,7 +34,10 @@
               pkgs.just
               pkgs.nixfmt
             ]
-            ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.btrfs-progs;
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              pkgs.btrfs-progs
+              pkgs.attr
+            ];
 
             # Only nightly rustfmt honors the import grouping in rustfmt.toml.
             RUSTFMT = "${pkgs.rust-bin.nightly.latest.rustfmt}/bin/rustfmt";
