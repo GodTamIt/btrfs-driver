@@ -1,7 +1,7 @@
 # Driver interfaces
 
-`Volume` represents one committed generation of the top-level subvolume.
-It owns the device, the namespace, and the checksum index. The device must
+`Volume` represents one committed generation rooted at a selected subvolume.
+It owns the device, the namespace, and the verified block cache. The device must
 provide a stable view of the image until the volume is dropped.
 
 ## Address spaces
@@ -25,8 +25,9 @@ even when a prefix of the requested buffer is available.
 `Volume::open`, `Volume::open_image`, and `Volume::read` return `Send` futures
 for `Send` arguments. The caller supplies the executor. Superblock selection,
 tree traversal, and extent reads await `ReadDevice::read_exact_at`. Parsing,
-address translation, and checksum verification run synchronously. Once open,
-the volume serves directory and metadata requests from memory.
+address translation, and checksum verification run synchronously. Directory
+lookup, enumeration, inode reads, link targets, and extended attributes can
+all require device I/O. Volume properties and the selected root are resident.
 
 Dropping a read future ends access to its output buffer. A submitted device
 operation may still complete. The caller must discard the buffer contents on
@@ -44,9 +45,9 @@ system call returns, even if the caller drops the future.
 | --- | --- | --- |
 | Superblock selection | Physical copies on the device | The newest valid generation, subject to feature and geometry checks. |
 | `ChunkMap` | System chunk array, then the chunk tree | Non-overlapping logical ranges with one or two physical copies. The full map must agree with the system array. |
-| `Tree::visit` | Tree owner, root address, generation, and level | Leaf items in strictly increasing key order. Each borrowed payload is valid only during the callback. |
-| `Namespace` | Inodes, directory records, and file extents | A directory graph with a single parent for each directory. Regular files can have multiple names. |
-| `Data` | Checksum tree | A per-volume index of checksums for non-inline data sectors. |
+| `Tree` | Tree owner, root address, generation, and level | Exact and predecessor lookups or ordered range visits. Each borrowed payload is valid only during the callback. |
+| `Namespace` | A selected root and its directory inode | Mount-local handles for discovered objects. Hard links share a handle, but equal inode numbers in different trees do not. |
+| `Data` | Checksum tree and block store | Verified logical ranges. A predecessor search locates the checksum run covering a sector. |
 
 [`btrfs-diskformat`](https://github.com/GodTamIt/btrfs-diskformat) defines the
 on-disk records. The driver validates each record in context. For example, a
@@ -54,14 +55,27 @@ valid tree block checksum does not establish that the block belongs to the
 expected filesystem, tree, or generation. Each child must match its parent’s
 address, generation, level, and first-key constraints.
 
-The reader indexes at most 16 MiB of blocks per tree. Exceeding this limit
-returns `Error::Unsupported`. No partial namespace is exposed.
+## Verified block cache
+
+`Store` scopes the Moka cache to one volume. Keys include the logical address,
+tree owner, generation, level, and parent-supplied key bounds. A load verifies
+the checksum, header, key ordering, and record boundaries before publishing
+a node. Concurrent requests for the same key share a load. A failed load
+publishes no value. Cancelling the loader allows another waiter to retry.
+
+`OpenOptions::cache_bytes` sets a target measured in on-disk node bytes
+(default 32 MiB, zero to bypass). This is not a process memory limit. A walk
+holds references to at most one tree path, even if that path exceeds the
+cache target. The chunk map, discovered inode handles, decoded objects, active
+directory listings, and in-flight I/O also consume memory.
 
 ## Directory operations
 
-`Volume::entries` returns a borrowed slice sorted by filename bytes. It omits
-`.` and `..`. `Volume::lookup` accepts both names. The parent of the root is
-the root itself. Lookup performs neither case folding nor Unicode normalization.
+`Volume::entries` returns owned entries sorted by filename bytes, excluding
+`.` and `..`. `Volume::lookup` accepts both names. The parent of a nested root
+is its containing directory. The parent of the selected root is itself.
+Lookup checks the name hash bucket against the inode or root reference and
+directory index. It performs neither case folding nor Unicode normalization.
 
 `Volume::metadata` takes an `InodeId` from the same volume. All hard links to
 a file refer to the same inode. The inode number alone does not identify a
@@ -69,9 +83,16 @@ file across volumes.
 
 ## File reads
 
-`Volume::read` clips the requested range to the file length. `Extents` maps
-each part of that range to inline bytes, a hole, or a logical address. Inline
-bytes are covered by the leaf checksum. Holes require no I/O.
+`Volume::read` clips the request to the file length. The first nonempty read
+validates the file's extent order and allocation total, retaining only records
+that intersect the request. Later reads locate the preceding extent and scan
+through the requested end. Inline bytes are covered by the leaf checksum.
+Holes and unwritten preallocation require no file data I/O.
+
+Compressed extents require all stored sectors, including padding. The decoder
+bounds the input and decoded lengths to 128 KiB and applies the extent's
+slice offset to decoded bytes. Independent file ranges may refer to different
+slices of one stored extent.
 
 For a stored extent, `Data` reads up to two 128 KiB ranges concurrently.
 Each range covers complete sectors. Adjacent sectors in one checksum item

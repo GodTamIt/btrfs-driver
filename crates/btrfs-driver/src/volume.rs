@@ -217,6 +217,17 @@ impl Volume {
     ///
     /// Returns [`Error::Unsupported`] for a non-link or a non-inline target.
     /// Invalid lengths and embedded NULs return [`Error::Corrupt`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use btrfs_driver::{Error, Volume};
+    ///
+    /// async fn target(volume: &Volume) -> Result<Vec<u8>, Error> {
+    ///     let link = volume.lookup(volume.root(), b"current").await?;
+    ///     volume.read_link(link).await
+    /// }
+    /// ```
     pub async fn read_link(&self, id: InodeId) -> Result<Vec<u8>> {
         let object = self.namespace.object(id)?;
         let store = &self.data.store;
@@ -259,6 +270,17 @@ impl Volume {
 
     /// Reads one `user.*` attribute. A missing or unexposed name returns `None`;
     /// an empty value returns `Some(Vec::new())`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use btrfs_driver::{Error, InodeId, Volume};
+    ///
+    /// async fn has_tag(volume: &Volume, id: InodeId) -> Result<bool, Error> {
+    ///     // An empty tag is still present.
+    ///     Ok(volume.get_xattr(id, b"user.tag").await?.is_some())
+    /// }
+    /// ```
     pub async fn get_xattr(&self, id: InodeId, name: &[u8]) -> Result<Option<Vec<u8>>> {
         Ok(self
             .namespace
@@ -274,6 +296,11 @@ impl Volume {
     /// success. Holes and unwritten preallocation read as zeros. Concurrent
     /// reads are independent. Dropping a pending read releases `buf` immediately,
     /// but its contents may have changed.
+    ///
+    /// The first nonempty read validates the file's complete extent map.
+    /// Later reads require only records intersecting the requested range.
+    /// A partial read still verifies complete sectors and decodes each
+    /// intersecting compressed extent in full.
     ///
     /// # Errors
     ///

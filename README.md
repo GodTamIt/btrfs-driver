@@ -2,22 +2,23 @@
 
 An experimental, read-only Btrfs driver for macOS, Windows and Linux.
 
-The driver reads the top-level subvolume of a single-device filesystem. Use
-small, disposable images containing only directories and uncompressed regular
-files. Keep the image unchanged until unmount. Do not use live filesystems,
-valuable data or untrusted media.
+The driver reads the default or a selected subvolume of a single-device
+Btrfs image. Use disposable images and keep them unchanged until unmount.
+Do not use live filesystems, valuable data, or untrusted media.
 
 ## Rust API
 
-`Volume::open_image` and `Volume::read` are asynchronous. Directory lookup and
-metadata access use the in-memory index. The caller supplies the executor.
+Opening an image, resolving names, reading metadata, and reading file data
+are asynchronous. The caller supplies the executor. `Volume::open_image` selects
+the default subvolume. Use `OpenOptions::new().subvolume(5).open_image(image)`
+for the top-level tree.
 
 ```rust
 use btrfs_driver::{Error, Volume};
 
 async fn read_header(image: &str) -> Result<Vec<u8>, Error> {
     let volume = Volume::open_image(image).await?;
-    let id = volume.lookup(volume.root(), b"hello.txt")?;
+    let id = volume.lookup(volume.root(), b"hello.txt").await?;
     let mut bytes = vec![0; 64];
     let n = volume.read(id, 0, &mut bytes).await?;
     bytes.truncate(n);
@@ -44,20 +45,22 @@ buffer ownership, and cancellation.
 | --- | :---: | --- |
 | Volume discovery and superblock mirrors | ✅ | The newest valid copy supplies the label, UUID and capacity. |
 | Chunk mapping and device profiles | 🟡 | SINGLE and DUP. A failed DUP read or checksum check retries the other copy. |
-| B-trees and metadata integrity | 🟡 | Chunk, root, top-level filesystem and checksum trees. Limit: 16 MiB of tree blocks per tree. |
+| B-tree reads and metadata integrity | ✅ | Exact, predecessor, and range searches. Child identity, generation, level, and key bounds are checked against the parent. |
+| Verified metadata cache | ✅ | Per-volume Moka cache with a configurable byte target and shared concurrent loads. |
 | Directory traversal and lookup | ✅ | Nested directories, byte names, `.` and `..`. Host name restrictions apply. |
-| Inodes, ownership and timestamps | 🟡 | Mode, UID/GID, link count, size and modification time. No cross-platform permission mapping. |
-| Regular file reads | ✅ | Inline and uncompressed extents, partial reads, sector boundaries and EOF. |
-| Sparse files and preallocation | 🟡 | Gaps and explicit holes read as zero. No preallocated extents. |
-| Data and metadata checksums | 🟡 | CRC32C only. No xxHash, SHA-256, BLAKE2 or unchecked file data. |
-| Hard links, symlinks and special files | 🟡 | Shared regular-file inodes only. |
-| Extended attributes, ACLs and security labels | ⬜ | Not exposed or enforced. |
-| Subvolumes and snapshots | 🟡 | Top-level tree only. No switching, creation or traversal across roots. |
-| Transparent compression | ⬜ | No zlib, LZO or Zstandard decoding. |
+| Inode metadata and timestamps | ✅ | Mode, numeric UID/GID, links, size, allocation, and nanosecond access, modification, change, and optional creation times. Host precision varies. |
+| Regular file reads | ✅ | Inline data, slices of shared extents, partial reads, sector boundaries, and EOF. |
+| Sparse files and preallocation | ✅ | Gaps, explicit holes, and unwritten preallocation read as zeros. |
+| Data and metadata checksums | ✅ | CRC32C, xxHash64, SHA-256, and BLAKE2b-256. No unchecked file data. |
+| Hard links and symbolic links | ✅ | Shared inode identity and raw inline link targets. WinFsp omits symlinks. |
+| Special files | ⬜ | No device nodes, FIFOs, or sockets. |
+| Extended attributes, ACLs and security labels | 🟡 | Read-only `user.*` attributes in the reader, FUSE, and FSKit. No ACL or security label enforcement. |
+| Subvolumes and snapshots | 🟡 | Default, explicit, and nested subvolume roots. No snapshot support. FSKit mounts the default root. |
+| Transparent compression | ✅ | zlib, Zstandard, and Btrfs-framed LZO. |
 | Multiple devices, RAID and degraded mounts | ⬜ | No assembly, reconstruction, replacement or device removal. |
 | Writes, copy-on-write and transactions | ⬜ | No data or namespace mutations, allocation or commit. |
 | Log replay and crash recovery | ⬜ | A pending log prevents the volume from opening. |
-| Reflinks, cloning and deduplication | ⬜ | No range sharing operations. |
+| Reflinks, cloning and deduplication | 🟡 | Reads shared ranges. No clone or deduplication operations. |
 | Free-space management, discard and zoned storage | ⬜ | No allocator or trim operations. |
 | Quotas and qgroups | ⬜ | No accounting or enforcement. |
 | Send and receive | ⬜ | No replication streams. |
@@ -81,7 +84,9 @@ cargo run --locked -p btrfs-conformance -- check target/fixtures
 [Native validation](docs/VALIDATION.md) covers prerequisites, native mount commands
 and what CI verifies. The same suite checks names, file sizes, byte ranges and EOF
 through the Rust reader and each mount. Mount tests use disposable copies, try
-creation and truncation, and compare image hashes after unmount.
+creation and truncation, and compare image hashes after unmount. The separate
+[compatibility matrix](docs/READ_COMPATIBILITY.md) covers all 16 combinations
+of checksum and compression settings.
 
 ## Development
 
@@ -92,6 +97,8 @@ nix develop path:./nix    # or use direnv with the checked-in .envrc
 just check                # formatting, Clippy, tests, doctests and API docs
 just doc                  # target/doc/btrfs_driver/index.html
 just check-images         # read target/fixtures without mounting
+just compat-images        # generate target/compat on Linux
+just check-compat         # read target/compat on any host
 just test-mount           # opt-in; see native prerequisites above
 ```
 

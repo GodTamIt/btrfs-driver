@@ -1,9 +1,8 @@
 # Native validation
 
-The conformance suite compares the contents of two Btrfs images with the
-original file data. It runs the same checks through the Rust API and through
-the host filesystem after mounting. The [single-device read compatibility
-profile](READ_COMPATIBILITY.md) specifies additional cases outside this suite.
+The smoke suite checks two images through the Rust API and through a native
+mount. The [compatibility suite](READ_COMPATIBILITY.md) checks 16 additional
+images through the Rust API and one of them through a native mount.
 
 ## 1. Get the fixture set
 
@@ -58,6 +57,9 @@ The checks deliberately try writes. Use the test harness, never an existing moun
 If a mount returns an error, the harness prints the retained test directory.
 Confirm that any attachment is detached before deleting that directory.
 
+Set `BTRFS_COMPAT` to the absolute path of the [compatibility matrix](READ_COMPATIBILITY.md)
+to include `sha256-zstd.img`. Leave it unset to mount only the smoke images.
+
 ### Linux
 
 Install `fusermount3` ≥ 3.15 and ensure the current user can open `/dev/fuse`.
@@ -67,8 +69,10 @@ Run as an ordinary user:
 BTRFS_FIXTURES="$PWD/target/fixtures" just test-mount
 ```
 
-Without `BTRFS_FIXTURES` the Linux test generates a temporary pair. A separate
-Linux-only case checks non-UTF-8 filenames and exact `errno` values.
+Without `BTRFS_FIXTURES` the Linux test generates a temporary pair. Linux-only
+tests check non-UTF-8 filenames, exact `errno` values, concurrent file reads,
+and independent directory streams. The compatibility mount requires `getfattr`
+from `attr`.
 See the [FUSE guide](../crates/btrfs-fuse/README.md) for manual mounting.
 
 ### Windows
@@ -108,9 +112,11 @@ follow the manual steps in the FSKit guide. Do not run Cargo as root.
 
 ## CI coverage
 
-[CI](../.github/workflows/native.yml) builds and tests Rust on each native host,
-checks the shared images and runs the Linux and Windows mount suites. The Mac
-job also builds the unsigned Xcode project and runs the Rust callback test.
+[CI](../.github/workflows/native.yml) generates both sets with the pinned
+Linux tools. Every native host builds and tests the reader against all 18
+images. Linux and Windows also mount the two smoke images and the SHA-256
+image with Zstandard compression. The Mac job builds the unsigned Xcode
+project and runs the Rust callback tests.
 An FSKit mount requires a signed, registered extension. The hosted macOS job
 does not mount either image. See [native mounts](../README.md#native-mounts)
 for verification status.
