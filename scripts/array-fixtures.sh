@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generate disposable Btrfs sets on x86_64 NixOS. See docs/{ARRAY_FIXTURES,FUZZING}.md.
+# Generate disposable Btrfs sets on x86_64 Linux. See docs/{ARRAY_FIXTURES,FUZZING}.md.
 set -euo pipefail
 umask 077
 
@@ -10,14 +10,24 @@ fi
 
 qemu=$(command -v qemu-system-x86_64) || { printf 'Missing QEMU; see docs/ARRAY_FIXTURES.md\n' >&2; exit 1; }
 busybox=$(command -v busybox) || { printf 'Missing BusyBox; see docs/ARRAY_FIXTURES.md\n' >&2; exit 1; }
-# Avoid using BusyBox applets or a different glibc's ldd on the host.
-export PATH=/run/current-system/sw/bin LC_ALL=C
+export LC_ALL=C
+drivers=(virtio_pci virtio_blk btrfs)
+if [[ -n ${BTRFS_GUEST_LINUX:-} ]]; then
+    kernel=$BTRFS_GUEST_LINUX/bzImage
+    modules=${BTRFS_GUEST_LINUX}-modules
+    # Linux 6.18 requests this hash at mount time, outside btrfs.ko's dependencies.
+    drivers+=(crc32c)
+else
+    # Avoid using BusyBox applets or a different glibc's ldd on the host.
+    export PATH=/run/current-system/sw/bin
+    kernel=/run/current-system/kernel
+    modules=/run/current-system/kernel-modules
+fi
 reader=
 if [[ -n ${BTRFS_GUEST_READER:-} ]]; then
     reader=$(realpath "$BTRFS_GUEST_READER")
 fi
 tools=(btrfs mkfs.btrfs setfacl getfacl)
-drivers=(virtio_pci virtio_blk btrfs)
 fuse=
 if [[ $# == 2 && $2 == fuse-write ]]; then
     fuse=$(realpath "${BTRFS_GUEST_FUSE:?Set BTRFS_GUEST_FUSE to the btrfs-fuse binary}")
@@ -35,8 +45,6 @@ if [[ $# == 2 && ( $2 == fuzz || $2 == fuzz-zstd || $2 == fuzz-zlib || $2 == fuz
     tools+=(setfattr getfattr)
     fuzz_args=" $seed $steps"
 fi
-system=/run/current-system
-modules=$system/kernel-modules
 versions=("$modules"/lib/modules/*)
 init=$(realpath "$(dirname "$0")/array-guest.sh")
 mkdir -- "$1"
@@ -109,10 +117,10 @@ for profile in "$@"; do
         drives+=(-drive "file=$image,format=raw,if=virtio")
     done
     printf 'Generating %s\n' "${images[*]}"
-    timeout 180 "$qemu" -machine accel=kvm:tcg -m 768 -smp 2 -nodefaults -no-reboot \
-        -display none -serial stdio -nic none -kernel "$system/kernel" -initrd "$work/initrd" \
+    timeout 180 "$qemu" -machine "accel=${BTRFS_GUEST_ACCEL:-kvm:tcg}" -m 768 -smp 2 -nodefaults -no-reboot \
+        -display none -serial stdio -nic none -kernel "$kernel" -initrd "$work/initrd" \
         -append "console=ttyS0 quiet panic=1 -- $profile ${#images[@]}$fuzz_args" "${drives[@]}" \
-        </dev/null | tee "$profile.log"
+        </dev/null 2>&1 | tee "$profile.log"
     grep -q "^VERIFIED $profile" "$profile.log"
 done
 sha256sum -- *.img > "$work/sums"

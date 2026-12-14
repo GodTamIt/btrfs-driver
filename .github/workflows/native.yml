@@ -55,6 +55,31 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  guests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Verify complete arrays, snapshots and seeded Linux oracles
+        run: nix develop path:./nix -c scripts/ci-guest.sh "$RUNNER_TEMP/btrfs-guests"
+      - name: Preserve sparse images and operation traces on failure
+        if: failure()
+        run: |
+          if [ -d "$RUNNER_TEMP/btrfs-guests" ]; then
+            tar --sparse -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/btrfs-guests.tar.gz" btrfs-guests
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: btrfs-guest-failure
+          path: ${{ runner.temp }}/btrfs-guests.tar.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+
   native:
     needs: fixtures
     name: ${{ matrix.os }}

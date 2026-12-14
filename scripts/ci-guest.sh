@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Run from the workspace root: nix develop path:./nix -c scripts/ci-guest.sh NEW_DIRECTORY
+set -euo pipefail
+umask 077
+
+if (( EUID == 0 || $# != 1 )); then
+    printf 'Run unprivileged: nix develop path:./nix -c %s NEW_DIRECTORY\n' "$0" >&2
+    exit 1
+fi
+mkdir -- "$1"
+output=$(realpath -- "$1")
+work=$(mktemp -d /tmp/btrfs-guests.XXXX)
+trap 'rm -rf -- "$work"' EXIT
+
+# Use the development shell's linker and ldd for the reader and guest tools.
+cargo build --locked -p btrfs-conformance
+export BTRFS_GUEST_READER="${CARGO_TARGET_DIR:-target}/debug/btrfs-conformance"
+export BTRFS_GUEST_LINUX="$work/linux"
+nix build --inputs-from path:./nix --out-link "$BTRFS_GUEST_LINUX" 'nixpkgs#linux^out,modules'
+
+fixtures() {
+    # Put host tools and attr before the static BusyBox applets.
+    nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#kmod nixpkgs#cpio \
+        nixpkgs#coreutils nixpkgs#findutils nixpkgs#gnugrep nixpkgs#gawk nixpkgs#xz nixpkgs#zstd \
+        nixpkgs#attr nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$@"
+}
+
+export BTRFS_ARRAYS="$output/arrays"
+fixtures "$BTRFS_ARRAYS"
+cargo test --locked -p btrfs-driver --test arrays -- --ignored 2>&1 | tee "$output/arrays.log"
+
+export BTRFS_FUZZ_STEPS=64
+BTRFS_FUZZ_SEED=0 fixtures "$output/zstd-0" fuzz-zstd
+BTRFS_FUZZ_SEED=1 fixtures "$output/namespace-1" fuzz-namespace
+BTRFS_FUZZ_SEED=2 fixtures "$output/zlib-2" fuzz-zlib
+BTRFS_FUZZ_SEED=3 fixtures "$output/write-3" fuzz-write
+BTRFS_FUZZ_SEED=4 fixtures "$output/reads-4" fuzz
