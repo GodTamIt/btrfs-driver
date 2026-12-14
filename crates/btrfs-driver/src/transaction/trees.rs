@@ -1,0 +1,397 @@
+use std::collections::BTreeMap;
+
+use btrfs_diskformat::{
+    AllocationType, BackrefRevision, CompatRoFlags, DevExtent, Header, IncompatFlags, Item, Key,
+    KeyPointer, KeyType, SuperBlock, constants::*,
+};
+use zerocopy::{FromBytes, TryFromBytes};
+
+use super::{Result, WriteError, allocation::Allocation};
+use crate::{
+    Error, ReadDevice, SuperblockLocation,
+    storage::Logical,
+    tree::{Order, Store, Tree},
+};
+
+/// Owned items in the same order as their on-disk keys.
+pub(super) type Records = BTreeMap<Order, Vec<u8>>;
+
+/// All mutable indexes of the selected generation. No unverified free-space
+/// record controls a write destination.
+pub(super) struct Catalog {
+    pub(super) primary: Vec<u8>,
+    pub(super) header: Header,
+    pub(super) roots: Records,
+    pub(super) files: Records,
+    pub(super) checksums: BTreeMap<u64, Vec<u8>>,
+    pub(super) allocation: Allocation,
+    pub(super) separate_groups: bool,
+}
+
+impl Catalog {
+    pub(super) fn generation(&self) -> u64 {
+        self.header.generation.get()
+    }
+
+    /// Accept only clean, matching superblocks. Read recovery can choose one
+    /// good mirror, but the writer must not overwrite a divergent generation.
+    pub(super) async fn primary(device: &dyn ReadDevice, sb: &SuperBlock) -> Result<Vec<u8>> {
+        let required = CompatRoFlags::FREE_SPACE_TREE | CompatRoFlags::FREE_SPACE_TREE_VALID;
+        let flags = CompatRoFlags::from_bits_retain(sb.compat_ro_flags.get());
+        if sb.num_devices.get() != 1
+            || sb.flags.get() != 1
+            || sb.compat_flags.get() != 0
+            || (flags - CompatRoFlags::BLOCK_GROUP_TREE).bits() != required.bits()
+            || sb.incompat_flags.get() & IncompatFlags::SKINNY_METADATA.bits() == 0
+            || sb.total_bytes.get() != device.len_bytes()
+            || sb.dev_item.total_bytes != sb.total_bytes
+            || sb.root_level != 0
+            || sb.chunk_root_level != 0
+            || sb.generation.get() == u64::MAX
+        {
+            return Err(WriteError::Unsupported);
+        }
+        let mut primary = Vec::new();
+        let start = std::mem::offset_of!(SuperBlock, flags);
+        for location in SuperblockLocation::candidates(device.len_bytes()) {
+            let mut bytes = vec![0; SuperblockLocation::BYTE_LEN];
+            device
+                .read_exact_at(location.byte_offset(), &mut bytes)
+                .await?;
+            let copy = SuperBlock::try_read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
+            if copy.bytenr.get() != location.byte_offset()
+                || copy.fsid != sb.fsid
+                || copy.generation != sb.generation
+                || !crate::checksum::Checksum(sb.csum_type).metadata(&bytes)
+                || !primary.is_empty() && primary[start..] != bytes[start..]
+            {
+                return Err(Error::Corrupt.into());
+            }
+            if primary.is_empty() {
+                primary = bytes;
+            }
+        }
+        if SuperblockLocation::candidates(device.len_bytes()).count() < 2 {
+            return Err(WriteError::Unsupported);
+        }
+        Ok(primary)
+    }
+
+    /// Reconstructs the complete live extent set independently of the extent
+    /// tree before using any supposedly free bytes.
+    pub(super) async fn load(primary: Vec<u8>, sb: &SuperBlock, store: &Store) -> Result<Self> {
+        let node = u64::from(sb.nodesize.get());
+        let root = Tree::roots(sb);
+        let roots = items(&root, store).await?;
+        let mut buf = vec![0; node as usize];
+        let header = store
+            .storage
+            .read(
+                Logical(sb.root.get()),
+                AllocationType::METADATA,
+                &mut buf,
+                |bytes| {
+                    let (header, _) = Header::try_read_from_prefix(bytes).ok()?;
+                    (store.checksum.metadata(bytes)
+                        && header.fs_uuid == sb.fsid
+                        && header.generation == sb.generation
+                        && header.logical_address == sb.root
+                        && header.tree_id.get() == ROOT_TREE_OBJECTID
+                        && header.level == 0)
+                        .then_some(header)
+                },
+            )
+            .await?;
+        let mut live = Allocation::default();
+        live.metadata(
+            Logical(sb.root.get()),
+            ROOT_TREE_OBJECTID,
+            sb.generation.get(),
+            0,
+        )?;
+        live.metadata(
+            Logical(sb.chunk_root.get()),
+            CHUNK_TREE_OBJECTID,
+            sb.chunk_root_generation.get(),
+            0,
+        )?;
+        let mut trees = BTreeMap::new();
+        let mut retired = vec![(sb.root.get(), KeyType::MetadataItem as u8, 0)];
+        for &(owner, kind, offset) in roots.keys() {
+            if kind != KeyType::RootItem as u8 {
+                if !matches!(
+                    KeyType::try_from(kind),
+                    Ok(KeyType::InodeItem | KeyType::InodeRef | KeyType::DirItem)
+                ) {
+                    return Err(WriteError::Unsupported);
+                }
+                continue;
+            }
+            let mutable = match owner {
+                FS_TREE_OBJECTID
+                | CSUM_TREE_OBJECTID
+                | EXTENT_TREE_OBJECTID
+                | FREE_SPACE_TREE_OBJECTID
+                | BLOCK_GROUP_TREE_OBJECTID => true,
+                DEV_TREE_OBJECTID | UUID_TREE_OBJECTID | DATA_RELOC_TREE_OBJECTID => false,
+                _ => return Err(WriteError::Unsupported),
+            };
+            if offset != 0 {
+                return Err(WriteError::Unsupported);
+            }
+            let (tree, item) = root.resolve(store, owner).await?;
+            if item.generation_v2 != item.generation
+                || item.flags.get() != 0
+                || item.refs.get() != 1
+                || item.parent_uuid != [0; 16]
+                || item.drop_level != 0
+                || item.last_snapshot.get() != 0
+                || item.level != 0 && !matches!(owner, FS_TREE_OBJECTID | CSUM_TREE_OBJECTID)
+            {
+                return Err(WriteError::Unsupported);
+            }
+            let blocks = tree.compact_blocks(store).await?;
+            if blocks.len() > 256 || item.bytes_used.get() != node * blocks.len() as u64 {
+                return Err(WriteError::Unsupported);
+            }
+            for (addr, generation, level) in blocks {
+                live.metadata(addr, owner, generation, level)?;
+                if mutable {
+                    retired.push((addr.0, KeyType::MetadataItem as u8, u64::from(level)));
+                }
+            }
+            let records = items(&tree, store).await?;
+            if owner == DATA_RELOC_TREE_OBJECTID
+                && records.keys().any(|k| k.1 == KeyType::ExtentData as u8)
+            {
+                return Err(WriteError::Unsupported);
+            }
+            trees.insert(owner, records);
+        }
+        let separate_groups =
+            sb.compat_ro_flags.get() & CompatRoFlags::BLOCK_GROUP_TREE.bits() != 0;
+        let mut take = |id| trees.remove(&id).ok_or(Error::Corrupt);
+        let files = take(FS_TREE_OBJECTID)?;
+        let mut extents = take(EXTENT_TREE_OBJECTID)?;
+        let sums = take(CSUM_TREE_OBJECTID)?;
+        let space = take(FREE_SPACE_TREE_OBJECTID)?;
+        let group_records = if separate_groups {
+            Some(take(BLOCK_GROUP_TREE_OBJECTID)?)
+        } else {
+            None
+        };
+        let devices = take(DEV_TREE_OBJECTID)?;
+        verify_devices(store, sb, &header, devices)?;
+        if trees.contains_key(&BLOCK_GROUP_TREE_OBJECTID) {
+            return Err(Error::Corrupt.into());
+        }
+        let checksums = Self::verify_data(&files, sums, &mut live, store)?;
+        let (groups, free, used) = live.account(&store.storage, node, store.sector)?;
+        if let Some(records) = group_records {
+            if groups != records {
+                return Err(Error::Corrupt.into());
+            }
+        } else {
+            for (key, bytes) in groups {
+                if extents.remove(&key) != Some(bytes) {
+                    return Err(Error::Corrupt.into());
+                }
+            }
+        }
+        if extents != live.extents || free != space || used != sb.bytes_used.get() {
+            return Err(Error::Corrupt.into());
+        }
+        live.initialize(&store.storage, &free);
+        for key in retired {
+            live.extents.remove(&key).ok_or(Error::Corrupt)?;
+        }
+        Ok(Self {
+            primary,
+            header,
+            roots,
+            files,
+            checksums,
+            allocation: live,
+            separate_groups,
+        })
+    }
+}
+
+/// Cross-check the physical map in both directions. A consistent logical
+/// free-space tree alone cannot detect a displaced physical stripe.
+fn verify_devices(
+    store: &Store,
+    sb: &SuperBlock,
+    header: &Header,
+    mut records: Records,
+) -> Result<()> {
+    let mut allocated = 0_u64;
+    for (start, len, flags) in store.storage.groups() {
+        let class = AllocationType::from_bits_truncate(flags);
+        for physical in store.storage.replicas(start, len, &class)? {
+            let key = (sb.dev_item.devid.get(), KeyType::DevExtent as u8, physical);
+            let bytes = records.remove(&key).ok_or(Error::Corrupt)?;
+            let extent = DevExtent::read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
+            if extent.chunk_tree.get() != CHUNK_TREE_OBJECTID
+                || extent.chunk_objectid.get() != FIRST_CHUNK_TREE_OBJECTID
+                || extent.chunk_offset.get() != start.0
+                || extent.length.get() != len
+                || extent.chunk_tree_uuid != header.chunk_tree_uuid
+            {
+                return Err(Error::Corrupt.into());
+            }
+            allocated = allocated.checked_add(len).ok_or(Error::Corrupt)?;
+        }
+    }
+    if allocated != sb.dev_item.bytes_used.get()
+        || records.keys().any(|&(id, kind, offset)| {
+            (id, kind, offset)
+                != (
+                    DEV_STATS_OBJECTID,
+                    KeyType::PersistentItem as u8,
+                    sb.dev_item.devid.get(),
+                )
+        })
+    {
+        return Err(Error::Corrupt.into());
+    }
+    Ok(())
+}
+
+async fn items(tree: &Tree, store: &Store) -> Result<Records> {
+    let mut items = Records::new();
+    tree.range(
+        store,
+        (0, 0, 0)..=(u64::MAX, u8::MAX, u64::MAX),
+        |key, bytes| {
+            if items.len() >= 65536 {
+                return Err(Error::Unsupported);
+            }
+            items.insert(
+                (key.objectid.get(), key.key_type, key.offset.get()),
+                bytes.to_vec(),
+            );
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(items)
+}
+
+pub(super) fn key((id, kind, offset): Order) -> Key {
+    Key {
+        objectid: id.into(),
+        key_type: kind,
+        offset: offset.into(),
+    }
+}
+
+/// A reserved root and any leaf children, all new in this generation.
+pub(super) struct TreeImage {
+    pub(super) root: Logical,
+    pub(super) level: u8,
+    pub(super) blocks: Vec<(Logical, Vec<u8>)>,
+}
+
+impl TreeImage {
+    /// Packs sorted leaf items from the end of each block. A single internal
+    /// root suffices for the supported filesystem and checksum trees.
+    pub(super) fn pack(records: Records, node: usize) -> Result<Vec<Vec<u8>>> {
+        let mut leaves = Vec::new();
+        let mut leaf = vec![0; node];
+        let capacity = node - size_of::<Header>();
+        let mut end = capacity;
+        let mut count = 0;
+        for (order, bytes) in records {
+            if bytes.len() + size_of::<Item>() > capacity {
+                return Err(WriteError::NoSpace);
+            }
+            if (count + 1) * size_of::<Item>() + bytes.len() > end {
+                leaves.push(leaf);
+                leaf = vec![0; node];
+                count = 0;
+                end = capacity;
+            }
+            end -= bytes.len();
+            let (header, body) =
+                Header::try_mut_from_prefix(&mut leaf).map_err(|_| Error::Corrupt)?;
+            let (item, _) = Item::mut_from_prefix(&mut body[count * size_of::<Item>()..])
+                .map_err(|_| Error::Corrupt)?;
+            *item = Item {
+                key: key(order),
+                offset: (end as u32).into(),
+                size: (bytes.len() as u32).into(),
+            };
+            body[end..end + bytes.len()].copy_from_slice(&bytes);
+            count += 1;
+            header.num_items = (count as u32).into();
+        }
+        leaves.push(leaf);
+        if leaves.len() >= 256 || leaves.len() * size_of::<KeyPointer>() > capacity {
+            return Err(WriteError::NoSpace);
+        }
+        Ok(leaves)
+    }
+
+    /// Assembles an optional pointer level and fills every checksum last.
+    pub(super) fn encode(
+        owner: u64,
+        addresses: &[Logical],
+        mut leaves: Vec<Vec<u8>>,
+        template: &Header,
+        store: &Store,
+    ) -> Result<Self> {
+        let generation = template.generation.get() + 1;
+        let level = u8::from(leaves.len() > 1);
+        if addresses.len() != leaves.len() + usize::from(level) {
+            return Err(WriteError::NoSpace);
+        }
+        if level != 0 {
+            let mut root = vec![0; leaves[0].len()];
+            let (header, body) =
+                Header::try_mut_from_prefix(&mut root).map_err(|_| Error::Corrupt)?;
+            header.num_items = (leaves.len() as u32).into();
+            for ((leaf, addr), slot) in leaves
+                .iter()
+                .zip(&addresses[1..])
+                .zip(body.as_chunks_mut::<{ size_of::<KeyPointer>() }>().0)
+            {
+                let (first, _) = Item::read_from_prefix(&leaf[size_of::<Header>()..])
+                    .map_err(|_| Error::Corrupt)?;
+                let pointer = KeyPointer {
+                    key: first.key,
+                    block_pointer: addr.0.into(),
+                    generation: generation.into(),
+                };
+                *KeyPointer::mut_from_bytes(slot).map_err(|_| Error::Corrupt)? = pointer;
+            }
+            leaves.insert(0, root);
+        }
+        let mut blocks = Vec::new();
+        for (i, (&addr, mut block)) in addresses.iter().zip(leaves).enumerate() {
+            let (header, _) =
+                Header::try_mut_from_prefix(&mut block).map_err(|_| Error::Corrupt)?;
+            let count = header.num_items;
+            *header = Header {
+                csum: [0; CSUM_SIZE],
+                fs_uuid: template.fs_uuid,
+                chunk_tree_uuid: template.chunk_tree_uuid,
+                flags: [1, 0, 0, 0, 0, 0, 0],
+                backref_rev: BackrefRevision::Mixed,
+                tree_id: owner.into(),
+                logical_address: addr.0.into(),
+                generation: generation.into(),
+                num_items: count,
+                level: if i == 0 { level } else { 0 },
+            };
+            let (csum, bytes) = block.split_at_mut(CSUM_SIZE);
+            csum.copy_from_slice(&store.checksum.digest(bytes));
+            blocks.push((addr, block));
+        }
+        Ok(Self {
+            root: addresses[0],
+            level,
+            blocks,
+        })
+    }
+}

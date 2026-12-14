@@ -104,6 +104,7 @@ impl FilePool {
 }
 
 /// One file or raw device, with byte ranges relative to its own start.
+#[derive(Clone)]
 struct Image {
     file: Arc<File>,
     len: u64,
@@ -136,6 +137,9 @@ impl Image {
             }
             (file, metadata.len(), 1, 1)
         };
+        if sector == 1 {
+            file.try_lock_shared().map_err(io::Error::from)?;
+        }
         Ok(Self {
             file: Arc::new(file),
             len,
@@ -230,6 +234,99 @@ impl ReadDevice for Image {
             .await?;
         buf.copy_from_slice(&bytes[start..start + len]);
         Ok(())
+    }
+}
+
+/// A commit worker owns this target until it completes or fails. A successful
+/// barrier persists every preceding write before the next one is issued.
+pub(crate) trait CommitTarget {
+    /// Writes the entire range at a physical byte offset, or reports failure.
+    fn put(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()>;
+    /// Flushes the file and its backing storage.
+    fn flush_device(&mut self) -> io::Result<()>;
+}
+
+impl CommitTarget for &File {
+    #[cfg(unix)]
+    fn put(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.write_all_at(bytes, offset)
+    }
+
+    #[cfg(windows)]
+    fn put(&mut self, mut offset: u64, mut bytes: &[u8]) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        // A cancelled read can still advance the file cursor on Windows.
+        while !bytes.is_empty() {
+            let written = self.seek_write(bytes, offset)?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[written..];
+            offset += written as u64;
+        }
+        Ok(())
+    }
+
+    fn flush_device(&mut self) -> io::Result<()> {
+        self.sync_all()
+    }
+}
+
+/// An exclusive regular file. Reads and commit jobs retain the same lock.
+pub(crate) struct ExclusiveImage(Image);
+
+impl ExclusiveImage {
+    /// Never create, truncate or follow an explicit device path for a transaction.
+    pub(crate) async fn open(path: &Path) -> Result<Self> {
+        let pool = FilePool::new()?;
+        let path = path.to_owned();
+        let (file, len) = pool
+            .run(move || {
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                let file = btrfs_block_device::open_image_for_update(&path)?;
+                #[cfg(all(unix, not(target_os = "linux")))]
+                let file = {
+                    use std::os::unix::fs::MetadataExt;
+                    let original = path.symlink_metadata()?;
+                    if !original.is_file() {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    let file = File::options().read(true).write(true).open(path)?;
+                    let opened = file.metadata()?;
+                    if opened.dev() != original.dev() || opened.ino() != original.ino() {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    file
+                };
+                let metadata = file.metadata()?;
+                if !metadata.is_file() {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                file.try_lock().map_err(io::Error::from)?;
+                Ok((file, metadata.len()))
+            })
+            .await?;
+        Ok(Self(Image {
+            file: Arc::new(file),
+            len,
+            sector: 1,
+            alignment: 1,
+            pool,
+        }))
+    }
+
+    /// The private reader shares the locked handle, not a reopened path.
+    pub(crate) fn reader(&self) -> impl ReadDevice + use<> {
+        self.0.clone()
+    }
+
+    /// Once started, a commit runs to completion even if its waiter disappears.
+    pub(crate) async fn commit<T: Send + 'static>(
+        self,
+        job: impl FnOnce(&File) -> T + Send + 'static,
+    ) -> Result<T> {
+        self.0.pool.run(move || Ok(job(&self.0.file))).await
     }
 }
 

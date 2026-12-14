@@ -27,14 +27,21 @@ impl Checksum {
 
     /// Compares a complete sector or metadata payload with its on-disk digest.
     pub(crate) fn matches(self, bytes: &[u8], expected: &[u8]) -> bool {
+        self.digest(bytes)[..self.width()] == *expected
+    }
+
+    /// Returns a zero-padded metadata checksum. Sector records use only `width` bytes.
+    pub(crate) fn digest(self, bytes: &[u8]) -> [u8; CSUM_SIZE] {
         const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
+        let mut digest = [0; CSUM_SIZE];
         match self.0 {
-            ChecksumType::CRC32C => expected == CRC.checksum(bytes).to_le_bytes(),
-            ChecksumType::XXHASH64 => expected == xxh64(bytes, 0).to_le_bytes(),
-            ChecksumType::SHA256 => expected == &Sha256::digest(bytes)[..],
+            ChecksumType::CRC32C => digest[..4].copy_from_slice(&CRC.checksum(bytes).to_le_bytes()),
+            ChecksumType::XXHASH64 => digest[..8].copy_from_slice(&xxh64(bytes, 0).to_le_bytes()),
+            ChecksumType::SHA256 => digest.copy_from_slice(&Sha256::digest(bytes)),
             // The output size is part of BLAKE2's parameter block. Truncating
             // a 512-bit digest does not produce the 256-bit digest.
-            ChecksumType::BLAKE2b => expected == &Blake2b::<U32>::digest(bytes)[..],
+            ChecksumType::BLAKE2b => digest.copy_from_slice(&Blake2b::<U32>::digest(bytes)),
         }
+        digest
     }
 }

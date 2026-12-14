@@ -1,4 +1,5 @@
-//! Read-only access to subvolumes and snapshots of a Btrfs filesystem.
+//! Read Btrfs subvolumes and snapshots. Use [`Transaction`] for explicit
+//! copy-on-write edits to supported, offline image files.
 //!
 //! [`Volume::open`] accepts any [`ReadDevice`]. The device must remain unchanged
 //! for the lifetime of the volume. [`Volume::open_image`] opens an image file
@@ -34,6 +35,7 @@ mod members;
 mod namespace;
 mod storage;
 mod superblock;
+mod transaction;
 mod tree;
 mod volume;
 
@@ -41,6 +43,7 @@ pub use acl::{AclKind, Credentials, Permissions};
 pub use device::ReadDevice;
 pub use namespace::{Entry, InodeId, Kind, Metadata, Timestamp};
 pub use superblock::SuperblockLocation;
+pub use transaction::{Transaction, WriteError};
 pub use volume::{OpenOptions, Volume};
 
 /// An error returned by a device or filesystem operation.

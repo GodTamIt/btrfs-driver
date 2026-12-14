@@ -1,4 +1,7 @@
-use std::{ops::RangeInclusive, sync::Arc};
+use std::{
+    ops::RangeInclusive,
+    sync::{Arc, OnceLock},
+};
 
 use btrfs_diskformat::{
     AllocationType, ExtentFlags, ExtentInlineRefHeader, ExtentInlineRefType, ExtentItem, Header,
@@ -15,7 +18,7 @@ use crate::{
     Error, Result,
     checksum::Checksum,
     members::Members,
-    storage::{ChunkMap, Logical, Storage},
+    storage::{ChunkMap, Logical, ReadMode, Storage},
 };
 
 /// The comparison order of a Btrfs key, independent of its byte encoding.
@@ -164,14 +167,21 @@ pub(crate) struct Store {
     roots: Tree,
     node_size: u32,
     cache: Option<Cache<Expected, Arc<Block>>>,
+    writable_uuid: Option<OnceLock<[u8; 16]>>,
 }
 
 impl Store {
     /// Reads the chunk map using the system array. Zero capacity bypasses the cache.
-    pub(crate) async fn open(members: Members, sb: &SuperBlock, capacity: u64) -> Result<Self> {
+    pub(crate) async fn open(
+        members: Members,
+        sb: &SuperBlock,
+        capacity: u64,
+        mode: ReadMode,
+    ) -> Result<Self> {
         let node_size = sb.nodesize.get();
         let mut store = Self {
-            storage: Storage::new(members, sb)?,
+            storage: Storage::new(members, sb, mode)?,
+            writable_uuid: (mode == ReadMode::RequireAgreement).then(OnceLock::new),
             checksum: Checksum(sb.csum_type),
             sector: sb.sectorsize.get().into(),
             fsid: sb.fsid,
@@ -275,6 +285,15 @@ impl Store {
             .read(expected.addr, class, &mut bytes, |buf| {
                 if !self.checksum.metadata(buf) {
                     return None;
+                }
+                if let Some(uuid) = &self.writable_uuid {
+                    let (header, _) = Header::try_read_from_prefix(buf).ok()?;
+                    if header.flags != [1, 0, 0, 0, 0, 0, 0]
+                        || !matches!(header.backref_rev, btrfs_diskformat::BackrefRevision::Mixed)
+                        || header.chunk_tree_uuid != *uuid.get_or_init(|| header.chunk_tree_uuid)
+                    {
+                        return None;
+                    }
                 }
                 expected
                     .decode(buf, self.fsid, referenced)
@@ -382,6 +401,23 @@ impl Tree {
             root.ancestors = ancestors.into();
         }
         Ok((Self(root), item))
+    }
+
+    /// Lists the block addresses, generations and levels of a compact tree.
+    /// The caller verifies the payloads separately with a complete range walk.
+    pub(crate) async fn compact_blocks(&self, store: &Store) -> Result<Vec<(Logical, u64, u8)>> {
+        if self.0.level > 1 {
+            return Err(Error::Unsupported);
+        }
+        let mut blocks = vec![(self.0.addr, self.0.generation, self.0.level)];
+        if let Block::Node(pointers) = &*store.block(self.0.clone()).await? {
+            blocks.extend(
+                pointers
+                    .iter()
+                    .map(|p| (Logical(p.block_pointer.get()), p.generation.get(), 0)),
+            );
+        }
+        Ok(blocks)
     }
 
     /// Reads one exact key without traversing unrelated branches.
@@ -509,7 +545,9 @@ mod tests {
         );
         let device = Disk(File::open(image).unwrap());
         let (members, sb) = Members::assemble(vec![Box::new(device)]).await.unwrap();
-        let store = Store::open(members, &sb, 1 << 20).await.unwrap();
+        let store = Store::open(members, &sb, 1 << 20, ReadMode::Recover)
+            .await
+            .unwrap();
         let key = Tree::roots(&sb).0;
         let cached = store.block(key.clone()).await.unwrap();
         for invalid in [

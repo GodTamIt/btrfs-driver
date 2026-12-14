@@ -1,0 +1,360 @@
+use std::collections::BTreeMap;
+
+use btrfs_diskformat::{
+    AllocationType, Header, Item, KeyType, RootBackup, RootItem, SuperBlock, constants::*,
+};
+use zerocopy::{FromBytes, FromZeros, TryFromBytes};
+
+use super::{
+    Result, WriteError, now,
+    trees::{Catalog, Records, TreeImage},
+};
+use crate::{Error, SuperblockLocation, device::CommitTarget, storage::Logical, tree::Store};
+
+/// A complete set of checked physical writes. No allocation or tree mutation
+/// takes place after publication begins.
+#[derive(Default)]
+pub(super) struct Plan {
+    generation: u64,
+    blocks: Vec<(Vec<u64>, Vec<u8>)>,
+    superblocks: Vec<(u64, Vec<u8>)>,
+}
+
+impl Plan {
+    pub(super) fn add(
+        &mut self,
+        store: &Store,
+        addr: Logical,
+        class: AllocationType,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        let offsets = store.storage.replicas(addr, bytes.len() as u64, &class)?;
+        self.blocks.push((offsets, bytes));
+        Ok(())
+    }
+
+    /// Flushes new blocks, then publishes each superblock independently.
+    pub(super) fn publish(&self, mut target: impl CommitTarget) -> Result<u64> {
+        for (offsets, bytes) in &self.blocks {
+            for &offset in offsets {
+                target.put(offset, bytes).map_err(|_| WriteError::Io)?;
+            }
+        }
+        target.flush_device().map_err(|_| WriteError::Io)?;
+        // Publish the primary first so Linux and the newest-mirror reader
+        // agree after a successful primary flush. Never tear both copies in
+        // the same durability interval.
+        for (offset, bytes) in &self.superblocks {
+            target
+                .put(*offset, bytes)
+                .and_then(|_| target.flush_device())
+                .map_err(|_| WriteError::Indeterminate)?;
+        }
+        Ok(self.generation)
+    }
+}
+
+impl Catalog {
+    /// Reserves every metadata block before encoding the self-referential
+    /// extent and free-space trees. Those two trees must fit one leaf each.
+    pub(super) fn plan(mut self, store: &Store, edits: BTreeMap<u64, Vec<u8>>) -> Result<Plan> {
+        let generation = self.generation() + 1;
+        let mut plan = Plan {
+            generation,
+            ..Plan::default()
+        };
+        let time = now()?;
+        for (number, data) in edits {
+            self.replace(store, &mut plan, number, data, time)?;
+        }
+        if self.files.len() > 65536 || self.checksums.len() > 65536 {
+            return Err(WriteError::NoSpace);
+        }
+        let sb = SuperBlock::try_read_from_bytes(&self.primary).map_err(|_| Error::Corrupt)?;
+        let node = sb.nodesize.get() as usize;
+        // A checksum run must leave room to split the item at both ends.
+        let max_sum = node - size_of::<Header>() - 4 * size_of::<Item>();
+        let mut sums = Records::new();
+        let mut next = None;
+        for (address, digest) in self.checksums {
+            if next == Some(address)
+                && let Some(mut entry) = sums.last_entry()
+                && entry.get().len() + digest.len() <= max_sum
+            {
+                entry.get_mut().extend_from_slice(&digest);
+            } else {
+                sums.insert(
+                    (EXTENT_CSUM_OBJECTID, KeyType::ExtentCsum as u8, address),
+                    digest,
+                );
+            }
+            next = Some(address + store.sector);
+        }
+        let mut trees = BTreeMap::from([
+            (FS_TREE_OBJECTID, TreeImage::pack(self.files, node)?),
+            (CSUM_TREE_OBJECTID, TreeImage::pack(sums, node)?),
+            (FREE_SPACE_TREE_OBJECTID, Vec::new()),
+            (EXTENT_TREE_OBJECTID, Vec::new()),
+            (ROOT_TREE_OBJECTID, Vec::new()),
+        ]);
+        if self.separate_groups {
+            trees.insert(BLOCK_GROUP_TREE_OBJECTID, Vec::new());
+        }
+        let mut reservations = BTreeMap::new();
+        for (&owner, leaves) in &trees {
+            let level = u8::from(leaves.len() > 1);
+            let count = leaves.len().max(1) + usize::from(level);
+            let mut addresses = Vec::new();
+            for i in 0..count {
+                let addr = self.allocation.reserve(
+                    &store.storage,
+                    AllocationType::METADATA,
+                    node as u64,
+                    node as u64,
+                )?;
+                self.allocation.metadata(
+                    addr,
+                    owner,
+                    generation,
+                    if i == 0 { level } else { 0 },
+                )?;
+                addresses.push(addr);
+            }
+            reservations.insert(owner, addresses);
+        }
+        let (groups, free, used) =
+            self.allocation
+                .account(&store.storage, node as u64, store.sector)?;
+        if self.separate_groups {
+            trees.insert(BLOCK_GROUP_TREE_OBJECTID, TreeImage::pack(groups, node)?);
+        } else {
+            self.allocation.extents.extend(groups);
+        }
+        trees.insert(
+            EXTENT_TREE_OBJECTID,
+            TreeImage::pack(self.allocation.extents, node)?,
+        );
+        trees.insert(FREE_SPACE_TREE_OBJECTID, TreeImage::pack(free, node)?);
+        trees.remove(&ROOT_TREE_OBJECTID);
+        for (owner, leaves) in trees {
+            let tree =
+                TreeImage::encode(owner, &reservations[&owner], leaves, &self.header, store)?;
+            let item = self
+                .roots
+                .get_mut(&(owner, KeyType::RootItem as u8, 0))
+                .ok_or(Error::Corrupt)?;
+            let root = RootItem::mut_from_bytes(item).map_err(|_| Error::Corrupt)?;
+            root.bytenr = tree.root.0.into();
+            root.generation = generation.into();
+            root.generation_v2 = generation.into();
+            root.level = tree.level;
+            root.bytes_used = ((tree.blocks.len() * node) as u64).into();
+            if owner == FS_TREE_OBJECTID {
+                root.ctransid = generation.into();
+                root.ctime = time;
+            }
+            for (addr, bytes) in tree.blocks {
+                plan.add(store, addr, AllocationType::METADATA, bytes)?;
+            }
+        }
+        let root = TreeImage::encode(
+            ROOT_TREE_OBJECTID,
+            &reservations[&ROOT_TREE_OBJECTID],
+            TreeImage::pack(self.roots.clone(), node)?,
+            &self.header,
+            store,
+        )?;
+        for (addr, bytes) in root.blocks {
+            plan.add(store, addr, AllocationType::METADATA, bytes)?;
+        }
+        let primary =
+            SuperBlock::try_mut_from_bytes(&mut self.primary).map_err(|_| Error::Corrupt)?;
+        primary.root = root.root.0.into();
+        primary.generation = generation.into();
+        primary.bytes_used = used.into();
+        if primary.uuid_tree_generation == sb.generation {
+            primary.uuid_tree_generation = generation.into();
+        }
+        let index = primary
+            .super_roots
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, r)| r.tree_root_gen.get())
+            .map(|(i, _)| i)
+            .ok_or(Error::Corrupt)?;
+        primary.super_roots[index] = backup(primary, &self.roots)?;
+        for location in SuperblockLocation::candidates(sb.total_bytes.get()) {
+            let mut bytes = self.primary.clone();
+            let copy = SuperBlock::try_mut_from_bytes(&mut bytes).map_err(|_| Error::Corrupt)?;
+            copy.bytenr = location.byte_offset().into();
+            let (csum, body) = bytes.split_at_mut(CSUM_SIZE);
+            csum.copy_from_slice(&store.checksum.digest(body));
+            plan.superblocks.push((location.byte_offset(), bytes));
+        }
+        Ok(plan)
+    }
+}
+
+fn backup(sb: &SuperBlock, roots: &Records) -> Result<RootBackup> {
+    let item = |id| {
+        let bytes = roots
+            .get(&(id, KeyType::RootItem as u8, 0))
+            .ok_or(Error::Corrupt)?;
+        RootItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)
+    };
+    let fs = item(FS_TREE_OBJECTID)?;
+    let extent = item(EXTENT_TREE_OBJECTID)?;
+    let dev = item(DEV_TREE_OBJECTID)?;
+    let csum = item(CSUM_TREE_OBJECTID)?;
+    Ok(RootBackup {
+        tree_root: sb.root,
+        tree_root_gen: sb.generation,
+        tree_root_level: sb.root_level,
+        chunk_root: sb.chunk_root,
+        chunk_root_gen: sb.chunk_root_generation,
+        chunk_root_level: sb.chunk_root_level,
+        fs_root: fs.bytenr,
+        fs_root_gen: fs.generation,
+        fs_root_level: fs.level,
+        dev_root: dev.bytenr,
+        dev_root_gen: dev.generation,
+        dev_root_level: dev.level,
+        extent_root: extent.bytenr,
+        extent_root_gen: extent.generation,
+        extent_root_level: extent.level,
+        csum_root: csum.bytenr,
+        csum_root_gen: csum.generation,
+        csum_root_level: csum.level,
+        total_bytes: sb.total_bytes,
+        num_devices: sb.num_devices,
+        bytes_used: sb.bytes_used,
+        ..RootBackup::new_zeroed()
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::{fs::File, io, os::unix::fs::FileExt, process::Command};
+
+    use super::*;
+    use crate::{ReadDevice, Transaction, Volume};
+
+    /// Persist complete durability intervals and at most one out-of-order
+    /// transfer from the interrupted interval. The base image is immutable.
+    struct Cut {
+        file: File,
+        remaining: usize,
+        tear: bool,
+        pending: BTreeMap<u64, Vec<u8>>,
+        durable: BTreeMap<u64, Vec<u8>>,
+    }
+
+    impl CommitTarget for &mut Cut {
+        fn put(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+            if self.remaining == 0 {
+                let len = if self.tear { 128 } else { bytes.len() };
+                self.durable.insert(offset, bytes[..len].to_vec());
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.remaining -= 1;
+            self.pending.insert(offset, bytes.to_vec());
+            Ok(())
+        }
+
+        fn flush_device(&mut self) -> io::Result<()> {
+            if self.remaining == 0 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.remaining -= 1;
+            self.durable.append(&mut self.pending);
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ReadDevice for Cut {
+        fn len_bytes(&self) -> u64 {
+            self.file.metadata().unwrap().len()
+        }
+
+        async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+            self.file
+                .read_exact_at(buf, offset)
+                .map_err(|_| Error::Io)?;
+            for (&start, bytes) in &self.durable {
+                let first = start.max(offset);
+                let end = (start + bytes.len() as u64).min(offset + buf.len() as u64);
+                if first < end {
+                    buf[(first - offset) as usize..(end - offset) as usize]
+                        .copy_from_slice(&bytes[(first - start) as usize..(end - start) as usize]);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn every_interrupted_transfer_exposes_only_a_complete_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.img");
+        File::create_new(&path).unwrap().set_len(256 << 20).unwrap();
+        assert!(
+            Command::new("mkfs.btrfs")
+                .args(["-q", "-m", "dup"])
+                .arg(&path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let mut tx = Transaction::open_image(&path).await.unwrap();
+        let root = tx.base.root();
+        for name in [b"one", b"two"] {
+            let id = tx.create_file(root, name, 0, 0, 0o644).await.unwrap();
+            tx.write(id, 0, &[name[0]; 5000]).await.unwrap();
+        }
+        let plan = tx.catalog.plan(&tx.base.data.store, tx.edits).unwrap();
+        drop((tx.base, tx.image));
+        let writes = plan
+            .blocks
+            .iter()
+            .map(|(copies, _)| copies.len())
+            .sum::<usize>();
+        let calls = writes + 1 + 2 * plan.superblocks.len();
+        for remaining in 0..=calls {
+            for tear in [false, true] {
+                let mut cut = Cut {
+                    file: File::open(&path).unwrap(),
+                    remaining,
+                    tear,
+                    pending: BTreeMap::new(),
+                    durable: BTreeMap::new(),
+                };
+                let result = plan.publish(&mut cut);
+                if remaining <= writes {
+                    assert_eq!(result, Err(WriteError::Io));
+                } else if remaining < calls {
+                    assert_eq!(result, Err(WriteError::Indeterminate));
+                } else {
+                    assert_eq!(result, Ok(plan.generation));
+                }
+                let volume = Volume::open(cut).await.unwrap();
+                let entries = volume.entries(root).await.unwrap();
+                if remaining <= writes || remaining == writes + 2 || remaining == writes + 1 && tear
+                {
+                    assert!(entries.is_empty());
+                } else {
+                    assert_eq!(entries.len(), 2);
+                    for entry in entries {
+                        let mut bytes = [0; 5000];
+                        assert_eq!(
+                            volume.read(entry.id, 0, &mut bytes).await.unwrap(),
+                            bytes.len()
+                        );
+                        assert_eq!(bytes, [entry.name[0]; 5000]);
+                    }
+                }
+            }
+        }
+    }
+}

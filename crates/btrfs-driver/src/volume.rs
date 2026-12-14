@@ -1,10 +1,9 @@
 use std::sync::atomic::Ordering;
 
 use btrfs_diskformat::{
-    FileExtentItemHeader, FileExtentType, IncompatFlags, KeyType,
+    IncompatFlags, KeyType,
     constants::{CSUM_TREE_OBJECTID, FS_TREE_OBJECTID},
 };
-use zerocopy::TryFromBytes;
 
 use crate::{
     Credentials, Entry, Error, InodeId, Kind, Metadata, ReadDevice, Result,
@@ -12,6 +11,7 @@ use crate::{
     file::Data,
     members::Members,
     namespace::Namespace,
+    storage::ReadMode,
     tree::{Store, Tree},
 };
 
@@ -108,7 +108,18 @@ impl OpenOptions {
     /// roots or stripe geometry. See [`Self::open`] for device errors.
     pub async fn open_devices(self, devices: Vec<Box<dyn ReadDevice>>) -> Result<Volume> {
         let (members, sb) = Members::assemble(devices).await?;
-        let store = Store::open(members, &sb, self.capacity).await?;
+        self.assemble(members, sb, ReadMode::Recover).await
+    }
+
+    /// Opens a checked member set with one replica policy for all reads,
+    /// starting with the bootstrap chunk tree.
+    pub(crate) async fn assemble(
+        self,
+        members: Members,
+        sb: btrfs_diskformat::SuperBlock,
+        mode: ReadMode,
+    ) -> Result<Volume> {
+        let store = Store::open(members, &sb, self.capacity, mode).await?;
         let roots = Tree::roots(&sb);
         let selected = match self.root {
             None if sb.incompat_flags.get() & IncompatFlags::DEFAULT_SUBVOL.bits() == 0 => {
@@ -289,24 +300,7 @@ impl Volume {
         }
         let key = (object.number, KeyType::ExtentData as u8, 0);
         let bytes = object.tree().get(store, key).await?.ok_or(Error::Corrupt)?;
-        let (header, _) =
-            FileExtentItemHeader::try_read_from_prefix(&bytes).map_err(|_| Error::Corrupt)?;
-        if header.extent_type != FileExtentType::Inline {
-            return Err(Error::Unsupported);
-        }
-        // Some formatters store a terminating NUL outside the reported length.
-        let stored = header.ram_bytes.get();
-        if metadata.size == 0 || !matches!(stored.checked_sub(metadata.size), Some(0 | 1)) {
-            return Err(Error::Corrupt);
-        }
-        let mut extents = Extents::default();
-        extents.push(0, stored, &bytes, store.sector)?;
-        let mut target = vec![0; stored as usize];
-        extents.read(&self.data, 0, &mut target).await?;
-        if stored != metadata.size && target.pop() != Some(0) || target.contains(&0) {
-            return Err(Error::Corrupt);
-        }
-        Ok(target)
+        Extents::link(&bytes, metadata.size, store.sector)
     }
 
     /// Lists `user.*` attribute names in bytewise order, without trailing NULs.

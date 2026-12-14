@@ -24,6 +24,15 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InodeId(pub u64);
 
+impl InodeId {
+    /// Derives the same handle for every name of a non-root inode.
+    pub(crate) fn child(root: u64, number: u64, stub: bool) -> Self {
+        let hash = xxhash_rust::xxh64::xxh64(&number.to_le_bytes(), root);
+        let bit = if stub { 61 } else { 62 };
+        Self((hash & ((1 << bit) - 1)) | (1 << bit))
+    }
+}
+
 /// The file types supported by the reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -127,7 +136,7 @@ pub struct Entry {
 
 /// The directory hash uses an initial reflected register of `!1` and no
 /// final complement, regardless of the volume's data checksum algorithm.
-fn name_hash(name: &[u8]) -> u64 {
+pub(crate) fn name_hash(name: &[u8]) -> u64 {
     const HASH: Crc<u32> = Crc::<u32>::new(&Algorithm {
         init: 0x7fff_ffff,
         xorout: 0,
@@ -495,12 +504,7 @@ impl Namespace {
         }
         // A host inode is 64 bits. Derive it from both on-disk IDs, not from
         // discovery order, and never alias two objects on a hash collision.
-        let hash = xxhash_rust::xxh64::xxh64(&number.to_le_bytes(), root.id);
-        let id = if stub {
-            InodeId((hash & ((1 << 61) - 1)) | (1 << 61))
-        } else {
-            InodeId((hash & ((1 << 62) - 1)) | (1 << 62))
-        };
+        let id = InodeId::child(root.id, number, stub);
         let object = Object {
             root,
             number,

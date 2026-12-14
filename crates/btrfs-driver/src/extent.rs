@@ -46,6 +46,29 @@ impl Extents {
         }
     }
 
+    /// Decodes an inline link. Some formatters include a terminating NUL
+    /// outside the inode's reported size but within its allocation.
+    pub(crate) fn link(bytes: &[u8], size: u64, sector: u64) -> Result<Vec<u8>> {
+        let (header, _) =
+            FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+        if header.extent_type != FileExtentType::Inline {
+            return Err(Error::Unsupported);
+        }
+        let stored = header.ram_bytes.get();
+        if size == 0 || !matches!(stored.checked_sub(size), Some(0 | 1)) {
+            return Err(Error::Corrupt);
+        }
+        let mut extents = Self::default();
+        extents.push(0, stored, bytes, sector)?;
+        let Source::Inline(mut target) = extents.items.pop().ok_or(Error::Corrupt)?.source else {
+            return Err(Error::Corrupt);
+        };
+        if stored != size && target.pop() != Some(0) || target.contains(&0) {
+            return Err(Error::Corrupt);
+        }
+        Ok(target)
+    }
+
     /// Appends a file extent item at byte offset `start`. The first item can
     /// start anywhere. Unwritten preallocation may lie wholly beyond EOF.
     pub(crate) fn push(&mut self, start: u64, size: u64, bytes: &[u8], sector: u64) -> Result<()> {

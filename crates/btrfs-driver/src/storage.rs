@@ -186,18 +186,33 @@ impl ChunkMap {
     }
 }
 
+/// A reader can recover from one replica. An editor must not choose between
+/// divergent histories, even if each copy has a valid checksum.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadMode {
+    /// Retry other copies or reconstruct damaged stripes.
+    Recover,
+    /// Require byte-identical replicas on one SINGLE/DUP member.
+    RequireAgreement,
+}
+
 /// A logical block reader that verifies each physical copy before use.
 pub(crate) struct Storage {
     /// All members are present, including those without allocated stripes.
     pub(crate) members: Members,
     chunks: ChunkMap,
+    mode: ReadMode,
 }
 
 impl Storage {
     /// Starts with the system array from the selected superblock.
-    pub(crate) fn new(members: Members, sb: &SuperBlock) -> Result<Self> {
+    pub(crate) fn new(members: Members, sb: &SuperBlock, mode: ReadMode) -> Result<Self> {
         let chunks = ChunkMap::system(sb, &members)?;
-        Ok(Self { members, chunks })
+        Ok(Self {
+            members,
+            chunks,
+            mode,
+        })
     }
 
     /// Installs the complete map only if it agrees with the bootstrap mappings.
@@ -213,6 +228,46 @@ impl Storage {
         chunks.physical.clear();
         self.chunks = chunks;
         Ok(())
+    }
+
+    /// Enumerates the exact block groups a single-member writer must account for.
+    pub(crate) fn groups(&self) -> impl Iterator<Item = (Logical, u64, u64)> {
+        self.chunks.ranges.iter().map(|(&start, mapping)| {
+            let profile = if mapping.layout.copies == 2 {
+                ReplicationPolicy::DUP.bits()
+            } else {
+                0
+            };
+            (start, mapping.end - start.0, mapping.allocation | profile)
+        })
+    }
+
+    /// Translates a reservation to all physical replicas on the sole member.
+    pub(crate) fn replicas(
+        &self,
+        addr: Logical,
+        len: u64,
+        class: &AllocationType,
+    ) -> Result<Vec<u64>> {
+        let (&start, mapping) = self
+            .chunks
+            .ranges
+            .range(..=addr)
+            .next_back()
+            .ok_or(Error::Corrupt)?;
+        if self.members.len() != 1 || mapping.layout.data != 1 || mapping.layout.parity != 0 {
+            return Err(Error::Unsupported);
+        }
+        if mapping.allocation != class.bits()
+            || addr.0.checked_add(len).is_none_or(|end| end > mapping.end)
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(mapping
+            .stripes
+            .iter()
+            .map(|stripe| stripe.offset + (addr.0 - start.0))
+            .collect())
     }
 
     /// Reads one logical range and checks it as a unit. A failed direct read
@@ -239,8 +294,22 @@ impl Storage {
         {
             return Err(Error::Corrupt);
         }
-        let mut failure = Error::Io;
         let layout = &mapping.layout;
+        if self.mode == ReadMode::RequireAgreement {
+            let at = addr.0 - start.0;
+            self.transfer(mapping, at, 0, buf).await?;
+            if layout.copies > 1 {
+                let mut mirror = vec![0; buf.len()];
+                for copy in 1..layout.copies {
+                    self.transfer(mapping, at, copy, &mut mirror).await?;
+                    if mirror != buf {
+                        return Err(Error::Corrupt);
+                    }
+                }
+            }
+            return verify(buf).ok_or(Error::Corrupt);
+        }
+        let mut failure = Error::Io;
         let attempts = layout.copies + usize::from(layout.parity > 0);
         for copy in 0..attempts {
             if self
