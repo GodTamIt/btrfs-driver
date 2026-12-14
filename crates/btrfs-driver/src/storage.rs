@@ -216,8 +216,8 @@ impl Storage {
     }
 
     /// Reads one logical range and checks it as a unit. A failed direct read
-    /// retries other copies, or reconstructs from P on RAID5/6. Reconstructed
-    /// bytes must pass the same verification as a direct read.
+    /// retries mirrors or reconstructs from parity. Reconstructed bytes must
+    /// pass the same verification as a direct read.
     pub(crate) async fn read<T>(
         &self,
         addr: Logical,
@@ -254,7 +254,92 @@ impl Storage {
                 failure = Error::Corrupt;
             }
         }
+        let at = addr.0 - start.0;
+        // Verification applies to the entire request. The checksum reader
+        // retries a failed multi-stripe batch as individual sectors.
+        if layout.parity == 2 && at % layout.unit + buf.len() as u64 <= layout.unit {
+            return self.recover_two(mapping, at, buf, verify).await;
+        }
         Err(failure)
+    }
+
+    /// The requested data stripe is corrupt or unreadable. Accumulate P and Q
+    /// residuals once, then test each possible second failure without more I/O.
+    async fn recover_two<T>(
+        &self,
+        mapping: &Mapping,
+        at: u64,
+        out: &mut [u8],
+        verify: impl Fn(&[u8]) -> Option<T>,
+    ) -> Result<T> {
+        let layout = &mapping.layout;
+        if layout.data > 255 {
+            return Err(Error::Unsupported);
+        }
+        let unit = at / layout.unit;
+        let (row, _) = layout.position(unit, 0);
+        let target = (unit % layout.data as u64) as usize;
+        let offset = row * layout.unit + at % layout.unit;
+        let width = mapping.stripes.len();
+        let mut p = vec![0; out.len()];
+        let mut q = vec![0; out.len()];
+        let mut second = None;
+        let mut coefficient = 1;
+        let mut coefficients = Vec::with_capacity(layout.data + 1);
+        for index in 0..width {
+            if index < layout.data {
+                coefficients.push(coefficient);
+                coefficient = multiply(coefficient, 2);
+            }
+            if index == target {
+                continue;
+            }
+            let stripe = mapping.stripes[(index + (row % width as u64) as usize) % width];
+            if self
+                .members
+                .read(stripe.device, stripe.offset + offset, out)
+                .await
+                .is_err()
+            {
+                if index == layout.data + 1 || second.replace(index).is_some() {
+                    return Err(Error::Io);
+                }
+                continue;
+            }
+            if index == layout.data + 1 {
+                for (sum, &byte) in q.iter_mut().zip(out.iter()) {
+                    *sum ^= byte;
+                }
+            } else {
+                for (sum, &byte) in p.iter_mut().zip(out.iter()) {
+                    *sum ^= byte;
+                }
+                if index < layout.data {
+                    for (sum, &byte) in q.iter_mut().zip(out.iter()) {
+                        *sum ^= multiply(coefficients[index], byte);
+                    }
+                }
+            }
+        }
+        // With target x and error e in stripe j, P' = x + e and
+        // Q' = c_x*x + c_j*e. A damaged P stripe has c_j = 0.
+        coefficients.push(0);
+        for (index, &other) in coefficients.iter().enumerate().rev() {
+            if index == target || second.is_some_and(|bad| bad != index) {
+                continue;
+            }
+            let divisor = coefficients[target] ^ other;
+            let inverse = (1..=u8::MAX)
+                .find(|&n| multiply(divisor, n) == 1)
+                .ok_or(Error::Corrupt)?;
+            for ((byte, &p), &q) in out.iter_mut().zip(&p).zip(&q) {
+                *byte = multiply(inverse, q ^ multiply(other, p));
+            }
+            if let Some(value) = verify(out) {
+                return Ok(value);
+            }
+        }
+        Err(Error::Corrupt)
     }
 
     async fn transfer(
@@ -308,4 +393,17 @@ impl Storage {
         }
         Ok(())
     }
+}
+
+/// RAID6 Q uses GF(2^8) with primitive polynomial x^8 + x^4 + x^3 + x^2 + 1.
+fn multiply(mut a: u8, mut b: u8) -> u8 {
+    let mut result = 0;
+    while b != 0 {
+        if b & 1 != 0 {
+            result ^= a;
+        }
+        a = (a << 1) ^ if a & 0x80 != 0 { 0x1d } else { 0 };
+        b >>= 1;
+    }
+    result
 }

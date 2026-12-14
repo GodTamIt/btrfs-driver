@@ -55,6 +55,68 @@ fn striped_and_mirrored_payloads() {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires BTRFS_ARRAYS from scripts/array-fixtures.sh"]
+fn redundant_members_return_bad_data_after_superblock_selection() {
+    use std::{fs::File, os::unix::fs::FileExt};
+
+    use btrfs_driver::{ReadDevice, SuperblockLocation};
+    struct Member {
+        file: File,
+        damaged: bool,
+    }
+    #[async_trait::async_trait]
+    impl ReadDevice for Member {
+        fn len_bytes(&self) -> u64 {
+            self.file.metadata().unwrap().len()
+        }
+        async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+            self.file
+                .read_exact_at(buf, offset)
+                .map_err(|_| Error::Io)?;
+            if self.damaged
+                && !SuperblockLocation::candidates(self.len_bytes())
+                    .any(|sb| sb.byte_offset() == offset)
+            {
+                buf.fill(0xa5);
+            }
+            Ok(())
+        }
+    }
+    block_on(async {
+        let expected = payload();
+        for (profile, count) in [
+            ("raid1", 2),
+            ("raid1c3", 3),
+            ("raid1c4", 4),
+            ("raid10", 4),
+            ("raid5", 3),
+            ("raid6", 4),
+        ] {
+            let failures = if profile == "raid6" { 2 } else { 1 };
+            for damaged in (1_u32..1 << count).filter(|mask| mask.count_ones() <= failures) {
+                let devices = (1..=count)
+                    .map(|i| {
+                        Box::new(Member {
+                            file: File::open(image(&format!("{profile}-{i}"))).unwrap(),
+                            damaged: (1 << (i - 1)) & damaged != 0,
+                        }) as Box<dyn ReadDevice>
+                    })
+                    .collect();
+                let volume = OpenOptions::new()
+                    .open_devices(devices)
+                    .await
+                    .unwrap_or_else(|e| panic!("{profile} damaged mask {damaged:b}: {e}"));
+                assert!(
+                    contents(&volume, volume.root(), b"payload.bin").await == expected,
+                    "{profile} damaged mask {damaged:b}"
+                );
+            }
+        }
+    });
+}
+
 #[test]
 #[ignore = "requires BTRFS_ARRAYS from scripts/array-fixtures.sh"]
 fn assembly_rejects_missing_duplicate_and_unrelated_members() {
