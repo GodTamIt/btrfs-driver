@@ -12,16 +12,19 @@ use std::{
 use windows::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE},
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_NO_BUFFERING,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType, ReOpenFile,
+        FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DEVICE_DISK,
+        FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+        GetFileType, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, ReOpenFile,
     },
     System::{
         IO::DeviceIoControl,
         Ioctl::{
-            GET_LENGTH_INFORMATION, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_QUERY_PROPERTY,
-            PropertyStandardQuery, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
-            StorageAccessAlignmentProperty,
+            FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_LOCK_VOLUME, GET_LENGTH_INFORMATION,
+            IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_IS_WRITABLE, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+            STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
+            StorageAccessAlignmentProperty, VOLUME_DISK_EXTENTS,
         },
     },
 };
@@ -31,7 +34,7 @@ use super::Geometry;
 /// Only explicit raw names enter the device namespace. Normalize file paths
 /// first so DOS aliases such as `NUL` cannot become device paths on open.
 pub(super) fn open(path: &Path) -> io::Result<(File, Geometry)> {
-    if path.to_str().is_some_and(raw_path) {
+    if path.to_str().and_then(raw_path).is_some() {
         let file = File::options()
             .read(true)
             .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
@@ -54,6 +57,34 @@ pub(super) fn open(path: &Path) -> io::Result<(File, Geometry)> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok((file, Geometry::image(metadata.len())))
+}
+
+/// Only a volume lock can exclude filesystem access. A whole disk can have
+/// multiple independent volumes, even if opened through `Partition0`.
+pub(super) fn open_for_update(path: &Path) -> io::Result<(File, Geometry)> {
+    match path.to_str().and_then(raw_path) {
+        None => return super::lock_image(open_image_for_update(path)?),
+        Some(RawPath::Disk) => return Err(io::ErrorKind::Unsupported.into()),
+        Some(RawPath::Volume) => {}
+    }
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH).0)
+        .open(path)?;
+    if !is_disk_file(&file) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let disk = partition_disk(&file)?;
+    volume_control(&file, FSCTL_LOCK_VOLUME)?;
+    volume_control(&file, IOCTL_DISK_IS_WRITABLE)?;
+    let geometry = geometry(&file)?;
+    check_extent(&file, disk, geometry)?;
+    // The last sectors reported by GET_LENGTH_INFO require this per-handle
+    // mode. The partition driver still enforces the device boundary.
+    volume_control(&file, FSCTL_ALLOW_EXTENDED_DASD_IO)?;
+    Ok((file, geometry))
 }
 
 /// Inspect the file itself before requesting data access. Not all reparse
@@ -145,33 +176,47 @@ fn file_path(path: &Path) -> bool {
     }
 }
 
-fn raw_path(path: &str) -> bool {
-    let Some(name) = path
+#[derive(Debug, PartialEq, Eq)]
+enum RawPath {
+    Disk,
+    Volume,
+}
+
+fn raw_path(path: &str) -> Option<RawPath> {
+    let name = path
         .strip_prefix(r"\\.\")
-        .or_else(|| path.strip_prefix(r"\\?\"))
-    else {
-        return false;
-    };
+        .or_else(|| path.strip_prefix(r"\\?\"))?;
     let name = name.to_ascii_lowercase();
     let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if let Some(id) = name
         .strip_prefix("volume{")
         .and_then(|s| s.strip_suffix('}'))
     {
-        return id.len() == 36
+        return (id.len() == 36
             && id.bytes().enumerate().all(|(i, b)| match i {
                 8 | 13 | 18 | 23 => b == b'-',
                 _ => b.is_ascii_hexdigit(),
-            });
+            }))
+        .then_some(RawPath::Volume);
     }
     if let Some(disk) = name.strip_prefix(r"globalroot\device\harddisk") {
-        return disk.strip_prefix("volume").is_some_and(number)
-            || disk
-                .split_once(r"\partition")
-                .is_some_and(|(n, p)| number(n) && number(p));
+        if let Some(volume) = disk.strip_prefix("volume") {
+            return number(volume).then_some(RawPath::Volume);
+        }
+        let (disk, partition) = disk.split_once(r"\partition")?;
+        if !number(disk) || !number(partition) {
+            return None;
+        }
+        return Some(if partition.trim_start_matches('0').is_empty() {
+            RawPath::Disk
+        } else {
+            RawPath::Volume
+        });
     }
-    matches!(name.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
-        || name.strip_prefix("physicaldrive").is_some_and(number)
+    if matches!(name.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
+        return Some(RawPath::Volume);
+    }
+    number(name.strip_prefix("physicaldrive")?).then_some(RawPath::Disk)
 }
 
 #[allow(
@@ -181,6 +226,96 @@ fn raw_path(path: &str) -> bool {
 fn is_disk_file(file: &File) -> bool {
     // SAFETY: file owns the handle for the duration of the query.
     unsafe { GetFileType(HANDLE(file.as_raw_handle())) == FILE_TYPE_DISK }
+}
+
+#[allow(unsafe_code, reason = "volume controls require DeviceIoControl")]
+fn volume_control(file: &File, code: u32) -> io::Result<()> {
+    let mut returned = 0;
+    // SAFETY: These synchronous controls take no buffers. The file and
+    // returned byte count remain live for the call.
+    unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            code,
+            None,
+            0,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+/// A drive letter or volume name alone cannot establish the kind of device.
+#[allow(unsafe_code, reason = "device numbers require DeviceIoControl")]
+fn partition_disk(file: &File) -> io::Result<u32> {
+    let mut device = STORAGE_DEVICE_NUMBER::default();
+    let mut returned = 0;
+    // SAFETY: The synchronous query writes a STORAGE_DEVICE_NUMBER to the
+    // supplied output. The file and both outputs live through the call.
+    unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            None,
+            0,
+            Some((&raw mut device).cast()),
+            size_of_val(&device) as u32,
+            Some(&mut returned),
+            None,
+        )?;
+    }
+    if returned as usize != size_of_val(&device)
+        || device.DeviceType != FILE_DEVICE_DISK.0
+        || device.DeviceNumber == u32::MAX
+        || matches!(device.PartitionNumber, 0 | u32::MAX)
+    {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(device.DeviceNumber)
+}
+
+/// Require a single local disk extent, not a spanned or whole-disk volume.
+#[allow(unsafe_code, reason = "volume extents require DeviceIoControl")]
+fn check_extent(file: &File, disk: u32, geometry: Geometry) -> io::Result<()> {
+    let mut extents = VOLUME_DISK_EXTENTS::default();
+    let mut returned = 0;
+    // SAFETY: This synchronous query supplies space for exactly one extent.
+    // More extents fail with ERROR_MORE_DATA, which we do not retry.
+    unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            None,
+            0,
+            Some((&raw mut extents).cast()),
+            size_of_val(&extents) as u32,
+            Some(&mut returned),
+            None,
+        )?;
+    }
+    if returned as usize != size_of_val(&extents) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    if !single_partition(&extents, disk, geometry) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(())
+}
+
+fn single_partition(extents: &VOLUME_DISK_EXTENTS, disk: u32, geometry: Geometry) -> bool {
+    let extent = extents.Extents[0];
+    extents.NumberOfDiskExtents == 1
+        && extent.DiskNumber == disk
+        && extent.StartingOffset > 0
+        && (extent.StartingOffset as u64).is_multiple_of(geometry.sector_bytes as u64)
+        && extent.ExtentLength == geometry.len_bytes as i64
+        && extent
+            .StartingOffset
+            .checked_add(extent.ExtentLength)
+            .is_some()
 }
 
 #[allow(
@@ -259,6 +394,7 @@ mod tests {
             return Err(error);
         }
         assert!(open_image_for_update(&link).is_err());
+        assert!(open_for_update(&link).is_err());
         Ok(())
     }
 
@@ -290,15 +426,49 @@ mod tests {
     }
 
     #[test]
+    fn a_volume_must_cover_one_partition_on_the_reported_disk() {
+        use windows::Win32::System::Ioctl::DISK_EXTENT;
+
+        let geometry = Geometry::disk(8192, 512, 4096).unwrap();
+        let mut volume = VOLUME_DISK_EXTENTS {
+            NumberOfDiskExtents: 1,
+            Extents: [DISK_EXTENT {
+                DiskNumber: 2,
+                StartingOffset: 4096,
+                ExtentLength: 8192,
+            }],
+        };
+        assert!(single_partition(&volume, 2, geometry));
+        assert!(!single_partition(&volume, 3, geometry));
+        volume.NumberOfDiskExtents = 2;
+        assert!(!single_partition(&volume, 2, geometry));
+        volume.NumberOfDiskExtents = 1;
+        for start in [0, -512, 513, i64::MAX - 511] {
+            volume.Extents[0].StartingOffset = start;
+            assert!(!single_partition(&volume, 2, geometry));
+        }
+        volume.Extents[0].StartingOffset = 4096;
+        volume.Extents[0].ExtentLength = 4096;
+        assert!(!single_partition(&volume, 2, geometry));
+    }
+
+    #[test]
     fn raw_names_require_an_exact_disk_or_volume() {
         for name in [
             r"\\.\PhysicalDrive12",
+            r"\\?\pHySiCaLdRiVe0",
+            r"\\?\GLOBALROOT\Device\Harddisk1\Partition0",
+            r"\\.\globalroot\device\harddisk1\partition00",
+        ] {
+            assert_eq!(raw_path(name), Some(RawPath::Disk), "{name}");
+        }
+        for name in [
             r"\\.\Z:",
             r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}",
             r"\\?\GLOBALROOT\Device\Harddisk12\Partition3",
             r"\\?\GLOBALROOT\Device\HarddiskVolume123",
         ] {
-            assert!(raw_path(name), "{name}");
+            assert_eq!(raw_path(name), Some(RawPath::Volume), "{name}");
         }
         for name in [
             r"\\.\PhysicalDrive",
@@ -311,7 +481,7 @@ mod tests {
             r"\\server\pipe\data",
             r"\\.\NUL",
         ] {
-            assert!(!raw_path(name), "{name}");
+            assert_eq!(raw_path(name), None, "{name}");
             assert!(!file_path(Path::new(name)), "{name}");
         }
         for name in [
@@ -319,7 +489,7 @@ mod tests {
             r"\\?\C:\disk.img",
             r"\\server\share\disk.img",
         ] {
-            assert!(!raw_path(name));
+            assert_eq!(raw_path(name), None);
             assert!(file_path(Path::new(name)));
         }
     }

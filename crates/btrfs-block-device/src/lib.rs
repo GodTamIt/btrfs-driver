@@ -1,4 +1,4 @@
-//! Access to explicit image files and read-only access to disks and partitions.
+//! Access to explicit image files, disks and partitions.
 #![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::{fs::File, io, path::Path};
@@ -15,12 +15,12 @@ mod ring;
 #[cfg(target_os = "linux")]
 pub use ring::Ring;
 
-/// The byte ranges and buffers accepted by a read-only handle.
+/// The byte ranges and buffers accepted by a file or device handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
     /// Capacity of this member, in bytes from the start of the file or device.
     pub len_bytes: u64,
-    /// Read offsets and lengths must be multiples of this many bytes.
+    /// Read and write offsets and lengths must be multiples of this many bytes.
     pub sector_bytes: usize,
     /// Start buffers at a multiple of this many bytes.
     pub alignment: usize,
@@ -79,6 +79,56 @@ impl Geometry {
 /// ```
 pub fn open(path: &Path) -> io::Result<(File, Geometry)> {
     host::open(path)
+}
+
+/// Opens and locks one existing image or block device for reading and writing.
+///
+/// Regular images have the same path restrictions as [`open_image_for_update`].
+/// This function takes an exclusive lock with [`File::try_lock`] before
+/// measuring the file. On Linux, this lock is advisory.
+///
+/// Linux also accepts a block device node (whole disk or partition), not a
+/// final symlink. It requests `O_EXCL` to exclude kernel users such as mounts.
+/// Windows accepts explicit volume names such as `\\.\X:`, `\\?\Volume{GUID}`
+/// or `\\?\GLOBALROOT\Device\Harddisk0\Partition1` without a trailing slash.
+/// The volume must identify a single local partition and accept a volume lock
+/// and extended direct I/O. No dismount is requested.
+///
+/// Keep the returned file open and locked until all I/O completes. Exclude
+/// other writers, including independent raw access and other hosts sharing
+/// the backing storage. Observe the returned [`Geometry`] for every transfer,
+/// including noncached Windows I/O. Use [`File::sync_all`] at durability
+/// boundaries and check its result.
+///
+/// # Errors
+///
+/// Returns an error if the path is unsupported, the file cannot be opened or
+/// locked, or device writability or geometry cannot be established. A failed
+/// device open never falls back to image access.
+///
+/// # Examples
+///
+/// ```
+/// let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("disk.img");
+/// std::fs::write(&path, [0; 513])?;
+/// let (file, geometry) = btrfs_block_device::open_for_update(&path)?;
+/// assert_eq!(geometry.len_bytes, 513);
+/// assert!(btrfs_block_device::open_for_update(&path).is_err());
+/// drop(file);
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn open_for_update(path: &Path) -> io::Result<(File, Geometry)> {
+    host::open_for_update(path)
+}
+
+fn lock_image(file: File) -> io::Result<(File, Geometry)> {
+    file.try_lock().map_err(io::Error::from)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok((file, Geometry::image(metadata.len())))
 }
 
 /// Opens an existing regular image file for reading and writing without
@@ -143,12 +193,38 @@ mod tests {
     }
 
     #[test]
+    fn locked_updates_exclude_readers_and_writers_until_close() -> io::Result<()> {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("disk.img");
+        fs::write(&image, b"abc")?;
+        let reader = File::open(&image)?;
+        reader.try_lock_shared()?;
+        assert!(open_for_update(&image).is_err());
+        drop(reader);
+
+        let (mut file, geometry) = open_for_update(&image)?;
+        assert_eq!(geometry, Geometry::image(3));
+        assert!(File::open(&image)?.try_lock_shared().is_err());
+        assert!(open_for_update(&image).is_err());
+        file.write_all(b"x")?;
+        file.sync_all()?;
+        drop(file);
+        assert_eq!(fs::read(&image)?, b"xbc");
+        open_for_update(&image)?;
+        Ok(())
+    }
+
+    #[test]
     fn updates_require_an_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("missing.img");
         assert!(open_image_for_update(&image).is_err());
+        assert!(open_for_update(&image).is_err());
         assert!(!image.exists());
         assert!(open_image_for_update(dir.path()).is_err());
+        assert!(open_for_update(dir.path()).is_err());
     }
 
     #[test]

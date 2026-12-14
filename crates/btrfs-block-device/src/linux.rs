@@ -3,7 +3,7 @@ use std::{
     io,
     os::{
         fd::AsRawFd,
-        unix::fs::{FileTypeExt, OpenOptionsExt},
+        unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
 };
@@ -23,6 +23,8 @@ pub(super) fn open(path: &Path) -> io::Result<(File, Geometry)> {
     }
     let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
     let geometry = if kind.is_block_device() {
+        // O_EXCL excludes kernel claimants, not a second userspace reader.
+        file.try_lock_shared().map_err(io::Error::from)?;
         geometry(&file)?
     } else {
         Geometry::image(file.metadata()?.len())
@@ -30,19 +32,70 @@ pub(super) fn open(path: &Path) -> io::Result<(File, Geometry)> {
     Ok((file, geometry))
 }
 
-/// With `O_PATH`, `O_NOFOLLOW` pins a final symlink itself, not its target.
+/// Claim the block device on the same open file description used for I/O.
+pub(super) fn open_for_update(path: &Path) -> io::Result<(File, Geometry)> {
+    let file = open_writable(path, true)?;
+    if file.metadata()?.is_file() {
+        return super::lock_image(file);
+    }
+    file.try_lock().map_err(io::Error::from)?;
+    check_writable(&file)?;
+    let geometry = geometry(&file)?;
+    Ok((file, geometry))
+}
+
+/// Reject devices before requesting write access, even for an instant.
 pub(super) fn open_image_for_update(path: &Path) -> io::Result<File> {
+    open_writable(path, false)
+}
+
+/// With `O_PATH`, `O_NOFOLLOW` pins a final symlink itself, not its target.
+fn open_writable(path: &Path, allow_block: bool) -> io::Result<File> {
     let pinned = File::options()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
         .open(path)?;
-    if !pinned.metadata()?.is_file() {
+    let original = pinned.metadata()?;
+    let flags = if original.is_file() {
+        0
+    } else if allow_block && original.file_type().is_block_device() {
+        // O_EXCL without O_CREAT rejects devices claimed by the kernel.
+        libc::O_EXCL | libc::O_NONBLOCK
+    } else {
         return Err(io::ErrorKind::InvalidInput.into());
-    }
-    File::options()
+    };
+    let file = File::options()
         .read(true)
         .write(true)
-        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+        .custom_flags(flags)
+        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
+    let opened = file.metadata()?;
+    if opened.file_type() != original.file_type()
+        || opened.dev() != original.dev()
+        || opened.ino() != original.ino()
+        || opened.rdev() != original.rdev()
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Linux exposes block write protection through ioctl"
+)]
+fn check_writable(file: &File) -> io::Result<()> {
+    // BLKROGET encodes no size but returns an int.
+    let get_read_only = libc::_IO(0x12, 94);
+    let mut read_only: libc::c_int = -1;
+    // SAFETY: The borrowed file and integer output live through the query.
+    if unsafe { libc::ioctl(file.as_raw_fd(), get_read_only, &raw mut read_only) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if read_only != 0 {
+        return Err(io::Error::from_raw_os_error(libc::EROFS));
+    }
+    Ok(())
 }
 
 #[allow(unsafe_code, reason = "Linux exposes block geometry through ioctl")]
@@ -83,6 +136,10 @@ mod tests {
         for path in [link.as_path(), &socket, Path::new("/dev/null")] {
             assert_eq!(
                 open_image_for_update(path).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                open_for_update(path).unwrap_err().kind(),
                 io::ErrorKind::InvalidInput
             );
         }
