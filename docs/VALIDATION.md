@@ -2,7 +2,8 @@
 
 The conformance suite compares the contents of two Btrfs images with the
 original file data. It runs the same checks through the Rust API and through
-the host filesystem after mounting.
+the host filesystem after mounting. The [single-device read compatibility
+profile](READ_COMPATIBILITY.md) specifies additional cases outside this suite.
 
 ## 1. Get the fixture set
 
@@ -43,7 +44,8 @@ cargo run --locked -p btrfs-conformance -- check target/fixtures
 ```
 
 This verifies the manifest, volume labels and capacity, directory listings,
-missing names, file types and lengths, full contents, unaligned reads and EOF.
+missing names, file types and lengths, full contents, concurrent reads at
+different offsets, unaligned reads, and EOF.
 It requires neither the native driver runtime nor signing credentials.
 
 ## 3. Validate a native mount
