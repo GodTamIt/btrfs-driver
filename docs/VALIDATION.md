@@ -37,6 +37,23 @@ changes; they do not authenticate an image from an untrusted source.
 Both images are 256 MiB. Allow space for one extra 256 MiB copy while mounting.
 Never supply a real disk, a live filesystem or a directory of personal files.
 
+### Verify device scheduling and Linux ring support
+
+Run `cargo test --locked -p btrfs-driver --test cache` on Linux to check that
+an interactive caller promotes an existing metadata read. The shared unit
+tests cover cancellation, task migration and queue fairness.
+
+The ordinary suite permits a restricted host to deny `io_uring` setup. Require
+the real kernel interface on a Linux host that permits it:
+
+```sh
+BTRFS_REQUIRE_IO_URING=1 cargo test --locked -p btrfs-block-device -p btrfs-driver --lib
+```
+
+This exercises positional reads, short transfers, writes and flushes through
+both backends. The variable affects tests only. A successful mount alone does
+not establish which backend ran.
+
 ### Validate an offline commit
 
 Run the [transaction check](TRANSACTIONS.md) on a private copy of the

@@ -33,6 +33,41 @@ Dropping a read future ends access to its output buffer. A submitted device
 operation may still complete. The caller must discard the buffer contents on
 cancellation or error. A cancelled open does not publish a partial volume.
 
+### Request priority
+
+Use `priority::scope(Priority::Background, operation)` to tag a future before
+spawning it. `priority::current()` returns the active hint, or samples the
+calling thread when no hint is set. A scope follows each poll across executor
+threads. It never changes the executor thread's scheduling class. Independent
+spawned futures need their own scope.
+
+FUSE samples the requesting Linux thread when available. WinFsp captures the
+callback thread's priority before handing work to Tokio. FSKit supplies the
+calling thread's QoS to the serial device worker. Callback priority need not
+match the originating process. A custom `ReadDevice` can use `priority::channel`
+to preserve the scheduling hint across a worker handoff.
+
+A queued metadata load inherits the highest priority of its active waiters,
+including through snapshot reference checks. Completion and cancellation
+withdraw donations. Workers select the most urgent admitted job, FIFO among
+equals, and serve the oldest after 15 bypasses. A running transfer is not
+preempted. Linux workers use best-effort I/O priorities, Windows uses relative
+thread priorities, and macOS can boost interactive work to user-initiated QoS.
+These are hints, not deadlines or real-time guarantees. If the OS refuses a
+hint the queue still honors it.
+
+### File transfers
+
+The `Positional` interface performs one transfer on a worker-owned buffer or
+one durability barrier. The caller handles alignment, short transfers and
+transaction ordering. Linux workers probe `io_uring` once at startup. Each
+worker retains one ring and waits for its completion before releasing the
+buffer. Different workers can submit concurrently. An unavailable ring or a
+definitively unsupported operation selects ordinary positional I/O. An
+ambiguous write or flush failure is not replayed through a different backend.
+Windows and macOS use their native file operations. FSKit block callbacks and
+caller-provided devices do not require a file descriptor.
+
 ## Opening a volume
 
 `Volume::open` takes ownership of a `ReadDevice`. `OpenOptions::open_devices`
@@ -135,6 +170,16 @@ Compressed extents require all stored sectors, including padding. The decoder
 bounds the input and decoded lengths to 128 KiB and applies the extent's
 slice offset to decoded bytes. Independent file ranges may refer to different
 slices of one stored extent.
+
+`Compression` decodes one complete stream into a caller-sized slice. Install an
+implementation per format with `OpenOptions::compression`. The built-in `Codec`
+implementations use `zlib-rs`, `zenzstd` and `lzo`. `OpenOptions::open_transaction`
+uses the same decoders for the base image. New extents are uncompressed.
+
+The driver validates byte counts, locates the first Zstandard frame before
+sector padding, limits its window to 128 KiB, and splits Btrfs LZO records into
+individual LZO1X segments. Backends verify stream checksums and must reject
+truncation. A decoder error never selects a different codec.
 
 For a stored extent, `Data` reads up to two 128 KiB ranges concurrently.
 Each range covers complete sectors. Adjacent sectors in one checksum item

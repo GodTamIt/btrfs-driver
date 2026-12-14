@@ -34,8 +34,10 @@ async fn read_header(image: &str) -> Result<Vec<u8>, Error> {
 }
 ```
 
-See [asynchronous I/O](docs/ARCHITECTURE.md#asynchronous-io) for concurrency,
-buffer ownership, and cancellation.
+[Request priority](docs/ARCHITECTURE.md#request-priority) follows asynchronous
+operations into device queues and shared metadata reads. Linux uses
+[`io_uring`](docs/ARCHITECTURE.md#file-transfers) when available, with a
+positional I/O fallback. See [asynchronous I/O](docs/ARCHITECTURE.md#asynchronous-io)
 
 ## Native mounts
 
@@ -65,7 +67,7 @@ buffer ownership, and cancellation.
 | Extended attributes | ✅ | Read `user.*` names and binary values. Windows EAs have [name and size limits](crates/btrfs-winfsp/README.md#extended-attributes). |
 | ACLs and security labels | 🟡 | Preserve POSIX access and default ACLs. Optional fixed credentials or Windows SID mappings. No security label enforcement. |
 | Subvolumes and snapshots | 🟡 | Read default, explicit and nested roots, including existing snapshots. No creation, deletion or rollback. FSKit selects the default root. |
-| Transparent compression | ✅ | Read zlib with `zlib-rs`, Zstandard, and Btrfs-framed LZO. New extents are uncompressed. |
+| Transparent compression | ✅ | Replaceable decoders: `zlib-rs`, `zenzstd` and Btrfs-framed LZO. New extents are uncompressed. |
 | Multiple devices and recovery | 🟡 | Explicit members, mirror retries and verified parity recovery, including two bad stripes on RAID6. No degraded assembly, replacement or hotplug. |
 | Disk and partition inputs | 🟡 | Explicit Linux and Windows device paths. FSKit uses one read-only whole device. No partition scanning. |
 | Writes, copy-on-write and transactions | 🟡 | [Offline image edits](docs/TRANSACTIONS.md): create files, overwrite, extend, truncate, commit or abort. No writable mounts, raw devices, arrays or snapshots. |
