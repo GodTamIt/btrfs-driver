@@ -110,9 +110,9 @@ fn nested_files_across_leaf_sector_and_eof_boundaries() {
 }
 
 /// Inject faults at the device boundary without changing the source image.
-struct Fault(File, fn(u64, &mut [u8]));
+struct Fault<F: Fn(u64, &mut [u8])>(File, F);
 
-impl ReadDevice for Fault {
+impl<F: Fn(u64, &mut [u8]) + Send + Sync> ReadDevice for Fault<F> {
     fn len_bytes(&self) -> u64 {
         CAPACITY
     }
@@ -122,6 +122,33 @@ impl ReadDevice for Fault {
         (self.1)(offset, buf);
         Ok(())
     }
+}
+
+#[test]
+fn dup_retries_a_different_physical_copy_on_checksum_failure() {
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("dup.img");
+    format(&image, &["-m", "dup"], None);
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let trace = reads.clone();
+    let device = Fault(File::open(image).unwrap(), move |offset, buf| {
+        if let Ok((header, _)) = Header::try_read_from_prefix(buf)
+            && header.tree_id.get() == FS_TREE_OBJECTID
+        {
+            let mut reads = trace.lock().unwrap();
+            reads.push(offset);
+            if reads[0] == offset {
+                buf[0] ^= 1;
+            }
+        }
+    });
+    let volume = Volume::open(device).unwrap();
+    assert!(volume.entries(volume.root()).unwrap().is_empty());
+    let reads = reads.lock().unwrap();
+    assert_eq!(reads.len(), 2);
+    assert_ne!(reads[0], reads[1]);
 }
 
 #[test]
@@ -192,7 +219,7 @@ fn reject_inconsistent_file_records_even_with_valid_checksums() {
     fs::write(seed.join("two"), [2; 8192]).unwrap();
     format(&image, &["-s", "4096"], Some(&seed));
     Volume::open_image(&image).unwrap();
-    let reject = |inject| {
+    let reject = |inject: fn(u64, &mut [u8])| {
         let device = Fault(File::open(&image).unwrap(), inject);
         assert!(matches!(Volume::open(device), Err(Error::Corrupt)));
     };
