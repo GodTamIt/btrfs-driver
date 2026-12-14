@@ -2,8 +2,28 @@
 
 A filesystem operation should have the same meaning on a memory-backed image,
 a set of Windows devices and an FSKit resource. Only the adapter should know
-which one it has. The shared crate currently plans superblock reads; the rest
-of this document describes how to add operations, not APIs that already exist.
+which one it has.
+
+## Read path
+
+- `ReadDevice` supplies exact physical reads against a stable image. The `std`
+  feature adds an image-file implementation. The FSKit bridge instead calls back
+  into a retained `FSBlockDeviceResource`. The core uses `alloc` in either case.
+- `Volume::open` selects a superblock, bootstraps `Storage` from its system array
+  and replaces that map with the verified chunk tree. `Storage` checks each
+  requested range against its allocation class and retries the other DUP copy
+  on I/O or validation failure.
+- `Tree::visit` checks parent expectations and walks keys in order. The reader
+  indexes a bounded namespace and checksum runs at open. The index belongs to
+  the volume, not to a host or a global cache. A larger tree returns
+  `Error::Unsupported` rather than a partial listing.
+- `Volume` exposes `metadata`, `lookup`, `entries` and `read`. `Extents` maps
+  file offsets to inline bytes, holes or logical ranges. `Data` verifies entire
+  sectors on demand before copying requested bytes. The only platform-specific
+  code is in the adapters; no host calls the tree walker directly.
+
+The contracts below also cover features that aren't implemented yet. See the
+[feature table](../README.md#btrfs-feature-status) for the current limits.
 
 ## Choosing a boundary
 

@@ -12,6 +12,11 @@ build *args:
 test *args:
     cargo test --workspace "$@"
 
+# Exercise a real read-only mount of a disposable image (requires /dev/fuse).
+[linux]
+test-mount:
+    cargo test -p btrfs-fuse --test mount -- --ignored
+
 # Build the workspace API reference.
 doc:
     cargo doc --workspace --no-deps
