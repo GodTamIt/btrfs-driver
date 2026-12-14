@@ -82,10 +82,13 @@ fn mount_read_only() -> Result<()> {
         }
         let result = checks.join().expect("WinFsp check thread panicked");
         server.stop()?;
-        if fs::symlink_metadata(point)
-            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
-        {
-            return Err("WinFsp left its mount point attached".into());
+        match fs::symlink_metadata(point) {
+            Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => {
+                return Err("WinFsp left its mount point attached".into());
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
         }
         result
     })

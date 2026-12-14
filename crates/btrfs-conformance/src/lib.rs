@@ -95,14 +95,11 @@ impl Fixture {
         self.check(&Mount(root))?;
         let denied = |operation: &str, result: io::Result<File>| -> Result<()> {
             match result {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    Ok(())
-                }
+                Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => Ok(()),
+                // Windows may deny opening a read-only file before reaching the
+                // volume. On Unix, mode bits alone must not satisfy this check.
+                #[cfg(target_os = "windows")]
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
                 Err(e) => Err(format!("{operation} failed unexpectedly: {e}").into()),
                 Ok(_) => Err(format!("read-only mount allowed {operation}").into()),
             }
@@ -205,6 +202,7 @@ pub fn check_images(dir: &Path) -> Result<()> {
 /// Set `BTRFS_FIXTURES` to the generated directory. With no setting, Linux
 /// generates a temporary set. The callback must unmount before returning,
 /// including on failure. Each copy must have its original hash after unmount.
+/// A failed mount run keeps its private directory for inspection and cleanup.
 pub fn test_mounts(mut mount: impl FnMut(&Path, Fixture) -> Result<()>) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let dir: std::path::PathBuf = match env::var_os("BTRFS_FIXTURES") {
@@ -232,8 +230,12 @@ pub fn test_mounts(mut mount: impl FnMut(&Path, Fixture) -> Result<()>) -> Resul
         verify(&image, fixture, &manifest)?;
         fixture.check_image(&image)?;
         let result = mount(&image.canonicalize()?, fixture);
-        verify(&image, fixture, &manifest)?;
-        result?;
+        let integrity = verify(&image, fixture, &manifest);
+        if let Err(error) = result.and(integrity) {
+            // A host that failed to detach may still need the backing path.
+            let path = temp.keep();
+            return Err(format!("{error}; test directory retained at {}", path.display()).into());
+        }
         fs::remove_file(&image)?;
         println!(
             "{}: native mount passed, image unchanged",

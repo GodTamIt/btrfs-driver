@@ -2,11 +2,12 @@
 
 #![cfg(target_os = "macos")]
 
-use std::{fs, io::Seek, path::Path, process::Command};
+use std::{fs, io::Cursor, path::Path, process::Command};
 
 use btrfs_conformance::{Fixture, Result};
+use plist::{Dictionary, Value};
 
-fn run(command: &mut Command) -> Result<String> {
+fn run(command: &mut Command) -> Result<Vec<u8>> {
     let output = command.output()?;
     if !output.status.success() {
         return Err(format!(
@@ -16,13 +17,79 @@ fn run(command: &mut Command) -> Result<String> {
         )
         .into());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.stdout)
 }
 
-/// Only accept a whole disk reported by this invocation of hdiutil.
+/// Only the unambiguous whole disk, never a partition or the boot disk.
+fn whole_disk(image: &Dictionary) -> Option<&str> {
+    let mut disks = image
+        .get("system-entities")?
+        .as_array()?
+        .iter()
+        .filter_map(|entry| {
+            let device = entry.as_dictionary()?.get("dev-entry")?.as_string()?;
+            let n = device.strip_prefix("/dev/disk")?;
+            (!n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
+                .then_some(device)
+        });
+    let disk = disks.next()?;
+    disks.next().is_none().then_some(disk)
+}
+
+/// If attach didn't return a usable plist, only recover by exact image path.
+/// Never infer the device number from the order of disks on the machine.
+fn recover(info: &Value, image: &Path) -> Option<String> {
+    let mut matches = info
+        .as_dictionary()?
+        .get("images")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_dictionary)
+        .filter(|record| {
+            record
+                .get("image-path")
+                .and_then(Value::as_string)
+                .is_some_and(|path| Path::new(path) == image)
+        });
+    let disk = whole_disk(matches.next()?)?;
+    matches.next().is_none().then(|| disk.to_owned())
+}
+
+#[test]
+fn recovery_requires_a_unique_image_and_whole_disk() {
+    fn record(path: &str, devices: &[&str]) -> Value {
+        let mut image = Dictionary::new();
+        image.insert("image-path".into(), path.into());
+        let entries = devices
+            .iter()
+            .map(|&device| {
+                let mut entry = Dictionary::new();
+                entry.insert("dev-entry".into(), device.into());
+                Value::Dictionary(entry)
+            })
+            .collect();
+        image.insert("system-entities".into(), Value::Array(entries));
+        Value::Dictionary(image)
+    }
+    let find = |records| {
+        let mut info = Dictionary::new();
+        info.insert("images".into(), Value::Array(records));
+        recover(&Value::Dictionary(info), Path::new("/private/test.img"))
+    };
+    let other = record("/elsewhere/test.img", &["/dev/disk3"]);
+    let ours = record("/private/test.img", &["/dev/disk4s1", "/dev/disk4"]);
+    assert_eq!(
+        find(vec![other, ours.clone()]).as_deref(),
+        Some("/dev/disk4")
+    );
+    assert_eq!(find(vec![ours.clone(), ours]), None);
+    for devices in [["/dev/disk0", "/dev/disk1s1"], ["/dev/disk2", "/dev/disk3"]] {
+        assert_eq!(find(vec![record("/private/test.img", &devices)]), None);
+    }
+}
+
 fn attach(image: &Path) -> Result<String> {
-    let mut plist = tempfile::tempfile()?;
-    run(Command::new("/usr/bin/hdiutil")
+    let response = run(Command::new("/usr/bin/hdiutil")
         .args([
             "attach",
             "-readonly",
@@ -31,27 +98,19 @@ fn attach(image: &Path) -> Result<String> {
             "diskimage-class=CRawDiskImage",
             "-plist",
         ])
-        .arg(image)
-        .stdout(plist.try_clone()?))?;
-    plist.rewind()?;
-    let entry = run(Command::new("/usr/bin/plutil")
-        .args([
-            "-extract",
-            "system-entities.0.dev-entry",
-            "raw",
-            "-expect",
-            "string",
-            "-",
-        ])
-        .stdin(plist))
-    .map_err(|e| format!("{e}; inspect hdiutil info for {image:?} before detaching manually"))?;
-    let device = entry.trim_end_matches('\n');
-    if !device.strip_prefix("/dev/disk").is_some_and(|n| {
-        !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
-    }) {
-        return Err(format!("unexpected hdiutil device {device:?}; inspect hdiutil info").into());
+        .arg(image))?;
+    if let Ok(Value::Dictionary(record)) = Value::from_reader(Cursor::new(response))
+        && let Some(disk) = whole_disk(&record)
+    {
+        return Ok(disk.to_owned());
     }
-    Ok(device.to_owned())
+    let info = run(Command::new("/usr/bin/hdiutil").args(["info", "-plist"]))?;
+    recover(&Value::from_reader(Cursor::new(info))?, image).ok_or_else(|| {
+        format!(
+            "cannot identify device for {image:?}; inspect hdiutil info before detaching manually"
+        )
+        .into()
+    })
 }
 
 /// Keep cleanup armed through verification and unwinding, but never force a detach.
@@ -114,7 +173,7 @@ fn mount_read_only() -> Result<()> {
         let _ = dir.keep();
         disk.mounted = Some(&mountpoint);
         let prefix = format!("{} on {} (", disk.device, mountpoint.display());
-        let mounts = run(&mut Command::new("/sbin/mount"))?;
+        let mounts = String::from_utf8(run(&mut Command::new("/sbin/mount"))?)?;
         if !mounts.lines().any(|line| {
             line.strip_prefix(&prefix)
                 .and_then(|options| options.strip_suffix(')'))

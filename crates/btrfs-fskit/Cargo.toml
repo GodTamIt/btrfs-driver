@@ -15,6 +15,7 @@ btrfs-driver.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 btrfs-conformance.workspace = true
+plist.workspace = true
 tempfile.workspace = true
 
 # Mirror the workspace lints, but allow the C ABI module to opt into unsafe code.

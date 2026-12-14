@@ -24,6 +24,7 @@ crc = "3"
 zerocopy = "0.8"
 tempfile = "3"
 sha2 = "0.10"
+plist = { version = "1.10", default-features = false }
 fuser = "0.20"
 libc = "0.2"
 winfsp = { version = "0.13.2", default-features = false }
