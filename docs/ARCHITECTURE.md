@@ -20,11 +20,25 @@ about the contents of a candidate.
 reads must not interfere with one another. A short device read is an error,
 even when a prefix of the requested buffer is available.
 
+## Asynchronous I/O
+
+`Volume::open`, `Volume::open_image`, and `Volume::read` return `Send` futures
+for `Send` arguments. The caller supplies the executor. Superblock selection,
+tree traversal, and extent reads await `ReadDevice::read_exact_at`. Parsing,
+address translation, and checksum verification run synchronously. Once open,
+the volume serves directory and metadata requests from memory.
+
+Dropping a read future ends access to its output buffer. A submitted device
+operation may still complete. The caller must discard the buffer contents on
+cancellation or error. A cancelled open does not publish a partial volume.
+
 ## Opening a volume
 
-`Volume::open` takes ownership of a `ReadDevice`. With the `std` feature,
-`Volume::open_image` opens a file for reading and obtains its length from file
-metadata. The shared reader requires `alloc` but does not require `std`.
+`Volume::open` takes ownership of a `ReadDevice`. `Volume::open_image` opens
+a file for reading and obtains its length from file metadata. The image adapter
+uses positional reads on four workers per image. Up to 12 more requests can
+wait in the queue. A worker owns its file handle and read buffer until the
+system call returns, even if the caller drops the future.
 
 | Layer | Input | Result |
 | --- | --- | --- |
@@ -59,11 +73,14 @@ file across volumes.
 each part of that range to inline bytes, a hole, or a logical address. Inline
 bytes are covered by the leaf checksum. Holes require no I/O.
 
-For a stored extent, `Data` verifies each complete sector before copying the
-requested bytes. `Storage` checks the allocation class and chunk bounds. For
-DUP, a failed read or failed block validation causes a retry on the other
-physical copy. Neither copy is modified. On error the caller must discard the
-entire output buffer.
+For a stored extent, `Data` reads up to two 128 KiB ranges concurrently.
+Each range covers complete sectors. Adjacent sectors in one checksum item
+can share a device request. Each sector must pass its own checksum check.
+
+`Storage` checks the allocation class and chunk bounds. For DUP, a failed
+read or validation retries the other physical copy. A failed multi-sector
+read falls back to individual sectors, which can come from different copies.
+Neither copy is modified.
 
 ## Host adapters
 
@@ -75,6 +92,9 @@ entire output buffer.
 
 The adapters do not parse disk records. Each adapter translates host requests
 into volume operations and maps the result to the host’s completion convention.
+FUSE and WinFsp run deferred requests on a Tokio runtime per mount. The FSKit
+C interface waits for completion on the calling thread. A dedicated worker
+serializes Swift block reads and exits before the device context is released.
 
 ## Interface invariants
 

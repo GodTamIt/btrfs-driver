@@ -3,41 +3,103 @@
 //! A handle remains valid until close. Output parameters must not alias the
 //! handle, the input buffers, or one another.
 
-use std::{ffi::c_void, slice};
+use std::{ffi::c_void, slice, thread};
 
+use async_channel::{Receiver, Sender, bounded};
 use btrfs_driver::{Error, InodeId, Kind, ReadDevice, Volume};
+use futures_lite::future::block_on;
 
 type Read = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> bool;
 
-struct Device {
+struct Callback {
     context: *mut c_void,
     read: Read,
-    bytes: u64,
 }
 
-// SAFETY: The context is a Swift object retained by the owner of the volume,
-// not thread-local state. Dropping Device never releases or dereferences it.
-unsafe impl Send for Device {}
-// SAFETY: The only access to the context is through the synchronized Swift read
-// callback. Each invocation receives its own exclusively borrowed destination.
-unsafe impl Sync for Device {}
+// SAFETY: Swift permits calls on a worker thread and retains the context
+// until Device has joined that thread, even when opening the volume fails.
+unsafe impl Send for Callback {}
 
+struct Request {
+    offset: u64,
+    len: usize,
+    reply: Sender<Result<Vec<u8>, Error>>,
+}
+
+impl Callback {
+    fn run(self, requests: Receiver<Request>) {
+        while let Ok(request) = requests.recv_blocking() {
+            if request.reply.is_closed() {
+                continue;
+            }
+            // A cancelled future can release its caller's buffer mid-callback.
+            let mut data = vec![0; request.len];
+            // SAFETY: Device keeps the context live. The synchronous callback
+            // writes at most data.len() bytes and retains no pointer to data.
+            let ok =
+                unsafe { (self.read)(self.context, request.offset, data.as_mut_ptr(), data.len()) };
+            let _ = request.reply.try_send(ok.then_some(data).ok_or(Error::Io));
+        }
+    }
+}
+
+/// One serial callback worker per open device.
+struct Device {
+    bytes: u64,
+    requests: Sender<Request>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Device {
+    /// # Safety
+    ///
+    /// The callback must accept calls on the worker thread until the device
+    /// is dropped and obey the buffer contract in `Bridge.h`.
+    unsafe fn new(context: *mut c_void, read: Read, bytes: u64) -> Result<Self, Error> {
+        let callback = Callback { context, read };
+        let (requests, receiver) = bounded(1);
+        let worker = thread::Builder::new()
+            .spawn(move || callback.run(receiver))
+            .map_err(|_| Error::Io)?;
+        Ok(Self {
+            bytes,
+            requests,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.requests.close();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[async_trait::async_trait]
 impl ReadDevice for Device {
     fn len_bytes(&self) -> u64 {
         self.bytes
     }
 
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+    async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
         if offset > self.bytes || buf.len() as u64 > self.bytes - offset {
             return Err(Error::Io);
         }
-        // SAFETY: open guarantees a live context and a synchronous callback that
-        // writes at most buf.len() bytes and retains no pointer to this slice.
-        if unsafe { (self.read)(self.context, offset, buf.as_mut_ptr(), buf.len()) } {
-            Ok(())
-        } else {
-            Err(Error::Io)
-        }
+        let (reply, response) = bounded(1);
+        self.requests
+            .send(Request {
+                offset,
+                len: buf.len(),
+                reply,
+            })
+            .await
+            .map_err(|_| Error::Io)?;
+        let data = response.recv().await.map_err(|_| Error::Io)??;
+        buf.copy_from_slice(&data);
+        Ok(())
     }
 }
 
@@ -103,8 +165,9 @@ struct Entry {
 ///
 /// # Safety
 ///
-/// `context` and `read` must remain valid until the handle is closed. The
-/// callback must support concurrent calls and must not retain buffer pointers.
+/// `context` and `read` must remain valid until close returns or this call
+/// fails. The callback must support calls on a worker thread and must not
+/// retain buffer pointers.
 // SAFETY: This is the sole definition of the namespaced Bridge.h open symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_open(
@@ -113,11 +176,13 @@ unsafe extern "C" fn btrfs_fskit_open(
     bytes: u64,
     out: &mut Info,
 ) -> Status {
-    let volume = match Volume::open(Device {
-        context,
-        read,
-        bytes,
-    }) {
+    // SAFETY: Swift retains the context through failed open or close, both
+    // of which drop the device before returning.
+    let device = match unsafe { Device::new(context, read, bytes) } {
+        Ok(device) => device,
+        Err(error) => return error.into(),
+    };
+    let volume = match block_on(Volume::open(device)) {
         Ok(volume) => Box::new(volume),
         Err(error) => return error.into(),
     };
@@ -237,7 +302,7 @@ unsafe extern "C" fn btrfs_fskit_read(
         buffer.write_bytes(0, length);
         slice::from_raw_parts_mut(buffer, length)
     };
-    match volume.read(InodeId(inode), offset, buf) {
+    match block_on(volume.read(InodeId(inode), offset, buf)) {
         Ok(count) => {
             *out = count;
             Status::Ok
@@ -248,9 +313,48 @@ unsafe extern "C" fn btrfs_fskit_read(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::File, os::unix::fs::FileExt};
+    use std::{fs::File, os::unix::fs::FileExt, sync::mpsc, time::Duration};
+
+    use futures_lite::future::poll_once;
 
     use super::*;
+
+    #[test]
+    fn cancelled_read_releases_the_buffer_before_the_callback_returns() {
+        type Started = mpsc::Sender<mpsc::Sender<()>>;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        unsafe extern "C" fn paused_read(
+            context: *mut c_void,
+            _: u64,
+            buffer: *mut u8,
+            length: usize,
+        ) -> bool {
+            // SAFETY: The test keeps the sender live through device drop.
+            let started = unsafe { &*context.cast::<Started>() };
+            let (resume, wait) = mpsc::channel();
+            if started.send(resume).is_err() || wait.recv_timeout(TIMEOUT).is_err() {
+                return false;
+            }
+            // SAFETY: The worker lends length writable bytes until return.
+            unsafe { buffer.write_bytes(1, length) };
+            true
+        }
+
+        let (started, wait) = mpsc::channel::<mpsc::Sender<()>>();
+        let context = std::ptr::from_ref(&started).cast_mut().cast();
+        // SAFETY: started outlives the device and paused_read retains no pointers.
+        let device = unsafe { Device::new(context, paused_read, 1) }.unwrap();
+        let mut buf = [0];
+        let mut read = device.read_exact_at(0, &mut buf);
+        assert!(block_on(poll_once(&mut read)).is_none());
+        let resume = wait.recv_timeout(TIMEOUT).unwrap();
+        drop(read);
+        buf[0] = 2;
+        resume.send(()).unwrap();
+        drop(device);
+        assert_eq!(buf, [2]);
+    }
 
     extern "C" fn fail_read(_: *mut c_void, _: u64, _: *mut u8, _: usize) -> bool {
         false

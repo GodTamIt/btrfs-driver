@@ -32,8 +32,9 @@ typedef struct {
     size_t name_len;
 } BtrfsEntry;
 
-// Fill exactly length bytes synchronously; never retain the buffer. The context
-// and function must be safe to call from any thread until close returns.
+// Fill exactly length bytes synchronously; never retain the buffer. One worker
+// calls this function serially per device. Keep the context and function valid
+// until close returns or open fails.
 typedef bool (*BtrfsRead)(void *_Nonnull context, uint64_t offset,
                           void *_Nonnull buffer, size_t length);
 

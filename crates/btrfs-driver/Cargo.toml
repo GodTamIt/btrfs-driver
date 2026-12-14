@@ -7,17 +7,17 @@ version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[features]
-default = ["std"]
-std = []
-
 [dependencies]
+async-channel.workspace = true
+async-trait.workspace = true
+futures-lite.workspace = true
 btrfs-diskformat.workspace = true
 crc.workspace = true
 zerocopy.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

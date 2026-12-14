@@ -4,6 +4,7 @@ use std::{
 };
 
 use btrfs_driver::{Error, InodeId, Kind, Metadata, Volume};
+use tokio::runtime::{self, Runtime};
 use widestring::U16CStr;
 use windows::Win32::{
     Foundation::{
@@ -19,8 +20,8 @@ use windows::Win32::{
 use winfsp::{
     Result,
     filesystem::{
-        DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
-        VolumeInfo, WideNameInfo,
+        AsyncFileSystemContext, DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity,
+        FileSystemContext, OpenFileInfo, VolumeInfo, WideNameInfo,
     },
     host::{FileSystemHost, VolumeParams},
 };
@@ -29,13 +30,16 @@ const SECTOR_SIZE: u16 = 4096;
 
 /// Mounts the image and waits for a line of input or EOF.
 ///
-/// Dropping the host removes the mount point and joins the dispatcher before
-/// releasing the image.
+/// Dropping the host drains pending requests before unmounting and releasing
+/// the image. The runtime must outlive the host, including on error.
 pub(super) fn run(
     image: &OsStr,
     point: &OsStr,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let volume = Volume::open_image(image).map_err(|e| format!("{}: {e}", image.display()))?;
+    let runtime = Runtime::new()?;
+    let volume = runtime
+        .block_on(Volume::open_image(image))
+        .map_err(|e| format!("{}: {e}", image.display()))?;
     winfsp::winfsp_init().map_err(|_| "cannot load WinFsp; check the installation and PATH")?;
     let [a, b, c, d, ..] = volume.uuid();
     let mut params = VolumeParams::new();
@@ -45,12 +49,17 @@ pub(super) fn run(
         .sector_size(SECTOR_SIZE)
         .sectors_per_allocation_unit(1)
         .max_component_length(255)
+        .irp_capacity(100)
         .read_only_volume(true)
         .case_sensitive_search(true)
         .case_preserved_names(true)
         .unicode_on_disk(true);
 
-    let mut host = FileSystemHost::<Btrfs>::new(params, Btrfs { volume })?;
+    let context = Btrfs {
+        volume,
+        runtime: runtime.handle().clone(),
+    };
+    let mut host = FileSystemHost::<Btrfs>::new_async(params, context)?;
     host.mount(point)
         .map_err(|e| format!("{}: {e}", point.display()))?;
     host.start()?;
@@ -65,6 +74,7 @@ pub(super) fn run(
 /// WinFsp may issue simultaneous callbacks against the same immutable volume.
 struct Btrfs {
     volume: Volume,
+    runtime: runtime::Handle,
 }
 
 /// WinFsp resumes directory reads by name, independently for each open handle.
@@ -187,18 +197,6 @@ impl FileSystemContext for Btrfs {
         Ok(handle.directory.read(marker, buffer))
     }
 
-    fn read(&self, handle: &Handle, buffer: &mut [u8], offset: u64) -> Result<u32> {
-        let count = self
-            .volume
-            .read(handle.id, offset, buffer)
-            .map_err(status)?;
-        if count == 0 && !buffer.is_empty() {
-            return Err(STATUS_END_OF_FILE.into());
-        }
-        // WinFsp supplies a ULONG-sized buffer.
-        Ok(count as u32)
-    }
-
     fn create(
         &self,
         _path: &U16CStr,
@@ -224,6 +222,25 @@ impl FileSystemContext for Btrfs {
         _info: &mut FileInfo,
     ) -> Result<u32> {
         Err(STATUS_MEDIA_WRITE_PROTECTED.into())
+    }
+}
+
+impl AsyncFileSystemContext for Btrfs {
+    fn spawn_task(&self, future: impl Future<Output = ()> + Send + 'static) {
+        self.runtime.spawn(future);
+    }
+
+    async fn read_async(&self, handle: &Handle, buffer: &mut [u8], offset: u64) -> Result<u32> {
+        let count = self
+            .volume
+            .read(handle.id, offset, buffer)
+            .await
+            .map_err(status)?;
+        if count == 0 && !buffer.is_empty() {
+            return Err(STATUS_END_OF_FILE.into());
+        }
+        // WinFsp supplies a ULONG-sized buffer.
+        Ok(count as u32)
     }
 }
 

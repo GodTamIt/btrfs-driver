@@ -1,5 +1,3 @@
-use alloc::vec;
-
 use btrfs_diskformat::{
     AllocationType, Header, Item, Key, KeyPointer, KeyType, RootItem, SuperBlock,
     constants::{CHUNK_TREE_OBJECTID, CSUM_TREE_OBJECTID, FS_TREE_OBJECTID, ROOT_TREE_OBJECTID},
@@ -38,7 +36,7 @@ pub(crate) struct Roots {
 impl Roots {
     /// Completes address translation, then follows the root tree to the file
     /// and checksum trees. No other subvolume is selected implicitly.
-    pub(crate) fn load(storage: &mut Storage, sb: &SuperBlock) -> Result<Self> {
+    pub(crate) async fn load(storage: &mut Storage, sb: &SuperBlock) -> Result<Self> {
         let chunk_tree = Tree {
             owner: CHUNK_TREE_OBJECTID,
             root: Block {
@@ -48,13 +46,16 @@ impl Roots {
             },
         };
         let mut chunks = ChunkMap::default();
-        chunk_tree.visit(storage, sb, |key, data| {
-            if key.key_type == KeyType::ChunkItem as u8 && !chunks.insert(sb, key, data)?.is_empty()
-            {
-                return Err(Error::Corrupt);
-            }
-            Ok(())
-        })?;
+        chunk_tree
+            .visit(storage, sb, |key, data| {
+                if key.key_type == KeyType::ChunkItem as u8
+                    && !chunks.insert(sb, key, data)?.is_empty()
+                {
+                    return Err(Error::Corrupt);
+                }
+                Ok(())
+            })
+            .await?;
         storage.install(chunks)?;
 
         let root_tree = Tree {
@@ -67,31 +68,33 @@ impl Roots {
         };
         let mut files = None;
         let mut checksums = None;
-        root_tree.visit(storage, sb, |key, data| {
-            let owner = key.objectid.get();
-            if key.key_type == KeyType::RootItem as u8
-                && matches!(owner, FS_TREE_OBJECTID | CSUM_TREE_OBJECTID)
-            {
-                let item = RootItem::read_from_bytes(data).map_err(|_| Error::Corrupt)?;
-                if key.offset.get() != 0 || item.generation > sb.generation {
-                    return Err(Error::Corrupt);
+        root_tree
+            .visit(storage, sb, |key, data| {
+                let owner = key.objectid.get();
+                if key.key_type == KeyType::RootItem as u8
+                    && matches!(owner, FS_TREE_OBJECTID | CSUM_TREE_OBJECTID)
+                {
+                    let item = RootItem::read_from_bytes(data).map_err(|_| Error::Corrupt)?;
+                    if key.offset.get() != 0 || item.generation > sb.generation {
+                        return Err(Error::Corrupt);
+                    }
+                    let tree = Tree {
+                        owner,
+                        root: Block {
+                            addr: Logical(item.bytenr.get()),
+                            generation: item.generation.get(),
+                            level: item.level,
+                        },
+                    };
+                    if owner == FS_TREE_OBJECTID {
+                        files = Some((item.root_dirid.get(), tree));
+                    } else {
+                        checksums = Some(tree);
+                    }
                 }
-                let tree = Tree {
-                    owner,
-                    root: Block {
-                        addr: Logical(item.bytenr.get()),
-                        generation: item.generation.get(),
-                        level: item.level,
-                    },
-                };
-                if owner == FS_TREE_OBJECTID {
-                    files = Some((item.root_dirid.get(), tree));
-                } else {
-                    checksums = Some(tree);
-                }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })
+            .await?;
         let (directory, files) = files.ok_or(Error::Corrupt)?;
         Ok(Self {
             directory,
@@ -113,7 +116,7 @@ impl Tree {
     /// Each payload is borrowed for the duration of the callback. Traversal
     /// stops at the first error and returns [`Error::Unsupported`] if tree
     /// blocks exceed 16 MiB.
-    pub(crate) fn visit(
+    pub(crate) async fn visit(
         &self,
         storage: &Storage,
         sb: &SuperBlock,
@@ -126,7 +129,7 @@ impl Tree {
             previous: None,
             remaining: (16 << 20) / sb.nodesize.get(),
         };
-        walk.block(self.root, None, &mut visit)
+        walk.block(self.root, None, &mut visit).await
     }
 }
 
@@ -139,7 +142,7 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn block(
+    async fn block(
         &mut self,
         block: Block,
         first: Option<Order>,
@@ -155,16 +158,18 @@ impl Walk<'_> {
         } else {
             AllocationType::METADATA
         };
-        self.storage.read(block.addr, class, &mut bytes, |buf| {
-            valid_metadata(buf)
-                && Header::try_read_from_prefix(buf).is_ok_and(|(header, _)| {
-                    header.fs_uuid == self.sb.fsid
-                        && header.logical_address.get() == block.addr.0
-                        && header.tree_id.get() == self.owner
-                        && header.generation.get() == block.generation
-                        && header.level == block.level
-                })
-        })?;
+        self.storage
+            .read(block.addr, class, &mut bytes, |buf| {
+                valid_metadata(buf)
+                    && Header::try_read_from_prefix(buf).is_ok_and(|(header, _)| {
+                        header.fs_uuid == self.sb.fsid
+                            && header.logical_address.get() == block.addr.0
+                            && header.tree_id.get() == self.owner
+                            && header.generation.get() == block.generation
+                            && header.level == block.level
+                    })
+            })
+            .await?;
         let (header, body) = Header::try_read_from_prefix(&bytes).map_err(|_| Error::Corrupt)?;
         let count = header.num_items.get() as usize;
         if count == 0 && (block.level != 0 || first.is_some()) {
@@ -188,7 +193,7 @@ impl Walk<'_> {
                     generation: pointer.generation.get(),
                     level: block.level - 1,
                 };
-                self.block(child, Some(lower), visit)?;
+                Box::pin(self.block(child, Some(lower), visit)).await?;
             } else {
                 let (item, rest) = Item::read_from_prefix(table).map_err(|_| Error::Corrupt)?;
                 table = rest;

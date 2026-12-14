@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 use btrfs_diskformat::{
     AllocationType, Chunk, Key, KeyType, ReplicationPolicy, Stripe, SuperBlock,
@@ -156,7 +156,7 @@ impl Storage {
     ///
     /// For DUP, retries the second copy if the first read fails or `valid`
     /// returns `false`. On error, the contents of `buf` are unspecified.
-    pub(crate) fn read(
+    pub(crate) async fn read(
         &self,
         addr: Logical,
         class: AllocationType,
@@ -180,7 +180,7 @@ impl Storage {
         let mut failure = Error::Io;
         for base in [Some(mapping.first), mapping.second].into_iter().flatten() {
             let offset = base + (addr.0 - start.0);
-            if self.device.read_exact_at(offset, buf).is_ok() {
+            if self.device.read_exact_at(offset, buf).await.is_ok() {
                 if valid(buf) {
                     return Ok(());
                 }

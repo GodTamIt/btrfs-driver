@@ -11,6 +11,10 @@ access, subject to the image's UIDs, GIDs, and mode bits.
 The adapter reports the modification time for all three Unix file timestamps.
 Block counts reflect the inode's allocated bytes. Available space is zero.
 
+Each mount runs file reads on its own Tokio runtime. Up to 16 reads of at
+most 1 MiB each can run concurrently. The server waits for outstanding
+replies before exiting.
+
 ## Mount an image
 
 From the workspace root, as an ordinary user with access to `/dev/fuse` and
@@ -34,8 +38,9 @@ rmdir mnt
 ## Mount tests
 
 The tests require `mkfs.btrfs` from `btrfs-progs`. They exercise both
-[shared images](../../docs/VALIDATION.md), non-UTF-8 names, and Linux error
-codes. If `BTRFS_FIXTURES` is unset, the tests generate the images locally:
+[shared images](../../docs/VALIDATION.md), concurrent reads at different
+offsets, non-UTF-8 names, and Linux error codes. If `BTRFS_FIXTURES` is unset,
+the tests generate the images locally:
 
 ```sh
 cargo test -p btrfs-fuse --test mount -- --ignored

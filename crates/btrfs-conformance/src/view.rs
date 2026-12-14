@@ -10,7 +10,7 @@ use crate::Result;
 
 /// Operations observable both through the Rust reader and a native filesystem.
 /// Paths are fixture-relative UTF-8 names with `/` separating components.
-pub(super) trait View {
+pub(super) trait View: Sync {
     /// Returns the file type and size in bytes, or `None` for a missing name.
     fn stat(&self, path: &str) -> Result<Option<(Kind, u64)>>;
     /// Lists the direct children of `path`, excluding `.` and `..`.
@@ -37,19 +37,25 @@ pub(super) trait View {
         if self.stat(path)? != Some((Kind::File, len as u64)) {
             return Err(format!("/{path}: expected a {len}-byte file").into());
         }
-        for (start, count) in [
-            (0, len + 1),
-            (4095, 8194),
-            (len.saturating_sub(5), 16),
-            (len, 1),
-        ] {
+        let check = |start: usize, count: usize| -> Result<()> {
             let end = (start + count).min(len);
             let actual = self.read(path, start as u64, count)?;
             if actual != expected[start.min(len)..end] {
                 return Err(format!("/{path}: incorrect read at {start} for {count} bytes").into());
             }
+            Ok(())
+        };
+        if len > 8192 {
+            // A shared seek cursor can return another reader's bytes.
+            std::thread::scope(|scope| -> Result<()> {
+                let prefix = scope.spawn(|| check(4095, 8194));
+                check(len - 8192, 8194)?;
+                prefix.join().map_err(|_| "concurrent read panicked")?
+            })?;
         }
-        Ok(())
+        check(0, len + 1)?;
+        check(len.saturating_sub(5), 16)?;
+        check(len, 1)
     }
 }
 
@@ -77,7 +83,7 @@ impl View for Volume {
 
     fn read(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         let mut buf = vec![0; len];
-        let n = self.read(lookup(self, path)?, offset, &mut buf)?;
+        let n = futures_lite::future::block_on(self.read(lookup(self, path)?, offset, &mut buf))?;
         buf.truncate(n);
         Ok(buf)
     }

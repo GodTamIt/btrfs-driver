@@ -1,5 +1,5 @@
 //! Unprivileged tests for images created by `mkfs.btrfs`.
-#![cfg(all(target_os = "linux", feature = "std"))]
+#![cfg(target_os = "linux")]
 
 use std::{
     fs::{self, File},
@@ -38,12 +38,12 @@ fn format(image: &Path, options: &[&str], source: Option<&Path>) {
     );
 }
 
-#[test]
-fn fresh_volume_and_damaged_primary() {
+#[tokio::test]
+async fn fresh_volume_and_damaged_primary() {
     let dir = tempdir().unwrap();
     let image = dir.path().join("empty.img");
     format(&image, &[], None);
-    let volume = Volume::open_image(&image).unwrap();
+    let volume = Volume::open_image(&image).await.unwrap();
     assert_eq!(volume.total_bytes(), CAPACITY);
     assert_eq!(volume.label(), "bringup");
     let root = volume.root();
@@ -51,7 +51,10 @@ fn fresh_volume_and_damaged_primary() {
     assert_eq!(volume.lookup(root, b".."), Ok(root));
     assert_eq!(volume.lookup(root, b"absent"), Err(Error::NotFound));
     assert!(volume.entries(root).unwrap().is_empty());
-    assert_eq!(volume.read(root, 0, &mut [0]), Err(Error::IsDirectory));
+    assert_eq!(
+        volume.read(root, 0, &mut [0]).await,
+        Err(Error::IsDirectory)
+    );
     let uuid = volume.uuid();
     drop(volume);
 
@@ -62,13 +65,16 @@ fn fresh_volume_and_damaged_primary() {
             .unwrap()
     };
     damage_next();
-    assert_eq!(Volume::open_image(&image).unwrap().uuid(), uuid);
+    assert_eq!(Volume::open_image(&image).await.unwrap().uuid(), uuid);
     damage_next();
-    assert!(matches!(Volume::open_image(&image), Err(Error::Corrupt)));
+    assert!(matches!(
+        Volume::open_image(&image).await,
+        Err(Error::Corrupt)
+    ));
 }
 
-#[test]
-fn nested_files_across_leaf_sector_and_eof_boundaries() {
+#[tokio::test]
+async fn nested_files_across_leaf_sector_and_eof_boundaries() {
     let dir = tempdir().unwrap();
     let image = dir.path().join("populated.img");
     let seed = dir.path().join("seed");
@@ -83,7 +89,7 @@ fn nested_files_across_leaf_sector_and_eof_boundaries() {
         &["-n", "4096", "-s", "4096", "-m", "single"],
         Some(&seed),
     );
-    let volume = Volume::open_image(image).unwrap();
+    let volume = Volume::open_image(image).await.unwrap();
     let root = volume.root();
     assert_eq!(volume.entries(root).unwrap().len(), 151);
     let sub = volume.lookup(root, b"sub").unwrap();
@@ -97,35 +103,36 @@ fn nested_files_across_leaf_sector_and_eof_boundaries() {
     let file = volume.lookup(root, b"file-149").unwrap();
     assert_eq!(volume.entries(file), Err(Error::NotDirectory));
     let mut buf = [0xff; 10000];
-    assert_eq!(volume.read(file, 7, &mut buf), Ok(3));
+    assert_eq!(volume.read(file, 7, &mut buf).await, Ok(3));
     assert_eq!(&buf[..4], b"149\xff");
     let file = volume.lookup(sub, b"data").unwrap();
     assert_eq!(volume.metadata(file).unwrap().size, bytes.len() as u64);
     for offset in [0, 4095, 12290, 19037, 20000] {
-        let len = volume.read(file, offset, &mut buf).unwrap();
+        let len = volume.read(file, offset, &mut buf).await.unwrap();
         let tail = bytes.get(offset as usize..).unwrap_or_default();
         assert_eq!(&buf[..len], &tail[..tail.len().min(buf.len())]);
     }
-    assert_eq!(volume.read(file, u64::MAX, &mut buf), Ok(0));
+    assert_eq!(volume.read(file, u64::MAX, &mut buf).await, Ok(0));
 }
 
 /// A device that modifies reads without changing the source image.
 struct Fault<F: Fn(u64, &mut [u8])>(File, F);
 
+#[async_trait::async_trait]
 impl<F: Fn(u64, &mut [u8]) + Send + Sync> ReadDevice for Fault<F> {
     fn len_bytes(&self) -> u64 {
         CAPACITY
     }
 
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+    async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
         self.0.read_exact_at(buf, offset).map_err(|_| Error::Io)?;
         (self.1)(offset, buf);
         Ok(())
     }
 }
 
-#[test]
-fn dup_retries_a_different_physical_copy_on_checksum_failure() {
+#[tokio::test]
+async fn dup_retries_a_different_physical_copy_on_checksum_failure() {
     use std::sync::{Arc, Mutex};
 
     let dir = tempdir().unwrap();
@@ -144,15 +151,15 @@ fn dup_retries_a_different_physical_copy_on_checksum_failure() {
             }
         }
     });
-    let volume = Volume::open(device).unwrap();
+    let volume = Volume::open(device).await.unwrap();
     assert!(volume.entries(volume.root()).unwrap().is_empty());
     let reads = reads.lock().unwrap();
     assert_eq!(reads.len(), 2);
     assert_ne!(reads[0], reads[1]);
 }
 
-#[test]
-fn partial_reads_verify_the_entire_sector() {
+#[tokio::test]
+async fn partial_reads_verify_the_entire_sector() {
     let dir = tempdir().unwrap();
     let image = dir.path().join("checksum.img");
     let seed = dir.path().join("seed");
@@ -165,9 +172,106 @@ fn partial_reads_verify_the_entire_sector() {
             buf[2048] ^= 1;
         }
     }))
+    .await
     .unwrap();
     let file = volume.lookup(volume.root(), b"data").unwrap();
-    assert_eq!(volume.read(file, 0, &mut [0]), Err(Error::Corrupt));
+    assert_eq!(volume.read(file, 0, &mut [0]).await, Err(Error::Corrupt));
+}
+
+#[tokio::test]
+async fn pending_windows_can_be_cancelled_and_retried() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use futures_lite::future::poll_once;
+    use tokio::sync::mpsc;
+
+    struct Paused {
+        file: File,
+        pause: Arc<AtomicBool>,
+        reads: mpsc::UnboundedSender<(u64, usize)>,
+    }
+
+    #[async_trait::async_trait]
+    impl ReadDevice for Paused {
+        fn len_bytes(&self) -> u64 {
+            CAPACITY
+        }
+
+        async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+            if self.pause.load(Ordering::Relaxed) {
+                self.reads.send((offset, buf.len())).unwrap();
+                return std::future::pending().await;
+            }
+            self.file.read_exact_at(buf, offset).map_err(|_| Error::Io)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("pending.img");
+    let seed = dir.path().join("seed");
+    fs::create_dir(&seed).unwrap();
+    let bytes: Vec<_> = (0..100_000_u32).flat_map(u32::to_le_bytes).collect();
+    fs::write(seed.join("data"), &bytes).unwrap();
+    format(&image, &["-s", "4096"], Some(&seed));
+    let pause = Arc::new(AtomicBool::new(false));
+    let (reads, mut observed) = mpsc::unbounded_channel();
+    let volume = Volume::open(Paused {
+        file: File::open(image).unwrap(),
+        pause: pause.clone(),
+        reads,
+    })
+    .await
+    .unwrap();
+    let file = volume.lookup(volume.root(), b"data").unwrap();
+    let mut buf = vec![0; bytes.len()];
+    pause.store(true, Ordering::Relaxed);
+    let mut read = Box::pin(volume.read(file, 37, &mut buf));
+    assert!(poll_once(&mut read).await.is_none());
+    let (first, len) = observed.try_recv().unwrap();
+    let (second, _) = observed.try_recv().unwrap();
+    assert!(len > 4096);
+    assert_ne!(first, second);
+    assert!(observed.try_recv().is_err());
+    drop(read);
+
+    buf.fill(0xaa);
+    pause.store(false, Ordering::Relaxed);
+    let n = volume.read(file, 37, &mut buf).await.unwrap();
+    assert_eq!(&buf[..n], &bytes[37..]);
+    assert_eq!(&buf[n..], &[0xaa; 37]);
+}
+
+#[tokio::test]
+async fn a_batched_read_can_recover_different_sectors_from_each_copy() {
+    use std::sync::OnceLock;
+
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("dup-data.img");
+    let seed = dir.path().join("seed");
+    fs::create_dir(&seed).unwrap();
+    let bytes = [[0x31; 4096], [0x32; 4096]].concat();
+    fs::write(seed.join("data"), &bytes).unwrap();
+    format(&image, &["-s", "4096", "-d", "dup"], Some(&seed));
+    let first = OnceLock::new();
+    let device = Fault(File::open(image).unwrap(), move |offset, buf| {
+        for (i, sector) in buf.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
+            let physical = offset + i as u64 * 4096;
+            if *sector == [0x31; 4096] && physical == *first.get_or_init(|| physical)
+                || *sector == [0x32; 4096]
+                    && first.get().is_some_and(|start| physical != start + 4096)
+            {
+                sector[0] ^= 1;
+            }
+        }
+    });
+    let volume = Volume::open(device).await.unwrap();
+    let file = volume.lookup(volume.root(), b"data").unwrap();
+    let mut actual = vec![0; bytes.len()];
+    assert_eq!(volume.read(file, 0, &mut actual).await, Ok(bytes.len()));
+    assert_eq!(actual, bytes);
 }
 
 fn reseal(block: &mut [u8]) {
@@ -175,8 +279,8 @@ fn reseal(block: &mut [u8]) {
     block[..4].copy_from_slice(&sum.to_le_bytes());
 }
 
-#[test]
-fn conflicting_mirrors_cannot_hide_a_pending_log() {
+#[tokio::test]
+async fn conflicting_mirrors_cannot_hide_a_pending_log() {
     let dir = tempdir().unwrap();
     let image = dir.path().join("conflict.img");
     format(&image, &[], None);
@@ -186,7 +290,7 @@ fn conflicting_mirrors_cannot_hide_a_pending_log() {
             reseal(buf);
         }
     });
-    assert!(matches!(Volume::open(device), Err(Error::Corrupt)));
+    assert!(matches!(Volume::open(device).await, Err(Error::Corrupt)));
 }
 
 /// Modifies all copies of a filesystem leaf and recomputes their checksums.
@@ -208,8 +312,8 @@ fn change_leaf(block: &mut [u8], kind: KeyType, change: impl Fn(&mut [u8])) {
     reseal(block);
 }
 
-#[test]
-fn reject_inconsistent_file_records_even_with_valid_checksums() {
+#[tokio::test]
+async fn reject_inconsistent_file_records_even_with_valid_checksums() {
     let dir = tempdir().unwrap();
     let image = dir.path().join("inconsistent.img");
     let seed = dir.path().join("seed");
@@ -217,10 +321,10 @@ fn reject_inconsistent_file_records_even_with_valid_checksums() {
     fs::write(seed.join("one"), [1; 8192]).unwrap();
     fs::write(seed.join("two"), [2; 8192]).unwrap();
     format(&image, &["-s", "4096"], Some(&seed));
-    Volume::open_image(&image).unwrap();
-    let reject = |inject: fn(u64, &mut [u8])| {
+    Volume::open_image(&image).await.unwrap();
+    let reject = async |inject: fn(u64, &mut [u8])| {
         let device = Fault(File::open(&image).unwrap(), inject);
-        assert!(matches!(Volume::open(device), Err(Error::Corrupt)));
+        assert!(matches!(Volume::open(device).await, Err(Error::Corrupt)));
     };
     reject(|_, block| {
         change_leaf(block, KeyType::ExtentData, |bytes| {
@@ -229,14 +333,16 @@ fn reject_inconsistent_file_records_even_with_valid_checksums() {
             extent.disk_num_bytes = (extent.disk_num_bytes.get() + 4096).into();
             extent.offset = 4096.into();
         })
-    });
+    })
+    .await;
     reject(|_, block| {
         change_leaf(block, KeyType::ExtentData, |bytes| {
             let extent = FileExtentItem::try_mut_from_bytes(bytes).unwrap();
             extent.disk_bytenr = 0.into();
             extent.disk_num_bytes = 0.into();
         })
-    });
+    })
+    .await;
     reject(|_, block| {
         change_leaf(block, KeyType::DirIndex, |bytes| {
             // Swap the directory index names while leaving both inodes reachable.
@@ -247,13 +353,17 @@ fn reject_inconsistent_file_records_even_with_valid_checksums() {
                 name.copy_from_slice(b"one");
             }
         })
-    });
+    })
+    .await;
 }
 
-#[test]
-fn reject_an_unsupported_checksum_before_tree_access() {
+#[tokio::test]
+async fn reject_an_unsupported_checksum_before_tree_access() {
     let dir = tempdir().unwrap();
     let image = dir.path().join("xxhash.img");
     format(&image, &["--csum", "xxhash"], None);
-    assert!(matches!(Volume::open_image(image), Err(Error::Unsupported)));
+    assert!(matches!(
+        Volume::open_image(image).await,
+        Err(Error::Unsupported)
+    ));
 }

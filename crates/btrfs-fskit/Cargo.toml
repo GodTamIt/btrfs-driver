@@ -11,7 +11,10 @@ publish.workspace = true
 crate-type = ["staticlib"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
+async-channel.workspace = true
+async-trait.workspace = true
 btrfs-driver.workspace = true
+futures-lite.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 btrfs-conformance.workspace = true

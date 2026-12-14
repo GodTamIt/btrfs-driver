@@ -20,6 +20,10 @@ btrfs-conformance = { path = "crates/btrfs-conformance" }
 btrfs-driver = { path = "crates/btrfs-driver" }
 # DirItem and FileExtentItemHeader have not been released on crates.io yet.
 btrfs-diskformat = { git = "https://github.com/GodTamIt/btrfs-diskformat", rev = "38a9f5e84265ff5e38d5f7841361f76bc30936eb" }
+async-channel = "2"
+async-trait = "0.1"
+futures-lite = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
 crc = "3"
 zerocopy = "0.8"
 tempfile = "3"

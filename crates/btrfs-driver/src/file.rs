@@ -1,9 +1,10 @@
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use std::collections::BTreeMap;
 
 use btrfs_diskformat::{
     AllocationType, CompressionType, FileExtentItem, FileExtentItemHeader, FileExtentType, KeyType,
     SuperBlock, constants::EXTENT_CSUM_OBJECTID,
 };
+use futures_lite::future::try_zip;
 use zerocopy::TryFromBytes;
 
 use crate::{
@@ -21,7 +22,7 @@ pub(crate) struct Data {
 
 impl Data {
     /// Indexes checksum runs without reading the data they protect.
-    pub(crate) fn load(storage: Storage, sb: &SuperBlock, tree: &Tree) -> Result<Self> {
+    pub(crate) async fn load(storage: Storage, sb: &SuperBlock, tree: &Tree) -> Result<Self> {
         let sector = u64::from(sb.sectorsize.get());
         let mut sums = BTreeMap::new();
         let mut end = 0;
@@ -41,7 +42,8 @@ impl Data {
                 .ok_or(Error::Corrupt)?;
             sums.insert(Logical(start), bytes.to_vec());
             Ok(())
-        })?;
+        })
+        .await?;
         Ok(Self {
             storage,
             sector,
@@ -49,29 +51,80 @@ impl Data {
         })
     }
 
-    /// Reads a logical range, verifying each sector in full, including partial sectors.
-    fn read(&self, mut addr: Logical, mut out: &mut [u8]) -> Result<()> {
-        let mut sector = vec![0; self.sector as usize];
+    /// Reads at most two 128 KiB windows concurrently. Interior windows start
+    /// on sector boundaries so adjacent reads never need the same sector.
+    async fn read(&self, mut addr: Logical, mut out: &mut [u8]) -> Result<()> {
+        const WINDOW: usize = 128 << 10;
         while !out.is_empty() {
-            let skip = addr.0 % self.sector;
-            let aligned = Logical(addr.0 - skip);
+            let skip = (addr.0 % self.sector) as usize;
+            let (first, rest) = out.split_at_mut(out.len().min(WINDOW - skip));
+            let (second, tail) = rest.split_at_mut(rest.len().min(WINDOW));
+            let next = Logical(addr.0 + first.len() as u64);
+            try_zip(self.window(addr, first), self.window(next, second)).await?;
+            addr = Logical(next.0 + second.len() as u64);
+            out = tail;
+        }
+        Ok(())
+    }
+
+    /// Verifies whole sectors even when only a prefix or suffix is requested.
+    async fn window(&self, addr: Logical, out: &mut [u8]) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let sector = self.sector as usize;
+        let skip = (addr.0 % self.sector) as usize;
+        if skip == 0 && out.len().is_multiple_of(sector) {
+            return self.read_aligned(addr, out).await;
+        }
+        let mut bytes = vec![0; (skip + out.len()).next_multiple_of(sector)];
+        self.read_aligned(Logical(addr.0 - skip as u64), &mut bytes)
+            .await?;
+        out.copy_from_slice(&bytes[skip..skip + out.len()]);
+        Ok(())
+    }
+
+    /// Coalesces adjacent sectors covered by the same checksum item.
+    async fn read_aligned(&self, mut start: Logical, mut remaining: &mut [u8]) -> Result<()> {
+        let sector = self.sector as usize;
+        while !remaining.is_empty() {
             let (&base, sums) = self
                 .sums
-                .range(..=aligned)
+                .range(..=start)
                 .next_back()
                 .ok_or(Error::Corrupt)?;
             let index =
-                usize::try_from((aligned.0 - base.0) / self.sector).map_err(|_| Error::Corrupt)?;
-            let expected = sums.as_chunks::<4>().0.get(index).ok_or(Error::Corrupt)?;
-            self.storage
-                .read(aligned, AllocationType::DATA, &mut sector, |bytes| {
-                    checksum(bytes) == *expected
-                })?;
-            let tail = &sector[skip as usize..];
-            let count = out.len().min(tail.len());
-            out[..count].copy_from_slice(&tail[..count]);
-            out = &mut out[count..];
-            addr.0 += count as u64;
+                usize::try_from((start.0 - base.0) / self.sector).map_err(|_| Error::Corrupt)?;
+            let sums = sums.as_chunks::<4>().0.get(index..).ok_or(Error::Corrupt)?;
+            let count = sums.len().min(remaining.len() / sector);
+            if count == 0 {
+                return Err(Error::Corrupt);
+            }
+            let (run, tail) = remaining.split_at_mut(count * sector);
+            let result = self
+                .storage
+                .read(start, AllocationType::DATA, run, |buf| {
+                    buf.chunks_exact(sector)
+                        .zip(sums)
+                        .all(|(bytes, sum)| checksum(bytes) == *sum)
+                })
+                .await;
+            if count > 1 && result.is_err() {
+                // A run can cross a chunk boundary, or different DUP copies
+                // can contain the only intact versions of different sectors.
+                for (buf, sum) in run.chunks_exact_mut(sector).zip(sums) {
+                    self.storage
+                        .read(start, AllocationType::DATA, buf, |bytes| {
+                            checksum(bytes) == *sum
+                        })
+                        .await?;
+                    start.0 += self.sector;
+                }
+            } else {
+                result?;
+                start.0 += run.len() as u64;
+            }
+            remaining = tail;
         }
         Ok(())
     }
@@ -160,7 +213,7 @@ impl Extents {
     }
 
     /// Fills a range already clipped to the file size. Untouched gaps read as zero.
-    pub(crate) fn read(&self, data: &Data, offset: u64, out: &mut [u8]) -> Result<()> {
+    pub(crate) async fn read(&self, data: &Data, offset: u64, out: &mut [u8]) -> Result<()> {
         out.fill(0);
         let end = offset + out.len() as u64;
         let first = self.0.partition_point(|extent| extent.end <= offset);
@@ -174,7 +227,7 @@ impl Extents {
             let skip = from - extent.start;
             match &extent.source {
                 Source::Inline(bytes) => part.copy_from_slice(&bytes[skip as usize..to as usize]),
-                Source::Disk(addr) => data.read(Logical(addr.0 + skip), part)?,
+                Source::Disk(addr) => data.read(Logical(addr.0 + skip), part).await?,
                 Source::Hole => {}
             }
         }

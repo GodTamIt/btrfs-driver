@@ -9,9 +9,10 @@ publish.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 btrfs-driver.workspace = true
+tokio.workspace = true
 widestring.workspace = true
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
-winfsp = { workspace = true, features = ["windows-61"] }
+winfsp = { workspace = true, features = ["async-io", "windows-61"] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winfsp = { workspace = true, features = ["delayload"] }

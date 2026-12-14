@@ -5,7 +5,10 @@
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileExt, MetadataExt},
+    },
     path::Path,
     process::{Child, Command},
     thread,
@@ -75,7 +78,7 @@ fn linux_preserves_non_utf8_names_and_errno() -> Result<()> {
     let seed = temp.path().join("seed");
     fs::create_dir(&seed)?;
     let name = OsStr::from_bytes(b"notes-\xff");
-    let data = b"0123456789abcdef\n".repeat(16_385);
+    let data: Vec<_> = (0..1_048_577_u32).flat_map(u32::to_le_bytes).collect();
     fs::write(seed.join(name), &data)?;
     File::create_new(&image)?.set_len(256 << 20)?;
     let status = Command::new("mkfs.btrfs")
@@ -89,6 +92,20 @@ fn linux_preserves_non_utf8_names_and_errno() -> Result<()> {
             .map(|e| e.unwrap().file_name())
             .collect::<Vec<_>>();
         assert_eq!(names, [name]);
+        // Exercise deferred replies at distinct offsets before warming the page cache.
+        let file = File::open(root.join(name))?;
+        thread::scope(|scope| {
+            const CHUNK: usize = 128 << 10;
+            for (index, expected) in data.chunks(CHUNK).enumerate() {
+                let file = &file;
+                scope.spawn(move || {
+                    let offset = (index * CHUNK) as u64;
+                    let mut buf = vec![0; expected.len()];
+                    file.read_exact_at(&mut buf, offset).unwrap();
+                    assert!(buf == expected, "incorrect read at {offset}");
+                });
+            }
+        });
         assert!(fs::read(root.join(name))? == data, "file contents differ");
         assert_eq!(
             fs::read(root.join("missing")).unwrap_err().raw_os_error(),

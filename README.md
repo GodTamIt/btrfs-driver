@@ -7,6 +7,27 @@ small, disposable images containing only directories and uncompressed regular
 files. Keep the image unchanged until unmount. Do not use live filesystems,
 valuable data or untrusted media.
 
+## Rust API
+
+`Volume::open_image` and `Volume::read` are asynchronous. Directory lookup and
+metadata access use the in-memory index. The caller supplies the executor.
+
+```rust
+use btrfs_driver::{Error, Volume};
+
+async fn read_header(image: &str) -> Result<Vec<u8>, Error> {
+    let volume = Volume::open_image(image).await?;
+    let id = volume.lookup(volume.root(), b"hello.txt")?;
+    let mut bytes = vec![0; 64];
+    let n = volume.read(id, 0, &mut bytes).await?;
+    bytes.truncate(n);
+    Ok(bytes)
+}
+```
+
+See [asynchronous I/O](docs/ARCHITECTURE.md#asynchronous-io) for concurrency,
+buffer ownership, and cancellation.
+
 ## Native mounts
 
 | Host | Adapter | Verification |

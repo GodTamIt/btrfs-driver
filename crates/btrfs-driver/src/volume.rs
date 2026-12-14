@@ -1,10 +1,4 @@
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap, BTreeSet},
-    string::String,
-    vec,
-    vec::Vec,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use btrfs_diskformat::{
     DirItem, InodeFlags, InodeItem, KeyType, SuperBlock,
@@ -136,62 +130,65 @@ struct Namespace {
 }
 
 impl Namespace {
-    fn load(storage: &Storage, sb: &SuperBlock, roots: &Roots) -> Result<Self> {
+    async fn load(storage: &Storage, sb: &SuperBlock, roots: &Roots) -> Result<Self> {
         let mut nodes = BTreeMap::new();
         // DIR_ITEM buckets precede DIR_INDEX for each inode. Check both views
         // before exposing a name, even when several names share a hash.
         let mut unmatched = BTreeMap::new();
-        roots.files.visit(storage, sb, |key, bytes| {
-            let id = InodeId(key.objectid.get());
-            match KeyType::try_from(key.key_type) {
-                Ok(KeyType::InodeItem) => {
-                    if !unmatched.is_empty()
-                        || !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&id.0)
-                        || key.offset.get() != 0
-                    {
-                        return Err(Error::Corrupt);
-                    }
-                    nodes.insert(id, Node::from_item(bytes)?);
-                }
-                Ok(KeyType::DirItem | KeyType::DirIndex) => {
-                    let node = nodes.get_mut(&id).ok_or(Error::Corrupt)?;
-                    if node.metadata.kind != Kind::Directory || bytes.is_empty() {
-                        return Err(Error::Corrupt);
-                    }
-                    if key.key_type == KeyType::DirIndex as u8 {
-                        let (entry, rest) = Entry::decode(bytes)?;
-                        if !rest.is_empty() || unmatched.remove(&entry.name) != Some(entry.id) {
+        roots
+            .files
+            .visit(storage, sb, |key, bytes| {
+                let id = InodeId(key.objectid.get());
+                match KeyType::try_from(key.key_type) {
+                    Ok(KeyType::InodeItem) => {
+                        if !unmatched.is_empty()
+                            || !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&id.0)
+                            || key.offset.get() != 0
+                        {
                             return Err(Error::Corrupt);
                         }
-                        node.entries.push(entry);
-                    } else {
-                        let mut bucket = bytes;
-                        while !bucket.is_empty() {
-                            let (entry, rest) = Entry::decode(bucket)?;
-                            if unmatched.insert(entry.name, entry.id).is_some() {
+                        nodes.insert(id, Node::from_item(bytes)?);
+                    }
+                    Ok(KeyType::DirItem | KeyType::DirIndex) => {
+                        let node = nodes.get_mut(&id).ok_or(Error::Corrupt)?;
+                        if node.metadata.kind != Kind::Directory || bytes.is_empty() {
+                            return Err(Error::Corrupt);
+                        }
+                        if key.key_type == KeyType::DirIndex as u8 {
+                            let (entry, rest) = Entry::decode(bytes)?;
+                            if !rest.is_empty() || unmatched.remove(&entry.name) != Some(entry.id) {
                                 return Err(Error::Corrupt);
                             }
-                            bucket = rest;
+                            node.entries.push(entry);
+                        } else {
+                            let mut bucket = bytes;
+                            while !bucket.is_empty() {
+                                let (entry, rest) = Entry::decode(bucket)?;
+                                if unmatched.insert(entry.name, entry.id).is_some() {
+                                    return Err(Error::Corrupt);
+                                }
+                                bucket = rest;
+                            }
                         }
                     }
-                }
-                Ok(KeyType::ExtentData) => {
-                    let node = nodes.get_mut(&id).ok_or(Error::Corrupt)?;
-                    if node.metadata.kind != Kind::File {
-                        return Err(Error::Corrupt);
+                    Ok(KeyType::ExtentData) => {
+                        let node = nodes.get_mut(&id).ok_or(Error::Corrupt)?;
+                        if node.metadata.kind != Kind::File {
+                            return Err(Error::Corrupt);
+                        }
+                        node.extents.push(
+                            key.offset.get(),
+                            node.metadata.size,
+                            bytes,
+                            sb.sectorsize.get().into(),
+                        )?;
                     }
-                    node.extents.push(
-                        key.offset.get(),
-                        node.metadata.size,
-                        bytes,
-                        sb.sectorsize.get().into(),
-                    )?;
+                    Ok(KeyType::InodeRef | KeyType::InodeExtRef | KeyType::XattrItem) => {}
+                    _ => return Err(Error::Unsupported),
                 }
-                Ok(KeyType::InodeRef | KeyType::InodeExtRef | KeyType::XattrItem) => {}
-                _ => return Err(Error::Unsupported),
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })
+            .await?;
         if !unmatched.is_empty() {
             return Err(Error::Corrupt);
         }
@@ -265,14 +262,15 @@ impl Volume {
     /// use btrfs_driver::{Error, Volume};
     ///
     /// static BLANK: [u8; 131072] = [0; 131072];
-    /// assert!(matches!(Volume::open(&BLANK[..]), Err(Error::Corrupt)));
+    /// let result = futures_lite::future::block_on(Volume::open(&BLANK[..]));
+    /// assert!(matches!(result, Err(Error::Corrupt)));
     /// ```
-    pub fn open(device: impl ReadDevice + 'static) -> Result<Self> {
-        let sb = superblock::select(&device)?;
+    pub async fn open(device: impl ReadDevice + 'static) -> Result<Self> {
+        let sb = superblock::select(&device).await?;
         let mut storage = Storage::new(Box::new(device), &sb)?;
-        let roots = Roots::load(&mut storage, &sb)?;
-        let namespace = Namespace::load(&storage, &sb, &roots)?;
-        let data = Data::load(storage, &sb, &roots.checksums)?;
+        let roots = Roots::load(&mut storage, &sb).await?;
+        let namespace = Namespace::load(&storage, &sb, &roots).await?;
+        let data = Data::load(storage, &sb, &roots.checksums).await?;
         let end = sb
             .label
             .iter()
@@ -374,6 +372,8 @@ impl Volume {
     ///
     /// Returns zero at or beyond EOF. Only the returned prefix is modified on
     /// success. Holes read as zeros; even partial reads verify full sectors.
+    /// Concurrent reads are independent. Dropping a pending read releases `buf`
+    /// immediately, but its contents may have changed.
     ///
     /// # Errors
     ///
@@ -386,13 +386,13 @@ impl Volume {
     /// ```
     /// use btrfs_driver::{Error, InodeId, Volume};
     ///
-    /// fn has_png_signature(volume: &Volume, id: InodeId) -> Result<bool, Error> {
+    /// async fn has_png_signature(volume: &Volume, id: InodeId) -> Result<bool, Error> {
     ///     let mut signature = [0; 8];
-    ///     let n = volume.read(id, 0, &mut signature)?;
+    ///     let n = volume.read(id, 0, &mut signature).await?;
     ///     Ok(&signature[..n] == b"\x89PNG\r\n\x1a\n")
     /// }
     /// ```
-    pub fn read(&self, id: InodeId, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    pub async fn read(&self, id: InodeId, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let node = self.node(id)?;
         if node.metadata.kind != Kind::File {
             return Err(Error::IsDirectory);
@@ -402,7 +402,9 @@ impl Volume {
             .size
             .saturating_sub(offset)
             .min(buf.len() as u64) as usize;
-        node.extents.read(&self.data, offset, &mut buf[..len])?;
+        node.extents
+            .read(&self.data, offset, &mut buf[..len])
+            .await?;
         Ok(len)
     }
 }

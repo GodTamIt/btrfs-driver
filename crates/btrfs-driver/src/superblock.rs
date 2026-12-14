@@ -69,7 +69,7 @@ impl SuperblockLocation {
 
 /// Selects the newest valid superblock and checks its features and geometry.
 /// Returns an error if copies of the same generation disagree.
-pub(crate) fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
+pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
     // The copies differ in checksum and physical address. Compare the FSID
     // separately, then require the rest of a generation to agree byte for byte.
     const BODY: usize = core::mem::offset_of!(SuperBlock, flags);
@@ -79,7 +79,7 @@ pub(crate) fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
     for location in SuperblockLocation::candidates(device.len_bytes()) {
         let offset = location.byte_offset();
         let mut bytes = [0; SuperblockLocation::BYTE_LEN];
-        if device.read_exact_at(offset, &mut bytes).is_err() {
+        if device.read_exact_at(offset, &mut bytes).await.is_err() {
             failure = Error::Io;
             continue;
         }

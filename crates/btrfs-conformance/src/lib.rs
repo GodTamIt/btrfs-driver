@@ -79,7 +79,7 @@ impl Fixture {
     }
 
     fn check_image(self, path: &Path) -> Result<()> {
-        let volume = Volume::open_image(path)?;
+        let volume = futures_lite::future::block_on(Volume::open_image(path))?;
         if volume.total_bytes() != CAPACITY || volume.label() != self.label() {
             return Err(format!("unexpected size or label for {}", path.display()).into());
         }

@@ -11,6 +11,7 @@ publish.workspace = true
 btrfs-driver.workspace = true
 fuser.workspace = true
 libc.workspace = true
+tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 btrfs-conformance.workspace = true

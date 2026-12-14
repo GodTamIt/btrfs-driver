@@ -106,9 +106,15 @@ umount "$mp" && hdiutil detach "$disk" && rmdir "$mp"
 ## Boundaries and verification
 
 [Apple's FSKit sample](https://developer.apple.com/documentation/fskit/building-a-passthrough-file-system)
-describes the extension lifecycle and packaging. The Swift reader retains its
-resource through the last callback, serializes [physical reads](https://developer.apple.com/documentation/fskit/fsblockdeviceresource)
-and copies byte names before releasing the Rust view. Directory cookies are
+describes the extension lifecycle and packaging. The C interface is synchronous:
+open and file reads block the calling thread while Rust polls the driver futures.
+Each device has one worker that performs synchronous [physical reads](https://developer.apple.com/documentation/fskit/fsblockdeviceresource)
+through Swift. Requests use a bounded queue. The worker returns an owned buffer
+for each read, so cancellation never leaves the caller's buffer with the worker.
+Close and failed open both wait for the worker to exit before Swift releases
+the device context.
+
+Swift copies byte names before releasing the Rust view. Directory cookies are
 indices in that immutable view; [dot entries](https://developer.apple.com/documentation/fskit/fsvolume/operations/enumeratedirectory(_:startingat:verifier:attributes:packer:replyhandler:))
 are included only without attribute requests. The adapter reports modification
 time, not unavailable timestamps or physical allocation; no free space is

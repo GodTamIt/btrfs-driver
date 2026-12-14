@@ -11,6 +11,10 @@ and names ending in a dot or space.
 The adapter does not translate Unix permissions to Windows ACLs. Anyone with
 access to the mount can read its contents. Available space is zero.
 
+Each mount uses one Tokio runtime and configures WinFsp for up to 100 pending
+requests. File reads fill WinFsp's buffers directly. The host waits for pending
+callbacks to finish before it unmounts.
+
 ## Build and run on Windows x64
 
 Install [WinFsp 2.1](https://winfsp.dev/), Rust for `x86_64-pc-windows-msvc`,

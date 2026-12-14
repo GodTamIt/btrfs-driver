@@ -2,6 +2,7 @@ use std::{
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::Path,
+    sync::Arc,
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -11,15 +12,31 @@ use fuser::{
     LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen,
     ReplyStatfs, Request,
 };
+use tokio::{
+    runtime::{Handle, Runtime},
+    sync::Semaphore,
+};
 
 const TTL: Duration = Duration::from_secs(60);
+const MAX_READ: u32 = 1 << 20;
+const MAX_READS: u32 = 16;
 
 /// Mounts `image` read-only and blocks until the filesystem is unmounted.
 pub(super) fn mount(image: &Path, mountpoint: &Path) -> Result<(), String> {
-    let volume = Volume::open_image(image).map_err(|e| format!("{}: {e}", image.display()))?;
+    let runtime = Runtime::new().map_err(|e| e.to_string())?;
+    let volume = runtime
+        .block_on(Volume::open_image(image))
+        .map_err(|e| format!("{}: {e}", image.display()))?;
+    let slots = Arc::new(Semaphore::new(MAX_READS as usize));
+    let filesystem = Image {
+        volume: Arc::new(volume),
+        runtime: runtime.handle().clone(),
+        slots: slots.clone(),
+    };
     let mut config = Config::default();
     config.mount_options.extend([
         MountOption::FSName("btrfs-fuse".into()),
+        MountOption::CUSTOM(format!("max_read={MAX_READ}")),
         MountOption::RO,
         MountOption::DefaultPermissions,
         MountOption::NoDev,
@@ -27,12 +44,16 @@ pub(super) fn mount(image: &Path, mountpoint: &Path) -> Result<(), String> {
         MountOption::NoExec,
         MountOption::AutoUnmount,
     ]);
-    fuser::mount(Image { volume }, mountpoint, &config)
-        .map_err(|e| format!("{}: {e}", mountpoint.display()))
+    let result = fuser::mount(filesystem, mountpoint, &config);
+    // Dispatch has stopped, but deferred replies can still own the FUSE channel.
+    let _drained = runtime.block_on(slots.acquire_many(MAX_READS));
+    result.map_err(|e| format!("{}: {e}", mountpoint.display()))
 }
 
 struct Image {
-    volume: Volume,
+    volume: Arc<Volume>,
+    runtime: Handle,
+    slots: Arc<Semaphore>,
 }
 
 impl Image {
@@ -144,21 +165,26 @@ impl Filesystem for Image {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let id = self.inode(ino);
-        let mut buf = vec![0; size as usize];
-        let mut filled = 0;
-        // A short cached FUSE reply would zero-fill the rest of the request.
-        while filled < buf.len() {
-            match self
-                .volume
-                .read(id, offset + filled as u64, &mut buf[filled..])
-            {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(error) => return reply.error(errno(error)),
-            }
+        if size == 0 {
+            return reply.data(&[]);
         }
-        reply.data(&buf[..filled]);
+        if size > MAX_READ {
+            return reply.error(Errno::EIO);
+        }
+        // Reserve before spawning so a busy mount cannot queue unbounded tasks.
+        let Ok(slot) = self.runtime.block_on(self.slots.clone().acquire_owned()) else {
+            return reply.error(Errno::EIO);
+        };
+        let id = self.inode(ino);
+        let volume = self.volume.clone();
+        self.runtime.spawn(async move {
+            let _slot = slot;
+            let mut buf = vec![0; size as usize];
+            match volume.read(id, offset, &mut buf).await {
+                Ok(n) => reply.data(&buf[..n]),
+                Err(error) => reply.error(errno(error)),
+            }
+        });
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
