@@ -31,8 +31,12 @@ jobs:
       - name: Wrap the populated fixture in a fixed virtual disk
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-utils
+          sudo apt-get install -y --no-install-recommends qemu-utils fdisk
           qemu-img convert -f raw -O vpc -o subformat=fixed,force_size=on fixtures/populated.img fixtures/virtual.vhd
+          truncate -s 258M partition.raw
+          printf 'label: dos\nstart=2048, size=524288, type=7\n' | sfdisk partition.raw
+          dd if=fixtures/populated.img of=partition.raw bs=1M seek=1 conv=notrunc
+          qemu-img convert -f raw -O vpc -o subformat=fixed,force_size=on partition.raw fixtures/partition.vhd
       - name: Check large trees and sparse files past 4 GiB
         run: nix shell --inputs-from path:./nix nixpkgs#btrfs-progs -c cargo test --locked -p btrfs-driver --test cache -- --ignored
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -122,6 +126,15 @@ jobs:
           BTRFS_FIXTURES: ${{ github.workspace }}/fixtures
           BTRFS_COMPAT: ${{ github.workspace }}/compat
         run: cargo test --locked -p ${{ runner.os == 'Windows' && 'btrfs-winfsp' || 'btrfs-fuse' }} --test mount -- --ignored --nocapture
+      - name: Commit file changes through WinFsp on a private image
+        if: runner.os == 'Windows'
+        env:
+          BTRFS_FIXTURES: ${{ github.workspace }}/fixtures
+        run: cargo test --locked -p btrfs-winfsp --test write -- --ignored --nocapture
+      - name: Write through WinFsp to a partition on a private virtual disk
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-volume-write.ps1
       - name: Read the attached Windows virtual disk through the device backend
         if: runner.os == 'Windows'
         shell: pwsh
