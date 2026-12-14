@@ -116,5 +116,12 @@ git branch --set-upstream-to=origin/main main
 From `btrfs-driver/`, use `git worktree add -b my-change my-change main` for a
 new branch. Run Cargo from `main/` or `my-change/`, not the bare parent.
 
+## License
+
+This project's source is licensed under the [BSD 2-Clause license](LICENSE-BSD),
+like [btrfs-diskformat]. Dependencies retain their own licenses. In particular,
+the Windows executable links GPL-3.0 bindings; see [WinFsp licensing](crates/btrfs-winfsp/README.md#licensing)
+before redistributing it.
+
 [FSKit]: https://developer.apple.com/documentation/fskit
 [btrfs-diskformat]: https://github.com/GodTamIt/btrfs-diskformat

@@ -2,6 +2,7 @@
 name = "btrfs-fskit"
 description = "Read-only FSKit block device adapter for macOS"
 edition.workspace = true
+license.workspace = true
 version.workspace = true
 repository.workspace = true
 publish.workspace = true

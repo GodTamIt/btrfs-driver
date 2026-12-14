@@ -2,6 +2,7 @@
 name = "btrfs-fuse"
 description = "Read-only Linux FUSE mount for Btrfs images"
 edition.workspace = true
+license.workspace = true
 version.workspace = true
 repository.workspace = true
 publish.workspace = true

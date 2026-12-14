@@ -2,6 +2,7 @@
 name = "btrfs-driver"
 description = "Shared filesystem logic for the cross-platform Btrfs driver"
 edition.workspace = true
+license.workspace = true
 version.workspace = true
 repository.workspace = true
 publish.workspace = true

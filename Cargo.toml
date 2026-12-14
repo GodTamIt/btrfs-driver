@@ -9,6 +9,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
+license = "BSD-2-Clause"
 version = "0.0.1"
 repository = "https://github.com/GodTamIt/btrfs-driver"
 publish = false
