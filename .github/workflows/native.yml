@@ -95,6 +95,10 @@ jobs:
           name: btrfs-compat
       - name: Check images without mounting
         run: cargo run --locked -p btrfs-conformance -- check fixtures
+      - name: Commit and reopen a private image copy
+        env:
+          BTRFS_FIXTURES: ${{ github.workspace }}/fixtures
+        run: cargo test --locked -p btrfs-conformance --test transaction -- --ignored --nocapture
       - name: Extract the compatibility matrix
         run: tar -xzf compat.tar.gz
       - name: Check all checksum and compression combinations
