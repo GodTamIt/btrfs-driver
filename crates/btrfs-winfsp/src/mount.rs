@@ -276,6 +276,7 @@ mod tests {
     const FILE: Metadata = Metadata {
         kind: Kind::File,
         size: 4097,
+        allocated: 8192,
         mode: 0o100644,
         uid: 1000,
         gid: 1000,

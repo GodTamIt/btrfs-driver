@@ -193,7 +193,7 @@ fn file_attr(ino: INodeNo, metadata: Metadata) -> Result<FileAttr, Errno> {
     Ok(FileAttr {
         ino,
         size: metadata.size,
-        blocks: metadata.size.div_ceil(512),
+        blocks: metadata.allocated.div_ceil(512),
         atime: modified,
         mtime: modified,
         ctime: modified,
@@ -227,7 +227,8 @@ mod tests {
     fn stat_keeps_mode_bits_and_pre_epoch_time() {
         let file = Metadata {
             kind: Kind::File,
-            size: 513,
+            size: 8192,
+            allocated: 4096,
             mode: libc::S_IFREG | 0o6754,
             uid: 1000,
             gid: 1001,
@@ -238,7 +239,7 @@ mod tests {
         assert_eq!(attr.kind, FileType::RegularFile);
         assert_eq!(attr.perm, 0o6754);
         assert_eq!((attr.uid, attr.gid, attr.nlink), (1000, 1001, 2));
-        assert_eq!(attr.blocks, 2);
+        assert_eq!(attr.blocks, 8);
         assert_eq!(attr.mtime, UNIX_EPOCH - Duration::from_secs(1));
     }
 }

@@ -7,7 +7,7 @@ and keep the image unchanged until unmount. The mount is read-only, `noexec`,
 UIDs, GIDs and mode bits. Other platforms exit with an unsupported-host error.
 
 The adapter reports modification time for all three Unix file timestamps,
-estimates block counts from file size and reports no space available for writes.
+uses the inode's allocated bytes for block counts and reports no space available for writes.
 
 From the workspace root, as an ordinary user with access to `/dev/fuse` and
 `fusermount3` 3.15 or newer (for automatic unmount on exit):

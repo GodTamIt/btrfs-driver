@@ -42,6 +42,8 @@ pub struct Metadata {
     pub kind: Kind,
     /// Length in bytes; for directories this is the Btrfs directory size, not an entry count.
     pub size: u64,
+    /// Bytes charged to the inode, excluding holes and extra physical replicas.
+    pub allocated: u64,
     /// Unix mode bits, including the file type.
     pub mode: u32,
     /// Numeric owner ID recorded on disk.
@@ -85,6 +87,7 @@ impl Node {
             kind,
             mode,
             size: item.size.get(),
+            allocated: item.nbytes.get(),
             uid: item.uid.get(),
             gid: item.gid.get(),
             nlink: item.nlink.get(),
@@ -96,16 +99,19 @@ impl Node {
             extents: Extents::default(),
         })
     }
+}
 
-    fn add_entry(&mut self, bytes: &[u8]) -> Result<()> {
-        let (item, name) = DirItem::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+impl Entry {
+    fn decode(bytes: &[u8]) -> Result<(Self, &[u8])> {
+        let (item, rest) = DirItem::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+        let (name, tail) = rest
+            .split_at_checked(item.name_len.get().into())
+            .ok_or(Error::Corrupt)?;
         if item.location.key_type != KeyType::InodeItem as u8 {
             return Err(Error::Unsupported);
         }
-        if self.metadata.kind != Kind::Directory
-            || item.location.offset.get() != 0
+        if item.location.offset.get() != 0
             || item.data_len.get() != 0
-            || usize::from(item.name_len.get()) != name.len()
             || !(1..=255).contains(&name.len())
             || matches!(name, b"." | b"..")
             || name.contains(&0)
@@ -113,11 +119,13 @@ impl Node {
         {
             return Err(Error::Corrupt);
         }
-        self.entries.push(Entry {
-            id: InodeId(item.location.objectid.get()),
-            name: name.to_vec(),
-        });
-        Ok(())
+        Ok((
+            Self {
+                id: InodeId(item.location.objectid.get()),
+                name: name.to_vec(),
+            },
+            tail,
+        ))
     }
 }
 
@@ -132,19 +140,42 @@ struct Namespace {
 impl Namespace {
     fn load(storage: &Storage, sb: &SuperBlock, roots: &Roots) -> Result<Self> {
         let mut nodes = BTreeMap::new();
+        // DIR_ITEM buckets precede DIR_INDEX for each inode. Check both views
+        // before exposing a name, even when several names share a hash.
+        let mut unmatched = BTreeMap::new();
         roots.files.visit(storage, sb, |key, bytes| {
             let id = InodeId(key.objectid.get());
             match KeyType::try_from(key.key_type) {
                 Ok(KeyType::InodeItem) => {
-                    if !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&id.0)
+                    if !unmatched.is_empty()
+                        || !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&id.0)
                         || key.offset.get() != 0
                     {
                         return Err(Error::Corrupt);
                     }
                     nodes.insert(id, Node::from_item(bytes)?);
                 }
-                Ok(KeyType::DirIndex) => {
-                    nodes.get_mut(&id).ok_or(Error::Corrupt)?.add_entry(bytes)?
+                Ok(KeyType::DirItem | KeyType::DirIndex) => {
+                    let node = nodes.get_mut(&id).ok_or(Error::Corrupt)?;
+                    if node.metadata.kind != Kind::Directory || bytes.is_empty() {
+                        return Err(Error::Corrupt);
+                    }
+                    if key.key_type == KeyType::DirIndex as u8 {
+                        let (entry, rest) = Entry::decode(bytes)?;
+                        if !rest.is_empty() || unmatched.remove(&entry.name) != Some(entry.id) {
+                            return Err(Error::Corrupt);
+                        }
+                        node.entries.push(entry);
+                    } else {
+                        let mut bucket = bytes;
+                        while !bucket.is_empty() {
+                            let (entry, rest) = Entry::decode(bucket)?;
+                            if unmatched.insert(entry.name, entry.id).is_some() {
+                                return Err(Error::Corrupt);
+                            }
+                            bucket = rest;
+                        }
+                    }
                 }
                 Ok(KeyType::ExtentData) => {
                     let node = nodes.get_mut(&id).ok_or(Error::Corrupt)?;
@@ -158,35 +189,33 @@ impl Namespace {
                         sb.sectorsize.get().into(),
                     )?;
                 }
-                // DIR_INDEX already contains each name exactly once, without hash collisions.
-                Ok(
-                    KeyType::DirItem
-                    | KeyType::InodeRef
-                    | KeyType::InodeExtRef
-                    | KeyType::XattrItem,
-                ) => {}
+                Ok(KeyType::InodeRef | KeyType::InodeExtRef | KeyType::XattrItem) => {}
                 _ => return Err(Error::Unsupported),
             }
             Ok(())
         })?;
+        if !unmatched.is_empty() {
+            return Err(Error::Corrupt);
+        }
+        for node in nodes.values_mut() {
+            // mkfs can charge the initial tree block to the empty root directory.
+            if node.metadata.kind == Kind::File
+                && node.extents.allocated() != node.metadata.allocated
+            {
+                return Err(Error::Corrupt);
+            }
+            node.entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        }
         let root = InodeId(roots.directory);
         let mut parents = BTreeMap::from([(root, root)]);
         let mut pending = vec![root];
         let mut reachable = BTreeSet::from([root]);
         while let Some(id) = pending.pop() {
-            let node = nodes.get_mut(&id).ok_or(Error::Corrupt)?;
+            let node = nodes.get(&id).ok_or(Error::Corrupt)?;
             if node.metadata.kind != Kind::Directory {
                 return Err(Error::Corrupt);
             }
-            node.entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-            if node
-                .entries
-                .windows(2)
-                .any(|pair| pair[0].name == pair[1].name)
-            {
-                return Err(Error::Corrupt);
-            }
-            for entry in &nodes[&id].entries {
+            for entry in &node.entries {
                 let child = nodes.get(&entry.id).ok_or(Error::Corrupt)?;
                 reachable.insert(entry.id);
                 if child.metadata.kind == Kind::Directory {

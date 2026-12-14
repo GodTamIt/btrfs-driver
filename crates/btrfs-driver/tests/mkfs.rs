@@ -3,13 +3,20 @@
 
 use std::{
     fs::{self, File},
+    mem::offset_of,
     os::unix::fs::FileExt,
     path::Path,
     process::Command,
 };
 
+use btrfs_diskformat::{
+    DirItem, FileExtentItem, Header, Item, KeyType, SuperBlock,
+    constants::{CSUM_SIZE, FS_TREE_OBJECTID, SUPERBLOCK_ADDRS},
+};
 use btrfs_driver::{Error, Kind, ReadDevice, Volume};
+use crc::{CRC_32_ISCSI, Crc};
 use tempfile::tempdir;
+use zerocopy::{FromBytes, TryFromBytes};
 
 const CAPACITY: u64 = 256 << 20;
 
@@ -102,19 +109,17 @@ fn nested_files_across_leaf_sector_and_eof_boundaries() {
     assert_eq!(volume.read(file, u64::MAX, &mut buf), Ok(0));
 }
 
-/// Corrupt one byte *outside* the caller's requested range in a known sector.
-struct DamagedSector(File);
+/// Inject faults at the device boundary without changing the source image.
+struct Fault(File, fn(u64, &mut [u8]));
 
-impl ReadDevice for DamagedSector {
+impl ReadDevice for Fault {
     fn len_bytes(&self) -> u64 {
         CAPACITY
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
         self.0.read_exact_at(buf, offset).map_err(|_| Error::Io)?;
-        if buf.starts_with(b"sector marker") {
-            buf[2048] ^= 1;
-        }
+        (self.1)(offset, buf);
         Ok(())
     }
 }
@@ -127,9 +132,96 @@ fn partial_reads_verify_the_entire_sector() {
     fs::create_dir(&seed).unwrap();
     fs::write(seed.join("data"), b"sector marker".repeat(8192)).unwrap();
     format(&image, &[], Some(&seed));
-    let volume = Volume::open(DamagedSector(File::open(image).unwrap())).unwrap();
+    let volume = Volume::open(Fault(File::open(image).unwrap(), |_, buf| {
+        // Corrupt one byte outside the requested range in the same sector.
+        if buf.starts_with(b"sector marker") {
+            buf[2048] ^= 1;
+        }
+    }))
+    .unwrap();
     let file = volume.lookup(volume.root(), b"data").unwrap();
     assert_eq!(volume.read(file, 0, &mut [0]), Err(Error::Corrupt));
+}
+
+fn reseal(block: &mut [u8]) {
+    let sum = Crc::<u32>::new(&CRC_32_ISCSI).checksum(&block[CSUM_SIZE..]);
+    block[..4].copy_from_slice(&sum.to_le_bytes());
+}
+
+#[test]
+fn conflicting_mirrors_cannot_hide_a_pending_log() {
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("conflict.img");
+    format(&image, &[], None);
+    let device = Fault(File::open(image).unwrap(), |offset, buf| {
+        if offset == SUPERBLOCK_ADDRS[1] {
+            buf[offset_of!(SuperBlock, log_root)] = 1;
+            reseal(buf);
+        }
+    });
+    assert!(matches!(Volume::open(device), Err(Error::Corrupt)));
+}
+
+/// Change the contents of an otherwise checksum-valid filesystem leaf. All
+/// copies get the same change, so replica selection cannot mask the error.
+fn change_leaf(block: &mut [u8], kind: KeyType, change: impl Fn(&mut [u8])) {
+    let Ok((header, _)) = Header::try_read_from_prefix(block) else {
+        return;
+    };
+    if header.tree_id.get() != FS_TREE_OBJECTID || header.level != 0 {
+        return;
+    }
+    let body = &mut block[size_of::<Header>()..];
+    for index in 0..header.num_items.get() as usize {
+        let (item, _) = Item::read_from_prefix(&body[index * size_of::<Item>()..]).unwrap();
+        if item.key.key_type == kind as u8 {
+            let start = item.offset.get() as usize;
+            change(&mut body[start..start + item.size.get() as usize]);
+        }
+    }
+    reseal(block);
+}
+
+#[test]
+fn reject_inconsistent_file_records_even_with_valid_checksums() {
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("inconsistent.img");
+    let seed = dir.path().join("seed");
+    fs::create_dir(&seed).unwrap();
+    fs::write(seed.join("one"), [1; 8192]).unwrap();
+    fs::write(seed.join("two"), [2; 8192]).unwrap();
+    format(&image, &["-s", "4096"], Some(&seed));
+    Volume::open_image(&image).unwrap();
+    let reject = |inject| {
+        let device = Fault(File::open(&image).unwrap(), inject);
+        assert!(matches!(Volume::open(device), Err(Error::Corrupt)));
+    };
+    reject(|_, block| {
+        change_leaf(block, KeyType::ExtentData, |bytes| {
+            // Claim the next sector belongs to this extent without changing ram_bytes.
+            let extent = FileExtentItem::try_mut_from_bytes(bytes).unwrap();
+            extent.disk_num_bytes = (extent.disk_num_bytes.get() + 4096).into();
+            extent.offset = 4096.into();
+        })
+    });
+    reject(|_, block| {
+        change_leaf(block, KeyType::ExtentData, |bytes| {
+            let extent = FileExtentItem::try_mut_from_bytes(bytes).unwrap();
+            extent.disk_bytenr = 0.into();
+            extent.disk_num_bytes = 0.into();
+        })
+    });
+    reject(|_, block| {
+        change_leaf(block, KeyType::DirIndex, |bytes| {
+            // Swap the directory index names while leaving both inodes reachable.
+            let name = &mut bytes[size_of::<DirItem>()..];
+            if name == b"one" {
+                name.copy_from_slice(b"two");
+            } else {
+                name.copy_from_slice(b"one");
+            }
+        })
+    });
 }
 
 #[test]

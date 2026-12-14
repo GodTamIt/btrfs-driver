@@ -70,7 +70,11 @@ impl SuperblockLocation {
 /// Selects the newest intact copy before deciding whether its features are
 /// supported. Falling back to an older feature set can expose a stale view.
 pub(crate) fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
+    // The copies differ in checksum and physical address. Compare the FSID
+    // separately, then require the rest of a generation to agree byte for byte.
+    const BODY: usize = core::mem::offset_of!(SuperBlock, flags);
     let mut best: Option<SuperBlock> = None;
+    let mut body = [0; SuperblockLocation::BYTE_LEN - BODY];
     let mut failure = Error::Corrupt;
     for location in SuperblockLocation::candidates(device.len_bytes()) {
         let offset = location.byte_offset();
@@ -86,8 +90,7 @@ pub(crate) fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
             continue;
         }
         if !matches!(copy.csum_type, ChecksumType::CRC32C) {
-            failure = Error::Unsupported;
-            continue;
+            return Err(Error::Unsupported);
         }
         if !valid_metadata(&bytes) {
             continue;
@@ -96,10 +99,14 @@ pub(crate) fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
             if previous.fsid != copy.fsid || previous.dev_item.uuid != copy.dev_item.uuid {
                 return Err(Error::Corrupt);
             }
+            if previous.generation == copy.generation && body != bytes[BODY..] {
+                return Err(Error::Corrupt);
+            }
             if previous.generation >= copy.generation {
                 continue;
             }
         }
+        body.copy_from_slice(&bytes[BODY..]);
         best = Some(copy);
     }
     let sb = best.ok_or(failure)?;

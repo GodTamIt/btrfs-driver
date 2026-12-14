@@ -134,6 +134,7 @@ impl Extents {
                     Source::Hole
                 } else {
                     if disk == 0
+                        || disk_len != header.ram_bytes.get()
                         || disk.checked_add(disk_len).is_none()
                         || offset.checked_add(len).is_none_or(|end| end > disk_len)
                     {
@@ -147,6 +148,16 @@ impl Extents {
         };
         self.0.push(Extent { start, end, source });
         Ok(())
+    }
+
+    /// Bytes charged to this inode, including the last sector's padding but not
+    /// holes. Disjoint file ranges keep the sum within the file address space.
+    pub(crate) fn allocated(&self) -> u64 {
+        self.0
+            .iter()
+            .filter(|extent| !matches!(extent.source, Source::Hole))
+            .map(|extent| extent.end - extent.start)
+            .sum()
     }
 
     /// Fills a range already clipped to the file size. Untouched gaps read as zero.
