@@ -305,11 +305,11 @@ mod tests {
         );
         let directory = entry.inode;
         assert_eq!(
-            btrfs_fskit_entry(volume, root, 1, false, &mut entry),
+            btrfs_fskit_entry(volume, directory, 1, false, &mut entry),
             Status::End
         );
         assert_eq!(
-            btrfs_fskit_entry(volume, root, 2, false, &mut entry),
+            btrfs_fskit_entry(volume, directory, 2, false, &mut entry),
             Status::BadCookie
         );
         let mut inode = 0;

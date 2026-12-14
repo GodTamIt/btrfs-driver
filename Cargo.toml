@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/btrfs-conformance",
     "crates/btrfs-driver",
     "crates/btrfs-fskit",
     "crates/btrfs-fuse",
@@ -15,17 +16,23 @@ repository = "https://github.com/GodTamIt/btrfs-driver"
 publish = false
 
 [workspace.dependencies]
+btrfs-conformance = { path = "crates/btrfs-conformance" }
 btrfs-driver = { path = "crates/btrfs-driver" }
 # DirItem and FileExtentItemHeader have not been released on crates.io yet.
 btrfs-diskformat = { git = "https://github.com/GodTamIt/btrfs-diskformat", rev = "38a9f5e84265ff5e38d5f7841361f76bc30936eb" }
 crc = "3"
 zerocopy = "0.8"
 tempfile = "3"
+sha2 = "0.10"
 fuser = "0.20"
 libc = "0.2"
 winfsp = { version = "0.13.2", default-features = false }
 windows = "0.61"
 widestring = "1.2"
+
+# The mount suite hashes each 256 MiB image before and after the native run.
+[profile.dev.package.sha2]
+opt-level = 3
 
 [workspace.lints.rust]
 missing_docs = "deny"

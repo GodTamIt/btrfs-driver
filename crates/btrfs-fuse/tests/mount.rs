@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use btrfs_conformance::{Result, test_mounts};
+
 const POLL: Duration = Duration::from_millis(20);
 
 /// Keep the temporary directory alive until the server is reaped, even on panic.
@@ -60,35 +62,59 @@ impl Drop for Mount<'_> {
 }
 
 #[test]
-#[ignore = "requires mkfs.btrfs, /dev/fuse and fusermount3; mounts a temporary image"]
-fn mount_read_only() {
-    let temp = tempfile::tempdir().unwrap();
+#[ignore = "requires /dev/fuse and fusermount3; mounts disposable images"]
+fn mount_read_only() -> Result<()> {
+    test_mounts(|image, fixture| with_mount(image, move |root| fixture.check_mount(root)))
+}
+
+#[test]
+#[ignore = "requires mkfs.btrfs, /dev/fuse and fusermount3"]
+fn linux_preserves_non_utf8_names_and_errno() -> Result<()> {
+    let temp = tempfile::tempdir()?;
     let image = temp.path().join("test.img");
     let seed = temp.path().join("seed");
-    let path = temp.path().join("mnt");
-    fs::create_dir_all(seed.join("docs")).unwrap();
-    fs::create_dir(&path).unwrap();
+    fs::create_dir(&seed)?;
     let name = OsStr::from_bytes(b"notes-\xff");
     let data = b"0123456789abcdef\n".repeat(16_385);
-    fs::write(seed.join("docs").join(name), &data).unwrap();
-    fs::write(seed.join("hello"), b"hello\n").unwrap();
-    File::create_new(&image)
-        .unwrap()
-        .set_len(256 << 20)
-        .unwrap();
+    fs::write(seed.join(name), &data)?;
+    File::create_new(&image)?.set_len(256 << 20)?;
     let status = Command::new("mkfs.btrfs")
         .args(["-q", "--rootdir"])
         .arg(&seed)
         .arg(&image)
-        .status()
-        .unwrap();
+        .status()?;
     assert!(status.success(), "mkfs.btrfs: {status}");
+    with_mount(&image, move |root| {
+        let names = fs::read_dir(root)?
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, [name]);
+        assert!(fs::read(root.join(name))? == data, "file contents differ");
+        assert_eq!(
+            fs::read(root.join("missing")).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        assert_eq!(
+            fs::write(root.join(name), b"overwrite")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS)
+        );
+        Ok(())
+    })
+}
 
-    let original_device = path.metadata().unwrap().dev();
+fn with_mount(
+    image: &Path,
+    verify: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().to_owned();
+    let original_device = path.metadata()?.dev();
     let mut mount = Mount {
         path: &path,
         server: Command::new(env!("CARGO_BIN_EXE_btrfs-fuse"))
-            .arg(&image)
+            .arg(image)
             .arg(&path)
             .spawn()
             .unwrap(),
@@ -100,31 +126,7 @@ fn mount_read_only() {
         while root.metadata().unwrap().dev() == original_device {
             thread::sleep(POLL);
         }
-        let mut names: Vec<_> = fs::read_dir(&root)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["docs", "hello"]);
-        let docs = root.join("docs");
-        let nested: Vec<_> = fs::read_dir(&docs)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(nested, [name]);
-        assert!(
-            fs::read(docs.join(name)).unwrap() == data,
-            "nested file contents differ"
-        );
-        assert_eq!(fs::read(root.join("hello")).unwrap(), b"hello\n");
-        assert_eq!(
-            fs::read(root.join("missing")).unwrap_err().raw_os_error(),
-            Some(libc::ENOENT)
-        );
-        for target in ["hello", "new"] {
-            let error = fs::write(root.join(target), b"overwrite").unwrap_err();
-            assert_eq!(error.raw_os_error(), Some(libc::EROFS), "{target}: {error}");
-        }
+        verify(&root)
     });
     let deadline = Instant::now() + Duration::from_secs(15);
     while !checks.is_finished() {
@@ -137,8 +139,9 @@ fn mount_read_only() {
         );
         thread::sleep(POLL);
     }
-    checks.join().unwrap();
+    let result = checks.join().unwrap();
     mount.unmount();
-    assert_eq!(path.metadata().unwrap().dev(), original_device);
-    temp.close().unwrap();
+    assert_eq!(path.metadata()?.dev(), original_device);
+    temp.close()?;
+    result
 }

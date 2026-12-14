@@ -16,5 +16,9 @@ winfsp = { workspace = true, features = ["windows-61"] }
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winfsp = { workspace = true, features = ["delayload"] }
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+btrfs-conformance.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true
