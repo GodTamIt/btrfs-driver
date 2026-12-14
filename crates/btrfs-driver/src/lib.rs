@@ -1,7 +1,11 @@
-//! Read-only access to newly formatted, single-device Btrfs volumes.
+//! Read-only access to the top-level subvolume of a single-device Btrfs filesystem.
 //!
-//! [`Volume`] reads from any [`ReadDevice`]. The default `std` feature also
-//! provides an image-file adapter. The filesystem itself needs only `alloc`.
+//! [`Volume::open`] accepts any [`ReadDevice`]. The device must remain unchanged
+//! for the lifetime of the volume. The default `std` feature also provides
+//! `Volume::open_image` for opening image files by path.
+//!
+//! Directory entries contain raw filename bytes. [`Volume::lookup`] resolves
+//! one component at a time. [`Volume::read`] verifies file data on demand.
 //!
 //! # Examples
 //!
@@ -40,16 +44,16 @@ pub use device::ReadDevice;
 pub use superblock::SuperblockLocation;
 pub use volume::{Entry, InodeId, Kind, Metadata, Volume};
 
-/// Failures shared by the filesystem and its host adapters.
+/// An error returned by a device or filesystem operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// The device couldn't supply the entire requested range.
+    /// Opening the device, obtaining its length, or reading a requested range failed.
     Io,
-    /// A checksum, identity, range or structural invariant failed validation.
+    /// A checksum or structural check failed.
     Corrupt,
-    /// The volume needs a feature or resource limit this reader doesn't support.
+    /// The volume uses an unsupported feature or exceeds the indexing limit.
     Unsupported,
-    /// The requested name or inode doesn't exist in this view.
+    /// The requested name or inode does not exist in this volume.
     NotFound,
     /// A directory operation targeted a file.
     NotDirectory,

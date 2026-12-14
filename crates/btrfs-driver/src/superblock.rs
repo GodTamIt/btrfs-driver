@@ -8,8 +8,8 @@ use crate::{Error, ReadDevice, Result, storage::valid_metadata};
 
 /// A possible location of a Btrfs superblock on a single device.
 ///
-/// A location describes where to read, not what the bytes contain. In
-/// particular, the first copy need not be valid or the most recent.
+/// A candidate location does not guarantee that the device contains a valid
+/// superblock at that offset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SuperblockLocation(u64);
 
@@ -20,11 +20,11 @@ impl SuperblockLocation {
     /// Returns the superblock locations that fit entirely within `device_bytes`.
     ///
     /// The primary comes first, followed by mirrors in increasing offset order.
-    /// If even the primary would be truncated, the iterator is empty.
+    /// The iterator is empty if the primary does not fit.
     ///
     /// # Examples
     ///
-    /// A device ending exactly at the end of the primary has room for one copy.
+    /// The primary fits if its last byte lies within the device:
     ///
     /// ```
     /// use btrfs_driver::SuperblockLocation;
@@ -52,7 +52,7 @@ impl SuperblockLocation {
 
     /// Returns the physical byte offset from the start of the device.
     ///
-    /// This is not a logical address to translate through the chunk tree.
+    /// Pass this offset directly to [`ReadDevice::read_exact_at`].
     ///
     /// # Examples
     ///
@@ -67,8 +67,8 @@ impl SuperblockLocation {
     }
 }
 
-/// Selects the newest intact copy before deciding whether its features are
-/// supported. Falling back to an older feature set can expose a stale view.
+/// Selects the newest valid superblock and checks its features and geometry.
+/// Returns an error if copies of the same generation disagree.
 pub(crate) fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
     // The copies differ in checksum and physical address. Compare the FSID
     // separately, then require the rest of a generation to agree byte for byte.

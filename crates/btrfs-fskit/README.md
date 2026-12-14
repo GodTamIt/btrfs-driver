@@ -1,11 +1,11 @@
 # Btrfs for FSKit (macOS)
 
-The `Btrfs` app embeds an ExtensionKit file system extension named `btrfs`.
-The extension accepts an `FSBlockDeviceResource`, not a path. Both probe and
-load open the actual volume through `btrfs-driver`; the mount never reopens a
-`/dev` node or asks for a file descriptor. Use only disposable, unchanging,
-single-device images supported by the shared reader. No format, repair, log
-replay or write path is provided.
+The `Btrfs` app embeds a read-only `FSUnaryFileSystem` extension named `btrfs`.
+The extension probes and loads a single `FSBlockDeviceResource`. It reads
+through the resource without reopening the device by path.
+
+Use only disposable, single-device images. Keep the image unchanged while
+mounted. The extension does not format or repair volumes or replay the log.
 
 ## Build and enable
 
@@ -50,11 +50,11 @@ of the `xcodebuild` command with `CODE_SIGNING_ALLOWED=NO build` and skip `open`
 Alternatively open `Btrfs.xcodeproj`, set the project's `BTRFS_BUNDLE_ID`,
 select the team for both targets, and run the **Btrfs** app scheme on My Mac.
 Enable **Btrfs (read-only)** under System Settings → General → Login Items &
-Extensions → File System Extensions. The app is just the container; it needn't
-stay running. If registration fails, check the extension's signing profile
-and entitlement, not just the app's. An unsigned build is not a mount test.
+Extensions → File System Extensions. The container app can exit after
+registration. If registration fails, check the extension's signing profile
+and entitlement separately from those of the app.
 
-## Disposable image smoke test
+## Mount test
 
 [Download the shared images](../../docs/VALIDATION.md#1-get-the-fixture-set)
 into `target/fixtures/`. From the workspace root:
@@ -114,7 +114,6 @@ are included only without attribute requests. The adapter reports modification
 time, not unavailable timestamps or physical allocation; no free space is
 advertised for writes.
 
-On other hosts Cargo excludes the bridge, dependency and tests. The Swift
-sources and project require a Mac for SDK type checking, linking, signing,
-registration and the actual mount. Linux checks of the Rust/C boundary alone
-do not verify these steps.
+Cargo builds the bridge and its tests only on macOS. The callback test does
+not attach a disk image or require signing. A native mount requires a signed,
+registered extension.

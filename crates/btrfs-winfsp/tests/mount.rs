@@ -1,4 +1,4 @@
-//! Opt-in native WinFsp test. Mount in a private NTFS directory, not a drive letter.
+//! Read-only WinFsp mount tests using a private NTFS directory.
 
 #![cfg(target_os = "windows")]
 

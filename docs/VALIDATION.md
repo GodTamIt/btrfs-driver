@@ -1,8 +1,8 @@
-# Milestone 2: native validation
+# Native validation
 
-Use the same two images on every host. The driver must agree with the source
-files, not just with a different adapter. A successful build or image check is
-not evidence of a working mount.
+The conformance suite compares the contents of two Btrfs images with the
+original file data. It runs the same checks through the Rust API and through
+the host filesystem after mounting.
 
 ## 1. Get the fixture set
 
@@ -93,8 +93,8 @@ BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" \
 ```
 
 Then [build, sign, install and enable the FSKit extension](../crates/btrfs-fskit/README.md#build-and-enable)
-from this revision on a Mac with the FSKit entitlement. Verify that this is the
-active extension, not a previously installed build. Run:
+on a Mac with the FSKit entitlement. Verify that the active extension matches
+the revision under test. Run:
 
 ```sh
 cargo test --locked -p btrfs-fskit --test mount -- --ignored --nocapture
@@ -104,11 +104,11 @@ The test uses `hdiutil` to attach only the disposable copies read-only, verifies
 the device and mount, then unmounts and detaches. If host policy blocks mounting,
 follow the manual steps in the FSKit guide. Do not run Cargo as root.
 
-## What counts as a pass
+## CI coverage
 
 [CI](../.github/workflows/native.yml) builds and tests Rust on each native host,
 checks the shared images and runs the Linux and Windows mount suites. The Mac
 job also builds the unsigned Xcode project and runs the Rust callback test.
-Hosted CI has no signing identity or registered extension. **Only the signed
-Mac test counts as an FSKit mount.** Record its commit, OS, Xcode version and
-both image results in the [native status table](../README.md#native-mounts).
+An FSKit mount requires a signed, registered extension. The hosted macOS job
+does not mount either image. See [native mounts](../README.md#native-mounts)
+for verification status.

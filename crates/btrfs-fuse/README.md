@@ -1,13 +1,17 @@
 # btrfs-fuse (Linux)
 
-`btrfs-fuse IMAGE MOUNTPOINT` serves an empty or `mkfs.btrfs --rootdir`-populated
-single-device image in the foreground. Use an empty mount directory you own
-and keep the image unchanged until unmount. The mount is read-only, `noexec`,
-`nosuid` and `nodev`. Only the mounting user has access, subject to the image's
-UIDs, GIDs and mode bits. Other platforms exit with an unsupported-host error.
+`btrfs-fuse IMAGE MOUNTPOINT` mounts a single-device Btrfs image read-only.
+The command runs in the foreground until unmount. `MOUNTPOINT` must be an
+empty directory owned by the mounting user. Keep `IMAGE` unchanged while
+mounted.
 
-The adapter reports modification time for all three Unix file timestamps,
-uses the inode's allocated bytes for block counts and reports no space available for writes.
+The mount uses `noexec`, `nosuid`, and `nodev`. Only the mounting user has
+access, subject to the image's UIDs, GIDs, and mode bits.
+
+The adapter reports the modification time for all three Unix file timestamps.
+Block counts reflect the inode's allocated bytes. Available space is zero.
+
+## Mount an image
 
 From the workspace root, as an ordinary user with access to `/dev/fuse` and
 `fusermount3` 3.15 or newer (for automatic unmount on exit):
@@ -27,10 +31,11 @@ fusermount3 -u mnt
 rmdir mnt
 ```
 
-The opt-in tests need `mkfs.btrfs` from `btrfs-progs` (in the Nix shell).
-They exercise both [shared images](../../docs/VALIDATION.md) and a Linux-only
-case for non-UTF-8 names and errno. Without `BTRFS_FIXTURES`, the tests
-generate the images locally:
+## Mount tests
+
+The tests require `mkfs.btrfs` from `btrfs-progs`. They exercise both
+[shared images](../../docs/VALIDATION.md), non-UTF-8 names, and Linux error
+codes. If `BTRFS_FIXTURES` is unset, the tests generate the images locally:
 
 ```sh
 cargo test -p btrfs-fuse --test mount -- --ignored

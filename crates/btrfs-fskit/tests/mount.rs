@@ -20,7 +20,7 @@ fn run(command: &mut Command) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-/// Only the unambiguous whole disk, never a partition or the boot disk.
+/// Returns the unique whole-disk device, excluding partitions and `/dev/disk0`.
 fn whole_disk(image: &Dictionary) -> Option<&str> {
     let mut disks = image
         .get("system-entities")?
@@ -36,8 +36,7 @@ fn whole_disk(image: &Dictionary) -> Option<&str> {
     disks.next().is_none().then_some(disk)
 }
 
-/// If attach didn't return a usable plist, only recover by exact image path.
-/// Never infer the device number from the order of disks on the machine.
+/// Returns the device for an exact, unique image path in `hdiutil info`.
 fn recover(info: &Value, image: &Path) -> Option<String> {
     let mut matches = info
         .as_dictionary()?
@@ -113,7 +112,7 @@ fn attach(image: &Path) -> Result<String> {
     })
 }
 
-/// Keep cleanup armed through verification and unwinding, but never force a detach.
+/// An image attachment that attempts a non-forced detach on drop.
 struct Attachment<'a> {
     device: String,
     mounted: Option<&'a Path>,

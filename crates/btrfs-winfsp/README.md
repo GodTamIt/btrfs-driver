@@ -4,11 +4,12 @@
 image read-only on Windows. Use a disposable image file, not a physical disk.
 Keep the image unchanged until you unmount it.
 
-The mount is case-sensitive. Use the exact names from the listing. The adapter
-skips non-UTF-8 names, Win32 path/stream delimiters, wildcard and control
-characters, and names ending in a dot or space. It doesn't translate Unix
-permissions to Windows ACLs: anyone with access to the mount can read its
-contents. It reports no writable free space.
+Lookup is case-sensitive. Directory listings exclude non-UTF-8 names, names
+containing Win32 path or stream delimiters, wildcards, or control characters,
+and names ending in a dot or space.
+
+The adapter does not translate Unix permissions to Windows ACLs. Anyone with
+access to the mount can read its contents. Available space is zero.
 
 ## Build and run on Windows x64
 
@@ -28,7 +29,7 @@ The build uses the bundled import library and delay-loads `winfsp-x64.dll`.
 Keep the WinFsp `bin` directory on `PATH` when running the executable. On other
 operating systems the command exits with a diagnostic rather than mounting.
 
-## Smoke test
+## Mount test
 
 [Download the shared images](../../docs/VALIDATION.md#1-get-the-fixture-set)
 into `target/fixtures/`. With `TEMP` on NTFS, run this from the workspace root:
@@ -77,6 +78,6 @@ with `empty.img`: `Get-ChildItem X:\` should succeed with no entries.
 
 ## Licensing
 
-This binary links the [winfsp Rust bindings](https://github.com/SnowflakePowered/winfsp-rs)
-0.13.2, licensed under GPL-3.0. Account for the GPL and WinFsp's own license
-before distributing the binary or DLL.
+The Windows executable links the [WinFsp Rust bindings](https://github.com/SnowflakePowered/winfsp-rs)
+under GPL-3.0. The [WinFsp license](https://github.com/winfsp/winfsp/blob/master/License.txt)
+applies to the runtime and DLL.

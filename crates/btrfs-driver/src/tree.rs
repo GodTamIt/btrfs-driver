@@ -108,8 +108,11 @@ fn order(key: Key) -> Order {
 }
 
 impl Tree {
-    /// Visits each leaf item once in strict key order. The borrowed payload is
-    /// valid only during the call. Bound both recursion and total indexing cost.
+    /// Visits leaf items in strictly increasing key order.
+    ///
+    /// Each payload is borrowed for the duration of the callback. Traversal
+    /// stops at the first error and returns [`Error::Unsupported`] if tree
+    /// blocks exceed 16 MiB.
     pub(crate) fn visit(
         &self,
         storage: &Storage,

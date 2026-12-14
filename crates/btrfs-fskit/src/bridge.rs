@@ -1,5 +1,7 @@
-//! Mirrors Extension/Bridge.h. Swift keeps the device alive until close, uses
-//! only live handles for shared borrows, and provides independent out parameters.
+//! C interface to the shared reader, declared in `Extension/Bridge.h`.
+//!
+//! A handle remains valid until close. Output parameters must not alias the
+//! handle, the input buffers, or one another.
 
 use std::{ffi::c_void, slice};
 
@@ -97,7 +99,12 @@ struct Entry {
     name_len: usize,
 }
 
-/// The caller must keep the synchronized callback and context alive through close.
+/// Opens a volume backed by a synchronous read callback.
+///
+/// # Safety
+///
+/// `context` and `read` must remain valid until the handle is closed. The
+/// callback must support concurrent calls and must not retain buffer pointers.
 // SAFETY: This is the sole definition of the namespaced Bridge.h open symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_open(

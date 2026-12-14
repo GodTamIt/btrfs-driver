@@ -20,9 +20,7 @@ use crate::{
     tree::Roots,
 };
 
-/// An inode in the top-level subvolume of one [`Volume`].
-///
-/// An identical number on a different volume need not refer to the same file.
+/// An inode number scoped to the top-level subvolume of a [`Volume`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct InodeId(pub u64);
 
@@ -38,7 +36,7 @@ pub enum Kind {
 /// Attributes read from an inode rather than its directory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Metadata {
-    /// Which operations apply to the inode.
+    /// The file type.
     pub kind: Kind,
     /// Length in bytes; for directories this is the Btrfs directory size, not an entry count.
     pub size: u64,
@@ -239,9 +237,9 @@ impl Namespace {
 
 /// A read-only view of the top-level subvolume at one committed generation.
 ///
-/// Opening indexes the namespace and checksums, not regular file data. Keep the
-/// backing image unchanged until this value is dropped. No operation writes to
-/// the device or replays a log.
+/// Opening a volume indexes its namespace, inline data, and sector checksums.
+/// [`Self::read`] reads non-inline data from the device on demand. The backing
+/// device must remain unchanged until the volume is dropped.
 pub struct Volume {
     uuid: [u8; 16],
     label: String,
@@ -251,7 +249,7 @@ pub struct Volume {
 }
 
 impl Volume {
-    /// Opens a device, taking ownership so later reads use the same source.
+    /// Opens the top-level subvolume and takes ownership of `device`.
     ///
     /// # Errors
     ///
@@ -261,7 +259,7 @@ impl Volume {
     ///
     /// # Examples
     ///
-    /// A blank device is not an empty *filesystem*:
+    /// A zero-filled device has no valid superblock:
     ///
     /// ```
     /// use btrfs_driver::{Error, Volume};
@@ -290,7 +288,7 @@ impl Volume {
         })
     }
 
-    /// Returns the directory at which to start a path walk.
+    /// Returns the root directory's inode number.
     pub fn root(&self) -> InodeId {
         self.namespace.root
     }
@@ -305,7 +303,7 @@ impl Volume {
         self.uuid
     }
 
-    /// Returns the formatted capacity, not the amount of space available for files.
+    /// Returns the formatted capacity in bytes, including space used by metadata.
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
@@ -314,7 +312,11 @@ impl Volume {
         self.namespace.nodes.get(&id).ok_or(Error::NotFound)
     }
 
-    /// Returns inode attributes, or [`Error::NotFound`] for an unknown ID.
+    /// Returns the attributes of `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] if `id` does not exist in this volume.
     pub fn metadata(&self, id: InodeId) -> Result<Metadata> {
         Ok(self.node(id)?.metadata)
     }
@@ -375,9 +377,9 @@ impl Volume {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::IsDirectory`] for a directory, [`Error::NotFound`] for
-    /// an unknown ID, or [`Error::Io`] or [`Error::Corrupt`] if the range can't
-    /// be verified. Discard `buf` on error.
+    /// Returns [`Error::IsDirectory`] for a directory or [`Error::NotFound`]
+    /// for an unknown inode. A device or validation failure returns [`Error::Io`]
+    /// or [`Error::Corrupt`]. On error, the contents of `buf` are unspecified.
     ///
     /// # Examples
     ///

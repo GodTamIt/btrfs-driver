@@ -2,13 +2,12 @@ use crate::{Error, Result};
 
 /// A stable, read-only view of one physical device, starting at byte zero.
 ///
-/// Concurrent reads must not interfere with one another. Keep the contents
-/// immutable until the last reader is dropped: a [`Volume`](crate::Volume)
-/// retains metadata and reads file data later.
+/// Concurrent reads must not interfere with one another. The contents must
+/// remain unchanged while a [`Volume`](crate::Volume) owns the device.
 ///
 /// # Examples
 ///
-/// A borrowed byte slice is a device, too:
+/// Reading from a byte slice:
 ///
 /// ```
 /// use btrfs_driver::{Error, ReadDevice};
@@ -21,7 +20,7 @@ use crate::{Error, Result};
 /// # Ok::<(), Error>(())
 /// ```
 pub trait ReadDevice: Send + Sync {
-    /// Returns the length in bytes of this member, not the whole filesystem.
+    /// Returns the length of this device in bytes.
     fn len_bytes(&self) -> u64;
 
     /// Fills `buf` starting at physical byte `offset` without changing a cursor
@@ -29,8 +28,9 @@ pub trait ReadDevice: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Return [`Error::Io`] on a short read. On failure the caller discards
-    /// the entire buffer, even if the device supplied a prefix.
+    /// Returns [`Error::Io`] if the device cannot fill `buf`, including when
+    /// the range extends past the end of the device. On error, the contents
+    /// of `buf` are unspecified.
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()>;
 }
 
@@ -79,13 +79,13 @@ mod image {
     impl Volume {
         /// Opens an image file without requesting write access.
         ///
-        /// The image must not change while the volume is open. For block devices
-        /// that don't report a file length, supply a [`ReadDevice`] to [`Self::open`].
+        /// The image must not change while the volume is open. For devices
+        /// without a file length, pass a [`ReadDevice`] to [`Self::open`].
         ///
         /// # Errors
         ///
-        /// Returns [`Error::Io`] if the file can't be opened or measured, or an
-        /// error from [`Self::open`] if its contents can't be read as Btrfs.
+        /// Returns [`Error::Io`] if opening the file or obtaining its length
+        /// fails. Otherwise, propagates any error from [`Self::open`].
         ///
         /// # Examples
         ///

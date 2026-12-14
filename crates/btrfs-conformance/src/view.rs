@@ -11,11 +11,11 @@ use crate::Result;
 /// Operations observable both through the Rust reader and a native filesystem.
 /// Paths are fixture-relative UTF-8 names with `/` separating components.
 pub(super) trait View {
-    /// A missing name yields `None`, not an empty file.
+    /// Returns the file type and size in bytes, or `None` for a missing name.
     fn stat(&self, path: &str) -> Result<Option<(Kind, u64)>>;
-    /// Enumerate direct children, without the synthetic dot entries.
+    /// Lists the direct children of `path`, excluding `.` and `..`.
     fn list(&self, path: &str) -> Result<Vec<String>>;
-    /// Read at most `len` bytes, clipping at EOF.
+    /// Reads at most `len` bytes from `offset`, stopping at EOF.
     fn read(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>>;
 
     /// Checks the complete name set without imposing a host-specific order.

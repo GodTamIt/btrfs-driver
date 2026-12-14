@@ -12,8 +12,7 @@ use crate::{
     tree::Tree,
 };
 
-/// Sector checksums for this volume. Keep each run packed as it was on disk
-/// instead of allocating an index entry per sector.
+/// File data and its checksum index, keyed by the logical start of each run.
 pub(crate) struct Data {
     storage: Storage,
     sector: u64,
@@ -50,7 +49,7 @@ impl Data {
         })
     }
 
-    /// Even a one-byte read must verify the entire sector before returning it.
+    /// Reads a logical range, verifying each sector in full, including partial sectors.
     fn read(&self, mut addr: Logical, mut out: &mut [u8]) -> Result<()> {
         let mut sector = vec![0; self.sector as usize];
         while !out.is_empty() {
@@ -150,8 +149,8 @@ impl Extents {
         Ok(())
     }
 
-    /// Bytes charged to this inode, including the last sector's padding but not
-    /// holes. Disjoint file ranges keep the sum within the file address space.
+    /// Returns the number of allocated bytes, including final sector padding
+    /// and excluding holes.
     pub(crate) fn allocated(&self) -> u64 {
         self.0
             .iter()

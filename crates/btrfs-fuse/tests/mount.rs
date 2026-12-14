@@ -16,7 +16,7 @@ use btrfs_conformance::{Result, test_mounts};
 
 const POLL: Duration = Duration::from_millis(20);
 
-/// Keep the temporary directory alive until the server is reaped, even on panic.
+/// A mount guard that reaps the server before the temporary directory is removed.
 struct Mount<'a> {
     path: &'a Path,
     server: Child,

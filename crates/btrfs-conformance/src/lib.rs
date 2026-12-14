@@ -1,7 +1,7 @@
-//! Shared acceptance tests for the read-only driver and its native mounts.
+//! Conformance tests for the Btrfs reader and native filesystem adapters.
 //!
-//! Linux creates the images once. Every host checks the same bytes against
-//! expectations derived from the source files, not from another adapter.
+//! [`check_images`] verifies an image set without mounting it. [`test_mounts`]
+//! supplies private copies of the same images to a host-specific mount callback.
 
 use std::{
     env,
@@ -17,7 +17,7 @@ mod view;
 
 use view::{Mount, View};
 
-/// Test failures include host I/O errors as well as filesystem mismatches.
+/// The result of a fixture operation or conformance check.
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const CAPACITY: u64 = 256 << 20;
@@ -32,7 +32,7 @@ pub enum Fixture {
     Populated,
 }
 
-/// Non-repeating sector contents make a misplaced or repeated read visible.
+/// Returns a sequence of little-endian counters followed by `hello`.
 fn payload() -> Vec<u8> {
     let mut data: Vec<_> = (0..25_000_u32).flat_map(u32::to_le_bytes).collect();
     data.extend_from_slice(b"hello");
@@ -86,11 +86,15 @@ impl Fixture {
         self.check(&volume)
     }
 
-    /// Checks a mounted **disposable** image, including denied writes.
+    /// Checks the contents and write protection of a mounted fixture.
     ///
-    /// Call only after confirming that `root` is the mount created by this test.
-    /// This attempts exclusive file creation and, on the populated image,
-    /// truncation of `hello.txt`. A writable mount fails the test.
+    /// **Use only a disposable mount.** This method attempts to create a file
+    /// in `root` and, for [`Fixture::Populated`], to truncate `hello.txt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the contents differ from the fixture, a read fails,
+    /// or the filesystem does not reject the write attempts as expected.
     pub fn check_mount(self, root: &Path) -> Result<()> {
         self.check(&Mount(root))?;
         let denied = |operation: &str, result: io::Result<File>| -> Result<()> {
@@ -118,11 +122,15 @@ impl Fixture {
     }
 }
 
-/// Generates a new fixture directory with `mkfs.btrfs` and a SHA-256 manifest.
+/// Creates `dir` and writes two Btrfs images and their `SHA256SUMS` manifest.
 ///
-/// Fails if the directory already exists. File contents are deterministic;
-/// filesystem UUIDs and format-time metadata are intentionally unique. Transfer
-/// the whole set rather than mixing images from separate runs.
+/// The files in each image have deterministic contents. Filesystem UUIDs and
+/// timestamps can vary between runs.
+///
+/// # Errors
+///
+/// Returns an error if `dir` exists, an I/O operation fails, or `mkfs.btrfs`
+/// fails. A partially written directory may remain on error.
 #[cfg(target_os = "linux")]
 pub fn generate(dir: &Path) -> Result<()> {
     use std::{os::unix::fs::PermissionsExt, process::Command};
@@ -184,8 +192,23 @@ fn verify(path: &Path, fixture: Fixture, manifest: &str) -> Result<()> {
     Ok(())
 }
 
-/// Verifies both image hashes before opening the corresponding volumes and
-/// checking their contents. No mount or administrator privileges are needed.
+/// Verifies the images in `dir` without mounting them.
+///
+/// Checks the SHA-256 digest of each image before opening the volume.
+///
+/// # Errors
+///
+/// Returns an error if an image or its manifest is missing or unreadable,
+/// a digest differs, or the volume does not match the expected fixture.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::path::Path;
+///
+/// btrfs_conformance::check_images(Path::new("target/fixtures"))?;
+/// # Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+/// ```
 pub fn check_images(dir: &Path) -> Result<()> {
     let manifest = fs::read_to_string(dir.join("SHA256SUMS"))?;
     for fixture in Fixture::ALL {
@@ -197,12 +220,17 @@ pub fn check_images(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Runs a platform's mount test once per image on private, verified copies.
+/// Calls `mount` once per fixture with a verified, private copy of the image.
 ///
-/// Set `BTRFS_FIXTURES` to the generated directory. With no setting, Linux
-/// generates a temporary set. The callback must unmount before returning,
-/// including on failure. Each copy must have its original hash after unmount.
-/// A failed mount run keeps its private directory for inspection and cleanup.
+/// `BTRFS_FIXTURES` specifies the fixture directory. If unset, Linux generates
+/// a temporary set. The callback must unmount the image before returning,
+/// including on error.
+///
+/// # Errors
+///
+/// Returns an error if the fixtures cannot be prepared, a check fails, or
+/// `mount` returns an error. A callback error or a digest mismatch after
+/// unmount leaves the private directory in place for inspection.
 pub fn test_mounts(mut mount: impl FnMut(&Path, Fixture) -> Result<()>) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let dir: std::path::PathBuf = match env::var_os("BTRFS_FIXTURES") {

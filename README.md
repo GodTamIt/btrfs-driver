@@ -1,32 +1,28 @@
 # btrfs-driver
 
-The goal is a feature-complete, read/write Btrfs driver for macOS, Windows and
-Linux. The three platforms share one Rust filesystem implementation.
+An experimental, read-only Btrfs driver for macOS, Windows and Linux.
 
-**Experimental, read-only.** Start with a small, freshly formatted, single-device
-image containing only regular files and directories. Keep the image unchanged
-until unmount. Do not use live filesystems, valuable data or untrusted media.
+The driver reads the top-level subvolume of a single-device filesystem. Use
+small, disposable images containing only directories and uncompressed regular
+files. Keep the image unchanged until unmount. Do not use live filesystems,
+valuable data or untrusted media.
 
 ## Native mounts
 
 | Host | Adapter | Verification |
 | --- | --- | --- |
-| macOS | [FSKit extension](crates/btrfs-fskit/README.md) | 🧪 [Native CI](https://github.com/GodTamIt/btrfs-driver/actions/runs/49330826163) passed on Intel macOS 26: reader, device callbacks and unsigned app with embedded extension. Signed mount pending. |
-| Windows | [WinFsp](crates/btrfs-winfsp/README.md) | ✅ Mounted both images on Windows Server 2025 with WinFsp 2.1; contents, denied writes and post-unmount hashes passed. |
-| Linux | [FUSE](crates/btrfs-fuse/README.md) | ✅ Mounted empty and populated images; verified contents, write denial and unchanged image hashes after unmount. |
-
-macOS and Windows are the priority targets. Linux gives us a convenient test
-host. The [FSKit] extension uses `FSUnaryFileSystem` for one block resource.
-We want `FSFileSystem` when available for multi-device integration.
+| macOS | [FSKit](crates/btrfs-fskit/README.md) | 🧪 Image reads, block-device callbacks and unsigned app build. Signed mounts are unverified. |
+| Windows | [WinFsp](crates/btrfs-winfsp/README.md) | ✅ Read-only mounts on Windows Server 2025 with WinFsp 2.1. |
+| Linux | [FUSE](crates/btrfs-fuse/README.md) | ✅ Read-only mounts with `fusermount3` 3.15 or later. |
 
 ## Btrfs feature status
 
-✅ Verified in the first read-only milestone · 🟡 Partial · ⬜ Not implemented
+✅ Supported · 🟡 Partial · ⬜ Not implemented
 
 | Feature | Status | Scope |
 | --- | :---: | --- |
-| Volume discovery and superblock mirrors | ✅ | Select an intact CRC32C copy; report label, UUID and capacity. |
-| Chunk mapping and device profiles | 🟡 | Single device, SINGLE and DUP. Retry failed or invalid DUP reads. |
+| Volume discovery and superblock mirrors | ✅ | The newest valid copy supplies the label, UUID and capacity. |
+| Chunk mapping and device profiles | 🟡 | SINGLE and DUP. A failed DUP read or checksum check retries the other copy. |
 | B-trees and metadata integrity | 🟡 | Chunk, root, top-level filesystem and checksum trees. Limit: 16 MiB of tree blocks per tree. |
 | Directory traversal and lookup | ✅ | Nested directories, byte names, `.` and `..`. Host name restrictions apply. |
 | Inodes, ownership and timestamps | 🟡 | Mode, UID/GID, link count, size and modification time. No cross-platform permission mapping. |
@@ -39,7 +35,7 @@ We want `FSFileSystem` when available for multi-device integration.
 | Transparent compression | ⬜ | No zlib, LZO or Zstandard decoding. |
 | Multiple devices, RAID and degraded mounts | ⬜ | No assembly, reconstruction, replacement or device removal. |
 | Writes, copy-on-write and transactions | ⬜ | No data or namespace mutations, allocation or commit. |
-| Log replay and crash recovery | ⬜ | Reject a pending log rather than replay it. |
+| Log replay and crash recovery | ⬜ | A pending log prevents the volume from opening. |
 | Reflinks, cloning and deduplication | ⬜ | No range sharing operations. |
 | Free-space management, discard and zoned storage | ⬜ | No allocator or trim operations. |
 | Quotas and qgroups | ⬜ | No accounting or enforcement. |
@@ -47,9 +43,9 @@ We want `FSFileSystem` when available for multi-device integration.
 | Scrub, repair and balance | ⬜ | Reads verify checksums but never rewrite replicas. |
 | Defragmentation, resizing and conversion | ⬜ | No maintenance operations. |
 
-See [bring-up tasks and acceptance criteria](docs/BRINGUP.md) and the
-[shared interfaces](docs/ARCHITECTURE.md). [btrfs-diskformat] owns on-disk
-layouts; this workspace pins a revision with the directory and extent records.
+See [read-only filesystem requirements](docs/BRINGUP.md) and
+[driver interfaces](docs/ARCHITECTURE.md). [btrfs-diskformat] defines the
+on-disk records.
 
 ## Test on another platform
 
@@ -78,8 +74,7 @@ just check-images         # read target/fixtures without mounting
 just test-mount           # opt-in; see native prerequisites above
 ```
 
-The explicit `path:` avoids asking Nix's libgit2 to open a SHA-256 repository.
-The flake lives in `nix/` so Nix doesn't copy build artifacts into the store.
+Use `path:./nix` with versions of Nix whose libgit2 lacks SHA-256 support.
 
 Without Nix, use the Rust toolchain in [nix/rust-toolchain.toml](nix/rust-toolchain.toml)
 and run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
@@ -87,8 +82,7 @@ Linux image tests need `mkfs.btrfs`. Windows builds need the tools in the
 [WinFsp guide](crates/btrfs-winfsp/README.md). The development shell uses
 nightly rustfmt for import grouping only.
 
-To test changes to a local checkout of [btrfs-diskformat] without committing a
-machine-specific dependency, run this from the worktree:
+To test a local checkout of [btrfs-diskformat] at `../../btrfs-diskformat`:
 
 ```sh
 cargo test --workspace --config 'patch."https://github.com/GodTamIt/btrfs-diskformat".btrfs-diskformat.path="../../btrfs-diskformat"'
@@ -117,10 +111,9 @@ new branch. Run Cargo from `main/` or `my-change/`, not the bare parent.
 
 ## License
 
-This project's source is licensed under the [BSD 2-Clause license](LICENSE-BSD),
-like [btrfs-diskformat]. Dependencies retain their own licenses. In particular,
-the Windows executable links GPL-3.0 bindings; see [WinFsp licensing](crates/btrfs-winfsp/README.md#licensing)
-before redistributing it.
+`btrfs-driver` is licensed under the [BSD 2-Clause license](LICENSE-BSD).
 
-[FSKit]: https://developer.apple.com/documentation/fskit
+The Windows executable links GPL-3.0 bindings. See
+[WinFsp licensing](crates/btrfs-winfsp/README.md#licensing) for redistribution terms.
+
 [btrfs-diskformat]: https://github.com/GodTamIt/btrfs-diskformat

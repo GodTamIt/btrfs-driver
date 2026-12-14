@@ -1,103 +1,94 @@
-# Interfaces in the shared driver
+# Driver interfaces
 
-A filesystem operation should have the same meaning on a memory-backed image,
-a set of Windows devices and an FSKit resource. Only the adapter should know
-which one it has.
+`Volume` represents one committed generation of the top-level subvolume.
+It owns the device, the namespace, and the checksum index. The device must
+provide a stable view of the image until the volume is dropped.
 
-## Read path
+## Address spaces
 
-- `ReadDevice` supplies exact physical reads against a stable image. The `std`
-  feature adds an image-file implementation. The FSKit bridge instead calls back
-  into a retained `FSBlockDeviceResource`. The core uses `alloc` in either case.
-- `Volume::open` selects a superblock, bootstraps `Storage` from its system array
-  and replaces that map with the verified chunk tree. `Storage` checks each
-  requested range against its allocation class and retries the other DUP copy
-  on I/O or validation failure.
-- `Tree::visit` checks parent expectations and walks keys in order. The reader
-  indexes a bounded namespace and checksum runs at open. The index belongs to
-  the volume, not to a host or a global cache. A larger tree returns
-  `Error::Unsupported` rather than a partial listing.
-- `Volume` exposes `metadata`, `lookup`, `entries` and `read`. `Extents` maps
-  file offsets to inline bytes, holes or logical ranges. `Data` verifies entire
-  sectors on demand before copying requested bytes. The only platform-specific
-  code is in the adapters; no host calls the tree walker directly.
-
-The contracts below also cover features that aren't implemented yet. See the
-[feature table](../README.md#btrfs-feature-status) for the current limits.
-
-## Choosing a boundary
-
-Start with what the caller needs. A caller that can describe work as data need
-not own the service that performs it. For example, `SuperblockLocation::candidates`
-takes a device length and yields physical locations. It needs neither a file
-handle nor an I/O trait, and a caller can read the copies serially or in parallel.
-A candidate is deliberately not proof of a valid superblock.
-
-Use distinct value types for facts that must not be confused, such as a logical
-address, a physical offset on a particular member, and an offset in a file. Use
-a narrow trait when the caller needs behavior supplied by another layer. Put the
-contract on the caller's side of the boundary. Pass only the capabilities the
-operation needs: a tree reader should not need a writable device, a transaction
-manager or a host runtime.
-
-An interface need not be a crate, a trait object or a type parameter on the
-entire filesystem. Keep concrete implementations private. Introduce the Rust
-signature with its first caller and a test that makes its guarantees observable.
-
-## Where decisions belong
-
-These are examples of independently changing contracts. Apply the same test to
-new features rather than routing everything through a single platform trait.
-
-| Boundary | Caller-visible contract | Details kept behind it |
+| Address | Origin | Interface |
 | --- | --- | --- |
-| Host requests | Filesystem operations on typed handles, names and credentials; portable outcomes and cancellation rules | FSKit callbacks, Windows handles, native status codes, request lifetimes |
-| Namespace and access | Lookup relative to a directory and subvolume, identity across rename, permission checks and open-handle lifetime | Directory index layout, host name encoding and identity translation at the adapter |
-| Volume assembly | A consistent set of members and roots, supported access mode and missing-device policy | Discovery order, superblock copies and generation selection |
-| Tree access | Ordered lookup and iteration in a specific root and read view | Node layout, traversal, splitting and copy-on-write paths |
-| File data | Byte ranges, holes, short reads and the view visible to a reader | Inline and shared extents, compression and checksum algorithms |
-| Address mapping | Logical ranges translated to member-specific physical ranges and redundancy choices | Chunk layout, stripe boundaries, mirror selection and reconstruction |
-| Device I/O | Exact ranges, partial failure, alignment requirements and durability guarantees | Host handles, buffer allocation, submission queues and flush primitives |
-| Caching | Identity and version of cached data, pin lifetime, invalidation and dirty ownership | Eviction, memory pressure, host page cache integration and read-ahead |
-| Allocation and accounting | Space reservations, ownership, release on abort and when space may be reused | Free-space indexes, extent references and quota bookkeeping |
-| Transactions and recovery | Isolation, publication, durable completion and the outcome of an interrupted commit | Write ordering, barriers, log replay and recovery from stale copies |
+| Physical byte offset | Start of one device | `ReadDevice::read_exact_at` |
+| Logical byte address | Btrfs logical address space | `Storage::read` |
+| File offset | Start of a regular file | `Volume::read` |
 
-`btrfs-diskformat` describes the bytes at the bottom of these operations. A
-well-formed record is not necessarily trustworthy. The driver checks context,
-including bounds, checksums, expected identities, generations and feature flags,
-before using it. Do not pass packed records up to a host callback.
+`SuperblockLocation::candidates` returns physical offsets. It excludes copies
+that extend past the end of the device. It performs no I/O and makes no claim
+about the contents of a candidate.
 
-## Follow an operation across layers
+`ReadDevice` provides the device length and exact positional reads. Concurrent
+reads must not interfere with one another. A short device read is an error,
+even when a prefix of the requested buffer is available.
 
-**Reading a file.** The adapter translates the request once. The shared reader
-resolves a file range in a stable view. A hole needs no device read. For a stored
-extent the reader needs verified data, not a particular cache or RAID profile.
-A cache hit must satisfy the same identity and validation rules as a miss.
-A failed checksum must not populate the cache as good data. The shared storage
-layer decides whether another copy can satisfy the read. The adapter maps the
-final outcome to the host's completion convention.
+## Opening a volume
 
-**Committing a write.** Accepting bytes into memory, making a change visible and
-making it durable are different promises. The transaction layer owns those
-promises across all affected members. A cache cannot discard the only dirty copy
-on eviction, and a device completing a write need not have persisted it. A
-backend that cannot provide a required durability guarantee must not silently
-substitute success. A failed flush can leave the on-disk outcome uncertain;
-report that uncertainty rather than claiming rollback.
+`Volume::open` takes ownership of a `ReadDevice`. With the `std` feature,
+`Volume::open_image` opens a file for reading and obtains its length from file
+metadata. The shared reader requires `alloc` but does not require `std`.
 
-## Testing a contract
+| Layer | Input | Result |
+| --- | --- | --- |
+| Superblock selection | Physical copies on the device | The newest valid generation, subject to feature and geometry checks. |
+| `ChunkMap` | System chunk array, then the chunk tree | Non-overlapping logical ranges with one or two physical copies. The full map must agree with the system array. |
+| `Tree::visit` | Tree owner, root address, generation, and level | Leaf items in strictly increasing key order. Each borrowed payload is valid only during the callback. |
+| `Namespace` | Inodes, directory records, and file extents | A directory graph with a single parent for each directory. Regular files can have multiple names. |
+| `Data` | Checksum tree | A per-volume index of checksums for non-inline data sectors. |
 
-Document buffer ownership, concurrency, cancellation, ordering and failure
-side effects wherever they affect the caller. Keep a shared conformance suite
-beside each replaceable interface. Run it against a deterministic implementation
-and each real backend. Useful distinctions include:
+[`btrfs-diskformat`](https://github.com/GodTamIt/btrfs-diskformat) defines the
+on-disk records. The driver validates each record in context. For example, a
+valid tree block checksum does not establish that the block belongs to the
+expected filesystem, tree, or generation. Each child must match its parent’s
+address, generation, level, and first-key constraints.
 
-- A truncated mirror is never requested. An unreadable but in-range mirror is
-  an I/O failure, not evidence that the filesystem is absent.
-- A cached block from a previous generation cannot satisfy a newer read just
-  because the physical address was reused.
-- A fault after a write but before a successful flush must not yield a durable
-  acknowledgement. Reopen the image to check what recovery actually exposes.
+The reader indexes at most 16 MiB of blocks per tree. Exceeding this limit
+returns `Error::Unsupported`. No partial namespace is exposed.
 
-Use Linux tools as an independent check on disposable images. Keep host-specific
-mount and callback tests separate from portable filesystem tests.
+## Directory operations
+
+`Volume::entries` returns a borrowed slice sorted by filename bytes. It omits
+`.` and `..`. `Volume::lookup` accepts both names. The parent of the root is
+the root itself. Lookup performs neither case folding nor Unicode normalization.
+
+`Volume::metadata` takes an `InodeId` from the same volume. All hard links to
+a file refer to the same inode. The inode number alone does not identify a
+file across volumes.
+
+## File reads
+
+`Volume::read` clips the requested range to the file length. `Extents` maps
+each part of that range to inline bytes, a hole, or a logical address. Inline
+bytes are covered by the leaf checksum. Holes require no I/O.
+
+For a stored extent, `Data` verifies each complete sector before copying the
+requested bytes. `Storage` checks the allocation class and chunk bounds. For
+DUP, a failed read or failed block validation causes a retry on the other
+physical copy. Neither copy is modified. On error the caller must discard the
+entire output buffer.
+
+## Host adapters
+
+| Adapter | Host-specific responsibilities |
+| --- | --- |
+| [FSKit](../crates/btrfs-fskit/README.md) | Retain one `FSBlockDeviceResource`, translate callbacks through the C interface, and preserve `FSItem` identity. |
+| [WinFsp](../crates/btrfs-winfsp/README.md) | Resolve UTF-16 paths, maintain per-handle directory markers, and return Windows attributes and status codes. |
+| [FUSE](../crates/btrfs-fuse/README.md) | Map the root to FUSE node 1, preserve filename bytes, and translate errors to `errno`. |
+
+The adapters do not parse disk records. Each adapter translates host requests
+into volume operations and maps the result to the host’s completion convention.
+
+## Interface invariants
+
+- An operation receives only the capabilities it requires. A tree reader needs
+  verified blocks, not a writable device or a host runtime.
+- A cache hit must satisfy the same identity, generation, and checksum checks
+  as a device read. A physical address alone does not establish identity. Cache
+  contracts specify pin lifetimes, invalidation, and ownership of dirty data.
+- Allocation contracts distinguish reserved space, allocated space, and space
+  eligible for reuse. A transaction must specify the effect of aborting a
+  reservation.
+- Visibility and durability are separate guarantees. Device write completion
+  does not imply persistence. A failed flush does not establish rollback.
+
+The [feature table](../README.md#btrfs-feature-status) lists implemented
+operations. The [conformance suite](VALIDATION.md) checks the shared contract
+through both the public Rust API and native mounts.

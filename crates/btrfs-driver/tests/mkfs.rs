@@ -1,4 +1,4 @@
-//! Unprivileged checks against images written by btrfs-progs, not by the driver.
+//! Unprivileged tests for images created by `mkfs.btrfs`.
 #![cfg(all(target_os = "linux", feature = "std"))]
 
 use std::{
@@ -109,7 +109,7 @@ fn nested_files_across_leaf_sector_and_eof_boundaries() {
     assert_eq!(volume.read(file, u64::MAX, &mut buf), Ok(0));
 }
 
-/// Inject faults at the device boundary without changing the source image.
+/// A device that modifies reads without changing the source image.
 struct Fault<F: Fn(u64, &mut [u8])>(File, F);
 
 impl<F: Fn(u64, &mut [u8]) + Send + Sync> ReadDevice for Fault<F> {
@@ -189,8 +189,7 @@ fn conflicting_mirrors_cannot_hide_a_pending_log() {
     assert!(matches!(Volume::open(device), Err(Error::Corrupt)));
 }
 
-/// Change the contents of an otherwise checksum-valid filesystem leaf. All
-/// copies get the same change, so replica selection cannot mask the error.
+/// Modifies all copies of a filesystem leaf and recomputes their checksums.
 fn change_leaf(block: &mut [u8], kind: KeyType, change: impl Fn(&mut [u8])) {
     let Ok((header, _)) = Header::try_read_from_prefix(block) else {
         return;

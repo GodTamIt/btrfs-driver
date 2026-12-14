@@ -27,7 +27,7 @@ final class BtrfsFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
     func loadResource(resource: FSResource, options: FSTaskOptions,
                       replyHandler reply: @escaping @Sendable (FSVolume?, Error?) -> Void) {
         guard let device = resource as? FSBlockDeviceResource else { return reply(nil, POSIXError(.ENODEV)) }
-        // Force-loading bypasses recognition for formatting, which we never support.
+        // Force-loading bypasses recognition for formatting.
         guard !options.taskOptions.contains("-f") else { return reply(nil, POSIXError(.ENOTSUP)) }
         do {
             let volume = try ReadOnlyVolume(reader: Reader(device))

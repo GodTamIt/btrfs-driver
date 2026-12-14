@@ -1,8 +1,7 @@
 import Foundation
 import FSKit
 
-// Rust may issue physical reads from different FSKit request threads. Don't
-// rely on concurrent access to a single resource being safe.
+// Concurrent FSKit requests can share a single block device resource.
 private final class Device {
     let resource: FSBlockDeviceResource
     let lock = NSLock()
@@ -41,7 +40,7 @@ private func check(_ status: BtrfsStatus) throws {
     }
 }
 
-/// Owns a shared read view. No pointers borrowed from that view escape to FSKit.
+/// A read-only volume that retains its block device until the last request completes.
 final class Reader {
     private let device: Device
     private let handle: OpaquePointer
@@ -58,7 +57,7 @@ final class Reader {
         try withExtendedLifetime(device) {
             let context = Unmanaged.passUnretained(device).toOpaque()
             let status = btrfs_fskit_open(context, readDevice, size, &info)
-            // An unrecognized format at probe time isn't a device I/O error.
+            // An unrecognized format is distinct from a device I/O error during probing.
             if status == BTRFS_CORRUPT { throw POSIXError(.EINVAL) }
             try check(status)
         }

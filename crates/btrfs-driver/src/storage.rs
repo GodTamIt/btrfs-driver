@@ -39,7 +39,7 @@ struct Mapping {
 pub(crate) struct ChunkMap(BTreeMap<Logical, Mapping>);
 
 impl ChunkMap {
-    /// Bootstraps just enough translation to read the chunk tree itself.
+    /// Builds the address map for the chunk tree from the system chunk array.
     pub(crate) fn system(sb: &SuperBlock) -> Result<Self> {
         let mut bytes = sb
             .sys_chunk_array
@@ -123,7 +123,7 @@ impl ChunkMap {
     }
 }
 
-/// Reads whole verified blocks, hiding device offsets and replica selection.
+/// A logical block reader that verifies each physical copy before use.
 pub(crate) struct Storage {
     device: Box<dyn ReadDevice>,
     chunks: ChunkMap,
@@ -152,8 +152,10 @@ impl Storage {
         Ok(())
     }
 
-    /// Reads one aligned block of the requested allocation class. A failed read
-    /// or validation retries the second DUP copy. Discard `buf` on failure.
+    /// Reads one aligned block of the requested allocation class.
+    ///
+    /// For DUP, retries the second copy if the first read fails or `valid`
+    /// returns `false`. On error, the contents of `buf` are unspecified.
     pub(crate) fn read(
         &self,
         addr: Logical,

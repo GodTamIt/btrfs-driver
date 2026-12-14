@@ -14,7 +14,7 @@ use fuser::{
 
 const TTL: Duration = Duration::from_secs(60);
 
-/// Serve an unchanged image in the foreground until unmounted.
+/// Mounts `image` read-only and blocks until the filesystem is unmounted.
 pub(super) fn mount(image: &Path, mountpoint: &Path) -> Result<(), String> {
     let volume = Volume::open_image(image).map_err(|e| format!("{}: {e}", image.display()))?;
     let mut config = Config::default();

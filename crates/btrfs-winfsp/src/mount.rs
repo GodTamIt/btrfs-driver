@@ -27,8 +27,10 @@ use winfsp::{
 
 const SECTOR_SIZE: u16 = 4096;
 
-/// Keep the dispatcher alive until Enter or EOF. Dropping the host removes the
-/// mount point and joins the dispatcher before releasing the image.
+/// Mounts the image and waits for a line of input or EOF.
+///
+/// Dropping the host removes the mount point and joins the dispatcher before
+/// releasing the image.
 pub(super) fn run(
     image: &OsStr,
     point: &OsStr,
@@ -225,7 +227,7 @@ impl FileSystemContext for Btrfs {
     }
 }
 
-/// Do not expose names that Win32 could interpret as a different path or stream.
+/// Returns whether `name` can be exposed as a single Win32 path component.
 fn visible(name: &str) -> bool {
     !name.is_empty()
         && !name.ends_with(['.', ' '])

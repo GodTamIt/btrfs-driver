@@ -16,7 +16,12 @@
 ## Rust
 
 - Prefer trait implementations, then inherent methods, over free functions. Use typed library errors and translate them at the boundary. No panicking `unwrap` or `expect` outside tests, examples and obvious static initialization.
-- Document every `pub` and `pub(crate)` item and significant private interfaces. Start with the caller's contract. Use intra-doc links and cover units, ownership, failure modes and edge cases where relevant.
-- Give common operations runnable `# Examples` showing ordinary use and meaningful boundaries or failures. Keep setup out of the reader's way with hidden Rustdoc lines. Avoid `ignore` and `no_run` when a small in-memory example works.
-- Explain non-obvious constraints in comments, not the mechanics. Justify individual Clippy exceptions; no blanket allows.
+- Justify individual Clippy exceptions. Do not use blanket allows.
 - Put unit tests in a trailing `#[cfg(test)] mod tests` and integration tests in the crate's `tests/` directory. Test observable behavior, not implementation details.
+
+## Documentation
+
+- Write Markdown and doc comments in the style of the Rust standard library. State the current contract in the present tense. Use the imperative for instructions. Keep decision history, personal preferences, and comparisons with other projects out of documentation; record rationale for changes in commits.
+- Document every `pub` and `pub(crate)` item and significant private interface. Describe what callers can rely on: units, ownership, preconditions, errors, and edge cases. Use intra-doc links. Omit anything the signature already states.
+- Give common operations runnable `# Examples` covering ordinary use and meaningful boundaries or failures. Hide incidental setup. Use `# Errors`, `# Panics`, and `# Safety` where applicable.
+- Use ordinary comments for non-obvious constraints and the failures they prevent.
