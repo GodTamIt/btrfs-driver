@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path};
 
-use btrfs_driver::{Kind, OpenOptions, Volume};
+use btrfs_driver::{AclKind, Error, Kind, OpenOptions, Volume};
 use futures_lite::future::block_on;
 
 use crate::{CAPACITY, Result, View, digest, view::lookup};
@@ -13,7 +13,12 @@ mod generate;
 pub use generate::generate_compat;
 
 const DIRECTORIES: [&str; 3] = ["archive", "default", "plain"];
-const LINKS: [(&str, &str); 2] = [("plain/link", "regular"), ("plain/dangling", "absent")];
+const LINKS: [(&str, &str); 4] = [
+    ("plain/link", "regular"),
+    ("plain/dangling", "absent"),
+    ("plain/dirlink", "../../../archive"),
+    ("plain/absolute", "/hello"),
+];
 // Both hexadecimal names hash to 4250080393 and share one XATTR_ITEM.
 const ATTRS: [(&str, &[u8]); 4] = [
     ("user.07f1fdde41e53057", b"aa"),
@@ -77,8 +82,32 @@ impl Image {
                 return Err(format!("incorrect parent for /{name}").into());
             }
         }
-        check_metadata(&top)
+        check_metadata(&top)?;
+        check_access(path, &top)
     }
+}
+
+fn check_access(path: &Path, top: &Volume) -> Result<()> {
+    let credential = "uid=100123,gid=100123".parse()?;
+    let file = lookup(top, "plain/hello")?;
+    let plain = lookup(top, "plain")?;
+    let default = block_on(top.acl(plain, AclKind::Default))?.ok_or("missing default ACL")?;
+    let access = block_on(top.acl(file, AclKind::Access))?.ok_or("missing access ACL")?;
+    let restricted = block_on(
+        OpenOptions::new()
+            .subvolume(5)
+            .act_as(credential)
+            .open_image(path),
+    )?;
+    let file = lookup(&restricted, "plain/hello")?;
+    let plain = lookup(&restricted, "plain")?;
+    if block_on(restricted.read(file, 0, &mut [0])) != Err(Error::PermissionDenied)
+        || block_on(restricted.acl(file, AclKind::Access))? != Some(access)
+        || block_on(restricted.acl(plain, AclKind::Default))? != Some(default)
+    {
+        return Err("named user denial or raw ACL preservation failed".into());
+    }
+    restricted.expect_file("plain/regular", &regular())
 }
 
 fn regular() -> Vec<u8> {
@@ -119,7 +148,9 @@ fn check_contents(view: &impl View) -> Result<()> {
     view.expect_directory("default", &["hello"])?;
     view.expect_directory(
         "plain",
-        &["alias", "dangling", "hello", "link", "regular", "sparse"],
+        &[
+            "absolute", "alias", "dangling", "dirlink", "hello", "link", "regular", "sparse",
+        ],
     )?;
     for name in DIRECTORIES {
         view.expect_file(&format!("{name}/hello"), name.as_bytes())?;

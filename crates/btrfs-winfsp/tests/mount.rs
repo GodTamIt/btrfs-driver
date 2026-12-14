@@ -63,64 +63,103 @@ impl Drop for Server {
 #[ignore = "requires WinFsp, NTFS temporary storage and BTRFS_FIXTURES"]
 fn mount_read_only() -> Result<()> {
     test_mounts(|image, fixture| {
+        if fixture != Fixture::Compatibility {
+            return check_mount(image, fixture, &[], false);
+        }
+        check_mount(image, fixture, &["--symlink-root", "/archive"], false)?;
+        check_mount(image, fixture, &["--act-as", "uid=100123,gid=100123"], true)?;
+        let output = Command::new("whoami.exe")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()?;
+        let sid = str::from_utf8(&output.stdout)?
+            .trim()
+            .rsplit(',')
+            .next()
+            .ok_or("missing SID")?
+            .trim_matches('"');
         let temp = tempfile::tempdir()?;
-        let point = temp.path().join("mount");
-        let mut server = Server(
-            Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"))
-                .arg(image)
-                .arg(&point)
-                .args(fixture.subvolume().map(|id| id.to_string()))
-                .stdin(Stdio::piped())
-                .spawn()?,
-        );
-        let root = point.clone();
-        // A request can block in the driver. Poll the process outside the mount.
-        let checks = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
-                if fs::symlink_metadata(&root)
-                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
-                {
-                    fixture.check_mount(&root)?;
-                    if fixture == Fixture::Compatibility {
-                        let plain = root.join("plain");
-                        check_links(&plain)?;
-                        check_eas(&plain.join("regular"))?;
-                    }
+        let map = temp.path().join("identity.map");
+        fs::write(&map, format!("{sid} uid=100123,gid=100123\n"))?;
+        check_mount(
+            image,
+            fixture,
+            &["--identity-map", map.to_str().ok_or("non-Unicode path")?],
+            true,
+        )
+    })
+}
+
+fn check_mount(image: &Path, fixture: Fixture, options: &[&str], restricted: bool) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let point = temp.path().join("mount");
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"))
+            .arg(image)
+            .arg(&point)
+            .args(fixture.subvolume().map(|id| id.to_string()))
+            .args(options)
+            .stdin(Stdio::piped())
+            .spawn()?,
+    );
+    let root = point.clone();
+    // A request can block in the driver. Poll the process outside the mount.
+    let checks = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if fs::symlink_metadata(&root)
+                .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
+            {
+                if restricted {
+                    assert_eq!(fs::read(root.join("archive/hello"))?, b"archive");
+                    assert_eq!(
+                        fs::File::open(root.join("plain/hello")).unwrap_err().kind(),
+                        ErrorKind::PermissionDenied
+                    );
+                    assert!(fs::read_link(root.join("plain/absolute")).is_err());
                     return Ok(());
                 }
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(format!("no WinFsp mount appeared at {}", root.display()).into())
-        });
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !checks.is_finished() {
-            if let Some(status) = server.0.try_wait()? {
-                return Err(format!("WinFsp exited before checks completed: {status}").into());
-            }
-            if Instant::now() >= deadline {
-                return Err("WinFsp request timed out".into());
+                fixture.check_mount(&root)?;
+                if fixture == Fixture::Compatibility {
+                    let plain = root.join("plain");
+                    check_links(&plain)?;
+                    check_eas(&plain.join("regular"))?;
+                }
+                return Ok(());
             }
             thread::sleep(Duration::from_millis(50));
         }
-        let result = checks.join().expect("WinFsp check thread panicked");
-        server.stop()?;
-        match fs::symlink_metadata(point) {
-            Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => {
-                return Err("WinFsp left its mount point attached".into());
-            }
-            Ok(_) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
+        Err(format!("no WinFsp mount appeared at {}", root.display()).into())
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !checks.is_finished() {
+        if let Some(status) = server.0.try_wait()? {
+            return Err(format!("WinFsp exited before checks completed: {status}").into());
         }
-        result
-    })
+        if Instant::now() >= deadline {
+            return Err("WinFsp request timed out".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let result = checks.join().expect("WinFsp check thread panicked");
+    server.stop()?;
+    match fs::symlink_metadata(point) {
+        Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => {
+            return Err("WinFsp left its mount point attached".into());
+        }
+        Ok(_) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    result
 }
 
 fn check_links(dir: &Path) -> Result<()> {
     let entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     for (name, target) in [("link", "regular"), ("dangling", "absent")] {
-        let listed = entries.iter().find(|e| e.file_name() == name).ok_or("link not listed")?;
+        let listed = entries
+            .iter()
+            .find(|e| e.file_name() == name)
+            .ok_or("link not listed")?;
         assert!(listed.file_type()?.is_symlink_file());
         let path = dir.join(name);
         let link = fs::symlink_metadata(&path)?;
@@ -128,6 +167,11 @@ fn check_links(dir: &Path) -> Result<()> {
         assert_eq!(link.len(), 0);
         assert_eq!(fs::read_link(&path)?, Path::new(target));
     }
+    let directory = dir.join("dirlink");
+    assert!(directory.symlink_metadata()?.file_type().is_symlink_dir());
+    assert_eq!(fs::read_link(&directory)?, Path::new(r"..\archive"));
+    assert_eq!(fs::read(directory.join("hello"))?, b"archive");
+    assert_eq!(fs::read(dir.join("absolute"))?, b"archive");
     assert_eq!(fs::read(dir.join("link"))?, fs::read(dir.join("regular"))?);
     assert_eq!(
         fs::metadata(dir.join("dangling")).unwrap_err().kind(),

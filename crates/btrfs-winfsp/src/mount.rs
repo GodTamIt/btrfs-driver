@@ -13,7 +13,7 @@ use windows::Win32::{
     },
     Storage::FileSystem::{
         FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_WRITE_DATA,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_READ_DATA, FILE_READ_EA, FILE_WRITE_DATA,
     },
     System::SystemServices::IO_REPARSE_TAG_SYMLINK,
 };
@@ -213,6 +213,7 @@ impl Btrfs {
                 let mut info = match self.node(entry.id, dir.id, dir.depth + 1).await {
                     Ok(node) => node.info,
                     Err(e) if e.to_ntstatus() == STATUS_REPARSE_POINT_NOT_RESOLVED.0 => continue,
+                    Err(e) if e.to_ntstatus() == STATUS_ACCESS_DENIED.0 => continue,
                     Err(e) => return Err(e),
                 };
                 info.ea_size = self.eas(entry.id).await?.packed_size;
@@ -285,6 +286,16 @@ impl FileSystemContext for Btrfs {
             && granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA).0 != 0
         {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
+        }
+        if granted_access & (FILE_READ_DATA | FILE_READ_EA).0 != 0 {
+            self.runtime
+                .block_on(self.volume.check_read(node.id))
+                .map_err(status)?;
+        }
+        if granted_access & FILE_EXECUTE.0 != 0 {
+            self.runtime
+                .block_on(self.volume.check_search(node.id))
+                .map_err(status)?;
         }
         let eas = self.runtime.block_on(self.eas(node.id))?;
         node.info.ea_size = eas.packed_size;

@@ -37,6 +37,7 @@
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.btrfs-progs
               pkgs.attr
+              pkgs.acl
             ];
 
             # Only nightly rustfmt honors the import grouping in rustfmt.toml.

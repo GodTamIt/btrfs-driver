@@ -84,6 +84,17 @@ impl Mappings {
         Ok(users)
     }
 
+    /// WinFsp shares reparse data across callers. Only flatten a path when
+    /// doing so cannot bypass a search check for any mapped identity.
+    pub(super) async fn check_link_search(&self, volume: &Volume, id: InodeId) -> Result<()> {
+        for user in self.0.values() {
+            if !volume.permissions(id, user).await.map_err(status)?.execute {
+                return Err(windows::Win32::Foundation::STATUS_ACCESS_DENIED.into());
+            }
+        }
+        Ok(())
+    }
+
     /// `path` is the literal name already resolved to `id` on the unrestricted
     /// volume. Hard links to the same inode can have different searchable parents.
     pub(super) async fn descriptor(

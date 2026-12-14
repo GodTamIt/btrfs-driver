@@ -17,7 +17,7 @@ use crate::{CAPACITY, Mount, Result, digest};
 ///
 /// Use a new disposable directory on a filesystem supporting hard links,
 /// sparse files and `user.*` attributes. Generation requires `btrfs-progs` 7.3
-/// with zlib, Zstandard and LZO, plus `setfattr` and `getfattr` from `attr`.
+/// with zlib, Zstandard and LZO, `setfacl`, and `setfattr` and `getfattr` from `attr`.
 /// No mount or administrator privileges are needed.
 ///
 /// The generator checks the images with `btrfs check`, inspects their layout
@@ -112,6 +112,14 @@ fn seed(root: &Path) -> Result<()> {
         let mode = if path.is_dir() { 0o755 } else { 0o644 };
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
+    // Apply the default after creating the children: it does not restrict
+    // access to the directory or retroactively change existing files.
+    run(Command::new("setfacl")
+        .args(["-m", "d:u:100123:---"])
+        .arg(root.join("plain")))?;
+    run(Command::new("setfacl")
+        .args(["-m", "u:100123:---"])
+        .arg(root.join("plain/hello")))?;
     Ok(())
 }
 

@@ -26,8 +26,13 @@ jobs:
         run: |
           cargo build --locked -p btrfs-conformance
           nix shell --inputs-from path:./nix nixpkgs#btrfs-progs nixpkgs#attr -c target/debug/btrfs-conformance generate fixtures
-          nix shell --inputs-from path:./nix nixpkgs#btrfs-progs nixpkgs#attr -c target/debug/btrfs-conformance generate-compat compat
+          nix shell --inputs-from path:./nix nixpkgs#btrfs-progs nixpkgs#attr nixpkgs#acl -c target/debug/btrfs-conformance generate-compat compat
           tar -czf compat.tar.gz compat
+      - name: Wrap the populated fixture in a fixed virtual disk
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-utils
+          qemu-img convert -f raw -O vpc -o subformat=fixed,force_size=on fixtures/populated.img fixtures/virtual.vhd
       - name: Check large trees and sparse files past 4 GiB
         run: nix shell --inputs-from path:./nix nixpkgs#btrfs-progs -c cargo test --locked -p btrfs-driver --test cache -- --ignored
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -61,7 +66,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y btrfs-progs fuse3 attr
+          sudo apt-get install -y btrfs-progs fuse3 attr acl
       - name: Install WinFsp 2.1
         if: runner.os == 'Windows'
         shell: pwsh
@@ -113,3 +118,23 @@ jobs:
           BTRFS_FIXTURES: ${{ github.workspace }}/fixtures
           BTRFS_COMPAT: ${{ github.workspace }}/compat
         run: cargo test --locked -p ${{ runner.os == 'Windows' && 'btrfs-winfsp' || 'btrfs-fuse' }} --test mount -- --ignored --nocapture
+      - name: Read the attached Windows virtual disk through the device backend
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vhd = (Resolve-Path fixtures/virtual.vhd).Path
+          $hash = (Get-FileHash $vhd).Hash
+          try {
+            Mount-DiskImage -ImagePath $vhd -Access ReadOnly -NoDriveLetter -ErrorAction Stop
+            $image = Get-DiskImage -ImagePath $vhd -ErrorAction Stop
+            if (!$image.Attached -or $image.ImagePath -ne $vhd -or $image.DevicePath -notmatch '^\\\\\.\\PhysicalDrive[0-9]+$') {
+              throw 'Could not identify the private virtual disk'
+            }
+            $disk = $image | Get-Disk -ErrorAction Stop
+            if (!$disk.IsReadOnly -or $disk.Size -ne 256MB) { throw 'Unexpected virtual disk geometry or access' }
+            & target/debug/btrfs-conformance.exe check-members $image.DevicePath
+            if ($LASTEXITCODE) { throw 'Virtual disk read failed' }
+          } finally {
+            Dismount-DiskImage -ImagePath $vhd -ErrorAction Stop
+          }
+          if ((Get-FileHash $vhd).Hash -ne $hash) { throw 'Virtual disk changed' }

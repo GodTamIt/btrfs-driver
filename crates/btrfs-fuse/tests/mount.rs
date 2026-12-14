@@ -174,9 +174,68 @@ fn linux_preserves_non_utf8_names_and_errno() -> Result<()> {
     })
 }
 
+#[test]
+#[ignore = "requires mkfs.btrfs, setfacl, /dev/fuse and fusermount3"]
+fn access_checks_are_independent_of_mount_owner() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let seed = dir.path().join("seed");
+    let image = dir.path().join("acl.img");
+    fs::create_dir(&seed)?;
+    fs::set_permissions(&seed, fs::Permissions::from_mode(0o755))?;
+    fs::write(seed.join("file"), b"bytes")?;
+    fs::set_permissions(seed.join("file"), fs::Permissions::from_mode(0o644))?;
+    fs::create_dir(seed.join("private"))?;
+    fs::write(seed.join("private/child"), b"hidden")?;
+    let uid = seed.metadata()?.uid() ^ 1;
+    for (path, perm) in [("file", "---"), ("private", "r--")] {
+        assert!(
+            Command::new("setfacl")
+                .arg("-m")
+                .arg(format!("u:{uid}:{perm}"))
+                .arg(seed.join(path))
+                .status()?
+                .success()
+        );
+    }
+    File::create_new(&image)?.set_len(256 << 20)?;
+    assert!(
+        Command::new("mkfs.btrfs")
+            .args(["-q", "--rootdir"])
+            .arg(&seed)
+            .arg(&image)
+            .status()?
+            .success()
+    );
+    with_mount(&image, None, |root| {
+        assert_eq!(fs::read(root.join("file"))?, b"bytes");
+        assert_eq!(fs::read(root.join("private/child"))?, b"hidden");
+        Ok(())
+    })?;
+    let credential = format!("uid={uid},gid=1234");
+    with_options(&image, ["--act-as", &credential], |root| {
+        assert!(root.join("file").metadata()?.is_file());
+        for path in ["file", "private/child"] {
+            assert_eq!(
+                fs::read(root.join(path)).unwrap_err().raw_os_error(),
+                Some(libc::EACCES)
+            );
+        }
+        Ok(())
+    })
+}
+
 fn with_mount(
     image: &Path,
     subvolume: Option<u64>,
+    verify: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    with_options(image, subvolume.map(|id| id.to_string()), verify)
+}
+
+fn with_options(
+    image: &Path,
+    options: impl IntoIterator<Item = impl AsRef<OsStr>>,
     verify: impl FnOnce(&Path) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -187,7 +246,7 @@ fn with_mount(
         server: Command::new(env!("CARGO_BIN_EXE_btrfs-fuse"))
             .arg(image)
             .arg(&path)
-            .args(subvolume.map(|id| id.to_string()))
+            .args(options)
             .spawn()
             .unwrap(),
         unmounted: false,

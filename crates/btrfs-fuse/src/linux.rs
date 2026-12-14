@@ -6,7 +6,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use btrfs_driver::{Entry, Error, InodeId, Kind, Metadata, OpenOptions, Timestamp, Volume};
+use btrfs_driver::{
+    AclKind, Entry, Error, InodeId, Kind, Metadata, OpenOptions, Timestamp, Volume,
+};
 use fuser::{
     AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
     INodeNo, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty,
@@ -286,16 +288,31 @@ impl Filesystem for Image {
     }
 
     fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        let result = self
-            .runtime
-            .block_on(self.volume.get_xattr(self.inode(ino), name.as_bytes()));
+        let id = self.inode(ino);
+        let result = self.runtime.block_on(async {
+            for kind in [AclKind::Access, AclKind::Default] {
+                if name.as_bytes() == kind.name() {
+                    return self.volume.acl(id, kind).await;
+                }
+            }
+            self.volume.get_xattr(id, name.as_bytes()).await
+        });
         reply_xattr(reply, size, xattr_value(result));
     }
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        let id = self.inode(ino);
         let result = self
             .runtime
-            .block_on(self.volume.list_xattrs(self.inode(ino)))
+            .block_on(async {
+                let mut names = self.volume.list_xattrs(id).await?;
+                for kind in [AclKind::Access, AclKind::Default] {
+                    if self.volume.acl(id, kind).await?.is_some() {
+                        names.push(kind.name().to_vec());
+                    }
+                }
+                Ok(names)
+            })
             .map_err(errno)
             .and_then(xattr_list);
         reply_xattr(reply, size, result);

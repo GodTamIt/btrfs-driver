@@ -107,6 +107,13 @@ impl Btrfs {
                 let Some(name) = target.pending.pop() else {
                     return target.finish(current.is_some(), current == Some(root));
                 };
+                if let Some(dir) = current {
+                    if let Some(mappings) = &self.mappings {
+                        mappings.check_link_search(&self.volume, dir).await?;
+                    } else if matches!(name.as_str(), "." | "..") {
+                        self.volume.check_search(dir).await.map_err(status)?;
+                    }
+                }
                 match name.as_str() {
                     "." => continue,
                     ".." => {
@@ -227,7 +234,10 @@ mod tests {
         let root = Target::default().finish(true, true).unwrap();
         let mut buffer = [0; 22];
         for (final_component, expected) in [(false, b'.'), (true, b'\\')] {
-            assert_eq!(Link::write(Some(&root), final_component, &mut buffer).unwrap(), 22);
+            assert_eq!(
+                Link::write(Some(&root), final_component, &mut buffer).unwrap(),
+                22
+            );
             assert_eq!(&buffer[16..], &[1, 0, 0, 0, expected, 0]);
         }
     }
