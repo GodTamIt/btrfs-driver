@@ -11,8 +11,9 @@ Keep shared rules here. Add a nested `AGENTS.md` only when a directory has its o
 
 ## Interfaces
 
-- Read [the architecture](docs/ARCHITECTURE.md) before adding a layer. Identify its caller, what the caller can rely on, and what an alternative implementation can change.
-- Keep platform types, callback lifetimes, native errors, FFI and OS conditionals in adapters. Implement filesystem semantics once. Give every replaceable service a documented contract and run the same conformance tests against each implementation.
+- Read [the architecture](docs/ARCHITECTURE.md) before adding a layer. Give each area that can evolve independently a narrow, documented interface. Design it around what callers need, not the first implementation's API. Use a trait for interchangeable behavior and a module or concrete type when encapsulation is enough.
+- Separate policy from mechanism. Keep shared validation and filesystem semantics on the caller's side of a backend interface. Select implementations at the boundary, not at each call site. Keep platform types, callback lifetimes, native errors, FFI and OS conditionals in adapters.
+- Specify ownership, units, concurrency, cancellation, failure and fallback behavior where relevant. Run the same contract tests against each implementation, and test policy independently with controlled inputs or a substitute backend.
 - Use distinct types for distinct address spaces, identities and units. Treat disk bytes as untrusted. Reject unsupported writes before changing any device.
 - Extend `btrfs-diskformat` for on-disk layouts and format constants. Respect its clean-room rules: use published specifications and observations from test images, not Linux Btrfs source.
 - Keep default tests unprivileged. Use disposable images, never real disks, for integration tests. Gate platform modules, tests and dependencies on their target OS. Keep native mount tests opt-in (`just test-mount`). Add shared filesystem expectations in `crates/btrfs-conformance`; see [native validation](docs/VALIDATION.md).
