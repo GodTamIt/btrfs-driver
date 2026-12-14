@@ -34,6 +34,7 @@ mod extent;
 mod file;
 mod members;
 mod namespace;
+pub mod priority;
 mod storage;
 mod superblock;
 mod transaction;

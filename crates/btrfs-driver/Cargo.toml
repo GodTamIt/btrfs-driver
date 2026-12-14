@@ -12,6 +12,7 @@ async-channel.workspace = true
 async-trait.workspace = true
 futures-lite.workspace = true
 btrfs-diskformat.workspace = true
+btrfs-priority.workspace = true
 blake2.workspace = true
 crc.workspace = true
 lzo.workspace = true

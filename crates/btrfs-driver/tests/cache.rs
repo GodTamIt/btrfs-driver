@@ -13,7 +13,10 @@ use std::{
     time::Duration,
 };
 
-use btrfs_driver::{Error, OpenOptions, ReadDevice, Volume};
+use btrfs_driver::{
+    Error, OpenOptions, ReadDevice, Volume,
+    priority::{self, Priority},
+};
 use futures_lite::future::poll_once;
 use tempfile::tempdir;
 
@@ -22,6 +25,7 @@ struct Trace {
     calls: AtomicUsize,
     pause: AtomicBool,
     fail: AtomicBool,
+    queued: Option<priority::Sender<u64>>,
 }
 
 struct Device(File, Arc<Trace>);
@@ -35,6 +39,9 @@ impl ReadDevice for Device {
     async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
         self.1.calls.fetch_add(1, Relaxed);
         if self.1.pause.load(Relaxed) {
+            if let Some(queue) = &self.1.queued {
+                queue.send(offset).await?;
+            }
             return std::future::pending().await;
         }
         if self.1.fail.load(Relaxed) {
@@ -110,6 +117,31 @@ async fn shared_miss_recovers_from_cancellation_and_io_failure() {
     let id = lookup().await.unwrap();
     trace.fail.store(true, Relaxed);
     assert_eq!(lookup().await.unwrap(), id);
+}
+
+#[tokio::test]
+async fn an_interactive_lookup_promotes_a_queued_background_read() {
+    let dir = tempdir().unwrap();
+    let path = format(dir.path(), 300, "");
+    let (tx, rx) = priority::channel(2);
+    let trace = Arc::new(Trace {
+        queued: Some(tx),
+        ..Trace::default()
+    });
+    let volume = Volume::open(Device(File::open(path).unwrap(), trace.clone()))
+        .await
+        .unwrap();
+    trace.pause.store(true, Relaxed);
+    trace.calls.store(0, Relaxed);
+    let lookup = || volume.lookup(volume.root(), b"299");
+    let mut first = std::pin::pin!(priority::scope(Priority::Background, lookup()));
+    let mut other = std::pin::pin!(priority::scope(Priority::Interactive, lookup()));
+    assert!(poll_once(&mut first).await.is_none());
+    assert!(poll_once(&mut other).await.is_none());
+    assert_eq!(trace.calls.load(Relaxed), 1);
+    trace.queued.as_ref().unwrap().close();
+    assert_eq!(rx.recv_blocking().unwrap().0, Priority::Interactive);
+    assert!(rx.recv_blocking().is_none());
 }
 
 #[tokio::test]

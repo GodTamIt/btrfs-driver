@@ -6,6 +6,7 @@ members = [
     "crates/btrfs-driver",
     "crates/btrfs-fskit",
     "crates/btrfs-fuse",
+    "crates/btrfs-priority",
     "crates/btrfs-winfsp",
 ]
 
@@ -20,6 +21,7 @@ publish = false
 btrfs-block-device = { path = "crates/btrfs-block-device" }
 btrfs-conformance = { path = "crates/btrfs-conformance" }
 btrfs-driver = { path = "crates/btrfs-driver" }
+btrfs-priority = { path = "crates/btrfs-priority" }
 # DirItem and FileExtentItemHeader have not been released on crates.io yet.
 btrfs-diskformat = { git = "https://github.com/GodTamIt/btrfs-diskformat", rev = "38a9f5e84265ff5e38d5f7841361f76bc30936eb" }
 async-channel = "2"
@@ -40,6 +42,7 @@ sha2 = "0.10"
 plist = { version = "1.10", default-features = false }
 fuser = "0.20"
 libc = "0.2"
+io-uring = "0.7.17"
 winfsp = { version = "0.13.2", default-features = false }
 windows = "0.61"
 widestring = "1.2"

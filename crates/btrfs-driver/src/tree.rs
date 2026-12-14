@@ -169,6 +169,7 @@ pub(crate) struct Store {
     roots: Tree,
     node_size: u32,
     cache: Option<Cache<Expected, Arc<Block>>>,
+    loads: crate::priority::Loads<Expected>,
     writable_uuid: Option<OnceLock<[u8; 16]>>,
 }
 
@@ -191,6 +192,7 @@ impl Store {
             fsid: sb.fsid,
             roots: Tree::roots(sb),
             node_size,
+            loads: crate::priority::Loads::new(),
             cache: (capacity > 0).then(|| {
                 Cache::builder()
                     .max_capacity(capacity)
@@ -308,13 +310,23 @@ impl Store {
     }
 
     async fn block(&self, expected: Expected) -> Result<Arc<Block>> {
-        match &self.cache {
-            Some(cache) => cache
-                .try_get_with(expected.clone(), self.load(expected))
-                .await
-                .map_err(|e| *e),
-            None => self.load(expected).await,
+        let Some(cache) = &self.cache else {
+            return Box::pin(self.load(expected)).await;
+        };
+        if let Some(block) = cache.get(&expected).await {
+            return Ok(block);
         }
+        // Keep the cache initializer and its I/O buffers out of the future
+        // embedded in every tree walk, including nested snapshot proofs.
+        Box::pin(async {
+            let load = self.loads.resolve(&expected, self.load(expected.clone()));
+            let shared = cache.try_get_with(expected.clone(), load);
+            self.loads
+                .inherit(expected.clone(), shared)
+                .await
+                .map_err(|e| *e)
+        })
+        .await
     }
 }
 

@@ -9,6 +9,11 @@ mod host;
 #[cfg(target_os = "windows")]
 #[path = "windows.rs"]
 mod host;
+#[cfg(target_os = "linux")]
+mod ring;
+
+#[cfg(target_os = "linux")]
+pub use ring::Ring;
 
 /// The byte ranges and buffers accepted by a read-only handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

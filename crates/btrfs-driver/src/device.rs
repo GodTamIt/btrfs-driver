@@ -1,15 +1,22 @@
 use std::{fs::File, io, path::Path, sync::Arc, thread};
 
-use async_channel::{Sender, bounded};
+use async_channel::bounded;
 use async_trait::async_trait;
 
-use crate::{Error, OpenOptions, Result, Volume};
+mod backend;
+
+use self::backend::{FileIo, Worker};
+use crate::{Error, OpenOptions, Result, Volume, priority};
+
+type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 
 /// A stable, read-only view of one physical device, starting at byte zero.
 ///
 /// Concurrent reads must not interfere with one another. The contents must
 /// remain unchanged while a [`Volume`] owns the device. Implementations use
-/// [`async_trait::async_trait`] to support `dyn ReadDevice`.
+/// [`async_trait::async_trait`] to support `dyn ReadDevice`. Use
+/// [`priority::current`] for inline work or [`priority::channel`] to pass
+/// requests to dedicated workers with live priority inheritance.
 ///
 /// # Examples
 ///
@@ -62,18 +69,19 @@ impl ReadDevice for &[u8] {
 /// One bounded queue per volume. Workers exit when the last member drops
 /// its sender. A running job owns its file handle and can finish independently.
 #[derive(Clone)]
-struct FilePool(Sender<Box<dyn FnOnce() + Send>>);
+struct FilePool(priority::Sender<Job>);
 
 impl FilePool {
     fn new() -> Result<Self> {
-        let (jobs, receiver) = bounded::<Box<dyn FnOnce() + Send>>(12);
+        let (jobs, receiver) = priority::channel::<Job>(12);
         for _ in 0..4 {
             let receiver = receiver.clone();
             thread::Builder::new()
                 .name("btrfs-image".into())
                 .spawn(move || {
-                    while let Ok(job) = receiver.recv_blocking() {
-                        job();
+                    let mut worker = Worker::new();
+                    while let Some((priority, job)) = receiver.recv_blocking() {
+                        worker.run(priority, job);
                     }
                 })
                 .map_err(|_| Error::Io)?;
@@ -84,17 +92,16 @@ impl FilePool {
     /// A cancelled job can skip the system call until a worker starts it.
     async fn run<T: Send + 'static>(
         &self,
-        f: impl FnOnce() -> io::Result<T> + Send + 'static,
+        f: impl FnOnce(&mut Worker) -> io::Result<T> + Send + 'static,
     ) -> Result<T> {
         let (reply, result) = bounded(1);
         self.0
-            .send(Box::new(move || {
+            .send(Box::new(move |worker| {
                 if !reply.is_closed() {
-                    let _ = reply.try_send(f());
+                    let _ = reply.try_send(f(worker));
                 }
             }))
-            .await
-            .map_err(|_| Error::Io)?;
+            .await?;
         result
             .recv()
             .await
@@ -190,18 +197,6 @@ impl Image {
         }
         Ok((bytes, start + prefix))
     }
-
-    #[cfg(unix)]
-    fn read(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        use std::os::unix::fs::FileExt;
-        file.read_at(buf, offset)
-    }
-
-    #[cfg(windows)]
-    fn read(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        use std::os::windows::fs::FileExt;
-        file.seek_read(buf, offset)
-    }
 }
 
 #[async_trait]
@@ -226,9 +221,10 @@ impl ReadDevice for Image {
         // The system call can outlive the future, but not the worker's buffer.
         let (bytes, start) = self
             .pool
-            .run(move || {
+            .run(move |worker| {
+                let mut io = worker.file(&file);
                 Self::read_aligned(offset, len, sector, alignment, |at, bytes| {
-                    Self::read(&file, at, bytes)
+                    io.read(at, bytes)
                 })
             })
             .await?;
@@ -246,33 +242,6 @@ pub(crate) trait CommitTarget {
     fn flush_device(&mut self) -> io::Result<()>;
 }
 
-impl CommitTarget for &File {
-    #[cfg(unix)]
-    fn put(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        use std::os::unix::fs::FileExt;
-        self.write_all_at(bytes, offset)
-    }
-
-    #[cfg(windows)]
-    fn put(&mut self, mut offset: u64, mut bytes: &[u8]) -> io::Result<()> {
-        use std::os::windows::fs::FileExt;
-        // A cancelled read can still advance the file cursor on Windows.
-        while !bytes.is_empty() {
-            let written = self.seek_write(bytes, offset)?;
-            if written == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            bytes = &bytes[written..];
-            offset += written as u64;
-        }
-        Ok(())
-    }
-
-    fn flush_device(&mut self) -> io::Result<()> {
-        self.sync_all()
-    }
-}
-
 /// An exclusive regular file. Reads and commit jobs retain the same lock.
 pub(crate) struct ExclusiveImage(Image);
 
@@ -282,7 +251,7 @@ impl ExclusiveImage {
         let pool = FilePool::new()?;
         let path = path.to_owned();
         let (file, len) = pool
-            .run(move || {
+            .run(move |_| {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 let file = btrfs_block_device::open_image_for_update(&path)?;
                 #[cfg(all(unix, not(target_os = "linux")))]
@@ -324,9 +293,12 @@ impl ExclusiveImage {
     /// Once started, a commit runs to completion even if its waiter disappears.
     pub(crate) async fn commit<T: Send + 'static>(
         self,
-        job: impl FnOnce(&File) -> T + Send + 'static,
+        job: impl FnOnce(FileIo<'_>) -> T + Send + 'static,
     ) -> Result<T> {
-        self.0.pool.run(move || Ok(job(&self.0.file))).await
+        self.0
+            .pool
+            .run(move |worker| Ok(job(worker.file(&self.0.file))))
+            .await
     }
 }
 
@@ -407,7 +379,7 @@ impl OpenOptions {
         let mut devices: Vec<Box<dyn ReadDevice>> = Vec::with_capacity(paths.len());
         for path in paths {
             let shared = pool.clone();
-            let image = pool.run(move || Image::open(&path, shared)).await?;
+            let image = pool.run(move |_| Image::open(&path, shared)).await?;
             devices.push(Box::new(image));
         }
         self.open_devices(devices).await
