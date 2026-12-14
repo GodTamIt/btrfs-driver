@@ -106,6 +106,11 @@ impl Device {
     /// The callbacks must obey the worker, lifetime and buffer contracts in
     /// `Bridge.h`. Writable opens transfer one retain even on failure.
     unsafe fn new(callback: Callback, bytes: u64, sector: u32) -> Result<Self, Error> {
+        // Do not advertise a tail that cannot be fetched as a complete cache block.
+        if !bytes.is_multiple_of(4096) && callback.writer.is_some() {
+            return Err(Error::Unsupported);
+        }
+        let bytes = bytes - bytes % 4096;
         let (requests, receiver) = priority::channel(12);
         let worker = thread::Builder::new()
             .spawn(move || callback.run(receiver))
@@ -150,13 +155,23 @@ impl ReadDevice for Device {
         if offset > self.bytes || buf.len() as u64 > self.bytes - offset {
             return Err(Error::Io);
         }
-        let data = self
-            .request(Operation::Read {
-                offset,
-                len: buf.len(),
-            })
-            .await?;
-        buf.copy_from_slice(&data);
+        if buf.is_empty() {
+            return Ok(());
+        }
+        // FSKit's cache uses disjoint 4 KiB blocks even when the caller
+        // requests a short, unaligned slice of the resource.
+        let prefix = (offset % 4096) as usize;
+        let len = buf
+            .len()
+            .checked_add(prefix)
+            .and_then(|n| n.checked_next_multiple_of(4096))
+            .ok_or(Error::Io)?;
+        let offset = offset - prefix as u64;
+        if len as u64 > self.bytes - offset {
+            return Err(Error::Io);
+        }
+        let data = self.request(Operation::Read { offset, len }).await?;
+        buf.copy_from_slice(&data[prefix..prefix + buf.len()]);
         Ok(())
     }
 }
@@ -789,6 +804,9 @@ mod tests {
             buffer: *mut u8,
             length: usize,
         ) -> bool {
+            if length != 4096 {
+                return false;
+            }
             // SAFETY: The test keeps the sender live through device drop.
             let started = unsafe { &*context.cast::<Started>() };
             let (resume, wait) = mpsc::channel();
@@ -810,13 +828,13 @@ mod tests {
                     read: paused_read,
                     writer: None,
                 },
-                1,
+                4096,
                 0,
             )
         }
         .unwrap();
         let mut buf = [0];
-        let mut read = device.read_exact_at(0, &mut buf);
+        let mut read = device.read_exact_at(1023, &mut buf);
         assert!(block_on(poll_once(&mut read)).is_none());
         let resume = wait.recv_timeout(TIMEOUT).unwrap();
         drop(read);

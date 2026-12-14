@@ -22,6 +22,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Check Rust and workspace formatting
+        run: nix develop path:./nix -c just fmt-check
       - name: Generate smoke and compatibility images
         run: |
           cargo build --locked -p btrfs-conformance
@@ -61,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-2025, macos-26-intel]
+        os: [ubuntu-latest, windows-2025, macos-26-intel, macos-26]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,6 +90,10 @@ jobs:
         run: cargo build --locked --workspace
       - name: Check Rust targets
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Check documentation and intra-doc links
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps --document-private-items
       - name: Run platform tests and doctests
         run: cargo test --locked --workspace
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
