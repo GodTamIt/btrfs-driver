@@ -1,6 +1,11 @@
 # btrfs-driver
 
-- Work in the worktree named for the branch. Create branches with `git worktree add -b <name> <name> main` from the bare parent. Never switch an existing worktree to another branch.
+Before editing a file, read every `AGENTS.md` on the path from the repository root to its directory.
+
+Keep shared rules here. Add a nested `AGENTS.md` only when a directory has its own cross-file conventions or constraints. Link it from its parent rather than repeating its rules. Keep details specific to one function or file next to the code.
+
+## Development
+
 - Enter `nix develop path:./nix` or use direnv. Run `just fmt` after edits and `just check` before committing. `cargo test --workspace` includes the Rustdoc examples.
 - Keep dependency versions in `[workspace.dependencies]`. Inherit them and the workspace lints in each crate.
 
