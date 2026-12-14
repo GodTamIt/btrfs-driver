@@ -298,9 +298,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("original.img");
         File::create_new(&path).unwrap().set_len(256 << 20).unwrap();
+        let seed = dir.path().join("seed");
+        std::fs::create_dir(&seed).unwrap();
+        std::fs::write(seed.join("one"), [7; 8192]).unwrap();
         assert!(
             Command::new("mkfs.btrfs")
-                .args(["-q", "-m", "dup"])
+                .args(["-q", "-m", "dup", "--rootdir"])
+                .arg(seed)
                 .arg(&path)
                 .output()
                 .unwrap()
@@ -309,10 +313,11 @@ mod tests {
         );
         let mut tx = Transaction::open_image(&path).await.unwrap();
         let root = tx.base.root();
-        for name in [b"one", b"two"] {
-            let id = tx.create_file(root, name, 0, 0, 0o644).await.unwrap();
-            tx.write(id, 0, &[name[0]; 5000]).await.unwrap();
-        }
+        let old = tx.base.lookup(root, b"one").await.unwrap();
+        tx.set_len(old, 5000).await.unwrap();
+        tx.write(old, 0, &[b'o'; 5000]).await.unwrap();
+        let new = tx.create_file(root, b"two", 0, 0, 0o644).await.unwrap();
+        tx.write(new, 0, &[b't'; 5000]).await.unwrap();
         let plan = tx.catalog.plan(&tx.base.data.store, tx.edits).unwrap();
         drop((tx.base, tx.image));
         let writes = plan
@@ -342,7 +347,14 @@ mod tests {
                 let entries = volume.entries(root).await.unwrap();
                 if remaining <= writes || remaining == writes + 2 || remaining == writes + 1 && tear
                 {
-                    assert!(entries.is_empty());
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].name, b"one");
+                    let mut bytes = [0; 8192];
+                    assert_eq!(
+                        volume.read(entries[0].id, 0, &mut bytes).await.unwrap(),
+                        bytes.len()
+                    );
+                    assert_eq!(bytes, [7; 8192]);
                 } else {
                     assert_eq!(entries.len(), 2);
                     for entry in entries {

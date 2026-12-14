@@ -1,0 +1,193 @@
+//! Writer validation of checksum-valid metadata on disposable DUP images.
+#![cfg(target_os = "linux")]
+
+use std::{fs::File, os::unix::fs::FileExt, process::Command};
+
+use btrfs_diskformat::{
+    AllocationType, ChunkDynamic, Header, InodeItem, Item, Key, KeyType, RootItem, SuperBlock,
+    constants::{CSUM_SIZE, FS_TREE_OBJECTID, PRIMARY_SUPERBLOCK_ADDR},
+};
+use btrfs_driver::{Error, SuperblockLocation, Transaction, WriteError};
+use crc::{CRC_32_ISCSI, Crc};
+use tempfile::NamedTempFile;
+use zerocopy::{FromBytes, TryFromBytes};
+
+const CAPACITY: u64 = 128 << 20;
+const NODE: usize = 16384;
+
+fn read(file: &File, offset: u64, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    file.read_exact_at(&mut bytes, offset).unwrap();
+    bytes
+}
+
+fn item(leaf: &mut [u8], matches: impl Fn(Key, &[u8]) -> bool) -> (Key, &mut [u8]) {
+    let (header, body) = Header::try_mut_from_prefix(leaf).unwrap();
+    assert_eq!(header.level, 0);
+    for index in 0..header.num_items.get() as usize {
+        let (item, _) = Item::read_from_prefix(&body[index * size_of::<Item>()..]).unwrap();
+        let start = item.offset.get() as usize;
+        let end = start + item.size.get() as usize;
+        if matches(item.key, &body[start..end]) {
+            return (item.key, &mut body[start..end]);
+        }
+    }
+    panic!("missing item in tree {}", header.tree_id.get());
+}
+
+fn chunk(leaf: &mut [u8], class: AllocationType) -> (Key, &mut ChunkDynamic) {
+    let (key, bytes) = item(leaf, |key, bytes| {
+        if key.key_type != KeyType::ChunkItem as u8 {
+            return false;
+        }
+        let chunk = ChunkDynamic::ref_from_bytes(bytes).unwrap();
+        chunk.chunk_type.get() & class.bits() != 0
+    });
+    (key, ChunkDynamic::mut_from_bytes(bytes).unwrap())
+}
+
+/// Translate a logical leaf address through the two stripes of its DUP chunk.
+fn copies(logical: u64, key: Key, chunk: &ChunkDynamic) -> [u64; 2] {
+    let at = logical - key.offset.get();
+    assert!(at + NODE as u64 <= chunk.length.get());
+    assert_eq!(chunk.stripe.len(), 2);
+    [0, 1].map(|i| chunk.stripe[i].offset.get() + at)
+}
+
+struct Image {
+    file: NamedTempFile,
+    chunks: [u64; 2],
+    roots: [u64; 2],
+}
+
+impl Image {
+    async fn new() -> Self {
+        let file = NamedTempFile::new().unwrap();
+        file.as_file().set_len(CAPACITY).unwrap();
+        let output = Command::new("mkfs.btrfs")
+            .args([
+                "-q", "-m", "dup", "-d", "single", "-s", "4096", "-n", "16384", "--csum", "crc32c",
+            ])
+            .arg(file.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Transaction::open_image(file.path()).await.unwrap().abort();
+
+        let bytes = read(
+            file.as_file(),
+            PRIMARY_SUPERBLOCK_ADDR,
+            size_of::<SuperBlock>(),
+        );
+        let sb = SuperBlock::try_read_from_bytes(&bytes).unwrap();
+        let system = &sb.sys_chunk_array[..sb.sys_chunk_array_size.get() as usize];
+        let (key, bytes) = Key::read_from_prefix(system).unwrap();
+        let system = ChunkDynamic::ref_from_bytes(bytes).unwrap();
+        let chunks = copies(sb.chunk_root.get(), key, system);
+        let mut leaf = read(file.as_file(), chunks[0], NODE);
+        let (key, metadata) = chunk(&mut leaf, AllocationType::METADATA);
+        let roots = copies(sb.root.get(), key, metadata);
+        Self {
+            file,
+            chunks,
+            roots,
+        }
+    }
+
+    /// Change only the selected copies, leaving each independently checksummed.
+    async fn reject(&self, offsets: &[u64], change: impl FnOnce(&mut [u8])) {
+        let file = self.file.as_file();
+        let mut leaf = read(file, offsets[0], NODE);
+        change(&mut leaf);
+        let sum = Crc::<u32>::new(&CRC_32_ISCSI).checksum(&leaf[CSUM_SIZE..]);
+        leaf[..4].copy_from_slice(&sum.to_le_bytes());
+        for &offset in offsets {
+            file.write_all_at(&leaf, offset).unwrap();
+        }
+
+        let leaves = self.chunks.into_iter().chain(self.roots);
+        let before: Vec<_> = SuperblockLocation::candidates(CAPACITY)
+            .map(|sb| (sb.byte_offset(), SuperblockLocation::BYTE_LEN))
+            .chain(leaves.map(|at| (at, NODE)))
+            .map(|(at, len)| (at, read(file, at, len)))
+            .collect();
+        let error = Transaction::open_image(self.file.path()).await.err();
+        assert!(
+            matches!(
+                error,
+                Some(WriteError::Base(Error::Corrupt) | WriteError::Unsupported)
+            ),
+            "unexpected result: {error:?}"
+        );
+        assert_eq!(file.metadata().unwrap().len(), CAPACITY);
+        for (at, bytes) in before {
+            assert!(
+                read(file, at, bytes.len()) == bytes,
+                "metadata changed at {at}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn divergent_root_leaf_copies() {
+    let image = Image::new().await;
+    image
+        .reject(&image.roots[1..], |leaf| {
+            let (_, bytes) = item(leaf, |key, _| key.key_type == KeyType::InodeItem as u8);
+            let inode = InodeItem::mut_from_bytes(bytes).unwrap();
+            inode.uid = (inode.uid.get() ^ 1).into();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn data_stripe_disagrees_with_device_extent() {
+    let image = Image::new().await;
+    image
+        .reject(&image.chunks, |leaf| {
+            let (_, data) = chunk(leaf, AllocationType::DATA);
+            assert_eq!(data.stripe.len(), 1);
+            // Move the empty SINGLE chunk into unused space without moving its DEV_EXTENT.
+            let offset = CAPACITY - data.length.get();
+            assert_ne!(data.stripe[0].offset.get(), offset);
+            data.stripe[0].offset = offset.into();
+            for class in [AllocationType::SYSTEM, AllocationType::METADATA] {
+                let (_, other) = chunk(leaf, class);
+                for stripe in &other.stripe {
+                    assert!(stripe.offset.get() + other.length.get() <= offset);
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn relocation_flag_on_root_leaf() {
+    const RELOC: u8 = 1 << 1;
+    let image = Image::new().await;
+    image
+        .reject(&image.roots, |leaf| {
+            let (header, _) = Header::try_mut_from_prefix(leaf).unwrap();
+            header.flags[0] |= RELOC;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn stale_second_generation_in_filesystem_root_item() {
+    let image = Image::new().await;
+    image
+        .reject(&image.roots, |leaf| {
+            let (_, bytes) = item(leaf, |key, _| {
+                key.objectid.get() == FS_TREE_OBJECTID && key.key_type == KeyType::RootItem as u8
+            });
+            let root = RootItem::mut_from_bytes(bytes).unwrap();
+            root.generation_v2 = (root.generation.get() - 1).into();
+        })
+        .await;
+}
