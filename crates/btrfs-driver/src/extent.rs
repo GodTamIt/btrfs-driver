@@ -1,11 +1,8 @@
 use std::ops::Range;
 
 use btrfs_diskformat::{CompressionType, FileExtentItem, FileExtentItemHeader, FileExtentType};
-use miniz_oxide::inflate::{
-    TINFLStatus,
-    core::{DecompressorOxide, decompress, inflate_flags},
-};
 use zerocopy::TryFromBytes;
+use zlib_rs::{Inflate, InflateFlush, Status};
 
 use crate::{Error, Result, file::Data, storage::Logical};
 
@@ -246,20 +243,14 @@ impl Encoding {
             CompressionType::None => return Err(Error::Corrupt),
             CompressionType::Zlib => {
                 output.resize(self.ram, 0);
-                let flags = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
-                    | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-                let (status, used, written) = decompress(
-                    &mut Box::<DecompressorOxide>::default(),
-                    input,
-                    &mut output,
-                    0,
-                    flags,
-                );
-                if status != TINFLStatus::Done {
+                let mut stream = Inflate::new(true, 15);
+                if stream.decompress(input, &mut output, InflateFlush::Finish)
+                    != Ok(Status::StreamEnd)
+                {
                     return Err(Error::Corrupt);
                 }
-                output.truncate(written);
-                used
+                output.truncate(stream.total_out() as usize);
+                stream.total_in() as usize
             }
             CompressionType::Zstd => {
                 let header = zstd_rs::FrameHeader::parse(input).map_err(|_| Error::Corrupt)?;
@@ -471,7 +462,13 @@ mod tests {
         assert_eq!(extents.allocated(), 2 * SECTOR);
         let mut contents = vec![0; 2 * SECTOR as usize];
         contents.extend_from_slice(b"xy");
-        let stream = miniz_oxide::deflate::compress_to_vec_zlib(&contents, 6);
+        let mut encoder = zlib_rs::Deflate::new(6, true, 15);
+        let mut stream = vec![0; SECTOR as usize];
+        assert_eq!(
+            encoder.compress(&contents, &mut stream, zlib_rs::DeflateFlush::Finish),
+            Ok(Status::StreamEnd)
+        );
+        stream.truncate(encoder.total_out() as usize);
         let mut out = [1; 3];
         let offset = start + SECTOR - 1;
         block_on(
