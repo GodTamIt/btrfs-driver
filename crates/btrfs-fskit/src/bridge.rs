@@ -513,6 +513,18 @@ extern "C" fn btrfs_fskit_check_read(volume: &Mount, inode: u64) -> Status {
     }
 }
 
+// SAFETY: This is the sole definition of the namespaced Bridge.h check_write symbol.
+#[unsafe(no_mangle)]
+extern "C" fn btrfs_fskit_check_write(volume: &Mount, inode: u64) -> Status {
+    if !volume.is_writable() {
+        return Status::ReadOnly;
+    }
+    match block_on(volume.check_write(InodeId(inode))) {
+        Ok(()) => Status::Ok,
+        Err(error) => error.into(),
+    }
+}
+
 // SAFETY: This is the sole definition of the namespaced Bridge.h lookup symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_lookup(

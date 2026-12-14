@@ -11,7 +11,7 @@ use std::{
 use async_lock::{Mutex, RwLock};
 
 use crate::{
-    AclKind, Credentials, Entry, Error, InodeId, Kind, Metadata, OpenOptions, Permissions, Result,
+    AclKind, Credentials, Entry, Error, InodeId, Metadata, OpenOptions, Permissions, Result,
     Transaction, Volume, WriteDevice, WriteError, device::ExclusiveDevice,
 };
 
@@ -248,6 +248,22 @@ impl Mount {
         check_search(id: InodeId) -> ();
     }
 
+    /// Checks whether an existing file accepts data mutations under this
+    /// mount's policy. This does not reserve space or change the file.
+    ///
+    /// # Errors
+    /// Rejects read-only or fenced mounts, non-files, stale handles and
+    /// protected inodes. Every mutation repeats this check under the writer lock.
+    pub async fn check_write(&self, id: InodeId) -> std::result::Result<(), WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let state = writer.transaction.lock().await;
+        state
+            .as_ref()
+            .ok_or(WriteError::Indeterminate)?
+            .writable_file(id)
+            .map(drop)
+    }
+
     /// Writes and commits one byte range. An empty range never extends a file.
     ///
     /// # Errors
@@ -293,10 +309,7 @@ impl Mount {
         let Some(tx) = state.as_mut() else {
             return Err(WriteError::Indeterminate);
         };
-        let meta = tx.metadata(id)?;
-        if meta.kind != Kind::File {
-            return Err(WriteError::Unsupported);
-        }
+        let meta = tx.writable_file(id)?;
         let count = match change {
             Change::Write(position, bytes) => {
                 let (offset, count) = match position {

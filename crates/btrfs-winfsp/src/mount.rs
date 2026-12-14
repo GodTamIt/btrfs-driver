@@ -353,6 +353,11 @@ impl FileSystemContext for Btrfs {
             options,
             granted_access,
         )?;
+        if access != Access::ReadOnly {
+            self.runtime
+                .block_on(self.volume.check_write(node.id))
+                .map_err(write_status)?;
+        }
         if granted_access & (FILE_READ_DATA | FILE_READ_EA).0 != 0 {
             self.runtime
                 .block_on(self.volume.check_read(node.id))

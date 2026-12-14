@@ -169,9 +169,7 @@ impl Image {
             if !self.volume.is_writable() {
                 return Err(Errno::EROFS);
             }
-            if self.volume.metadata(id).await.map_err(errno)?.kind != Kind::File {
-                return Err(Errno::EACCES);
-            }
+            self.volume.check_write(id).await.map_err(write_errno)?;
         }
         if mask.contains(AccessFlags::R_OK) {
             self.volume.check_read(id).await.map_err(errno)?;

@@ -81,6 +81,7 @@ BtrfsStatus btrfs_fskit_open_writable(void *_Nonnull context, BtrfsRead _Nonnull
                                       uint32_t sector, BtrfsInfo *_Nonnull out);
 void btrfs_fskit_close(BtrfsVolume *_Nonnull volume);
 BtrfsStatus btrfs_fskit_check_read(const BtrfsVolume *_Nonnull volume, uint64_t inode);
+BtrfsStatus btrfs_fskit_check_write(const BtrfsVolume *_Nonnull volume, uint64_t inode);
 // Metadata always contains on-disk Unix ownership and mode, not FSKit attributes.
 BtrfsStatus btrfs_fskit_metadata(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                                   BtrfsMetadata *_Nonnull out);

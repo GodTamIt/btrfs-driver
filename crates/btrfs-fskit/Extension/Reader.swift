@@ -179,12 +179,8 @@ final class Reader {
     }
 
     func checkWrite(_ inode: UInt64) throws {
-        guard writable else { throw POSIXError(.EROFS) }
-        switch try metadata(inode).kind {
-        case BTRFS_FILE: return
-        case BTRFS_DIRECTORY: throw POSIXError(.EISDIR)
-        default: throw POSIXError(.ENOTSUP)
-        }
+        defer { withExtendedLifetime(self) {} }
+        try check(btrfs_fskit_check_write(handle, inode))
     }
 
     func write(_ inode: UInt64, at offset: off_t, contents: Data) throws -> Int {
