@@ -136,7 +136,7 @@ impl Worker {
     pub(super) fn target<'a>(&'a mut self, image: &'a Image) -> FileIo<'a> {
         FileIo {
             worker: self,
-            file: &image.file,
+            file: &image.file.0,
             sector: image.sector,
             alignment: image.alignment,
         }

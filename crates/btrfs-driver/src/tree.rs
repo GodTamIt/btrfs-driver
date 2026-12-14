@@ -320,12 +320,14 @@ impl Store {
         // Keep the cache initializer and its I/O buffers out of the future
         // embedded in every tree walk, including nested snapshot proofs.
         Box::pin(async {
-            let load = self.loads.resolve(&expected, self.load(expected.clone()));
-            let shared = cache.try_get_with(expected.clone(), load);
-            self.loads
-                .inherit(expected.clone(), shared)
+            let mut interest = self.loads.join(&expected);
+            let load = interest.load(self.load(expected.clone()));
+            let block = cache
+                .try_get_with(expected.clone(), load)
                 .await
-                .map_err(|e| *e)
+                .map_err(|e| *e)?;
+            interest.published();
+            Ok(block)
         })
         .await
     }

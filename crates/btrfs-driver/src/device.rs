@@ -85,7 +85,12 @@ impl FilePool {
                 .spawn(move || {
                     let mut worker = Worker::new();
                     while let Some((priority, job)) = receiver.recv_blocking() {
-                        worker.run(priority, job);
+                        // Unwinding a host callback drops its reply, so publication
+                        // stays indeterminate. Never replay it or reuse its worker state.
+                        let run = || worker.run(priority, job);
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+                            worker = Worker::new();
+                        }
                     }
                 })
                 .map_err(|_| Error::Io)?;
@@ -114,10 +119,21 @@ impl FilePool {
     }
 }
 
+/// The last queued or active user releases the advisory lock explicitly:
+/// the kernel can defer its final file reference past an io_uring completion.
+struct Lease(File);
+
+#[cfg(unix)]
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// One file or raw device, with byte ranges relative to its own start.
 #[derive(Clone)]
 struct Image {
-    file: Arc<File>,
+    file: Arc<Lease>,
     len: u64,
     sector: usize,
     alignment: usize,
@@ -152,7 +168,7 @@ impl Image {
             file.try_lock_shared().map_err(io::Error::from)?;
         }
         Ok(Self {
-            file: Arc::new(file),
+            file: Arc::new(Lease(file)),
             len,
             sector,
             alignment,
@@ -226,7 +242,7 @@ impl ReadDevice for Image {
         let (bytes, start) = self
             .pool
             .run(move |worker| {
-                let mut io = worker.file(&file);
+                let mut io = worker.file(&file.0);
                 Self::read_aligned(offset, len, sector, alignment, |at, bytes| {
                     io.read(at, bytes)
                 })
@@ -278,7 +294,7 @@ impl ExclusiveDevice {
             })
             .await?;
         Ok(Self::file(Image {
-            file: Arc::new(file),
+            file: Arc::new(Lease(file)),
             len,
             sector: 1,
             alignment: 1,
@@ -374,6 +390,21 @@ impl OpenOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn panicking_jobs_do_not_exhaust_the_pool() {
+        let pool = FilePool::new().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for _ in 0..4 {
+                let result = pool.run(|_| -> io::Result<()> { panic!("callback") }).await;
+                assert_eq!(result, Err(Error::Io));
+            }
+            assert_eq!(pool.run(|_| Ok(42)).await, Ok(42));
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn unaligned_reads_use_whole_sectors_and_an_aligned_buffer() {

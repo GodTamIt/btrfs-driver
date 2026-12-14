@@ -145,6 +145,43 @@ async fn an_interactive_lookup_promotes_a_queued_background_read() {
 }
 
 #[tokio::test]
+async fn a_waiter_promotes_a_replacement_loader_before_admission() {
+    let dir = tempdir().unwrap();
+    let path = format(dir.path(), 300, "");
+    let (tx, rx) = priority::channel(1);
+    let trace = Arc::new(Trace {
+        queued: Some(tx.clone()),
+        ..Trace::default()
+    });
+    let volume = Volume::open(Device(File::open(path).unwrap(), trace.clone()))
+        .await
+        .unwrap();
+    trace.pause.store(true, Relaxed);
+    trace.calls.store(0, Relaxed);
+    let lookup = || volume.lookup(volume.root(), b"299");
+    tx.send(0).await.unwrap();
+    let mut first = Box::pin(priority::scope(Priority::Background, lookup()));
+    let mut retry = Box::pin(priority::scope(Priority::Background, lookup()));
+    let mut other = Box::pin(priority::scope(Priority::Normal, tx.send(1)));
+    assert!(poll_once(&mut first).await.is_none());
+    assert!(poll_once(&mut retry).await.is_none());
+    assert!(poll_once(&mut other).await.is_none());
+    drop(first);
+    assert!(poll_once(&mut retry).await.is_none());
+    assert_eq!(trace.calls.load(Relaxed), 2);
+    let mut donor = Box::pin(priority::scope(Priority::Interactive, lookup()));
+    assert!(poll_once(&mut donor).await.is_none());
+    assert_eq!(trace.calls.load(Relaxed), 2);
+    assert_eq!(rx.recv_blocking().unwrap().1, 0);
+    assert!(poll_once(&mut other).await.is_none());
+    assert!(poll_once(&mut retry).await.is_none());
+    tx.close();
+    assert_eq!(other.await, Err(Error::Io));
+    assert_eq!(rx.recv_blocking().unwrap().0, Priority::Interactive);
+    assert!(rx.recv_blocking().is_none());
+}
+
+#[tokio::test]
 async fn a_search_path_need_not_fit_in_cache() {
     let dir = tempdir().unwrap();
     let path = format(dir.path(), 300, "");

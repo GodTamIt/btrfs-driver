@@ -106,7 +106,7 @@ impl ExclusiveDevice {
                 return Err(Error::Unsupported.into());
             }
             Ok(Self::file(Image {
-                file: Arc::new(file),
+                file: Arc::new(super::Lease(file)),
                 len: geometry.len_bytes,
                 sector: geometry.sector_bytes,
                 alignment: geometry.alignment,
