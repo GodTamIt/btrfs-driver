@@ -4,3 +4,5 @@
 /result
 /result-*
 .DS_Store
+xcuserdata/
+/fixtures/

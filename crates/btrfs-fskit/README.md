@@ -9,24 +9,32 @@ replay or write path is provided.
 
 ## Build and enable
 
-Use **macOS 26.4 or newer and Xcode 26.4** with its macOS SDK, a native Rust
+Use **macOS 26.4 or newer and Xcode 26.4 or newer** with its macOS SDK, a native Rust
 toolchain and an Apple development team that can provision the
 [FSKit module entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.fskit.fsmodule).
 26.4 is the minimum for [requesting a read-only mount](https://developer.apple.com/documentation/fskit/fsvolume/commonoperations/requestedmountoptions).
 The extension also rejects mutating callbacks with `EROFS`.
 
-From the workspace root, build the static library for your Mac's architecture.
-Rebuild it whenever the Rust code changes. Use the default `target` directory:
+Sign in under Xcode → Settings → Accounts. In a normal Terminal with full
+Xcode selected (`xcode-select -p`), replace both example values with your team
+ID and a unique reverse-DNS ID. From the workspace root:
+
+```sh
+just sign-fskit YOURTEAMID org.example.myBtrfs
+open target/fskit/Build/Products/Debug/Btrfs.app
+```
+
+This asks Xcode to provision and sign the app and extension locally and checks
+the nested signatures. Xcode appends `.Extension` to the second target's ID.
+Keep the built app in place while the extension is enabled. Rebuild it whenever
+the Rust code changes.
+
+Without `just`, build the Rust static library and then the Xcode targets:
 
 ```sh
 cargo build --release -p btrfs-fskit --target-dir target
 cargo test -p btrfs-fskit
 ```
-
-Sign in under Xcode → Settings → Accounts. In a normal Terminal with full
-Xcode selected (`xcode-select -p`), replace both example values below with
-your team ID and a unique reverse-DNS ID. Xcode appends `.Extension` for the
-second target. Keep the built app in place while the extension is enabled.
 
 ```sh
 xcodebuild -project crates/btrfs-fskit/Btrfs.xcodeproj -scheme Btrfs \
@@ -48,34 +56,27 @@ and entitlement, not just the app's. An unsigned build is not a mount test.
 
 ## Disposable image smoke test
 
-On Linux with `btrfs-progs`, create a fresh raw image in a new directory.
-Copy `test.img` and the printed file digest to the Mac. For an empty image
-omit `--rootdir tree` and skip the populated-image checks below.
+[Download the shared images](../../docs/VALIDATION.md#1-get-the-fixture-set)
+into `target/fixtures/`. From the workspace root:
 
 ```sh
-mkdir -p tree/docs
-dd if=/dev/urandom of=tree/docs/hello bs=100000 count=1
-printf hello >> tree/docs/hello
-sha256sum tree/docs/hello
-truncate -s 256M test.img
-mkfs.btrfs -L FSREAD --rootdir tree test.img
+export BTRFS_FIXTURES="$PWD/target/fixtures"
+# Callback test only; no signing or disk attachment needed.
+BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" cargo test -p btrfs-fskit --lib -- --ignored
+# Requires the signed, enabled extension above.
+cargo test -p btrfs-fskit --test mount -- --ignored --nocapture
 ```
 
-On the Mac, optionally exercise the Rust callback boundary without attaching
-the **populated** image (from the workspace root):
+## Manual mount for troubleshooting
 
-```sh
-BTRFS_FSKIT_IMAGE=/absolute/path/to/test.img cargo test -p btrfs-fskit -- --ignored
-```
-
-From the directory containing `test.img`, attach the raw image read-only
+From the fixture directory, attach `populated.img` read-only
 without mounting it. The media match is for read-only, unpartitioned media.
 If macOS offers to initialize the disk, choose **Ignore**. Confirm `disk` is
 the newly attached image, never a real disk:
 
 ```sh
 disk=$(hdiutil attach -readonly -nomount -imagekey diskimage-class=CRawDiskImage \
-  -plist "$PWD/test.img" | plutil -extract system-entities.0.dev-entry raw -)
+  -plist "$PWD/populated.img" | plutil -extract system-entities.0.dev-entry raw -)
 diskutil info "$disk"
 mp=$(mktemp -d "$HOME/btrfs-mount.XXXXXX")
 mount -t btrfs -o rdonly,nosuid,nodev,noexec "$disk" "$mp"
@@ -84,7 +85,7 @@ mount | grep -F " on $mp "
 
 If mounting the attached block device needs administrator privileges, use
 `sudo` for `mount` and `umount`. **Only after verifying the read-only mount**
-run the checks. `hello` must be 100005 bytes with the Linux digest. `touch`
+run the checks. `hello` must be 100005 bytes, ending in `hello`. `touch`
 must fail with a read-only error.
 
 ```sh

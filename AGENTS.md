@@ -10,7 +10,7 @@
 - Keep platform types, callback lifetimes, native errors, FFI and OS conditionals in adapters. Implement filesystem semantics once. Give every replaceable service a documented contract and run the same conformance tests against each implementation.
 - Use distinct types for distinct address spaces, identities and units. Treat disk bytes as untrusted. Reject unsupported writes before changing any device.
 - Extend `btrfs-diskformat` for on-disk layouts and format constants. Respect its clean-room rules: use published specifications and observations from test images, not Linux Btrfs source.
-- Keep default tests unprivileged. Use disposable images, never real disks, for integration tests. Gate platform modules, tests and dependencies on their target OS. Keep native mount tests opt-in (`just test-mount` on Linux).
+- Keep default tests unprivileged. Use disposable images, never real disks, for integration tests. Gate platform modules, tests and dependencies on their target OS. Keep native mount tests opt-in (`just test-mount`). Add shared filesystem expectations in `crates/btrfs-conformance`; see [native validation](docs/VALIDATION.md).
 - Update the [feature table](README.md#btrfs-feature-status) when support changes. Distinguish cross-checks from native mount tests.
 
 ## Rust

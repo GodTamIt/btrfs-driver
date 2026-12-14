@@ -25,6 +25,10 @@ The mount is read-only. Do not use a live filesystem or a disk with valuable dat
    whole image hash with its pre-mount value. Record actual runs separately from
    builds and cross-checks in the [status table](../README.md).
 
+The [native validation suite](VALIDATION.md) automates these acceptance checks
+against the same two images. Only a signed and enabled extension can complete
+the macOS mount check.
+
 ## Follow-up work
 
 - Replace eager metadata indexing with bounded, demand-driven tree cursors and

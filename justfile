@@ -12,10 +12,27 @@ build *args:
 test *args:
     cargo test --workspace "$@"
 
-# Exercise a real read-only mount of a disposable image (requires /dev/fuse).
+# Generate two images and SHA256SUMS in a new directory (Linux only).
 [linux]
+fixtures dir="target/fixtures":
+    cargo run --locked -p btrfs-conformance -- generate "$1"
+
+# Verify a fixture set without mounting it.
+check-images dir="target/fixtures":
+    cargo run --locked -p btrfs-conformance -- check "$1"
+
+# Mount verified private copies. Outside Linux, set BTRFS_FIXTURES first.
 test-mount:
-    cargo test -p btrfs-fuse --test mount -- --ignored
+    cargo test --locked --workspace --test mount -- --ignored --nocapture
+
+# Build and verify a signed host and FSKit extension using the local Xcode account.
+[macos]
+sign-fskit team bundle_id:
+    cargo build --locked --release -p btrfs-fskit --target-dir target
+    xcodebuild -project crates/btrfs-fskit/Btrfs.xcodeproj -scheme Btrfs \
+        -configuration Debug -destination 'platform=macOS' -derivedDataPath "$PWD/target/fskit" \
+        "DEVELOPMENT_TEAM=$1" "BTRFS_BUNDLE_ID=$2" -allowProvisioningUpdates build
+    codesign --verify --strict --deep target/fskit/Build/Products/Debug/Btrfs.app
 
 # Build the workspace API reference.
 doc:

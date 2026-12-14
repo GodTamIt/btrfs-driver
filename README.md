@@ -11,8 +11,8 @@ until unmount. Do not use live filesystems, valuable data or untrusted media.
 
 | Host | Adapter | Verification |
 | --- | --- | --- |
-| macOS | [FSKit extension](crates/btrfs-fskit/README.md) | 🧪 Rust static library built for Apple silicon; C bridge exercised on Linux. Swift build, signing and native mount pending. |
-| Windows | [WinFsp](crates/btrfs-winfsp/README.md) | 🧪 Rust adapter and tests cross-checked for x64 MSVC. Native build and mount pending. |
+| macOS | [FSKit extension](crates/btrfs-fskit/README.md) | 🧪 [Native CI](https://github.com/GodTamIt/btrfs-driver/actions/runs/49330826163) passed on Intel macOS 26: reader, device callbacks and unsigned app with embedded extension. Signed mount pending. |
+| Windows | [WinFsp](crates/btrfs-winfsp/README.md) | ✅ Mounted both images on Windows Server 2025 with WinFsp 2.1; contents, denied writes and post-unmount hashes passed. |
 | Linux | [FUSE](crates/btrfs-fuse/README.md) | ✅ Mounted empty and populated images; verified contents, write denial and unchanged image hashes after unmount. |
 
 macOS and Windows are the priority targets. Linux gives us a convenient test
@@ -51,22 +51,20 @@ See [bring-up tasks and acceptance criteria](docs/BRINGUP.md) and the
 [shared interfaces](docs/ARCHITECTURE.md). [btrfs-diskformat] owns on-disk
 layouts; this workspace pins a revision with the directory and extent records.
 
-## Make a test image
+## Test on another platform
 
-Run in a new scratch directory on Linux with `btrfs-progs` installed:
+Download **`btrfs-fixtures`** from a trusted [Native validation run](https://github.com/GodTamIt/btrfs-driver/actions/workflows/native.yml)
+into `target/fixtures/`, or run `just fixtures` on Linux and copy that directory.
+Check the empty and populated images without a mount on any platform:
 
 ```sh
-mkdir -p seed/docs seed/empty
-printf 'Hello, Btrfs!\n' > seed/hello.txt
-head -c 19037 /dev/urandom > seed/docs/data.bin
-truncate -s 256M empty.img populated.img
-mkfs.btrfs -q empty.img
-mkfs.btrfs -q -L bringup --rootdir seed populated.img
-sha256sum *.img > before.sha256
+cargo run --locked -p btrfs-conformance -- check target/fixtures
 ```
 
-Use the adapter instructions above to mount each image in turn. Compare the
-files with `seed/` and run `sha256sum -c before.sha256` after unmounting.
+[Native validation](docs/VALIDATION.md) covers prerequisites, native mount commands
+and what CI verifies. The same suite checks names, file sizes, byte ranges and EOF
+through the Rust reader and each mount. Mount tests use disposable copies, try
+creation and truncation, and compare image hashes after unmount.
 
 ## Development
 
@@ -76,7 +74,8 @@ From a worktree on Linux or Apple silicon macOS:
 nix develop path:./nix    # or use direnv with the checked-in .envrc
 just check                # formatting, Clippy, tests, doctests and API docs
 just doc                  # target/doc/btrfs_driver/index.html
-just test-mount           # Linux only, opt-in; requires /dev/fuse and fusermount3
+just check-images         # read target/fixtures without mounting
+just test-mount           # opt-in; see native prerequisites above
 ```
 
 The explicit `path:` avoids asking Nix's libgit2 to open a SHA-256 repository.

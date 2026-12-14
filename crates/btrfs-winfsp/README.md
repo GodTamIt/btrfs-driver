@@ -30,6 +30,18 @@ operating systems the command exits with a diagnostic rather than mounting.
 
 ## Smoke test
 
+[Download the shared images](../../docs/VALIDATION.md#1-get-the-fixture-set)
+into `target/fixtures/`. With `TEMP` on NTFS, run this from the workspace root:
+
+```powershell
+$env:BTRFS_FIXTURES = (Resolve-Path target/fixtures).Path
+cargo test --locked -p btrfs-winfsp --test mount -- --ignored --nocapture
+```
+
+The test uses private directory mounts and verifies both images after unmount.
+
+## Manual drive-letter mount
+
 In a new scratch directory on Linux (or WSL) with `btrfs-progs`:
 
 ```sh

@@ -1,0 +1,114 @@
+# Milestone 2: native validation
+
+Use the same two images on every host. The driver must agree with the source
+files, not just with a different adapter. A successful build or image check is
+not evidence of a working mount.
+
+## 1. Get the fixture set
+
+From the workspace root, download `btrfs-fixtures` from a trusted
+[Native validation run](https://github.com/GodTamIt/btrfs-driver/actions/workflows/native.yml)
+for the revision under test. Extract it into `target/fixtures/`. With the GitHub
+CLI, substitute the numeric run ID:
+
+```sh
+gh run download RUN_ID -n btrfs-fixtures -D target/fixtures
+```
+
+Or generate it on Linux with `btrfs-progs` (in `nix develop path:./nix`):
+
+```sh
+just fixtures                 # or: cargo run --locked -p btrfs-conformance -- generate target/fixtures
+```
+
+The destination must be new. Copy the **entire** directory to the other hosts.
+The seed bytes, layout and expectations are repeatable. UUIDs and timestamps
+can vary, so each pair has its own `SHA256SUMS`. The hashes detect accidental
+changes; they do not authenticate an image from an untrusted source.
+
+| Image | Expected contents |
+| --- | --- |
+| `empty.img` | Label `EMPTY`, root with no entries |
+| `populated.img` | Label `FSREAD`, `hello.txt` (inline), `zero` (empty), `empty/`, `docs/hello` (100,005 bytes spanning sectors) |
+
+Both images are 256 MiB. Allow space for one extra 256 MiB copy while mounting.
+Never supply a real disk, a live filesystem or a directory of personal files.
+
+## 2. Validate the reader without mounting
+
+On any host with Rust, run `just check-images` or:
+
+```sh
+cargo run --locked -p btrfs-conformance -- check target/fixtures
+```
+
+This verifies the manifest, volume labels and capacity, directory listings,
+missing names, file types and lengths, full contents, unaligned reads and EOF.
+It requires neither the native driver runtime nor signing credentials.
+
+## 3. Validate a native mount
+
+Mount tests are OS-gated and ignored by normal `cargo test`. Set an **absolute**
+fixture path: Cargo starts integration tests in the package directory. The
+runner copies and verifies each image, mounts it, runs the same content checks,
+tests denial of creation and truncation, unmounts, and compares SHA-256 again.
+The checks deliberately try writes. Use the test harness, never an existing mount.
+If a mount returns an error, the harness prints the retained test directory.
+Confirm that any attachment is detached before deleting that directory.
+
+### Linux
+
+Install `fusermount3` ≥ 3.15 and ensure the current user can open `/dev/fuse`.
+Run as an ordinary user:
+
+```sh
+BTRFS_FIXTURES="$PWD/target/fixtures" just test-mount
+```
+
+Without `BTRFS_FIXTURES` the Linux test generates a temporary pair. A separate
+Linux-only case checks non-UTF-8 filenames and exact `errno` values.
+See the [FUSE guide](../crates/btrfs-fuse/README.md) for manual mounting.
+
+### Windows
+
+Follow the [WinFsp build instructions](../crates/btrfs-winfsp/README.md#build-and-run-on-windows-x64).
+Use a local NTFS temporary directory and run in Developer PowerShell:
+
+```powershell
+$env:BTRFS_FIXTURES = (Resolve-Path target/fixtures).Path
+cargo test --locked -p btrfs-winfsp --test mount -- --ignored --nocapture
+```
+
+The test uses a temporary directory mount, not a drive letter. It closes the
+server's stdin to unmount and checks that the reparse point is gone.
+
+### macOS
+
+First check the Rust side of the block-device callback, with no disk attachment:
+
+```sh
+export BTRFS_FIXTURES="$PWD/target/fixtures"
+BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" \
+  cargo test --locked -p btrfs-fskit --lib -- --ignored
+```
+
+Then [build, sign, install and enable the FSKit extension](../crates/btrfs-fskit/README.md#build-and-enable)
+from this revision on a Mac with the FSKit entitlement. Verify that this is the
+active extension, not a previously installed build. Run:
+
+```sh
+cargo test --locked -p btrfs-fskit --test mount -- --ignored --nocapture
+```
+
+The test uses `hdiutil` to attach only the disposable copies read-only, verifies
+the device and mount, then unmounts and detaches. If host policy blocks mounting,
+follow the manual steps in the FSKit guide. Do not run Cargo as root.
+
+## What counts as a pass
+
+[CI](../.github/workflows/native.yml) builds and tests Rust on each native host,
+checks the shared images and runs the Linux and Windows mount suites. The Mac
+job also builds the unsigned Xcode project and runs the Rust callback test.
+Hosted CI has no signing identity or registered extension. **Only the signed
+Mac test counts as an FSKit mount.** Record its commit, OS, Xcode version and
+both image results in the [native status table](../README.md#native-mounts).

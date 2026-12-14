@@ -27,9 +27,10 @@ fusermount3 -u mnt
 rmdir mnt
 ```
 
-The opt-in smoke test also needs `mkfs.btrfs` from `btrfs-progs` (in the Nix
-shell). It creates a temporary image and mountpoint, runs the binary, checks
-listing, reads and write denial, then unmounts and removes the fixture:
+The opt-in tests need `mkfs.btrfs` from `btrfs-progs` (in the Nix shell).
+They exercise both [shared images](../../docs/VALIDATION.md) and a Linux-only
+case for non-UTF-8 names and errno. Without `BTRFS_FIXTURES`, the tests
+generate the images locally:
 
 ```sh
 cargo test -p btrfs-fuse --test mount -- --ignored
