@@ -48,13 +48,18 @@ impl Ring {
         }
     }
 
-    /// A denied ring syscall permits fallback only before submission. A
-    /// permission error in a completion belongs to the file operation itself.
+    /// Permission and resource failures permit fallback only before submission.
+    /// An identical error in a completion belongs to the file operation itself.
     fn syscall_error(error: io::Error) -> io::Error {
         match error.raw_os_error() {
-            Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::EOPNOTSUPP) => {
-                io::Error::new(io::ErrorKind::Unsupported, error)
-            }
+            Some(
+                libc::ENOSYS
+                | libc::EPERM
+                | libc::EACCES
+                | libc::EOPNOTSUPP
+                | libc::EAGAIN
+                | libc::EBUSY,
+            ) => io::Error::new(io::ErrorKind::Unsupported, error),
             _ => error,
         }
     }
@@ -224,8 +229,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resource_pressure_permits_fallback_only_before_submission() {
+        for errno in [libc::EAGAIN, libc::EBUSY] {
+            let error = Ring::syscall_error(io::Error::from_raw_os_error(errno));
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(
+                Ring::completion(-errno, false).unwrap_err().raw_os_error(),
+                Some(errno)
+            );
+        }
+    }
+
+    #[test]
     fn a_completed_barrier_error_never_authorizes_replay() {
-        for errno in [libc::EOPNOTSUPP, libc::ENOSYS, libc::EINTR, libc::EIO] {
+        for errno in [
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+            libc::EINTR,
+            libc::EIO,
+            libc::EAGAIN,
+            libc::EBUSY,
+        ] {
             let failure = Ring::completion(-errno, true).unwrap_err();
             assert!(!matches!(
                 failure.kind(),
