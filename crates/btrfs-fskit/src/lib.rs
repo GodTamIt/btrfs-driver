@@ -1,6 +1,6 @@
-//! C interface to the Btrfs reader for the macOS FSKit extension.
+//! C interface to the Btrfs mount for the macOS FSKit extension.
 //!
-//! The Swift host retains the block device and supplies synchronous physical reads.
+//! The Swift host supplies synchronous block I/O callbacks for one resource.
 
 #[cfg(target_os = "macos")]
 #[allow(

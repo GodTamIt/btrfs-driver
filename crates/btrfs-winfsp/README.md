@@ -1,15 +1,16 @@
 # btrfs-winfsp
 
 `btrfs-winfsp IMAGE MOUNTPOINT [SUBVOLUME_ID]` mounts a Btrfs filesystem
-read-only on Windows. Omit the ID for the default subvolume or supply a numeric
-ID such as `5` for the top-level tree. Repeat `--member PATH` for each additional
-member. Use disposable images or read-only virtual disks. Keep every member
-unchanged until unmount.
+read-only by default on Windows. Omit the ID for the default subvolume or
+supply a numeric ID such as `5` for the top-level tree. Repeat `--member PATH`
+for each additional member. Use disposable images or read-only virtual disks.
+Keep every member unchanged until unmount.
 
-The path backend accepts regular files, explicit `\\.\PhysicalDriveN` devices,
-volumes (`\\.\X:` or `\\?\Volume{GUID}`), and partition paths of the form
-`\\?\GLOBALROOT\Device\HarddiskN\PartitionM`. Each member begins at byte zero of
-its path. The adapter does not discover partitions or scan other disks.
+In read-only mode the path backend accepts regular files, explicit
+`\\.\PhysicalDriveN` devices, volumes (`\\.\X:` or `\\?\Volume{GUID}`), and
+partition paths of the form `\\?\GLOBALROOT\Device\HarddiskN\PartitionM`.
+Each member begins at byte zero of its path. The adapter does not discover
+partitions or scan other disks.
 
 Lookup is case-sensitive. Directory listings exclude non-UTF-8 names, names
 containing Win32 path or stream delimiters, wildcards, or control characters,
@@ -40,6 +41,34 @@ No account receives implicit Unix root privileges. `SetSecurity` is rejected.
 Each mount uses one Tokio runtime and configures WinFsp for up to 100 pending
 requests. File reads fill WinFsp's buffers directly. The host waits for pending
 callbacks to finish before it unmounts.
+
+## Write existing files
+
+`btrfs-winfsp --write IMAGE MOUNTPOINT` **changes the backing storage in place**.
+Use a private copy of a disposable image and restrict access to the mount.
+Anyone who can reach it can request writes. The adapter does not infer Unix
+identities from Windows accounts. `--write` conflicts with `--act-as`,
+`--identity-map`, `--member` and an explicit subvolume ID.
+
+Supply one supported image or an explicit volume path (`\\.\X:`,
+`\\?\Volume{GUID}` or `\\?\GLOBALROOT\Device\HarddiskN\PartitionM`, without a
+trailing slash). The driver requires an exclusive lock for the entire mount.
+It rejects whole Windows disks, busy volumes and unsupported layouts without
+falling back to a read-only mount. Keep all other writers off the storage,
+including writers on other hosts. See [transaction limits](../../docs/TRANSACTIONS.md#eligibility-and-limits).
+
+Open an existing regular file to overwrite bytes, append, truncate or extend
+it. Extensions read as zeros until written. The driver commits each modifying
+request before reporting success and updates the modification and change
+times. WinFsp bypasses the file cache on these mounts. File and volume flushes
+check durability. On Enter or EOF the host drains pending requests and checks
+for commit failures before releasing the lock. After an I/O failure, inspect a
+copy read-only before retrying: a failed publication may already be visible.
+
+Creation, deletion, rename, supersede, preallocation, and changes to security,
+EAs, reparse points, attributes or explicit timestamps are not supported.
+Applications that save by creating and renaming a temporary file cannot use
+this mode. Reported free space remains zero.
 
 ## Symbolic links
 
@@ -98,6 +127,18 @@ cargo test --locked -p btrfs-winfsp --test mount -- --ignored --nocapture
 The test uses private directory mounts and verifies each image after unmount.
 Set `BTRFS_COMPAT` to the absolute path of the [compatibility matrix](../../docs/READ_COMPATIBILITY.md)
 to also check link traversal, dangling links, EA enumeration and write denial.
+
+To check writes separately, keep the same `BTRFS_FIXTURES` and run:
+
+```powershell
+cargo test --locked -p btrfs-winfsp --test write -- --ignored --nocapture
+```
+
+This test mounts only a private copy of `populated.img`. It checks locking,
+write and truncate visibility across handles, append, unbuffered I/O, flush,
+denial of namespace and metadata changes, and a read-only reopen after
+unmount. It verifies the original fixtures again afterwards. It does not test
+a real disk or volume.
 
 ## Manual drive-letter mount
 

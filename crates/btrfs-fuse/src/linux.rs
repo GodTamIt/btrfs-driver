@@ -7,40 +7,47 @@ use std::{
 };
 
 use btrfs_driver::{
-    AclKind, Entry, Error, InodeId, Kind, Metadata, OpenOptions, Timestamp, Volume,
+    AclKind, Entry, Error, InodeId, Kind, Metadata, Mount, OpenOptions, Timestamp, WriteError,
+    WritePosition,
     priority::{self, Priority},
 };
 use fuser::{
-    AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
-    INodeNo, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyStatx, ReplyXattr, Request, StatxAttr, StatxMask,
+    AccessFlags, BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem,
+    FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, OpenFlags,
+    ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
+    ReplyStatx, ReplyWrite, ReplyXattr, Request, StatxAttr, StatxMask, TimeOrNow, WriteFlags,
 };
 use tokio::{
     runtime::{Handle, Runtime},
-    sync::{OnceCell, Semaphore},
+    sync::{OnceCell, OwnedSemaphorePermit, Semaphore},
 };
 
-const TTL: Duration = Duration::from_secs(60);
-const MAX_READ: u32 = 1 << 20;
-const MAX_READS: u32 = 16;
+const MAX_TRANSFER: u32 = 1 << 20;
+const MAX_TRANSFERS: u32 = 16;
 const MAX_XATTR: usize = 64 << 10;
 
-/// Mounts the selected or default subvolume read-only and waits for unmount.
+/// Holds the selected members until unmount and completion of all deferred I/O.
 pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     let mountpoint = &args.mountpoint;
-    let mut options = OpenOptions::new();
-    if let Some(id) = args.subvolume_id {
-        options = options.subvolume(id);
+    let volume = if args.write {
+        runtime.block_on(Mount::open_path(&args.image))
+    } else {
+        let mut options = OpenOptions::new();
+        if let Some(id) = args.subvolume_id {
+            options = options.subvolume(id);
+        }
+        if let Some(user) = args.act_as {
+            options = options.act_as(user);
+        }
+        let members = std::iter::once(&args.image).chain(&args.member);
+        runtime
+            .block_on(options.open_paths(members))
+            .map(Mount::from)
+            .map_err(WriteError::Base)
     }
-    if let Some(user) = args.act_as {
-        options = options.act_as(user);
-    }
-    let members = std::iter::once(&args.image).chain(&args.member);
-    let volume = runtime
-        .block_on(options.open_paths(members))
-        .map_err(|e| format!("{}: {e}", args.image.display()))?;
-    let slots = Arc::new(Semaphore::new(MAX_READS as usize));
+    .map_err(|e| format!("{}: {e}", args.image.display()))?;
+    let slots = Arc::new(Semaphore::new(MAX_TRANSFERS as usize));
     let filesystem = Image {
         volume: Arc::new(volume),
         runtime: runtime.handle().clone(),
@@ -50,8 +57,12 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let mut config = Config::default();
     config.mount_options.extend([
         MountOption::FSName("btrfs-fuse".into()),
-        MountOption::CUSTOM(format!("max_read={MAX_READ}")),
-        MountOption::RO,
+        MountOption::CUSTOM(format!("max_read={MAX_TRANSFER}")),
+        if filesystem.volume.is_writable() {
+            MountOption::RW
+        } else {
+            MountOption::RO
+        },
         MountOption::NoDev,
         MountOption::NoSuid,
         MountOption::NoExec,
@@ -59,12 +70,12 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     ]);
     let result = fuser::mount(filesystem, mountpoint, &config);
     // Dispatch has stopped, but deferred replies can still own the FUSE channel.
-    let _drained = runtime.block_on(slots.acquire_many(MAX_READS));
+    let _drained = runtime.block_on(slots.acquire_many(MAX_TRANSFERS));
     result.map_err(|e| format!("{}: {e}", mountpoint.display()))
 }
 
 struct Image {
-    volume: Arc<Volume>,
+    volume: Arc<Mount>,
     runtime: Handle,
     slots: Arc<Semaphore>,
     directories: Mutex<Directories>,
@@ -108,6 +119,31 @@ impl Image {
         ))
     }
 
+    // Reserve before copying request data or spawning a task, including under load.
+    fn reserve(&self, req: &Request) -> Option<(Priority, OwnedSemaphorePermit)> {
+        let priority = Priority::for_thread(req.pid());
+        let slot = self
+            .runtime
+            .block_on(self.slots.clone().acquire_owned())
+            .ok()?;
+        Some((priority, slot))
+    }
+
+    fn ttl(&self) -> Duration {
+        if self.volume.is_writable() {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(60)
+        }
+    }
+
+    fn sync(&self, req: &Request, reply: ReplyEmpty) {
+        match self.wait(req, self.volume.sync()) {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(write_errno(error)),
+        }
+    }
+
     // FUSE reserves node 1 for the root. Other file IDs are outside Btrfs's reserved range.
     fn inode(&self, node: INodeNo) -> InodeId {
         if node == INodeNo::ROOT {
@@ -123,6 +159,24 @@ impl Image {
         } else {
             INodeNo(id.0)
         }
+    }
+
+    async fn check_access(&self, id: InodeId, mask: AccessFlags) -> Result<(), Errno> {
+        if mask.contains(AccessFlags::W_OK) {
+            if !self.volume.is_writable() {
+                return Err(Errno::EROFS);
+            }
+            if self.volume.metadata(id).await.map_err(errno)?.kind != Kind::File {
+                return Err(Errno::EACCES);
+            }
+        }
+        if mask.contains(AccessFlags::R_OK) {
+            self.volume.check_read(id).await.map_err(errno)?;
+        }
+        if mask.contains(AccessFlags::X_OK) {
+            self.volume.check_search(id).await.map_err(errno)?;
+        }
+        Ok(())
     }
 
     async fn attributes(&self, id: InodeId) -> Result<StatxAttr, Errno> {
@@ -156,7 +210,7 @@ impl Image {
             .entries
             .iter()
             .map(|entry| (entry.id, entry.name.as_slice()));
-        // The image is immutable, so the next index is a stable resume cookie.
+        // Directory entries cannot change, so the next index is a stable resume cookie.
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
         for (index, (child, name)) in dots.into_iter().chain(children).enumerate().skip(start) {
             let kind = file_type(self.volume.metadata(child).await.map_err(errno)?.kind);
@@ -174,6 +228,17 @@ impl Image {
 }
 
 impl Filesystem for Image {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
+        if self.volume.is_writable() {
+            config
+                .set_max_write(MAX_TRANSFER)
+                .map_err(|_| std::io::Error::other("unsupported FUSE transfer size"))?;
+            // Older kernels send a separate size change before open instead.
+            let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
+        }
+        Ok(())
+    }
+
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let result = self.wait(req, async {
             let id = self
@@ -184,14 +249,14 @@ impl Filesystem for Image {
             self.attributes(id).await
         });
         match result {
-            Ok(attr) => reply.entry(&TTL, &attr.attr, Generation(0)),
+            Ok(attr) => reply.entry(&self.ttl(), &attr.attr, Generation(0)),
             Err(error) => reply.error(error),
         }
     }
 
     fn getattr(&self, req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         match self.wait(req, self.attributes(self.inode(ino))) {
-            Ok(attr) => reply.attr(&TTL, &attr.attr),
+            Ok(attr) => reply.attr(&self.ttl(), &attr.attr),
             Err(error) => reply.error(error),
         }
     }
@@ -206,28 +271,65 @@ impl Filesystem for Image {
         reply: ReplyStatx,
     ) {
         match self.wait(req, self.attributes(self.inode(ino))) {
-            Ok(attr) => reply.statx(&TTL, &attr),
+            Ok(attr) => reply.statx(&self.ttl(), &attr),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn setattr(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        ctime: Option<SystemTime>,
+        _fh: Option<FileHandle>,
+        crtime: Option<SystemTime>,
+        chgtime: Option<SystemTime>,
+        bkuptime: Option<SystemTime>,
+        flags: Option<BsdFileFlags>,
+        kill_suid_gid: bool,
+        reply: ReplyAttr,
+    ) {
+        if !self.volume.is_writable() {
+            return reply.error(Errno::EROFS);
+        }
+        let Some(len) = size else {
+            return reply.error(Errno::EOPNOTSUPP);
+        };
+        if mode.is_some()
+            || uid.is_some()
+            || gid.is_some()
+            || atime.is_some()
+            || mtime.is_some()
+            || ctime.is_some()
+            || crtime.is_some()
+            || chgtime.is_some()
+            || bkuptime.is_some()
+            || flags.is_some()
+            || kill_suid_gid
+        {
+            return reply.error(Errno::EOPNOTSUPP);
+        }
+        let id = self.inode(ino);
+        let result = self.wait(req, async {
+            self.volume.set_len(id, len).await.map_err(write_errno)?;
+            self.attributes(id).await
+        });
+        match result {
+            Ok(attr) => reply.attr(&self.ttl(), &attr.attr),
             Err(error) => reply.error(error),
         }
     }
 
     fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
-        if mask.contains(AccessFlags::W_OK) {
-            return reply.error(Errno::EROFS);
-        }
-        let id = self.inode(ino);
-        let result = self.wait(req, async {
-            if mask.contains(AccessFlags::R_OK) {
-                self.volume.check_read(id).await?;
-            }
-            if mask.contains(AccessFlags::X_OK) {
-                self.volume.check_search(id).await?;
-            }
-            Ok(())
-        });
-        match result {
+        match self.wait(req, self.check_access(self.inode(ino), mask)) {
             Ok(()) => reply.ok(),
-            Err(e) => reply.error(errno(e)),
+            Err(error) => reply.error(error),
         }
     }
 
@@ -324,12 +426,20 @@ impl Filesystem for Image {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        if flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY {
-            reply.error(Errno::EROFS);
-        } else if let Err(e) = self.wait(req, self.volume.check_read(self.inode(ino))) {
-            reply.error(errno(e));
-        } else {
-            reply.opened(FileHandle(0), FopenFlags::empty());
+        let id = self.inode(ino);
+        let writable = self.volume.is_writable();
+        let result = self.wait(req, async {
+            self.check_access(id, open_access(flags, writable)?).await?;
+            if flags.0 & libc::O_TRUNC != 0 {
+                self.volume.set_len(id, 0).await.map_err(write_errno)?;
+            }
+            Ok(())
+        });
+        match result {
+            Err(error) => reply.error(error),
+            // Readers must bypass the page cache too, even across a second open.
+            Ok(()) if writable => reply.opened(FileHandle(0), FopenFlags::FOPEN_DIRECT_IO),
+            Ok(()) => reply.opened(FileHandle(0), FopenFlags::empty()),
         }
     }
 
@@ -347,12 +457,10 @@ impl Filesystem for Image {
         if size == 0 {
             return reply.data(&[]);
         }
-        if size > MAX_READ {
+        if size > MAX_TRANSFER {
             return reply.error(Errno::EIO);
         }
-        let priority = Priority::for_thread(req.pid());
-        // Reserve before spawning so a busy mount cannot queue unbounded tasks.
-        let Ok(slot) = self.runtime.block_on(self.slots.clone().acquire_owned()) else {
+        let Some((priority, slot)) = self.reserve(req) else {
             return reply.error(Errno::EIO);
         };
         let id = self.inode(ino);
@@ -367,6 +475,81 @@ impl Filesystem for Image {
         }));
     }
 
+    fn write(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        write_flags: WriteFlags,
+        flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        if !self.volume.is_writable() {
+            return reply.error(Errno::EROFS);
+        }
+        if data.len() > MAX_TRANSFER as usize || write_flags.contains(WriteFlags::FUSE_WRITE_CACHE)
+        {
+            return reply.error(Errno::EIO);
+        }
+        if !matches!(flags.0 & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR) {
+            return reply.error(Errno::EBADF);
+        }
+        let position = if flags.0 & libc::O_APPEND != 0 {
+            WritePosition::Append
+        } else {
+            WritePosition::Offset(offset)
+        };
+        let Some((priority, slot)) = self.reserve(req) else {
+            return reply.error(Errno::EIO);
+        };
+        let id = self.inode(ino);
+        let volume = self.volume.clone();
+        let bytes = data.to_vec();
+        self.runtime.spawn(priority::scope(priority, async move {
+            let _slot = slot;
+            match volume.write(id, position, &bytes).await {
+                Ok(n) => reply.written(n as u32),
+                Err(error) => reply.error(write_errno(error)),
+            }
+        }));
+    }
+
+    fn flush(
+        &self,
+        req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _owner: LockOwner,
+        reply: ReplyEmpty,
+    ) {
+        self.sync(req, reply);
+    }
+
+    fn fsync(
+        &self,
+        req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.sync(req, reply);
+    }
+
+    fn fsyncdir(
+        &self,
+        req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.sync(req, reply);
+    }
+
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         reply.statfs(
             self.volume.total_bytes() / 4096,
@@ -378,6 +561,17 @@ impl Filesystem for Image {
             255,
             4096,
         );
+    }
+}
+
+fn open_access(flags: OpenFlags, writable: bool) -> Result<AccessFlags, Errno> {
+    let truncate = flags.0 & libc::O_TRUNC != 0;
+    match flags.0 & libc::O_ACCMODE {
+        libc::O_RDONLY if !truncate => Ok(AccessFlags::R_OK),
+        _ if !writable => Err(Errno::EROFS),
+        libc::O_WRONLY => Ok(AccessFlags::W_OK),
+        libc::O_RDWR => Ok(AccessFlags::R_OK | AccessFlags::W_OK),
+        _ => Err(Errno::EINVAL),
     }
 }
 
@@ -482,9 +676,51 @@ fn errno(error: Error) -> Errno {
     }
 }
 
+fn write_errno(error: WriteError) -> Errno {
+    match error {
+        WriteError::Base(error) => errno(error),
+        WriteError::Unsupported => Errno::EOPNOTSUPP,
+        WriteError::Exists => Errno::EEXIST,
+        WriteError::NotEmpty => Errno::ENOTEMPTY,
+        WriteError::InvalidInput => Errno::EINVAL,
+        WriteError::NoSpace => Errno::ENOSPC,
+        WriteError::Io | WriteError::Indeterminate => Errno::EIO,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncation_requires_a_writable_open() {
+        for mode in [libc::O_WRONLY, libc::O_RDWR, libc::O_RDONLY | libc::O_TRUNC] {
+            assert_eq!(open_access(OpenFlags(mode), false), Err(Errno::EROFS));
+        }
+        assert_eq!(
+            open_access(OpenFlags(libc::O_TRUNC), true),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            open_access(OpenFlags(libc::O_RDWR | libc::O_TRUNC), true),
+            Ok(AccessFlags::R_OK | AccessFlags::W_OK)
+        );
+        assert_eq!(
+            open_access(OpenFlags(libc::O_WRONLY | libc::O_APPEND), true),
+            Ok(AccessFlags::W_OK)
+        );
+    }
+
+    #[test]
+    fn write_errors_distinguish_rejection_from_publication_failure() {
+        assert_eq!(
+            write_errno(WriteError::Base(Error::PermissionDenied)),
+            Errno::EACCES
+        );
+        assert_eq!(write_errno(WriteError::Unsupported), Errno::EOPNOTSUPP);
+        assert_eq!(write_errno(WriteError::NoSpace), Errno::ENOSPC);
+        assert_eq!(write_errno(WriteError::Indeterminate), Errno::EIO);
+    }
 
     #[test]
     fn directory_handles_retain_independent_snapshots_until_release() {

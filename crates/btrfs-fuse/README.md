@@ -1,11 +1,13 @@
 # btrfs-fuse (Linux)
 
 `btrfs-fuse IMAGE MOUNTPOINT [SUBVOLUME_ID]` mounts a Btrfs filesystem
-read-only. Omit the ID for the default subvolume or give a numeric ID such as
-`5` for the top-level tree. Supply each additional member with `--member PATH`.
-Linux accepts regular files and block devices, including partitions, and
-requires `/proc/self/fd`. The command runs in the foreground until unmount.
-Use an empty mountpoint owned by the mounting user. Keep all members unchanged.
+read-only by default. Omit the ID for the default subvolume or give a numeric
+ID such as `5` for the top-level tree. Supply each additional member with
+`--member PATH`. Linux accepts regular files and block devices, including
+partitions, and requires `/proc/self/fd`. The command runs in the foreground
+until unmount.
+Use an empty mountpoint owned by the mounting user. Keep all members off
+other mounts and do not modify them externally.
 
 The mount uses `noexec`, `nosuid`, and `nodev`. Only the mounting user has
 access. The default policy does not check Unix permissions. Use `--act-as`
@@ -25,9 +27,9 @@ time is available through `statx` when the inode records it and the kernel
 supports FUSE `statx`. Block counts reflect the inode's allocated bytes.
 Available space is zero.
 
-Each mount runs file reads on its own Tokio runtime. Up to 16 reads of at
-most 1 MiB each can run concurrently. The server waits for outstanding
-replies before exiting.
+Each mount runs file transfers on its own Tokio runtime. Up to 16 reads and
+writes in total, each at most 1 MiB, can be in flight. The server waits for
+outstanding replies before exiting.
 
 ## Mount an image
 
@@ -49,12 +51,40 @@ fusermount3 -u mnt
 rmdir mnt
 ```
 
+## Write existing files
+
+`--write` **changes the supplied member in place**. Use only a disposable,
+clean, unmounted image or Linux block device that meets the driver's
+[write requirements](../../docs/TRANSACTIONS.md). Keep a separate original.
+The driver requires exclusive access for the entire mount. Unix image locks
+are advisory. Do not combine `--write` with `--member`, `--act-as`, or a
+subvolume ID. A failed writable open does not fall back to a read-only mount.
+
+```sh
+mkdir mnt
+cp --reflink=auto test.img scratch.img
+target/debug/btrfs-fuse --write scratch.img mnt
+```
+
+The mounting user can overwrite, append to, extend and truncate existing
+regular files, including with `O_TRUNC`. The mount does not enforce stored
+Unix permissions. File creation, deletion, renames, directory changes,
+permission changes and extended attribute changes are unsupported.
+
+All file handles use FUSE direct I/O and attributes expire immediately.
+Each successful write or truncation is durable before the reply. A single
+system call can span several FUSE requests. `fsync`, `fdatasync` and flush
+report synchronization errors. After an I/O error, unmount and inspect the
+image before retrying; a failed publication can already be visible.
+
 ## Mount tests
 
-The tests require `mkfs.btrfs` from `btrfs-progs` and `setfacl` from `acl`. They exercise both
-[shared images](../../docs/VALIDATION.md), concurrent reads at different
-offsets, non-UTF-8 names and link targets, and Linux error codes. If
-`BTRFS_FIXTURES` is unset, the tests generate the images locally:
+The tests require `mkfs.btrfs` and `btrfs` from `btrfs-progs` and `setfacl`
+from `acl`. They exercise both [shared images](../../docs/VALIDATION.md),
+concurrent reads at different offsets, non-UTF-8 names and link targets, and
+Linux error codes. The write test modifies a private copy of `populated.img`,
+remounts it read-only and runs `btrfs check --readonly --check-data-csum`.
+If `BTRFS_FIXTURES` is unset, the tests generate the images locally:
 
 ```sh
 cargo test -p btrfs-fuse --test mount -- --ignored

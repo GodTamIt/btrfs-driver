@@ -1,6 +1,6 @@
 [package]
 name = "btrfs-winfsp"
-description = "Mount a read-only Btrfs image with WinFsp on Windows"
+description = "Mount Btrfs images and volumes with WinFsp on Windows"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -12,7 +12,7 @@ btrfs-driver.workspace = true
 clap.workspace = true
 tokio.workspace = true
 widestring.workspace = true
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_Security", "Win32_Security_Authorization", "Win32_System_IO", "Win32_System_Ioctl"] }
+windows = { workspace = true, features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_Security", "Win32_Security_Authorization", "Win32_System_IO", "Win32_System_Ioctl"] }
 winfsp = { workspace = true, features = ["async-io", "windows-61"] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
@@ -20,10 +20,9 @@ winfsp = { workspace = true, features = ["delayload"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 btrfs-conformance.workspace = true
-windows = { workspace = true, features = ["Wdk_Storage_FileSystem"] }
 tempfile.workspace = true
 
-# Only the native Windows descriptor and test APIs require FFI.
+# Only the native Windows descriptor, WinFsp callback and test APIs require FFI.
 [lints.rust]
 missing_docs = "deny"
 unsafe_code = "deny"

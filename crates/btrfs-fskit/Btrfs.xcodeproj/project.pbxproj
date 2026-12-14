@@ -126,7 +126,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = Extension/Btrfs.entitlements;
 				INFOPLIST_FILE = Extension/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "Btrfs (read-only)";
+				INFOPLIST_KEY_CFBundleDisplayName = Btrfs;
 				LIBRARY_SEARCH_PATHS = ("$(inherited)", "$(SRCROOT)/../../target/release", );
 				OTHER_LDFLAGS = ("$(inherited)", "-framework", FSKit, "-liconv", );
 				PRODUCT_BUNDLE_IDENTIFIER = "$(BTRFS_BUNDLE_ID).Extension";

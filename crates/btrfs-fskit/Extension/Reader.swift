@@ -1,31 +1,65 @@
 import Foundation
 import FSKit
 
-// Concurrent FSKit requests can share a single block device resource.
 private final class Device {
     let resource: FSBlockDeviceResource
-    let lock = NSLock()
+    let released = DispatchGroup()
 
     init(_ resource: FSBlockDeviceResource) {
         self.resource = resource
+    }
+
+    // The kernel buffer cache keys by offset, not length. Use the same disjoint
+    // blocks for every access, including probes and reads after publication.
+    func transfer(offset: UInt64, length: Int, block: (off_t, Range<Int>) throws -> Void) -> Bool {
+        let size = 4096
+        guard let start = off_t(exactly: offset), start % off_t(size) == 0, length % size == 0 else { return false }
+        do {
+            for index in stride(from: 0, to: length, by: size) {
+                try block(start + off_t(index), index..<(index + size))
+            }
+            return true
+        } catch {
+            return false
+        }
     }
 }
 
 private func readDevice(_ context: UnsafeMutableRawPointer, _ offset: UInt64,
                         _ buffer: UnsafeMutableRawPointer, _ length: Int) -> Bool {
-    // Reader retains Device through close. The Rust slice is exclusive only
-    // until this synchronous callback returns; neither pointer escapes.
     let device = Unmanaged<Device>.fromOpaque(context).takeUnretainedValue()
     let bytes = UnsafeMutableRawBufferPointer(start: buffer, count: length)
-    guard let start = off_t(exactly: offset) else { return false }
-    return device.lock.withLock {
-        do {
-            let count = try device.resource.read(into: bytes, startingAt: start, length: length)
-            return count == length
-        } catch {
-            return false
-        }
+    return device.transfer(offset: offset, length: length) { start, range in
+        try device.resource.metadataRead(into: UnsafeMutableRawBufferPointer(rebasing: bytes[range]),
+                                         startingAt: start, length: range.count)
     }
+}
+
+private func writeDevice(_ context: UnsafeMutableRawPointer, _ offset: UInt64,
+                         _ buffer: UnsafeRawPointer, _ length: Int) -> Bool {
+    let device = Unmanaged<Device>.fromOpaque(context).takeUnretainedValue()
+    guard device.resource.isWritable else { return false }
+    let bytes = UnsafeRawBufferPointer(start: buffer, count: length)
+    return device.transfer(offset: offset, length: length) { start, range in
+        try device.resource.metadataWrite(from: UnsafeRawBufferPointer(rebasing: bytes[range]),
+                                          startingAt: start, length: range.count)
+    }
+}
+
+private func flushDevice(_ context: UnsafeMutableRawPointer) -> Bool {
+    let device = Unmanaged<Device>.fromOpaque(context).takeUnretainedValue()
+    guard device.resource.isWritable else { return false }
+    do {
+        try device.resource.metadataFlush()
+        return true
+    } catch {
+        return false
+    }
+}
+
+private func releaseDevice(_ context: UnsafeMutableRawPointer) {
+    let device = Unmanaged<Device>.fromOpaque(context).takeRetainedValue()
+    device.released.leave()
 }
 
 private func check(_ status: BtrfsStatus) throws {
@@ -34,6 +68,10 @@ private func check(_ status: BtrfsStatus) throws {
     case BTRFS_UNSUPPORTED: throw POSIXError(.ENOTSUP)
     case BTRFS_PERMISSION_DENIED: throw POSIXError(.EACCES)
     case BTRFS_INVALID_OPTION: throw POSIXError(.EINVAL)
+    case BTRFS_READ_ONLY: throw POSIXError(.EROFS)
+    case BTRFS_NO_SPACE: throw POSIXError(.ENOSPC)
+    case BTRFS_EXISTS: throw POSIXError(.EEXIST)
+    case BTRFS_NOT_EMPTY: throw POSIXError(.ENOTEMPTY)
     case BTRFS_NOT_FOUND: throw POSIXError(.ENOENT)
     case BTRFS_NO_ATTRIBUTE: throw POSIXError(.ENOATTR)
     case BTRFS_NOT_DIRECTORY: throw POSIXError(.ENOTDIR)
@@ -79,32 +117,45 @@ final class DirectorySnapshot {
     }
 }
 
-/// A read-only volume that retains its block device until the last request completes.
+/// A mounted generation and the block resource shared by its requests.
 final class Reader {
     private let device: Device
     private let handle: OpaquePointer
-    let policy: String
+    let writable: Bool
     let root: UInt64
     let totalBytes: UInt64
     let uuid: UUID
     let label: String
 
-    init(_ resource: FSBlockDeviceResource, policy: String = "permissive") throws {
+    init(_ resource: FSBlockDeviceResource, request: MountRequest = MountRequest()) throws {
+        let policy = request.policy ?? "permissive"
         guard !policy.utf8.contains(0) else { throw POSIXError(.EINVAL) }
-        self.policy = policy
+        writable = request.writable
         let (size, overflow) = resource.blockCount.multipliedReportingOverflow(by: resource.blockSize)
         guard !overflow, size > 0, size <= Int64.max else { throw POSIXError(.EINVAL) }
         let device = Device(resource)
         var info = BtrfsInfo()
-        try withExtendedLifetime(device) {
-            let context = Unmanaged.passUnretained(device).toOpaque()
-            let status = policy.withCString {
-                btrfs_fskit_open_with_policy(context, readDevice, size, $0, &info)
+        let status: BtrfsStatus
+        if request.writable {
+            guard resource.isWritable else { throw POSIXError(.EROFS) }
+            guard let sector = UInt32(exactly: resource.physicalBlockSize), sector > 0,
+                  sector <= 4096, 4096 % sector == 0, 4096 % resource.blockSize == 0 else {
+                throw POSIXError(.ENOTSUP)
             }
-            // An unrecognized format is distinct from a device I/O error during probing.
-            if status == BTRFS_CORRUPT { throw POSIXError(.EINVAL) }
-            try check(status)
+            device.released.enter()
+            let context = Unmanaged.passRetained(device).toOpaque()
+            status = btrfs_fskit_open_writable(context, readDevice, writeDevice, flushDevice,
+                                                releaseDevice, size, sector, &info)
+            if status != BTRFS_OK { device.released.wait() }
+        } else {
+            status = withExtendedLifetime(device) {
+                let context = Unmanaged.passUnretained(device).toOpaque()
+                return policy.withCString { btrfs_fskit_open_with_policy(context, readDevice, size, $0, &info) }
+            }
         }
+        // An unrecognized format is distinct from a device I/O error during probing.
+        if status == BTRFS_CORRUPT { throw POSIXError(.EINVAL) }
+        try check(status)
         guard let handle = info.handle else { throw POSIXError(.EIO) }
         self.device = device
         self.handle = handle
@@ -116,11 +167,43 @@ final class Reader {
     }
 
     deinit {
-        withExtendedLifetime(device) { btrfs_fskit_close(handle) }
+        btrfs_fskit_close(handle)
+        // A cancelled publication can outlive the handle. Don't admit a new
+        // mount until the worker has stopped using this resource.
+        device.released.wait()
     }
 
-    func reopen(policy: String) throws -> Reader {
-        try Reader(device.resource, policy: policy)
+    func sync() throws {
+        defer { withExtendedLifetime(self) {} }
+        try check(btrfs_fskit_sync(handle))
+    }
+
+    func checkWrite(_ inode: UInt64) throws {
+        guard writable else { throw POSIXError(.EROFS) }
+        switch try metadata(inode).kind {
+        case BTRFS_FILE: return
+        case BTRFS_DIRECTORY: throw POSIXError(.EISDIR)
+        default: throw POSIXError(.ENOTSUP)
+        }
+    }
+
+    func write(_ inode: UInt64, at offset: off_t, contents: Data) throws -> Int {
+        defer { withExtendedLifetime(self) {} }
+        guard offset >= 0 else { throw POSIXError(.EINVAL) }
+        try checkWrite(inode)
+        if contents.isEmpty { return 0 }
+        return try contents.withUnsafeBytes { bytes in
+            guard let address = bytes.baseAddress else { throw POSIXError(.EINVAL) }
+            var count = 0
+            try check(btrfs_fskit_write(handle, inode, UInt64(offset), address, bytes.count, &count))
+            return count
+        }
+    }
+
+    func truncate(_ inode: UInt64, size: UInt64) throws {
+        defer { withExtendedLifetime(self) {} }
+        try checkWrite(inode)
+        try check(btrfs_fskit_set_len(handle, inode, size))
     }
 
     func checkRead(_ inode: UInt64) throws {

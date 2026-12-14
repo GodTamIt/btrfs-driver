@@ -1,7 +1,10 @@
-use std::{ffi::c_void, io};
+use std::{ffi::c_void, io, sync::Arc};
 
-use btrfs_driver::{Error, InodeId, Kind, Metadata, OpenOptions, Timestamp, Volume, priority};
-use tokio::runtime::{self, Runtime};
+use btrfs_driver::{Error, InodeId, Kind, Metadata, Mount, OpenOptions, Timestamp, priority};
+use tokio::{
+    runtime::{self, Runtime},
+    sync::Mutex,
+};
 use widestring::U16CStr;
 use windows::Win32::{
     Foundation::{
@@ -12,8 +15,9 @@ use windows::Win32::{
         STATUS_REPARSE_POINT_NOT_RESOLVED,
     },
     Storage::FileSystem::{
-        FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_READ_DATA, FILE_READ_EA, FILE_WRITE_DATA,
+        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_READ_DATA,
+        FILE_READ_EA,
     },
     System::SystemServices::IO_REPARSE_TAG_SYMLINK,
 };
@@ -29,17 +33,19 @@ use winfsp::{
 mod ea;
 mod link;
 mod security;
+mod write;
 
 use ea::Eas;
 use link::Link;
 use security::{Descriptor, Mappings};
+use write::{Access, write_status};
 
 const SECTOR_SIZE: u16 = 4096;
 
 /// Mounts the selected or default subvolume and waits for a line of input or EOF.
 ///
-/// Dropping the host drains pending requests before unmounting and releasing
-/// the image. The runtime must outlive the host, including on error.
+/// Dropping the host drains pending requests before the final sync. The runtime
+/// and the exclusive lock must outlive the host, including on input errors.
 pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::new()?;
     let point = args.mountpoint.as_os_str();
@@ -48,17 +54,24 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .as_deref()
         .map(Mappings::load)
         .transpose()?;
-    let mut options = OpenOptions::new();
-    if let Some(id) = args.subvolume_id {
-        options = options.subvolume(id);
+    let volume = if args.write {
+        runtime.block_on(Mount::open_path(&args.image))
+    } else {
+        let mut options = OpenOptions::new();
+        if let Some(id) = args.subvolume_id {
+            options = options.subvolume(id);
+        }
+        if let Some(user) = args.act_as {
+            options = options.act_as(user);
+        }
+        let members = std::iter::once(&args.image).chain(&args.member);
+        runtime
+            .block_on(options.open_paths(members))
+            .map(Mount::from)
+            .map_err(Into::into)
     }
-    if let Some(user) = args.act_as {
-        options = options.act_as(user);
-    }
-    let members = std::iter::once(&args.image).chain(&args.member);
-    let volume = runtime
-        .block_on(options.open_paths(members))
-        .map_err(|e| format!("{}: {e}", args.image.display()))?;
+    .map_err(|e| format!("{}: {e}", args.image.display()))?;
+    let volume = Arc::new(volume);
     if let Some(path) = &args.symlink_root {
         if !path.starts_with('/') {
             return Err("--symlink-root requires an absolute path within the selected tree".into());
@@ -85,7 +98,10 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .sectors_per_allocation_unit(1)
         .max_component_length(255)
         .irp_capacity(100)
-        .read_only_volume(true)
+        .read_only_volume(!volume.is_writable())
+        .file_info_timeout(0)
+        .dir_info_timeout(0)
+        .flush_and_purge_on_cleanup(volume.is_writable())
         .persistent_acls(mappings.is_some())
         .case_sensitive_search(true)
         .case_preserved_names(true)
@@ -95,7 +111,8 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .unicode_on_disk(true);
 
     let context = Btrfs {
-        volume,
+        volume: Arc::clone(&volume),
+        mutation: Mutex::new(()),
         runtime: runtime.handle().clone(),
         symlink_root: args.symlink_root,
         mappings,
@@ -105,16 +122,28 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .map_err(|e| format!("{}: {e}", point.display()))?;
     host.start()?;
     eprintln!(
-        "Mounted read-only at {}. Press Enter to unmount.",
+        "Mounted {} at {}. Press Enter to unmount.",
+        if volume.is_writable() {
+            "writable"
+        } else {
+            "read-only"
+        },
         point.display()
     );
-    io::stdin().read_line(&mut String::new())?;
+    let input = io::stdin().read_line(&mut String::new());
+    drop(host);
+    if volume.is_writable() {
+        runtime.block_on(volume.sync())?;
+    }
+    input?;
     Ok(())
 }
 
-/// WinFsp may issue simultaneous callbacks against the same immutable volume.
+/// WinFsp may issue simultaneous callbacks through different names of one file.
 struct Btrfs {
-    volume: Volume,
+    volume: Arc<Mount>,
+    // Keep allocation-size checks and the resulting EOF change in one operation.
+    mutation: Mutex<()>,
     runtime: runtime::Handle,
     symlink_root: Option<String>,
     mappings: Option<Mappings>,
@@ -124,6 +153,7 @@ struct Btrfs {
 /// happened to discover the inode.
 struct Node {
     id: InodeId,
+    kind: Kind,
     depth: usize,
     info: FileInfo,
     link: Option<Link>,
@@ -132,6 +162,7 @@ struct Node {
 /// WinFsp resumes directory reads by name, independently for each open handle.
 struct Handle {
     node: Node,
+    access: Access,
     eas: Eas,
     descriptor: Option<Descriptor>,
     directory: DirBuffer,
@@ -175,9 +206,38 @@ impl Btrfs {
         self.node(id, parent, depth).await
     }
 
+    fn info(&self, id: InodeId, metadata: Metadata) -> Result<FileInfo> {
+        let mut info = file_info(id, metadata)?;
+        if self.volume.is_writable() && metadata.kind == Kind::File {
+            info.file_attributes = FILE_ATTRIBUTE_NORMAL.0;
+        }
+        Ok(info)
+    }
+
+    /// File data and timestamps can change through any handle. Links, directories
+    /// and EAs cannot change during this mount.
+    async fn current_info(&self, handle: &Handle) -> Result<FileInfo> {
+        let node = &handle.node;
+        if !self.volume.is_writable() || node.kind != Kind::File {
+            return Ok(node.info.clone());
+        }
+        let metadata = self.volume.metadata(node.id).await.map_err(status)?;
+        let mut info = self.info(node.id, metadata)?;
+        info.ea_size = handle.eas.packed_size;
+        Ok(info)
+    }
+
+    fn denied(&self) -> NTSTATUS {
+        if self.volume.is_writable() {
+            STATUS_ACCESS_DENIED
+        } else {
+            STATUS_MEDIA_WRITE_PROTECTED
+        }
+    }
+
     async fn node(&self, id: InodeId, parent: InodeId, depth: usize) -> Result<Node> {
         let metadata = self.volume.metadata(id).await.map_err(status)?;
-        let mut info = file_info(id, metadata)?;
+        let mut info = self.info(id, metadata)?;
         let link = if metadata.kind == Kind::Symlink {
             let link = self.link(id, parent, depth - 1).await?;
             if link.directory {
@@ -189,6 +249,7 @@ impl Btrfs {
         };
         Ok(Node {
             id,
+            kind: metadata.kind,
             depth,
             info,
             link,
@@ -270,23 +331,23 @@ impl FileSystemContext for Btrfs {
         _flags: u32,
         _descriptor: ModificationDescriptor,
     ) -> Result<()> {
-        Err(STATUS_MEDIA_WRITE_PROTECTED.into())
+        Err(self.denied().into())
     }
 
     fn open(
         &self,
         path: &U16CStr,
-        _options: u32,
+        options: u32,
         granted_access: u32,
         info: &mut OpenFileInfo,
     ) -> Result<Handle> {
         let mut node = self.runtime.block_on(self.resolve(path))?;
-        // Don't let a cached file write appear to succeed before the write callback.
-        if node.info.file_attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
-            && granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA).0 != 0
-        {
-            return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
-        }
+        let access = Access::open(
+            self.volume.is_writable(),
+            node.kind,
+            options,
+            granted_access,
+        )?;
         if granted_access & (FILE_READ_DATA | FILE_READ_EA).0 != 0 {
             self.runtime
                 .block_on(self.volume.check_read(node.id))
@@ -300,7 +361,18 @@ impl FileSystemContext for Btrfs {
         let eas = self.runtime.block_on(self.eas(node.id))?;
         node.info.ea_size = eas.packed_size;
         *info.as_mut() = node.info.clone();
+        if self.volume.is_writable() && node.kind == Kind::File {
+            // Bypass write-back and stale reads even on a second, read-only handle.
+            // SAFETY: Open runs synchronously on the dispatcher thread and returns
+            // the Opened arm of the Create response. No reference escapes the call.
+            #[allow(unsafe_code)]
+            unsafe {
+                self.with_operation_response(|rsp| rsp.Rsp.Create.Opened.set_DisableCache(1))
+            }
+            .ok_or(STATUS_IO_DEVICE_ERROR)?;
+        }
         Ok(Handle {
+            access,
             descriptor: self.descriptor(path, node.id)?,
             node,
             eas,
@@ -311,8 +383,19 @@ impl FileSystemContext for Btrfs {
     fn close(&self, _handle: Handle) {}
 
     fn get_file_info(&self, handle: &Handle, info: &mut FileInfo) -> Result<()> {
-        *info = handle.node.info.clone();
+        *info = self.runtime.block_on(self.current_info(handle))?;
         Ok(())
+    }
+
+    fn flush(&self, handle: Option<&Handle>, info: &mut FileInfo) -> Result<()> {
+        self.runtime.block_on(async {
+            let _guard = self.mutation.lock().await;
+            self.volume.sync().await.map_err(write_status)?;
+            if let Some(handle) = handle {
+                *info = self.current_info(handle).await?;
+            }
+            Ok(())
+        })
     }
 
     fn get_reparse_point_by_name(
@@ -335,7 +418,7 @@ impl FileSystemContext for Btrfs {
     }
 
     fn set_reparse_point(&self, _handle: &Handle, _path: &U16CStr, _buffer: &[u8]) -> Result<()> {
-        Err(STATUS_MEDIA_WRITE_PROTECTED.into())
+        Err(self.denied().into())
     }
 
     fn delete_reparse_point(
@@ -344,7 +427,7 @@ impl FileSystemContext for Btrfs {
         _path: &U16CStr,
         _buffer: &[u8],
     ) -> Result<()> {
-        Err(STATUS_MEDIA_WRITE_PROTECTED.into())
+        Err(self.denied().into())
     }
 
     fn get_extended_attributes(&self, handle: &Handle, buffer: &mut [u8]) -> Result<u32> {
@@ -357,7 +440,7 @@ impl FileSystemContext for Btrfs {
         _buffer: &[u8],
         _info: &mut FileInfo,
     ) -> Result<()> {
-        Err(STATUS_MEDIA_WRITE_PROTECTED.into())
+        Err(self.denied().into())
     }
 
     fn get_volume_info(&self, info: &mut VolumeInfo) -> Result<()> {
@@ -365,6 +448,23 @@ impl FileSystemContext for Btrfs {
         info.free_size = 0;
         info.set_volume_label(self.volume.label());
         Ok(())
+    }
+
+    fn set_volume_label(&self, _label: &U16CStr, _info: &mut VolumeInfo) -> Result<()> {
+        Err(self.denied().into())
+    }
+
+    fn set_basic_info(
+        &self,
+        _handle: &Handle,
+        _attributes: u32,
+        _created: u64,
+        _accessed: u64,
+        _modified: u64,
+        _changed: u64,
+        _info: &mut FileInfo,
+    ) -> Result<()> {
+        Err(self.denied().into())
     }
 
     fn create(
@@ -379,19 +479,72 @@ impl FileSystemContext for Btrfs {
         _is_reparse_point: bool,
         _info: &mut OpenFileInfo,
     ) -> Result<Handle> {
-        Err(STATUS_MEDIA_WRITE_PROTECTED.into())
+        Err(self.denied().into())
     }
 
-    fn write(
+    fn set_delete(&self, _handle: &Handle, _path: &U16CStr, _delete: bool) -> Result<()> {
+        Err(self.denied().into())
+    }
+
+    fn rename(
         &self,
         _handle: &Handle,
-        _buffer: &[u8],
-        _offset: u64,
-        _write_to_eof: bool,
-        _constrained_io: bool,
-        _info: &mut FileInfo,
-    ) -> Result<u32> {
-        Err(STATUS_MEDIA_WRITE_PROTECTED.into())
+        _path: &U16CStr,
+        _new: &U16CStr,
+        _replace: bool,
+    ) -> Result<()> {
+        Err(self.denied().into())
+    }
+
+    fn overwrite(
+        &self,
+        handle: &Handle,
+        attributes: u32,
+        replace_attributes: bool,
+        allocation_size: u64,
+        extra: Option<&[u8]>,
+        info: &mut FileInfo,
+    ) -> Result<()> {
+        // A supersede, reservation or EA change must not truncate the file first.
+        if replace_attributes
+            || allocation_size != 0
+            || attributes & !(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL).0 != 0
+            || extra.is_some_and(|ea| !ea.is_empty())
+        {
+            return Err(self.denied().into());
+        }
+        self.set_file_size(handle, 0, false, info)
+    }
+
+    fn set_file_size(
+        &self,
+        handle: &Handle,
+        size: u64,
+        allocation: bool,
+        info: &mut FileInfo,
+    ) -> Result<()> {
+        if handle.access != Access::Write {
+            return Err(self.denied().into());
+        }
+        self.runtime.block_on(async {
+            let _guard = self.mutation.lock().await;
+            if allocation {
+                let current = self.current_info(handle).await?;
+                if size > current.allocation_size {
+                    return Err(STATUS_NOT_SUPPORTED.into());
+                }
+                if size >= current.file_size {
+                    *info = current;
+                    return Ok(());
+                }
+            }
+            self.volume
+                .set_len(handle.node.id, size)
+                .await
+                .map_err(write_status)?;
+            *info = self.current_info(handle).await?;
+            Ok(())
+        })
     }
 }
 
@@ -408,10 +561,38 @@ impl AsyncFileSystemContext for Btrfs {
         marker: DirMarker<'_>,
         buffer: &mut [u8],
     ) -> Result<u32> {
-        if marker.is_none() {
+        if marker.is_none() || self.volume.is_writable() {
             self.fill_directory(handle).await?;
         }
         Ok(handle.directory.read(marker, buffer))
+    }
+
+    async fn write_async(
+        &self,
+        handle: &Handle,
+        buffer: &[u8],
+        offset: u64,
+        write_to_eof: bool,
+        constrained_io: bool,
+        info: &mut FileInfo,
+    ) -> Result<u32> {
+        if !self.volume.is_writable() {
+            return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
+        }
+        let position = handle
+            .access
+            .position(offset, write_to_eof, constrained_io)?;
+        let _guard = self.mutation.lock().await;
+        let count = match position {
+            Some(position) => self
+                .volume
+                .write(handle.node.id, position, buffer)
+                .await
+                .map_err(write_status)?,
+            None => 0,
+        };
+        *info = self.current_info(handle).await?;
+        Ok(count as u32)
     }
 
     async fn read_async(&self, handle: &Handle, buffer: &mut [u8], offset: u64) -> Result<u32> {

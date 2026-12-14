@@ -1,4 +1,4 @@
-//! Mount Btrfs images or explicit disks read-only using WinFsp.
+//! Mount Btrfs images or explicit devices using WinFsp (read-only by default).
 
 use std::process::ExitCode;
 
@@ -15,6 +15,9 @@ struct Args {
     mountpoint: std::ffi::OsString,
     /// Select a subvolume or snapshot by ID instead of the default.
     subvolume_id: Option<u64>,
+    /// Modify existing regular files on one exclusively held image or volume.
+    #[arg(long, conflicts_with_all = ["act_as", "identity_map", "subvolume_id", "member"])]
+    write: bool,
     /// Supply another member of the same filesystem. Repeat for each member.
     #[arg(long)]
     member: Vec<std::path::PathBuf>,
@@ -45,4 +48,28 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     eprintln!("btrfs-winfsp requires Windows and WinFsp");
     ExitCode::FAILURE
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use clap::{Parser, error::ErrorKind};
+
+    use super::Args;
+
+    #[test]
+    fn writes_require_an_explicit_unrestricted_single_member_mount() {
+        let base = ["btrfs-winfsp", "scratch.img", "X:"];
+        assert!(!Args::try_parse_from(base).unwrap().write);
+        let write = base.into_iter().chain(["--write"]);
+        assert!(Args::try_parse_from(write.clone()).unwrap().write);
+        for conflict in [
+            &["5"][..],
+            &["--member", "other.img"],
+            &["--act-as", "uid=0,gid=0"],
+            &["--identity-map", "identity.map"],
+        ] {
+            let result = Args::try_parse_from(write.clone().chain(conflict.iter().copied()));
+            assert_eq!(result.err().unwrap().kind(), ErrorKind::ArgumentConflict);
+        }
+    }
 }

@@ -15,7 +15,7 @@
         <key>FSActivateOptionSyntax</key>
         <dict>
             <key>shortOptions</key>
-            <string>o:rP:</string>
+            <string>o:rP:W</string>
         </dict>
         <key>FSPersonalities</key>
         <dict>
@@ -31,16 +31,12 @@
         </dict>
         <key>FSMediaTypes</key>
         <dict>
-            <key>ReadOnlyWholeMedia</key>
+            <key>LeafMedia</key>
             <dict>
                 <key>FSMediaProperties</key>
                 <dict>
                     <key>Leaf</key>
                     <true/>
-                    <key>Whole</key>
-                    <true/>
-                    <key>Writable</key>
-                    <false/>
                 </dict>
                 <key>FSProbeOrder</key>
                 <integer>3500</integer>

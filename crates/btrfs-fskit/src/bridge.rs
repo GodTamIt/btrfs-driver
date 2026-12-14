@@ -1,31 +1,59 @@
-//! C interface to the shared reader, declared in `Extension/Bridge.h`.
+//! C interface to the shared mount, declared in `Extension/Bridge.h`.
 //!
 //! A handle remains valid until close. Output parameters must not alias the
 //! handle, the input buffers, or one another.
 
 use std::{
     ffi::{CStr, c_char, c_void},
-    ptr, slice, thread,
+    io, ptr, slice, thread,
 };
 
 use async_channel::{Sender, bounded};
-use btrfs_driver::{Credentials, Error, InodeId, Kind, OpenOptions, ReadDevice, Volume, priority};
+use btrfs_driver::{
+    Credentials, Error, InodeId, Kind, Mount, OpenOptions, ReadDevice, WriteDevice, WriteError,
+    WritePosition, priority,
+};
 use futures_lite::future::block_on;
 
 type Read = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> bool;
+type Write = unsafe extern "C" fn(*mut c_void, u64, *const u8, usize) -> bool;
+type Flush = unsafe extern "C" fn(*mut c_void) -> bool;
+type Release = unsafe extern "C" fn(*mut c_void);
+
+struct Writer {
+    write: Write,
+    flush: Flush,
+    release: Release,
+}
 
 struct Callback {
     context: *mut c_void,
     read: Read,
+    writer: Option<Writer>,
 }
 
-// SAFETY: Swift permits calls on a worker thread and retains the context
-// until Device has joined that thread, even when opening the volume fails.
+// SAFETY: Swift allows callbacks on one worker thread. Read-only opens borrow
+// the context through close; writable opens transfer a retain to the worker.
 unsafe impl Send for Callback {}
 
+impl Drop for Callback {
+    fn drop(&mut self) {
+        if let Some(writer) = &self.writer {
+            // SAFETY: This releases the transferred retain once, after the last
+            // callback, including on spawn failure or cancelled publication.
+            unsafe { (writer.release)(self.context) };
+        }
+    }
+}
+
+enum Operation {
+    Read { offset: u64, len: usize },
+    Write { offset: u64, data: Vec<u8> },
+    Flush,
+}
+
 struct Request {
-    offset: u64,
-    len: usize,
+    operation: Operation,
     reply: Sender<Result<Vec<u8>, Error>>,
 }
 
@@ -35,21 +63,39 @@ impl Callback {
             if request.reply.is_closed() {
                 continue;
             }
-            // A cancelled future can release its caller's buffer mid-callback.
-            let mut data = vec![0; request.len];
-            let ok = level.run(|| {
-                // SAFETY: Device keeps the context live. The synchronous callback
-                // writes at most data.len() bytes and retains no pointer to data.
-                unsafe { (self.read)(self.context, request.offset, data.as_mut_ptr(), data.len()) }
-            });
-            let _ = request.reply.try_send(ok.then_some(data).ok_or(Error::Io));
+            let result = level.run(|| self.perform(request.operation));
+            let _ = request.reply.try_send(result);
         }
+    }
+
+    fn perform(&self, operation: Operation) -> Result<Vec<u8>, Error> {
+        // A cancelled future can release its caller's buffer mid-callback.
+        let mut output = Vec::new();
+        let ok = match operation {
+            Operation::Read { offset, len } => {
+                output.resize(len, 0);
+                // SAFETY: The callback borrows exactly len writable bytes.
+                unsafe { (self.read)(self.context, offset, output.as_mut_ptr(), len) }
+            }
+            Operation::Write { offset, data } => {
+                let writer = self.writer.as_ref().ok_or(Error::Io)?;
+                // SAFETY: The callback borrows the worker's data only until return.
+                unsafe { (writer.write)(self.context, offset, data.as_ptr(), data.len()) }
+            }
+            Operation::Flush => {
+                let writer = self.writer.as_ref().ok_or(Error::Io)?;
+                // SAFETY: The worker owns the retained context throughout the flush.
+                unsafe { (writer.flush)(self.context) }
+            }
+        };
+        ok.then_some(output).ok_or(Error::Io)
     }
 }
 
 /// One serial callback worker per open device.
 struct Device {
     bytes: u64,
+    sector: u32,
     requests: priority::Sender<Request>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -57,19 +103,31 @@ struct Device {
 impl Device {
     /// # Safety
     ///
-    /// The callback must accept calls on the worker thread until the device
-    /// is dropped and obey the buffer contract in `Bridge.h`.
-    unsafe fn new(context: *mut c_void, read: Read, bytes: u64) -> Result<Self, Error> {
-        let callback = Callback { context, read };
+    /// The callbacks must obey the worker, lifetime and buffer contracts in
+    /// `Bridge.h`. Writable opens transfer one retain even on failure.
+    unsafe fn new(callback: Callback, bytes: u64, sector: u32) -> Result<Self, Error> {
         let (requests, receiver) = priority::channel(12);
         let worker = thread::Builder::new()
             .spawn(move || callback.run(receiver))
             .map_err(|_| Error::Io)?;
         Ok(Self {
             bytes,
+            sector,
             requests,
             worker: Some(worker),
         })
+    }
+
+    async fn request(&self, operation: Operation) -> Result<Vec<u8>, Error> {
+        let (reply, response) = bounded(1);
+        self.requests.send(Request { operation, reply }).await?;
+        response.recv().await.map_err(|_| Error::Io)?
+    }
+
+    fn publish(&self, operation: Operation) -> io::Result<()> {
+        block_on(self.request(operation))
+            .map(|_| ())
+            .map_err(io::Error::other)
     }
 }
 
@@ -92,17 +150,34 @@ impl ReadDevice for Device {
         if offset > self.bytes || buf.len() as u64 > self.bytes - offset {
             return Err(Error::Io);
         }
-        let (reply, response) = bounded(1);
-        self.requests
-            .send(Request {
+        let data = self
+            .request(Operation::Read {
                 offset,
                 len: buf.len(),
-                reply,
             })
             .await?;
-        let data = response.recv().await.map_err(|_| Error::Io)??;
         buf.copy_from_slice(&data);
         Ok(())
+    }
+}
+
+impl WriteDevice for Device {
+    fn sector_bytes(&self) -> u32 {
+        self.sector
+    }
+
+    fn write_all_at(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        if offset > self.bytes || bytes.len() as u64 > self.bytes - offset {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.publish(Operation::Write {
+            offset,
+            data: bytes.to_vec(),
+        })
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        self.publish(Operation::Flush)
     }
 }
 
@@ -121,6 +196,24 @@ enum Status {
     NoAttribute,
     PermissionDenied,
     InvalidOption,
+    ReadOnly,
+    NoSpace,
+    Exists,
+    NotEmpty,
+}
+
+impl From<WriteError> for Status {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::Base(error) => error.into(),
+            WriteError::Unsupported => Self::Unsupported,
+            WriteError::InvalidInput => Self::InvalidOption,
+            WriteError::NoSpace => Self::NoSpace,
+            WriteError::Io | WriteError::Indeterminate => Self::Io,
+            WriteError::Exists => Self::Exists,
+            WriteError::NotEmpty => Self::NotEmpty,
+        }
+    }
 }
 
 impl From<Error> for Status {
@@ -140,7 +233,7 @@ impl From<Error> for Status {
 #[repr(C)]
 #[derive(Default)]
 struct Info {
-    handle: *mut Volume,
+    handle: *mut Mount,
     root: u64,
     total_bytes: u64,
     uuid: [u8; 16],
@@ -295,28 +388,90 @@ unsafe extern "C" fn btrfs_fskit_open_with_policy(
     };
     // SAFETY: Swift retains the context through failed open or close, both
     // of which drop the device before returning.
-    let device = match unsafe { Device::new(context, read, bytes) } {
+    let device = match unsafe {
+        Device::new(
+            Callback {
+                context,
+                read,
+                writer: None,
+            },
+            bytes,
+            0,
+        )
+    } {
         Ok(device) => device,
         Err(error) => return error.into(),
     };
-    let volume = match block_on(options.open(device)) {
-        Ok(volume) => Box::new(volume),
+    match block_on(options.open(device)) {
+        Ok(volume) => {
+            *out = Mount::from(volume).into();
+            Status::Ok
+        }
+        Err(error) => error.into(),
+    }
+}
+
+/// Takes ownership of an exclusive writable device, even if open fails.
+///
+/// # Safety
+///
+/// Callbacks must remain valid through `release` and obey `Bridge.h`.
+// SAFETY: This is the sole definition of the namespaced Bridge.h open_writable symbol.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn btrfs_fskit_open_writable(
+    context: *mut c_void,
+    read: Read,
+    write: Write,
+    flush: Flush,
+    release: Release,
+    bytes: u64,
+    sector: u32,
+    out: &mut Info,
+) -> Status {
+    let callback = Callback {
+        context,
+        read,
+        writer: Some(Writer {
+            write,
+            flush,
+            release,
+        }),
+    };
+    // SAFETY: The caller transferred the context and guarantees the worker contract.
+    let device = match unsafe { Device::new(callback, bytes, sector) } {
+        Ok(device) => device,
         Err(error) => return error.into(),
     };
-    *out = Info {
-        root: volume.root().0,
-        total_bytes: volume.total_bytes(),
-        uuid: volume.uuid(),
-        label: volume.label().as_ptr(),
-        label_len: volume.label().len(),
-        handle: Box::into_raw(volume),
-    };
-    Status::Ok
+    // Fail before any write if the resource cannot honor a synchronous barrier.
+    if device.sync_all().is_err() {
+        return Status::Io;
+    }
+    match block_on(Mount::open_device(device)) {
+        Ok(volume) => {
+            *out = volume.into();
+            Status::Ok
+        }
+        Err(error) => error.into(),
+    }
+}
+
+impl From<Mount> for Info {
+    fn from(volume: Mount) -> Self {
+        let volume = Box::new(volume);
+        Self {
+            root: volume.root().0,
+            total_bytes: volume.total_bytes(),
+            uuid: volume.uuid(),
+            label: volume.label().as_ptr(),
+            label_len: volume.label().len(),
+            handle: Box::into_raw(volume),
+        }
+    }
 }
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h close symbol.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn btrfs_fskit_close(handle: *mut Volume) {
+unsafe extern "C" fn btrfs_fskit_close(handle: *mut Mount) {
     // SAFETY: Swift returns the Box::into_raw handle once from deinit, after
     // its last operation and all uses of the borrowed label.
     drop(unsafe { Box::from_raw(handle) });
@@ -324,7 +479,7 @@ unsafe extern "C" fn btrfs_fskit_close(handle: *mut Volume) {
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h metadata symbol.
 #[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_metadata(volume: &Volume, inode: u64, out: &mut Metadata) -> Status {
+extern "C" fn btrfs_fskit_metadata(volume: &Mount, inode: u64, out: &mut Metadata) -> Status {
     match block_on(volume.metadata(InodeId(inode))) {
         Ok(metadata) => {
             *out = metadata.into();
@@ -336,7 +491,7 @@ extern "C" fn btrfs_fskit_metadata(volume: &Volume, inode: u64, out: &mut Metada
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h check_read symbol.
 #[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_check_read(volume: &Volume, inode: u64) -> Status {
+extern "C" fn btrfs_fskit_check_read(volume: &Mount, inode: u64) -> Status {
     match block_on(volume.check_read(InodeId(inode))) {
         Ok(()) => Status::Ok,
         Err(error) => error.into(),
@@ -346,7 +501,7 @@ extern "C" fn btrfs_fskit_check_read(volume: &Volume, inode: u64) -> Status {
 // SAFETY: This is the sole definition of the namespaced Bridge.h lookup symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_lookup(
-    volume: &Volume,
+    volume: &Mount,
     parent: u64,
     name: *const u8,
     length: usize,
@@ -367,7 +522,7 @@ unsafe extern "C" fn btrfs_fskit_lookup(
 // SAFETY: This is the sole definition of the namespaced Bridge.h entries symbol.
 #[unsafe(no_mangle)]
 extern "C" fn btrfs_fskit_entries(
-    volume: &Volume,
+    volume: &Mount,
     parent: u64,
     dots: bool,
     out: &mut *mut Directory,
@@ -426,7 +581,7 @@ extern "C" fn btrfs_fskit_entry(directory: &Directory, index: u64, out: &mut Ent
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h read_link symbol.
 #[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_read_link(volume: &Volume, inode: u64, out: &mut Bytes) -> Status {
+extern "C" fn btrfs_fskit_read_link(volume: &Mount, inode: u64, out: &mut Bytes) -> Status {
     match block_on(volume.read_link(InodeId(inode))) {
         Ok(target) => {
             *out = target.into();
@@ -439,7 +594,7 @@ extern "C" fn btrfs_fskit_read_link(volume: &Volume, inode: u64, out: &mut Bytes
 // SAFETY: This is the sole definition of the namespaced Bridge.h get_xattr symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_get_xattr(
-    volume: &Volume,
+    volume: &Mount,
     inode: u64,
     name: *const u8,
     length: usize,
@@ -459,7 +614,7 @@ unsafe extern "C" fn btrfs_fskit_get_xattr(
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h list_xattrs symbol.
 #[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_list_xattrs(volume: &Volume, inode: u64, out: &mut Bytes) -> Status {
+extern "C" fn btrfs_fskit_list_xattrs(volume: &Mount, inode: u64, out: &mut Bytes) -> Status {
     let names = match block_on(volume.list_xattrs(InodeId(inode))) {
         Ok(names) => names,
         Err(error) => return error.into(),
@@ -484,7 +639,7 @@ unsafe extern "C" fn btrfs_fskit_free_bytes(bytes: Bytes) {
 // SAFETY: This is the sole definition of the namespaced Bridge.h read symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_read(
-    volume: &Volume,
+    volume: &Mount,
     inode: u64,
     offset: u64,
     buffer: *mut u8,
@@ -503,6 +658,51 @@ unsafe extern "C" fn btrfs_fskit_read(
             *out = count;
             Status::Ok
         }
+        Err(error) => error.into(),
+    }
+}
+
+// SAFETY: This is the sole definition of the namespaced Bridge.h write symbol.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn btrfs_fskit_write(
+    volume: &Mount,
+    inode: u64,
+    offset: u64,
+    buffer: *const u8,
+    length: usize,
+    out: &mut usize,
+) -> Status {
+    if !volume.is_writable() {
+        return Status::ReadOnly;
+    }
+    // SAFETY: Swift lends length initialized bytes, separate from out, until return.
+    let bytes = unsafe { slice::from_raw_parts(buffer, length) };
+    match block_on(volume.write(InodeId(inode), WritePosition::Offset(offset), bytes)) {
+        Ok(count) => {
+            *out = count;
+            Status::Ok
+        }
+        Err(error) => error.into(),
+    }
+}
+
+// SAFETY: This is the sole definition of the namespaced Bridge.h set_len symbol.
+#[unsafe(no_mangle)]
+extern "C" fn btrfs_fskit_set_len(volume: &Mount, inode: u64, length: u64) -> Status {
+    if !volume.is_writable() {
+        return Status::ReadOnly;
+    }
+    match block_on(volume.set_len(InodeId(inode), length)) {
+        Ok(()) => Status::Ok,
+        Err(error) => error.into(),
+    }
+}
+
+// SAFETY: This is the sole definition of the namespaced Bridge.h sync symbol.
+#[unsafe(no_mangle)]
+extern "C" fn btrfs_fskit_sync(volume: &Mount) -> Status {
+    match block_on(volume.sync()) {
+        Ok(()) => Status::Ok,
         Err(error) => error.into(),
     }
 }
@@ -603,7 +803,18 @@ mod tests {
         let (started, wait) = mpsc::channel::<mpsc::Sender<()>>();
         let context = std::ptr::from_ref(&started).cast_mut().cast();
         // SAFETY: started outlives the device and paused_read retains no pointers.
-        let device = unsafe { Device::new(context, paused_read, 1) }.unwrap();
+        let device = unsafe {
+            Device::new(
+                Callback {
+                    context,
+                    read: paused_read,
+                    writer: None,
+                },
+                1,
+                0,
+            )
+        }
+        .unwrap();
         let mut buf = [0];
         let mut read = device.read_exact_at(0, &mut buf);
         assert!(block_on(poll_once(&mut read)).is_none());
@@ -676,6 +887,135 @@ mod tests {
         file.read_exact_at(bytes, offset).is_ok()
     }
 
+    unsafe extern "C" fn write_image(
+        context: *mut c_void,
+        offset: u64,
+        buffer: *const u8,
+        length: usize,
+    ) -> bool {
+        // SAFETY: The worker owns the File until release and lends initialized data.
+        let (file, bytes) = unsafe {
+            (
+                &*context.cast::<File>(),
+                slice::from_raw_parts(buffer, length),
+            )
+        };
+        file.write_all_at(bytes, offset).is_ok()
+    }
+
+    unsafe extern "C" fn flush_image(context: *mut c_void) -> bool {
+        // SAFETY: The worker owns the File until release.
+        unsafe { &*context.cast::<File>() }.sync_all().is_ok()
+    }
+
+    unsafe extern "C" fn release_image(context: *mut c_void) {
+        // SAFETY: The test transfers one boxed File, returned exactly once here.
+        drop(unsafe { Box::from_raw(context.cast::<File>()) });
+    }
+
+    #[test]
+    fn failed_barrier_prevents_writable_open_and_releases_the_context() {
+        extern "C" fn fail_flush(_: *mut c_void) -> bool {
+            false
+        }
+        unsafe extern "C" fn release(context: *mut c_void) {
+            // SAFETY: The test transfers a boxed channel sender until release.
+            let released = unsafe { Box::from_raw(context.cast::<mpsc::Sender<()>>()) };
+            let _ = released.send(());
+        }
+        extern "C" fn fail_write(_: *mut c_void, _: u64, _: *const u8, _: usize) -> bool {
+            false
+        }
+        let (sender, released) = mpsc::channel::<()>();
+        let context = Box::into_raw(Box::new(sender)).cast();
+        let mut info = Info::default();
+        // SAFETY: Only release uses the transferred sender. No callback retains data.
+        let status = unsafe {
+            btrfs_fskit_open_writable(
+                context,
+                fail_read,
+                fail_write,
+                fail_flush,
+                release,
+                128 << 20,
+                512,
+                &mut info,
+            )
+        };
+        assert_eq!(status, Status::Io);
+        assert!(info.handle.is_null());
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+    fn write_truncate_sync_and_reopen_a_private_image() {
+        let mut source = File::open(std::env::var_os("BTRFS_FSKIT_IMAGE").unwrap()).unwrap();
+        assert!(source.metadata().unwrap().is_file());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scratch.img");
+        let mut file = File::create_new(&path).unwrap();
+        let bytes = io::copy(&mut source, &mut file).unwrap();
+        let context = Box::into_raw(Box::new(file)).cast();
+        let mut info = Info::default();
+        // SAFETY: The callbacks own the private File through release and use only
+        // exact positional transfers. No other operation accesses the copy.
+        let status = unsafe {
+            btrfs_fskit_open_writable(
+                context,
+                read_image,
+                write_image,
+                flush_image,
+                release_image,
+                bytes,
+                4096,
+                &mut info,
+            )
+        };
+        assert_eq!(status, Status::Ok);
+        // SAFETY: This borrow ends before the sole close below.
+        let volume = unsafe { &*info.handle };
+        let inode = hello(volume, info.root);
+        let mut count = 0;
+        // SAFETY: The static input and separate count are live until return.
+        let status =
+            unsafe { btrfs_fskit_write(volume, inode, 0, b"updated".as_ptr(), 7, &mut count) };
+        assert_eq!(status, Status::Ok);
+        assert_eq!(count, 7);
+        assert_eq!(btrfs_fskit_set_len(volume, inode, 6), Status::Ok);
+        assert_eq!(btrfs_fskit_sync(volume), Status::Ok);
+        // SAFETY: No call or borrow remains in progress.
+        unsafe { btrfs_fskit_close(info.handle) };
+        check_image(path.into_os_string(), c"permissive", |volume, root| {
+            let inode = hello(volume, root);
+            let mut data = [0; 8];
+            let mut count = 0;
+            // SAFETY: Both outputs are exclusive and live until return.
+            let status = unsafe {
+                btrfs_fskit_read(volume, inode, 0, data.as_mut_ptr(), data.len(), &mut count)
+            };
+            assert_eq!(status, Status::Ok);
+            assert_eq!(&data[..count], b"update");
+            assert_eq!(btrfs_fskit_set_len(volume, inode, 0), Status::ReadOnly);
+            // SAFETY: The input and output do not overlap.
+            let status =
+                unsafe { btrfs_fskit_write(volume, inode, 0, data.as_ptr(), 1, &mut count) };
+            assert_eq!(status, Status::ReadOnly);
+        });
+    }
+
+    fn hello(volume: &Mount, root: u64) -> u64 {
+        let mut parent = root;
+        for name in [b"docs".as_slice(), b"hello"] {
+            // SAFETY: The static name is separate from the inode output.
+            let status = unsafe {
+                btrfs_fskit_lookup(volume, parent, name.as_ptr(), name.len(), &mut parent)
+            };
+            assert_eq!(status, Status::Ok);
+        }
+        parent
+    }
+
     #[test]
     #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
     fn images_through_the_device_callback() {
@@ -692,7 +1032,7 @@ mod tests {
         }
     }
 
-    fn check_image(path: std::ffi::OsString, policy: &CStr, check: fn(&Volume, u64)) {
+    fn check_image(path: std::ffi::OsString, policy: &CStr, check: fn(&Mount, u64)) {
         let file = File::open(path).unwrap();
         let metadata = file.metadata().unwrap();
         assert!(metadata.is_file());
@@ -717,7 +1057,7 @@ mod tests {
         unsafe { btrfs_fskit_close(info.handle) };
     }
 
-    fn check_populated(volume: &Volume, root: u64) {
+    fn check_populated(volume: &Mount, root: u64) {
         let mut snapshot = ptr::null_mut();
         assert_eq!(
             btrfs_fskit_entries(volume, root, true, &mut snapshot),
@@ -783,7 +1123,7 @@ mod tests {
         }
     }
 
-    fn check_private(volume: &Volume, root: u64) {
+    fn check_private(volume: &Mount, root: u64) {
         let mut inode = 0;
         // SAFETY: The static name is separate from the output.
         let status = unsafe { btrfs_fskit_lookup(volume, root, b"file".as_ptr(), 4, &mut inode) };
@@ -808,7 +1148,7 @@ mod tests {
         assert_eq!(status, Status::PermissionDenied);
     }
 
-    fn check_links(volume: &Volume, root: u64) {
+    fn check_links(volume: &Mount, root: u64) {
         let lookup = |name: &[u8]| {
             let mut inode = 0;
             // SAFETY: The name is borrowed for this call and separate from inode.

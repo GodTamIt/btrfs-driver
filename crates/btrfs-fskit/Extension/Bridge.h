@@ -10,7 +10,8 @@ typedef struct BtrfsDirectory BtrfsDirectory;
 typedef enum {
     BTRFS_OK, BTRFS_IO, BTRFS_CORRUPT, BTRFS_UNSUPPORTED, BTRFS_NOT_FOUND,
     BTRFS_NOT_DIRECTORY, BTRFS_IS_DIRECTORY, BTRFS_END, BTRFS_BAD_COOKIE,
-    BTRFS_NO_ATTRIBUTE, BTRFS_PERMISSION_DENIED, BTRFS_INVALID_OPTION
+    BTRFS_NO_ATTRIBUTE, BTRFS_PERMISSION_DENIED, BTRFS_INVALID_OPTION,
+    BTRFS_READ_ONLY, BTRFS_NO_SPACE, BTRFS_EXISTS, BTRFS_NOT_EMPTY
 } BtrfsStatus;
 
 typedef struct {
@@ -48,13 +49,13 @@ typedef struct {
 } BtrfsEntry;
 
 // Fill exactly length bytes synchronously; never retain the buffer. One worker
-// calls this function serially per device. Keep the context and function valid
-// until close returns or open fails.
+// calls all I/O callbacks serially per device. Read-only opens borrow the
+// context and function until close returns or open fails.
 typedef bool (*BtrfsRead)(void *_Nonnull context, uint64_t offset,
                           void *_Nonnull buffer, size_t length);
 
 // Out parameters are initialized, exclusive caller storage, valid only on OK.
-// The handle owns the label. Copy before close. Reads may overlap, but close
+// The handle owns the label. Copy before close. Calls may overlap, but close
 // must run exactly once, after all calls have returned.
 BtrfsStatus btrfs_fskit_open(void *_Nonnull context, BtrfsRead _Nonnull read,
                               uint64_t bytes, BtrfsInfo *_Nonnull out);
@@ -63,6 +64,21 @@ BtrfsStatus btrfs_fskit_open(void *_Nonnull context, BtrfsRead _Nonnull read,
 BtrfsStatus btrfs_fskit_open_with_policy(void *_Nonnull context, BtrfsRead _Nonnull read,
                                          uint64_t bytes, const char *_Nonnull policy,
                                          BtrfsInfo *_Nonnull out);
+
+// Write exactly length bytes without retaining the buffer. Flush synchronously
+// persists all preceding writes. A failed operation must not report success.
+typedef bool (*BtrfsWrite)(void *_Nonnull context, uint64_t offset,
+                           const void *_Nonnull buffer, size_t length);
+typedef bool (*BtrfsFlush)(void *_Nonnull context);
+typedef void (*BtrfsRelease)(void *_Nonnull context);
+
+// Transfers one retained, exclusive context even on failure. Keep callbacks and
+// exclusive access valid until release runs once on the last user thread (which
+// may be after close). Sector size is in bytes. Only permissive mode is supported.
+BtrfsStatus btrfs_fskit_open_writable(void *_Nonnull context, BtrfsRead _Nonnull read,
+                                      BtrfsWrite _Nonnull write, BtrfsFlush _Nonnull flush,
+                                      BtrfsRelease _Nonnull release, uint64_t bytes,
+                                      uint32_t sector, BtrfsInfo *_Nonnull out);
 void btrfs_fskit_close(BtrfsVolume *_Nonnull volume);
 BtrfsStatus btrfs_fskit_check_read(const BtrfsVolume *_Nonnull volume, uint64_t inode);
 // Metadata always contains on-disk Unix ownership and mode, not FSKit attributes.
@@ -93,5 +109,13 @@ void btrfs_fskit_free_bytes(BtrfsBytes bytes);
 BtrfsStatus btrfs_fskit_read(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                               uint64_t offset, void *_Nonnull buffer, size_t length,
                               size_t *_Nonnull out);
+
+// The caller lends length initialized bytes only until write returns. Both
+// mutations publish synchronously and reject handles from read-only opens.
+BtrfsStatus btrfs_fskit_write(const BtrfsVolume *_Nonnull volume, uint64_t inode,
+                               uint64_t offset, const void *_Nonnull buffer, size_t length,
+                               size_t *_Nonnull out);
+BtrfsStatus btrfs_fskit_set_len(const BtrfsVolume *_Nonnull volume, uint64_t inode, uint64_t length);
+BtrfsStatus btrfs_fskit_sync(const BtrfsVolume *_Nonnull volume);
 
 #endif

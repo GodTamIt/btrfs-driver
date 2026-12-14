@@ -42,23 +42,37 @@ private final class Item: FSItem {
     }
 }
 
-final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperations,
-                            FSVolume.ReadWriteOperations, FSVolume.XattrOperations {
-    private var reader: Reader
-    private var policyFixed: Bool
+final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperations,
+                         FSVolume.ReadWriteOperations, FSVolume.XattrOperations {
+    private let device: FSBlockDeviceResource
+    private let loadRequest: MountRequest
+    private let uuid: UUID
+    private let root: UInt64
+    private let totalBytes: UInt64
+    private let lifecycle = NSLock()
+    private let requests = DispatchGroup()
+    private var activation: MountRequest?
+    private var reader: Reader?
+    private var unloaded = false
     private let lock = NSLock()
     private let items = NSMapTable<NSNumber, Item>.strongToWeakObjects()
 
-    init(device: FSBlockDeviceResource, loadPolicy: String?) throws {
-        let reader = try Reader(device, policy: loadPolicy ?? "permissive")
-        self.reader = reader
-        policyFixed = loadPolicy != nil
-        super.init(volumeID: FSVolume.Identifier(uuid: reader.uuid),
-                   volumeName: FSFileName(string: reader.label))
+    init(device: FSBlockDeviceResource, request: MountRequest) throws {
+        // Probe read-only until all three stages have supplied their options.
+        let probe = try Reader(device)
+        self.device = device
+        loadRequest = request
+        uuid = probe.uuid
+        root = probe.root
+        totalBytes = probe.totalBytes
+        super.init(volumeID: FSVolume.Identifier(uuid: probe.uuid),
+                   volumeName: FSFileName(string: probe.label))
     }
 
-    var requestedMountOptions: FSVolume.MountOptions = .readOnly {
-        didSet { requestedMountOptions.insert(.readOnly) }
+    var deviceName: String { device.bsdName }
+
+    var requestedMountOptions: FSVolume.MountOptions {
+        lifecycle.withLock { reader?.writable == true ? [] : .readOnly }
     }
     var maximumLinkCount: Int { Int(UInt16.max) }
     var maximumNameLength: Int { 255 }
@@ -79,7 +93,7 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
         let stats = FSStatFSResult(fileSystemTypeName: "btrfs")
         stats.blockSize = 4096
         stats.ioSize = 65536
-        stats.totalBytes = lock.withLock { reader.totalBytes }
+        stats.totalBytes = totalBytes
         return stats
     }
 
@@ -96,7 +110,7 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
     }
 
     private func identifier(_ inode: UInt64) throws -> FSItem.Identifier {
-        if inode == reader.root { return .rootDirectory }
+        if inode == root { return .rootDirectory }
         guard let id = FSItem.Identifier(rawValue: inode) else { throw POSIXError(.EOVERFLOW) }
         return id
     }
@@ -104,31 +118,34 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
     func activate(options: FSTaskOptions,
                   replyHandler reply: @escaping @Sendable (FSItem?, Error?) -> Void) {
         do {
-            let policy = try options.permissionPolicy()
-            // FSKit delivers module-specific mount flags at activation. Freeze the
-            // reader before publishing any items or caching directory listings.
-            try lock.withLock {
-                if let policy, policy != reader.policy {
-                    guard !policyFixed else { throw POSIXError(.EINVAL) }
-                    reader = try reader.reopen(policy: policy)
-                }
-                policyFixed = true
+            let request = try loadRequest.applying(options)
+            try lifecycle.withLock {
+                guard !unloaded, activation == nil, reader == nil else { throw POSIXError(.EBUSY) }
+                activation = request
             }
-            reply(item(reader.root, parent: reader.root), nil)
+            reply(item(root, parent: root), nil)
         } catch {
             reply(nil, error)
         }
     }
 
     func deactivate(options: FSDeactivateOptions, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
-        lock.withLock { items.removeAllObjects() }
+        lifecycle.withLock {
+            activation = nil
+            drain()
+        }
         reply(nil)
     }
 
     func mount(options: FSTaskOptions, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
         do {
-            if let policy = try options.permissionPolicy(), policy != reader.policy {
-                throw POSIXError(.EINVAL)
+            try lifecycle.withLock {
+                guard let activation, !unloaded, reader == nil else { throw POSIXError(.EBUSY) }
+                let request = try activation.applying(options)
+                let mount = try Reader(device, request: request)
+                guard mount.uuid == uuid, mount.root == root else { throw POSIXError(.EIO) }
+                reader = mount
+                self.activation = nil
             }
             reply(nil)
         } catch {
@@ -136,12 +153,45 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
         }
     }
 
+    // Admission and teardown share the lifecycle lock, but completion never
+    // needs it. Leave the group before replying: a reply can trigger unmount.
+    private func withReader<T>(_ body: (Reader) throws -> T) throws -> T {
+        let mount = try lifecycle.withLock { () -> Reader in
+            guard let reader else { throw POSIXError(.ENODEV) }
+            requests.enter()
+            return reader
+        }
+        defer { requests.leave() }
+        return try body(mount)
+    }
+
+    private func drain() {
+        requests.wait()
+        reader = nil
+        lock.withLock { items.removeAllObjects() }
+    }
+
+    func shutdown() {
+        lifecycle.withLock {
+            unloaded = true
+            activation = nil
+            drain()
+        }
+    }
+
     func unmount(replyHandler reply: @escaping @Sendable () -> Void) {
+        // Successful mutations already include their durability barriers.
+        lifecycle.withLock { drain() }
         reply()
     }
 
     func synchronize(flags: FSSyncFlags, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
-        reply(nil)
+        do {
+            try withReader { try $0.sync() }
+            reply(nil)
+        } catch {
+            reply(error)
+        }
     }
 
     func reclaimItem(_ item: FSItem, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
@@ -153,22 +203,26 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
                     replyHandler reply: @escaping @Sendable (FSItem?, FSFileName?, Error?) -> Void) {
         guard let directory = directory as? Item else { return reply(nil, nil, POSIXError(.EINVAL)) }
         do {
-            let inode = try reader.lookup(directory.inode, name: name)
-            reply(item(inode, parent: directory.inode), name, nil)
+            let child = try withReader { reader in
+                item(try reader.lookup(directory.inode, name: name), parent: directory.inode)
+            }
+            reply(child, name, nil)
         } catch {
             reply(nil, nil, error)
         }
     }
 
     private func attributes(_ request: FSItem.GetAttributesRequest, metadata: BtrfsMetadata,
-                            inode: UInt64, parent: UInt64) throws -> FSItem.Attributes {
+                            inode: UInt64, parent: UInt64, reader: Reader) throws -> FSItem.Attributes {
         let attrs = FSItem.Attributes()
         if request.isAttributeWanted(.fileID) { attrs.fileID = try identifier(inode) }
         if request.isAttributeWanted(.type) { attrs.type = metadata.itemType }
         if request.isAttributeWanted(.size) { attrs.size = metadata.size }
-        // Use macOS noowners IDs and read-only modes. Local UID matches and
-        // the Linux ACL mask must not override the reader's access decision.
-        if request.isAttributeWanted(.mode) { attrs.mode = metadata.kind == BTRFS_FILE ? 0o444 : 0o555 }
+        // Synthetic noowners IDs keep local UID matches and the Linux ACL
+        // mask from overriding the mount's access policy.
+        if request.isAttributeWanted(.mode) {
+            attrs.mode = metadata.kind == BTRFS_FILE ? (reader.writable ? 0o666 : 0o444) : 0o555
+        }
         if request.isAttributeWanted(.uid) { attrs.uid = 99 }
         if request.isAttributeWanted(.gid) { attrs.gid = 99 }
         if request.isAttributeWanted(.linkCount) { attrs.linkCount = metadata.nlink }
@@ -179,7 +233,7 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
             attrs.birthTime = metadata.created.time
         }
         if request.isAttributeWanted(.parentID) {
-            if inode == reader.root {
+            if inode == root {
                 attrs.parentID = .parentOfRoot
             } else if metadata.kind == BTRFS_DIRECTORY {
                 // The directory may have been reached through a lookup of "..".
@@ -199,8 +253,11 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
                        replyHandler reply: @escaping @Sendable (FSItem.Attributes?, Error?) -> Void) {
         guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
         do {
-            let metadata = try reader.metadata(item.inode)
-            reply(try attributes(desiredAttributes, metadata: metadata, inode: item.inode, parent: item.parent), nil)
+            let attrs = try withReader { reader in
+                try attributes(desiredAttributes, metadata: reader.metadata(item.inode),
+                               inode: item.inode, parent: item.parent, reader: reader)
+            }
+            reply(attrs, nil)
         } catch {
             reply(nil, error)
         }
@@ -212,17 +269,19 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
                             replyHandler reply: @escaping @Sendable (FSDirectoryVerifier, Error?) -> Void) {
         guard let directory = directory as? Item else { return reply(.initial, POSIXError(.EINVAL)) }
         do {
-            let snapshot = try directory.entries(using: reader)
-            try snapshot.enumerate(from: cookie.rawValue, dots: request == nil) { inode, name, next in
-                let metadata = try reader.metadata(inode)
-                let attrs = try request.map {
-                    try attributes($0, metadata: metadata, inode: inode, parent: directory.inode)
+            try withReader { reader in
+                let snapshot = try directory.entries(using: reader)
+                try snapshot.enumerate(from: cookie.rawValue, dots: request == nil) { inode, name, next in
+                    let metadata = try reader.metadata(inode)
+                    let attrs = try request.map {
+                        try attributes($0, metadata: metadata, inode: inode, parent: directory.inode, reader: reader)
+                    }
+                    let id = try identifier(inode)
+                    return packer.packEntry(name: name, itemType: metadata.itemType,
+                                            itemID: id, nextCookie: FSDirectoryCookie(next), attributes: attrs)
                 }
-                let id = try identifier(inode)
-                return packer.packEntry(name: name, itemType: metadata.itemType,
-                                        itemID: id, nextCookie: FSDirectoryCookie(next), attributes: attrs)
             }
-            // One nonzero directory version suffices for this immutable view.
+            // File data changes never invalidate directory cookies.
             reply(FSDirectoryVerifier(1), nil)
         } catch {
             reply(.initial, error)
@@ -232,9 +291,11 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
     func openItem(_ item: FSItem, modes: FSVolume.OpenModes,
                   replyHandler reply: @escaping @Sendable (Error?) -> Void) {
         guard let item = item as? Item else { return reply(POSIXError(.EINVAL)) }
-        guard !modes.contains(.write) else { return reply(POSIXError(.EROFS)) }
         do {
-            if modes.contains(.read) { try reader.checkRead(item.inode) }
+            try withReader { reader in
+                if modes.contains(.write) { try reader.checkWrite(item.inode) }
+                if modes.contains(.read) { try reader.checkRead(item.inode) }
+            }
             reply(nil)
         } catch {
             reply(error)
@@ -250,7 +311,7 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
               replyHandler reply: @escaping @Sendable (Int, Error?) -> Void) {
         guard let item = item as? Item else { return reply(0, POSIXError(.EINVAL)) }
         do {
-            reply(try reader.read(item.inode, at: offset, length: length, into: buffer), nil)
+            reply(try withReader { try $0.read(item.inode, at: offset, length: length, into: buffer) }, nil)
         } catch {
             reply(0, error)
         }
@@ -260,7 +321,7 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
                           replyHandler reply: @escaping @Sendable (FSFileName?, Error?) -> Void) {
         guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
         do {
-            reply(try reader.readLink(item.inode), nil)
+            reply(try withReader { try $0.readLink(item.inode) }, nil)
         } catch {
             reply(nil, error)
         }
@@ -270,7 +331,7 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
                   replyHandler reply: @escaping @Sendable (Data?, Error?) -> Void) {
         guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
         do {
-            reply(try reader.getXattr(item.inode, name: name), nil)
+            reply(try withReader { try $0.getXattr(item.inode, name: name) }, nil)
         } catch {
             reply(nil, error)
         }
@@ -280,7 +341,7 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
                     replyHandler reply: @escaping @Sendable ([FSFileName]?, Error?) -> Void) {
         guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
         do {
-            reply(try reader.listXattrs(item.inode), nil)
+            reply(try withReader { try $0.listXattrs(item.inode) }, nil)
         } catch {
             reply(nil, error)
         }
@@ -293,12 +354,38 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOpe
 
     func write(contents: Data, to item: FSItem, at offset: off_t,
                replyHandler reply: @escaping @Sendable (Int, Error?) -> Void) {
-        reply(0, POSIXError(.EROFS))
+        guard let item = item as? Item else { return reply(0, POSIXError(.EINVAL)) }
+        do {
+            reply(try withReader { try $0.write(item.inode, at: offset, contents: contents) }, nil)
+        } catch {
+            reply(0, error)
+        }
     }
 
     func setAttributes(_ newAttributes: FSItem.SetAttributesRequest, on item: FSItem,
                        replyHandler reply: @escaping @Sendable (FSItem.Attributes?, Error?) -> Void) {
-        reply(nil, POSIXError(.EROFS))
+        newAttributes.consumedAttributes = []
+        guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
+        do {
+            try withReader { reader in
+                guard reader.writable else { throw POSIXError(.EROFS) }
+                let unsupported: [FSItem.Attribute] = [
+                    .type, .mode, .uid, .gid, .flags, .linkCount, .fileID, .parentID, .allocSize,
+                    .accessTime, .modifyTime, .changeTime, .birthTime, .backupTime, .addedTime,
+                    .supportsLimitedXAttrs, .inhibitKernelOffloadedIO,
+                ]
+                guard newAttributes.isValid(.size), !unsupported.contains(where: newAttributes.isValid) else {
+                    throw POSIXError(.ENOTSUP)
+                }
+                try reader.truncate(item.inode, size: newAttributes.size)
+            }
+            newAttributes.consumedAttributes = .size
+            let attrs = FSItem.Attributes()
+            attrs.size = newAttributes.size
+            reply(attrs, nil)
+        } catch {
+            reply(nil, error)
+        }
     }
 
     func createItem(named name: FSFileName, type: FSItem.ItemType, inDirectory directory: FSItem,

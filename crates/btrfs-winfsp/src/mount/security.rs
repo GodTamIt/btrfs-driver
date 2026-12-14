@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, ffi::c_void, fs, io, path::Path};
 
-use btrfs_driver::{Credentials, InodeId, Permissions, Volume};
+use btrfs_driver::{Credentials, InodeId, Mount, Permissions};
 use widestring::U16CStr;
 use windows::{
     Win32::{
@@ -86,7 +86,7 @@ impl Mappings {
 
     /// WinFsp shares reparse data across callers. Only flatten a path when
     /// doing so cannot bypass a search check for any mapped identity.
-    pub(super) async fn check_link_search(&self, volume: &Volume, id: InodeId) -> Result<()> {
+    pub(super) async fn check_link_search(&self, volume: &Mount, id: InodeId) -> Result<()> {
         for user in self.0.values() {
             if !volume.permissions(id, user).await.map_err(status)?.execute {
                 return Err(windows::Win32::Foundation::STATUS_ACCESS_DENIED.into());
@@ -99,7 +99,7 @@ impl Mappings {
     /// volume. Hard links to the same inode can have different searchable parents.
     pub(super) async fn descriptor(
         &self,
-        volume: &Volume,
+        volume: &Mount,
         path: &U16CStr,
         id: InodeId,
     ) -> Result<Descriptor> {

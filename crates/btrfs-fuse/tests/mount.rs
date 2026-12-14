@@ -3,19 +3,21 @@
 #![cfg(target_os = "linux")]
 
 use std::{
+    env,
     ffi::{OsStr, OsString},
     fs::{self, File},
+    io::Write,
     os::unix::{
         ffi::OsStrExt,
         fs::{FileExt, MetadataExt, symlink},
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command},
     thread,
     time::{Duration, Instant},
 };
 
-use btrfs_conformance::{Result, test_mounts};
+use btrfs_conformance::{Result, check_images, generate, test_mounts};
 
 const POLL: Duration = Duration::from_millis(20);
 
@@ -72,6 +74,83 @@ fn mount_read_only() -> Result<()> {
             fixture.check_mount(root)
         })
     })
+}
+
+#[test]
+#[ignore = "requires btrfs-progs, /dev/fuse and fusermount3; modifies a private copy"]
+fn write_an_existing_file_and_reopen() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let fixtures = match env::var_os("BTRFS_FIXTURES") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let path = temp.path().join("fixtures");
+            generate(&path)?;
+            path
+        }
+    };
+    check_images(&fixtures)?;
+    let image = temp.path().join("scratch.img");
+    fs::copy(fixtures.join("populated.img"), &image)?;
+
+    let backing = File::open(&image)?;
+    with_options(&image, ["--write"], move |root| {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = root.join("hello.txt");
+        let reader = File::open(&path)?;
+        assert_eq!(fs::read(&path)?, b"Hello, Btrfs!\n");
+        let file = File::options().read(true).write(true).open(&path)?;
+        file.write_all_at(b"FUSE!", 7)?;
+        file.sync_data()?;
+        let mut buf = [0; 5];
+        reader.read_exact_at(&mut buf, 7)?;
+        assert_eq!(&buf, b"FUSE!");
+        file.write_all_at(b"end", 8192)?;
+        assert_eq!(reader.metadata()?.len(), 8195);
+        assert_eq!(path.metadata()?.len(), 8195);
+        file.read_exact_at(&mut buf, 8190)?;
+        assert_eq!(&buf, b"\0\0end");
+        file.set_len(5)?;
+        assert_eq!(reader.metadata()?.len(), 5);
+        assert_eq!(fs::read(&path)?, b"Hello");
+        file.set_len(7)?;
+        assert_eq!(fs::read(&path)?, b"Hello\0\0");
+
+        let mut writer = File::create(&path)?;
+        assert_eq!(reader.metadata()?.len(), 0);
+        writer.write_all(b"new")?;
+        let mut append = File::options().append(true).open(&path)?;
+        append.write_all(b" data")?;
+        append.sync_all()?;
+        assert_eq!(file.metadata()?.len(), 8);
+        assert_eq!(
+            file.set_len(9 << 20).unwrap_err().raw_os_error(),
+            Some(libc::ENOSPC)
+        );
+        assert_eq!(fs::read(&path)?, b"new data");
+        assert!(backing.try_lock_shared().is_err());
+
+        assert!(File::create_new(root.join("new")).is_err());
+        assert!(fs::create_dir(root.join("dir")).is_err());
+        assert!(fs::remove_dir(root.join("empty")).is_err());
+        assert!(fs::rename(&path, root.join("moved")).is_err());
+        assert!(fs::remove_file(&path).is_err());
+        assert!(
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .is_err()
+        );
+        Ok(())
+    })?;
+    with_mount(&image, None, |root| {
+        assert_eq!(fs::read(root.join("hello.txt"))?, b"new data");
+        Ok(())
+    })?;
+    let status = Command::new("btrfs")
+        .args(["check", "--readonly", "--check-data-csum"])
+        .arg(&image)
+        .status()?;
+    assert!(status.success(), "btrfs check: {status}");
+    Ok(())
 }
 
 #[test]

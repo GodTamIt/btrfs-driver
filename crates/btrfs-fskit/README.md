@@ -1,11 +1,12 @@
 # Btrfs for FSKit (macOS)
 
-The `Btrfs` app embeds a read-only `FSUnaryFileSystem` extension named `btrfs`.
-The extension probes and loads a single `FSBlockDeviceResource`. It reads
-through the resource without reopening the device by path.
+The `Btrfs` app embeds a `FSUnaryFileSystem` extension named `btrfs`. It uses
+one `FSBlockDeviceResource` supplied by FSKit: a leaf partition or a whole
+unpartitioned device. It never reopens a device by path.
 
-Use only disposable, single-device images. Keep the image unchanged while
-mounted. The extension does not format or repair volumes or replay the log.
+**Mounts are read-only by default**, even on writable media. [Opt in](#writable-mounts)
+only for a disposable, exclusively dedicated device. The extension does not
+format or repair volumes, assemble arrays or replay the log.
 
 ## Build and enable
 
@@ -13,7 +14,7 @@ Use **macOS 26.4 or newer and Xcode 26.4 or newer** with its macOS SDK, a native
 toolchain and an Apple development team that can provision the
 [FSKit module entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.fskit.fsmodule).
 26.4 is the minimum for [requesting a read-only mount](https://developer.apple.com/documentation/fskit/fsvolume/commonoperations/requestedmountoptions).
-The extension also rejects mutating callbacks with `EROFS`.
+Read-only mounts also reject mutating callbacks with `EROFS`.
 
 Sign in under Xcode → Settings → Accounts. In a normal Terminal with full
 Xcode selected (`xcode-select -p`), replace both example values with your team
@@ -49,10 +50,45 @@ of the `xcodebuild` command with `CODE_SIGNING_ALLOWED=NO build` and skip `open`
 
 Alternatively open `Btrfs.xcodeproj`, set the project's `BTRFS_BUNDLE_ID`,
 select the team for both targets, and run the **Btrfs** app scheme on My Mac.
-Enable **Btrfs (read-only)** under System Settings → General → Login Items &
+Enable **Btrfs** under System Settings → General → Login Items &
 Extensions → File System Extensions. The container app can exit after
 registration. If registration fails, check the extension's signing profile
 and entitlement separately from those of the app.
+
+## Writable mounts
+
+Use `-W` only when **no other reader or writer** can access the resource
+until unmount and unload finish. FSKit supplies the device; the extension
+cannot inspect the underlying file descriptor or independently test exclusive
+access. Do not share the device with a VM, another mount or a raw device tool.
+Keep a separate backup. Prefer a private disk image for all tests.
+
+For an already identified, unmounted, disposable device and a private mount
+point, use:
+
+```sh
+mount -t btrfs -o 'nosuid,nodev,noexec,-W' "$disk" "$mp"
+```
+
+`rw` alone never opts in. `-W` conflicts with an explicit read-only request
+(including FSKit's load-time `--rdonly`), `act-as`, `mapped` and unrecognized
+options. The extension never changes the resource's `isWritable` setting. A
+read-only resource, incompatible geometry, failed synchronous buffer flush or
+unsupported [transaction layout](../../docs/TRANSACTIONS.md#eligibility-and-limits)
+prevents a writable mount. Physical and logical block sizes must divide 4096.
+
+**Anyone who can reach a writable mount can modify eligible files.** No Linux
+user identity is inferred. Regular files appear as `0666`; directories and
+symbolic links remain `0555`. Only overwrites, extension and truncation of
+existing regular files are supported. Creating, deleting, linking, renaming,
+changing permissions or timestamps, and writing extended attributes are not.
+An editor that saves by renaming a temporary file cannot save here.
+
+Each successful change has passed the driver's publication barriers.
+Synchronization waits for outstanding publication and reports an uncertain
+commit as an I/O error. On an I/O error, stop writing and inspect a copy
+read-only before retrying. The FSKit buffer-cache flush is not a guarantee
+against power loss or a device that fails to persist acknowledged writes.
 
 ## Read permissions
 
@@ -78,8 +114,8 @@ enumeration and search. Denied requests return `EACCES`.
 `FSActivateOptionSyntax` declares `P:` as a short option with a required
 argument. `mount(8)` passes `-P=value` as `-P` and its argument in
 [`taskOptions`](https://developer.apple.com/documentation/fskit/fstaskoptions/taskoptions).
-The extension accepts the policy at load or activation and fixes it before
-returning the root item. Duplicate, malformed or conflicting policies fail.
+The extension combines options from load, activation and mount and fixes the
+policy before accepting requests. Duplicate, malformed or conflicting policies fail.
 Unmount and unload the resource before changing the policy.
 
 `-P=mapped` fails with `ENOTSUP`. The macOS 26.4 FSKit callbacks, including
@@ -88,7 +124,7 @@ do not identify the requesting user. The extension process and the user
 mounting the volume are not substitutes. [FSContext](https://developer.apple.com/documentation/fskit/fscontext)
 requires macOS 27 and is not part of the protocols used here.
 
-In both modes, FSKit receives synthetic read-only attributes: mode `0444` for
+On read-only mounts, FSKit receives synthetic attributes: mode `0444` for
 files and `0555` for directories and symbolic links, with the macOS `noowners`
 IDs (99:99). These attributes do not predict access in `act-as` mode. The C
 metadata interface retains the original Unix UID, GID and mode. The extension
@@ -101,7 +137,7 @@ into `target/fixtures/`. From the workspace root:
 
 ```sh
 export BTRFS_FIXTURES="$PWD/target/fixtures"
-# Callback test only; no signing or disk attachment needed.
+# Callback tests, including a write and reopen on a private copy. No disk attachment.
 BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" cargo test -p btrfs-fskit --lib -- --ignored
 # Requires the signed, enabled extension above.
 cargo test -p btrfs-fskit --test mount -- --ignored --nocapture
@@ -110,7 +146,7 @@ cargo test -p btrfs-fskit --test mount -- --ignored --nocapture
 ## Manual mount for troubleshooting
 
 From the fixture directory, attach `populated.img` read-only
-without mounting it. The media match is for read-only, unpartitioned media.
+without mounting it.
 If macOS offers to initialize the disk, choose **Ignore**. Confirm `disk` is
 the newly attached image, never a real disk:
 
@@ -208,11 +244,20 @@ this check does not exercise fractional timestamps or a present birth time.
 [Apple's FSKit sample](https://developer.apple.com/documentation/fskit/building-a-passthrough-file-system)
 describes the extension lifecycle and packaging. The C interface is synchronous:
 the calling thread waits for Rust to complete each driver operation.
-Each device has one worker that performs synchronous [physical reads](https://developer.apple.com/documentation/fskit/fsblockdeviceresource)
-through Swift. Requests use a bounded queue. The worker returns an owned buffer
-for each read, so cancellation never leaves the caller's buffer with the worker.
-Close and failed open both wait for the worker to exit before Swift releases
-the device context.
+One worker serializes each device's reads, writes and flushes through a bounded
+priority queue. The worker owns transfer buffers, so cancellation never leaves
+it with a caller's pointer. The original C opens borrow a read-only context
+through close or failed open. The writable open takes a retained context and
+releases it after the final callback, even on failure. Shutdown stops admission
+and waits for outstanding requests and callback ownership to drain.
+
+All block I/O uses [FSKit's buffer cache](https://developer.apple.com/documentation/fskit/fsblockdeviceresource).
+The cache keys buffers by offset alone. Probes and mounted operations therefore
+use the same aligned 4096-byte ranges with `metadataRead` and synchronous
+`metadataWrite`, never overlapping differently sized buffers or mixing direct
+I/O with cached I/O. Each driver barrier calls synchronous `metadataFlush()`;
+the extension neither treats a successful direct write as a flush nor has a
+separate hardware-cache flush interface.
 
 Each directory `FSItem` loads one immutable listing on first enumeration.
 Concurrent and resumed calls share it and copy names as they pack entries.
@@ -231,6 +276,6 @@ Access, modification and change times retain nanosecond precision. The
 extension reports birth time only if recorded. It does not report physical
 allocation or advertise free space for writes.
 
-Cargo builds the bridge and its tests only on macOS. The callback test does
-not attach a disk image or require signing. A native mount requires a signed,
-registered extension.
+Cargo builds the bridge and its tests only on macOS. The callback tests use
+files, not FSKit or physical media, and do not require signing. The native
+mount test is read-only and requires a signed, registered extension.

@@ -1,22 +1,59 @@
 import Foundation
 import FSKit
 
-extension FSTaskOptions {
-    /// A missing option inherits the policy from the previous lifecycle stage.
-    func permissionPolicy() throws -> String? {
+/// FSKit can supply options at load, activation or mount. A read-only request
+/// at any stage is binding and never overridden by a subsequent flag.
+struct MountRequest {
+    private(set) var policy: String?
+    private(set) var writable = false
+    private var readOnly = false
+    private var unsupported = false
+
+    func applying(_ options: FSTaskOptions) throws -> Self {
+        var request = self
+        var arguments = options.taskOptions.makeIterator()
         var policy: String?
-        var arguments = taskOptions.makeIterator()
         while let argument = arguments.next() {
-            guard argument.hasPrefix("-P") else { continue }
-            guard policy == nil else { throw POSIXError(.EINVAL) }
-            if argument == "-P" {
+            if argument.hasPrefix("-P") {
+                guard policy == nil else { throw POSIXError(.EINVAL) }
+                if argument == "-P" {
+                    guard let value = arguments.next() else { throw POSIXError(.EINVAL) }
+                    policy = value
+                } else {
+                    policy = String(argument.dropFirst(argument.hasPrefix("-P=") ? 3 : 2))
+                }
+                continue
+            }
+            let flags: String
+            if argument == "-o" {
                 guard let value = arguments.next() else { throw POSIXError(.EINVAL) }
-                policy = value
+                flags = value
+            } else if argument.hasPrefix("-o") {
+                flags = String(argument.dropFirst(argument.hasPrefix("-o=") ? 3 : 2))
             } else {
-                policy = String(argument.dropFirst(argument.hasPrefix("-P=") ? 3 : 2))
+                flags = argument
+            }
+            for flag in flags.split(separator: ",", omittingEmptySubsequences: false) {
+                switch flag {
+                case "-W": request.writable = true
+                case "--rdonly", "-r", "ro", "rdonly", "readonly", "read-only": request.readOnly = true
+                case "-f": throw POSIXError(.ENOTSUP)
+                case "rw", "nosuid", "nodev", "noexec", "nobrowse", "noowners": break
+                default: request.unsupported = true
+                }
             }
         }
-        return policy
+        if let policy {
+            guard request.policy == nil || request.policy == policy else { throw POSIXError(.EINVAL) }
+            request.policy = policy
+        }
+        if request.writable {
+            guard !request.readOnly else { throw POSIXError(.EROFS) }
+            guard !request.unsupported, (request.policy ?? "permissive") == "permissive" else {
+                throw POSIXError(.ENOTSUP)
+            }
+        }
+        return request
     }
 }
 
@@ -27,15 +64,19 @@ struct BtrfsExtension: UnaryFileSystemExtension {
 
 final class BtrfsFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
     private let lock = NSLock()
-    private var loadedDevice: String?
+    private var loaded: BtrfsVolume?
 
     func probeResource(resource: FSResource,
                        replyHandler reply: @escaping @Sendable (FSProbeResult?, Error?) -> Void) {
         guard let device = resource as? FSBlockDeviceResource else { return reply(.notRecognized, nil) }
         do {
-            let reader = try Reader(device)
-            let id = FSContainerIdentifier(uuid: reader.uuid)
-            reply(.usable(name: reader.label, containerID: id), nil)
+            let result = try lock.withLock { () -> FSProbeResult in
+                guard loaded == nil else { throw POSIXError(.EBUSY) }
+                let reader = try Reader(device)
+                let id = FSContainerIdentifier(uuid: reader.uuid)
+                return .usable(name: reader.label, containerID: id)
+            }
+            reply(result, nil)
         } catch let error as POSIXError where error.code == .EINVAL || error.code == .ENOTSUP {
             reply(.notRecognized, nil)
         } catch {
@@ -46,14 +87,14 @@ final class BtrfsFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
     func loadResource(resource: FSResource, options: FSTaskOptions,
                       replyHandler reply: @escaping @Sendable (FSVolume?, Error?) -> Void) {
         guard let device = resource as? FSBlockDeviceResource else { return reply(nil, POSIXError(.ENODEV)) }
-        // Force-loading bypasses recognition for formatting.
-        guard !options.taskOptions.contains("-f") else { return reply(nil, POSIXError(.ENOTSUP)) }
         do {
-            let volume = try ReadOnlyVolume(device: device, loadPolicy: options.permissionPolicy())
-            try lock.withLock {
-                guard loadedDevice == nil else { throw POSIXError(.EBUSY) }
-                loadedDevice = device.bsdName
+            let request = try MountRequest().applying(options)
+            let volume = try lock.withLock {
+                guard loaded == nil else { throw POSIXError(.EBUSY) }
+                let volume = try BtrfsVolume(device: device, request: request)
+                loaded = volume
                 containerStatus = .ready
+                return volume
             }
             reply(volume, nil)
         } catch {
@@ -65,8 +106,9 @@ final class BtrfsFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
                         replyHandler reply: @escaping @Sendable (Error?) -> Void) {
         let unloaded = lock.withLock {
             guard let device = resource as? FSBlockDeviceResource,
-                  loadedDevice == device.bsdName else { return false }
-            loadedDevice = nil
+                  let volume = loaded, volume.deviceName == device.bsdName else { return false }
+            volume.shutdown()
+            loaded = nil
             return true
         }
         reply(unloaded ? nil : POSIXError(.EINVAL))
