@@ -71,8 +71,14 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
 
     var deviceName: String { device.bsdName }
 
+    private var requiredOptions: FSVolume.MountOptions = []
     var requestedMountOptions: FSVolume.MountOptions {
-        lifecycle.withLock { reader?.writable == true ? [] : .readOnly }
+        get {
+            lifecycle.withLock {
+                reader?.writable == true ? requiredOptions : requiredOptions.union(.readOnly)
+            }
+        }
+        set { lifecycle.withLock { requiredOptions.formUnion(newValue) } }
     }
     var maximumLinkCount: Int { Int(UInt16.max) }
     var maximumNameLength: Int { 255 }
@@ -142,6 +148,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
             try lifecycle.withLock {
                 guard let activation, !unloaded, reader == nil else { throw POSIXError(.EBUSY) }
                 let request = try activation.applying(options)
+                if request.writable && requiredOptions.contains(.readOnly) { throw POSIXError(.EROFS) }
                 let mount = try Reader(device, request: request)
                 guard mount.uuid == uuid, mount.root == root else { throw POSIXError(.EIO) }
                 reader = mount
@@ -155,9 +162,10 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
 
     // Admission and teardown share the lifecycle lock, but completion never
     // needs it. Leave the group before replying: a reply can trigger unmount.
-    private func withReader<T>(_ body: (Reader) throws -> T) throws -> T {
+    private func withReader<T>(writing: Bool = false, _ body: (Reader) throws -> T) throws -> T {
         let mount = try lifecycle.withLock { () -> Reader in
             guard let reader else { throw POSIXError(.ENODEV) }
+            if writing && requiredOptions.contains(.readOnly) { throw POSIXError(.EROFS) }
             requests.enter()
             return reader
         }
@@ -292,7 +300,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
                   replyHandler reply: @escaping @Sendable (Error?) -> Void) {
         guard let item = item as? Item else { return reply(POSIXError(.EINVAL)) }
         do {
-            try withReader { reader in
+            try withReader(writing: modes.contains(.write)) { reader in
                 if modes.contains(.write) { try reader.checkWrite(item.inode) }
                 if modes.contains(.read) { try reader.checkRead(item.inode) }
             }
@@ -356,7 +364,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
                replyHandler reply: @escaping @Sendable (Int, Error?) -> Void) {
         guard let item = item as? Item else { return reply(0, POSIXError(.EINVAL)) }
         do {
-            reply(try withReader { try $0.write(item.inode, at: offset, contents: contents) }, nil)
+            reply(try withReader(writing: true) { try $0.write(item.inode, at: offset, contents: contents) }, nil)
         } catch {
             reply(0, error)
         }
@@ -367,7 +375,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         newAttributes.consumedAttributes = []
         guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
         do {
-            try withReader { reader in
+            try withReader(writing: true) { reader in
                 guard reader.writable else { throw POSIXError(.EROFS) }
                 let unsupported: [FSItem.Attribute] = [
                     .type, .mode, .uid, .gid, .flags, .linkCount, .fileID, .parentID, .allocSize,

@@ -92,7 +92,7 @@ pub fn open(path: &Path) -> io::Result<(File, Geometry)> {
 /// Windows accepts explicit volume names such as `\\.\X:`, `\\?\Volume{GUID}`
 /// or `\\?\GLOBALROOT\Device\Harddisk0\Partition1` without a trailing slash.
 /// The volume must identify a single local partition and accept a volume lock
-/// and extended direct I/O. No dismount is requested.
+/// and noncached, write-through access. No dismount is requested.
 ///
 /// Keep the returned file open and locked until all I/O completes. Exclude
 /// other writers, including independent raw access and other hosts sharing

@@ -20,11 +20,10 @@ use windows::Win32::{
     System::{
         IO::DeviceIoControl,
         Ioctl::{
-            FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_LOCK_VOLUME, GET_LENGTH_INFORMATION,
-            IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_IS_WRITABLE, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-            IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
-            STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
-            StorageAccessAlignmentProperty, VOLUME_DISK_EXTENTS,
+            FSCTL_LOCK_VOLUME, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_LENGTH_INFO,
+            IOCTL_DISK_IS_WRITABLE, IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY,
+            PropertyStandardQuery, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
+            STORAGE_PROPERTY_QUERY, StorageAccessAlignmentProperty, VOLUME_DISK_EXTENTS,
         },
     },
 };
@@ -84,10 +83,8 @@ pub(super) fn open_for_update(path: &Path) -> io::Result<(File, Geometry)> {
     volume_control(&file, IOCTL_DISK_IS_WRITABLE).map_err(context("write protection"))?;
     let geometry = geometry(&file).map_err(context("volume geometry"))?;
     check_extent(&file, disk, geometry).map_err(context("partition bounds"))?;
-    // The last sectors reported by GET_LENGTH_INFO require this per-handle
-    // mode. The partition driver still enforces the device boundary.
-    volume_control(&file, FSCTL_ALLOW_EXTENDED_DASD_IO)
-        .map_err(context("extended volume access"))?;
+    // Retain the host's normal volume boundary checks. RAW volumes need
+    // no filesystem-reserved tail access and may reject extended DASD I/O.
     Ok((file, geometry))
 }
 
