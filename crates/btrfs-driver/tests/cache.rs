@@ -50,6 +50,10 @@ fn format(dir: &Path, count: usize, suffix: &str) -> std::path::PathBuf {
     for i in 0..count {
         fs::write(seed.join(format!("{i}{suffix}")), i.to_le_bytes()).unwrap();
     }
+    image(dir, &seed)
+}
+
+fn image(dir: &Path, seed: &Path) -> std::path::PathBuf {
     let path = dir.join("tree.img");
     File::create_new(&path).unwrap().set_len(512 << 20).unwrap();
     let status = Command::new("mkfs.btrfs")
@@ -122,6 +126,36 @@ async fn a_search_path_need_not_fit_in_cache() {
             trace.fail.store(true, Relaxed);
             assert_eq!(volume.metadata(id).await, Err(Error::Io));
         }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires sparse files and mkfs.btrfs with sparse rootdir support"]
+async fn predecessor_lookup_across_leaves_and_four_gib() {
+    let dir = tempdir().unwrap();
+    let seed = dir.path().join("seed");
+    fs::create_dir(&seed).unwrap();
+    let file = File::create_new(seed.join("sparse")).unwrap();
+    // These disjoint extents require several 4 KiB filesystem leaves.
+    for i in 0..250 {
+        file.write_all_at(&[i as u8; 4096], i * 8192).unwrap();
+    }
+    let marker = (1_u64 << 32) + 4095;
+    file.write_all_at(b"past 4G", marker).unwrap();
+    let path = image(dir.path(), &seed);
+    let (volume, trace) = traced(&path, 0).await;
+    let id = volume.lookup(volume.root(), b"sparse").await.unwrap();
+    let mut buf = [0xa5; 8];
+    volume.read(id, marker - 1, &mut buf).await.unwrap();
+    assert_eq!(&buf, b"\0past 4G");
+    trace.calls.store(0, Relaxed);
+    volume.read(id, marker, &mut buf).await.unwrap();
+    assert_eq!(&buf[..7], b"past 4G");
+    assert!(trace.calls.load(Relaxed) < 24);
+    for i in [1, 48, 100, 179, 249] {
+        volume.read(id, i * 8192 + 4092, &mut buf).await.unwrap();
+        assert_eq!(buf[..4], [i as u8; 4]);
+        assert_eq!(buf[4..], [0; 4]);
     }
 }
 

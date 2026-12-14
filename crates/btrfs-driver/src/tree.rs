@@ -332,3 +332,70 @@ impl Tree {
         Ok(())
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::{fs::File, os::unix::fs::FileExt, process::Command};
+
+    use super::*;
+
+    struct Disk(File);
+
+    #[async_trait::async_trait]
+    impl ReadDevice for Disk {
+        fn len_bytes(&self) -> u64 {
+            self.0.metadata().unwrap().len()
+        }
+        async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+            self.0.read_exact_at(buf, offset).map_err(|_| Error::Io)
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_blocks_cannot_satisfy_conflicting_parent_constraints() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("identity.img");
+        File::create_new(&image)
+            .unwrap()
+            .set_len(256 << 20)
+            .unwrap();
+        assert!(
+            Command::new("mkfs.btrfs")
+                .arg("-q")
+                .arg(&image)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let device = Disk(File::open(image).unwrap());
+        let sb = crate::superblock::select(&device).await.unwrap();
+        let store = Store::open(Box::new(device), &sb, 1 << 20).await.unwrap();
+        let key = Tree::roots(&sb).0;
+        let cached = store.block(key).await.unwrap();
+        for invalid in [
+            Expected {
+                generation: key.generation + 1,
+                ..key
+            },
+            Expected {
+                owner: key.owner + 1,
+                ..key
+            },
+            Expected {
+                level: key.level + 1,
+                ..key
+            },
+            Expected {
+                first: Some((0, 0, 0)),
+                ..key
+            },
+            Expected {
+                upper: Some((0, 0, 0)),
+                ..key
+            },
+        ] {
+            assert!(matches!(store.block(invalid).await, Err(Error::Corrupt)));
+        }
+        assert!(Arc::ptr_eq(&cached, &store.block(key).await.unwrap()));
+    }
+}

@@ -10,10 +10,10 @@ use std::{
 };
 
 use btrfs_diskformat::{
-    DirItem, FileExtentItem, Header, Item, KeyType, SuperBlock,
+    DirItem, FileExtentItem, Header, InodeItem, Item, KeyType, SuperBlock,
     constants::{CSUM_SIZE, FS_TREE_OBJECTID, SUPERBLOCK_ADDRS},
 };
-use btrfs_driver::{Error, Kind, ReadDevice, Volume};
+use btrfs_driver::{Error, Kind, ReadDevice, Timestamp, Volume};
 use crc::{CRC_32_ISCSI, Crc};
 use tempfile::tempdir;
 use zerocopy::{FromBytes, TryFromBytes};
@@ -183,6 +183,45 @@ async fn partial_reads_verify_the_entire_sector() {
 }
 
 #[tokio::test]
+async fn each_checksum_rejects_damage_to_both_physical_copies() {
+    let dir = tempdir().unwrap();
+    let seed = dir.path().join("seed");
+    fs::create_dir(&seed).unwrap();
+    fs::write(seed.join("data"), b"checksum marker".repeat(4096)).unwrap();
+    for algorithm in ["crc32c", "xxhash", "sha256", "blake2"] {
+        let path = dir.path().join(algorithm);
+        format(
+            &path,
+            &["--csum", algorithm, "-d", "dup", "-m", "dup"],
+            Some(&seed),
+        );
+        let broken_metadata = Fault(File::open(&path).unwrap(), |_, buf| {
+            if let Ok((header, _)) = Header::try_read_from_prefix(buf)
+                && header.tree_id.get() == FS_TREE_OBJECTID
+            {
+                buf[0] ^= 1;
+            }
+        });
+        assert!(matches!(
+            Volume::open(broken_metadata).await,
+            Err(Error::Corrupt)
+        ));
+        let broken_data = Fault(File::open(&path).unwrap(), |_, buf| {
+            if buf.starts_with(b"checksum marker") {
+                buf[4095] ^= 1;
+            }
+        });
+        let volume = Volume::open(broken_data).await.unwrap();
+        let id = volume.lookup(volume.root(), b"data").await.unwrap();
+        assert_eq!(
+            volume.read(id, 0, &mut [0; 8192]).await,
+            Err(Error::Corrupt),
+            "{algorithm}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn pending_windows_can_be_cancelled_and_retried() {
     use std::sync::{
         Arc,
@@ -316,6 +355,44 @@ fn change_leaf(block: &mut [u8], kind: KeyType, change: impl Fn(&mut [u8])) {
         }
     }
     reseal(block);
+}
+
+#[tokio::test]
+async fn preserve_fractional_and_pre_epoch_inode_times() {
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("times.img");
+    format(&image, &[], None);
+    let with_times = |nanos: u32| {
+        Fault(File::open(&image).unwrap(), move |_, block| {
+            change_leaf(block, KeyType::InodeItem, |bytes| {
+                let inode = InodeItem::mut_from_bytes(bytes).unwrap();
+                inode.mtime.timestamp = (-1).into();
+                inode.mtime.nanoseconds = nanos.into();
+                inode.otime.timestamp = 42.into();
+                inode.otime.nanoseconds = 7.into();
+            });
+        })
+    };
+    let volume = Volume::open(with_times(999_999_999)).await.unwrap();
+    let attr = volume.metadata(volume.root()).await.unwrap();
+    assert_eq!(
+        attr.modified,
+        Timestamp {
+            seconds: -1,
+            nanos: 999_999_999
+        }
+    );
+    assert_eq!(
+        attr.created,
+        Some(Timestamp {
+            seconds: 42,
+            nanos: 7
+        })
+    );
+    assert!(matches!(
+        Volume::open(with_times(1_000_000_000)).await,
+        Err(Error::Corrupt)
+    ));
 }
 
 #[tokio::test]
