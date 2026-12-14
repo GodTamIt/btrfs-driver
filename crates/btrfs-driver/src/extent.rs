@@ -59,28 +59,26 @@ impl Extents {
         }
         let (end, source) = match header.extent_type {
             FileExtentType::Inline => {
-                if start != 0
-                    || size == 0
-                    || size > sector
-                    || header.ram_bytes.get() != size
-                    || inline.len() as u64 > sector
+                // An inline prefix may survive an extension past the first sector.
+                let len = header.ram_bytes.get();
+                if start != 0 || len == 0 || len > size.min(sector) || inline.len() as u64 > sector
                 {
                     return Err(Error::Corrupt);
                 }
                 let contents = if header.compression == CompressionType::None {
-                    if inline.len() as u64 != size {
+                    if inline.len() as u64 != len {
                         return Err(Error::Corrupt);
                     }
                     inline.to_vec()
                 } else {
                     Encoding {
                         codec: header.compression,
-                        ram: size as usize,
+                        ram: len as usize,
                         sector: sector as usize,
                     }
                     .decode(inline, 1)?
                 };
-                (size, Source::Inline(contents))
+                (len, Source::Inline(contents))
             }
             FileExtentType::Regular | FileExtentType::Prealloc => {
                 let item =
@@ -238,11 +236,18 @@ impl Encoding {
     /// Consumes one complete stream. Both lengths are recorded in whole
     /// sectors for disk extents and in exact bytes for inline data.
     fn decode(&self, input: &[u8], alignment: usize) -> Result<Vec<u8>> {
+        // Linux can compress a whole sector even when the inline item
+        // charges only the file's short prefix. Never expose the padding.
+        let limit = if alignment == 1 {
+            self.sector
+        } else {
+            self.ram
+        };
         let mut output = Vec::new();
         let consumed = match self.codec {
             CompressionType::None => return Err(Error::Corrupt),
             CompressionType::Zlib => {
-                output.resize(self.ram, 0);
+                output.resize(limit, 0);
                 let mut stream = Inflate::new(true, 15);
                 if stream.decompress(input, &mut output, InflateFlush::Finish)
                     != Ok(Status::StreamEnd)
@@ -258,16 +263,19 @@ impl Encoding {
                     return Err(Error::Corrupt);
                 }
                 zstd_rs::Decompressor::new()
-                    .decompress_frame(input, None, self.ram, &mut output)
+                    .decompress_frame(input, None, limit, &mut output)
                     .map_err(|_| Error::Corrupt)?
             }
             CompressionType::Lzo => {
-                output.resize(self.ram, 0);
+                output.resize(limit, 0);
                 let (used, written) = self.lzo(input, &mut output)?;
                 output.truncate(written);
                 used
             }
         };
+        if alignment == 1 && output.len() == self.sector {
+            output.truncate(self.ram);
+        }
         if consumed.next_multiple_of(alignment) != input.len()
             || output.len().next_multiple_of(alignment) != self.ram
         {
@@ -392,6 +400,35 @@ mod tests {
             let extra = [bytes, &[0]].concat();
             assert!(matches!(inline(codec, &extra, 5), Err(Error::Corrupt)));
         }
+    }
+
+    #[test]
+    fn compressed_inline_prefix_can_be_sector_padded_and_precede_a_hole() {
+        // A single frame of 4096 zero bytes from the Linux fuzz fixture.
+        let frame = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x60, 0, 0x0f, 0x4d, 0, 0, 0x10, 0, 0, 1, 0, 0xfb, 0xf7, 1,
+            0x16,
+        ];
+        let short = inline(CompressionType::Zstd, &frame, 46).unwrap();
+        assert_eq!(short.allocated(), 46);
+        let mut prefix = Extents::default();
+        let header = FileExtentItemHeader {
+            generation: 1.into(),
+            extent_type: FileExtentType::Inline,
+            compression: CompressionType::Zstd,
+            encryption: 0,
+            other_encoding: 0.into(),
+            ram_bytes: SECTOR.into(),
+        };
+        let item = [header.as_bytes(), &frame].concat();
+        prefix.push(0, 3 * SECTOR, &item, SECTOR).unwrap();
+        prefix
+            .push(2 * SECTOR, 3 * SECTOR, regular().as_bytes(), SECTOR)
+            .unwrap();
+        assert_eq!(prefix.allocated(), 2 * SECTOR);
+        let mut out = [1; 16];
+        block_on(prefix.read_with(&(), SECTOR - 8, &mut out, no_read)).unwrap();
+        assert_eq!(out, [0; 16]);
     }
 
     #[test]
