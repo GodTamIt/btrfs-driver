@@ -150,6 +150,24 @@ individual sectors. The same validation applies to every reconstructed block.
 No retry changes a device. Missing-member assembly and parity scrubbing are
 not supported.
 
+## Offline transactions
+
+[`Transaction`](TRANSACTIONS.md) owns an exclusive file handle and an immutable
+base `Volume`. Regular-file readers hold shared locks. The editor requires
+replica agreement from the bootstrap chunk tree onward. Unlike a read-only
+mount, it cannot choose a preferred history when replicas differ.
+
+The transaction owns staged bytes by inode, separate from verified cached
+blocks. `Catalog` reconstructs live references and compares them with the
+extent, free-space, block group and device indexes. `Allocation` reserves only
+previously free ranges. An aborted reservation never reaches disk. Retired
+blocks become eligible for reuse only in a subsequent generation.
+
+`Plan` owns all physical destinations and complete encoded bytes before any
+write starts. `CommitTarget` accepts positional writes and explicit durability
+barriers. One worker retains the locked file throughout publication, including
+when the caller cancels its future. Reopening creates a new cache and namespace.
+
 ## Host adapters
 
 | Adapter | Host-specific responsibilities |

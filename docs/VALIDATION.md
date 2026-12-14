@@ -2,8 +2,10 @@
 
 The smoke suite checks two images through the Rust API and through a native
 mount. The [array suite](ARRAY_FIXTURES.md) checks additional snapshot and
-multi-device sets in disposable guests. The [compatibility suite](READ_COMPATIBILITY.md) checks 16 additional
-images through the Rust API and one of them through a native mount.
+multi-device sets in disposable guests. [Differential fuzzing](FUZZING.md)
+uses Linux Btrfs as an independent oracle for reads and transaction effects.
+The [compatibility suite](READ_COMPATIBILITY.md) checks 16 additional images
+through the Rust API and one of them through a native mount.
 
 ## 1. Get the fixture set
 
@@ -34,6 +36,16 @@ changes; they do not authenticate an image from an untrusted source.
 
 Both images are 256 MiB. Allow space for one extra 256 MiB copy while mounting.
 Never supply a real disk, a live filesystem or a directory of personal files.
+
+### Validate an offline commit
+
+Run the [transaction check](TRANSACTIONS.md) on a private copy of the
+populated fixture. This checks native image locking, writes, flushes and
+reopening on each host. It does not perform a writable native mount.
+
+```sh
+BTRFS_FIXTURES="$PWD/target/fixtures" cargo test --locked -p btrfs-conformance --test transaction -- --ignored
+```
 
 ## 2. Validate the reader without mounting
 

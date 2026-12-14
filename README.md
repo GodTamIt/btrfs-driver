@@ -1,6 +1,8 @@
 # btrfs-driver
 
-An experimental, read-only Btrfs driver for macOS, Windows and Linux.
+An experimental Btrfs driver for macOS, Windows and Linux. Native mounts are
+read-only. The Rust [transaction API](docs/TRANSACTIONS.md) can edit compact,
+offline image files.
 
 The driver reads subvolumes and snapshots from single devices and complete
 multi-device sets. Use disposable images or virtual disks. Keep every member
@@ -63,13 +65,13 @@ buffer ownership, and cancellation.
 | Extended attributes | ✅ | Read `user.*` names and binary values. Windows EAs have [name and size limits](crates/btrfs-winfsp/README.md#extended-attributes). |
 | ACLs and security labels | 🟡 | Preserve POSIX access and default ACLs. Optional fixed credentials or Windows SID mappings. No security label enforcement. |
 | Subvolumes and snapshots | 🟡 | Read default, explicit and nested roots, including existing snapshots. No creation, deletion or rollback. FSKit selects the default root. |
-| Transparent compression | ✅ | zlib, Zstandard, and Btrfs-framed LZO. |
+| Transparent compression | ✅ | Read zlib with `zlib-rs`, Zstandard, and Btrfs-framed LZO. New extents are uncompressed. |
 | Multiple devices and recovery | 🟡 | Explicit members, mirror retries and verified parity recovery, including two bad stripes on RAID6. No degraded assembly, replacement or hotplug. |
 | Disk and partition inputs | 🟡 | Explicit Linux and Windows device paths. FSKit uses one read-only whole device. No partition scanning. |
-| Writes, copy-on-write and transactions | ⬜ | No data or namespace mutations, allocation or commit. |
+| Writes, copy-on-write and transactions | 🟡 | [Offline image edits](docs/TRANSACTIONS.md): create files, overwrite, extend, truncate, commit or abort. No writable mounts, raw devices, arrays or snapshots. |
 | Log replay and crash recovery | ⬜ | A pending log prevents the volume from opening. |
 | Reflinks, cloning and deduplication | 🟡 | Reads shared ranges. No clone or deduplication operations. |
-| Free-space management, discard and zoned storage | ⬜ | No allocator or trim operations. |
+| Free-space management, discard and zoned storage | 🟡 | Allocate from verified free extents in existing SINGLE and DUP chunks. No chunk creation, trim or zoned writes. |
 | Quotas and qgroups | ⬜ | No accounting or enforcement. |
 | Send and receive | ⬜ | No replication streams. |
 | Scrub, repair and balance | ⬜ | Reads verify checksums but never rewrite replicas. |
@@ -96,6 +98,8 @@ creation and truncation, and compare image hashes after unmount. The separate
 [compatibility matrix](docs/READ_COMPATIBILITY.md) covers all 16 combinations
 of checksum and compression settings. [Array fixtures](docs/ARRAY_FIXTURES.md)
 exercise populated RAID sets and snapshots, including a deleted source.
+[Differential fuzzing](docs/FUZZING.md) compares seeded read and write
+workloads against Linux Btrfs in a disposable guest.
 
 ## Development
 
@@ -109,6 +113,7 @@ just check-images         # read target/fixtures without mounting
 just compat-images        # generate target/compat on Linux
 just check-compat         # read target/compat on any host
 just test-mount           # opt-in; see native prerequisites above
+just fuzz target/fuzz     # opt-in; x86_64 NixOS, new output directory
 ```
 
 Use `path:./nix` with versions of Nix whose libgit2 lacks SHA-256 support.
