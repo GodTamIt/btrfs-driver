@@ -38,6 +38,7 @@ async fn read_header(image: &str) -> Result<Vec<u8>, Error> {
 operations into device queues and shared metadata reads. Linux uses
 [`io_uring`](docs/ARCHITECTURE.md#file-transfers) when available, with a
 positional I/O fallback. See [asynchronous I/O](docs/ARCHITECTURE.md#asynchronous-io)
+for concurrency, buffer ownership, and cancellation.
 
 ## Native mounts
 
