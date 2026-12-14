@@ -10,7 +10,7 @@ use super::{Result, WriteError, allocation::Allocation, names::Names};
 use crate::{
     Error, ReadDevice, SuperblockLocation,
     storage::Logical,
-    tree::{Order, Store, Tree},
+    tree::{Order, OriginalLeaf, Store, Tree},
 };
 
 /// Owned items in the same order as their on-disk keys.
@@ -23,6 +23,7 @@ pub(super) struct Catalog {
     pub(super) header: Header,
     pub(super) roots: Records,
     pub(super) files: Records,
+    pub(super) original: BTreeMap<u64, Vec<OriginalLeaf>>,
     pub(super) names: Names,
     pub(super) dirty: bool,
     pub(super) attr_limit: usize,
@@ -148,6 +149,7 @@ impl Catalog {
             0,
         )?;
         let mut trees = BTreeMap::new();
+        let mut original = BTreeMap::new();
         for &(owner, kind, offset) in roots.keys() {
             if kind != KeyType::RootItem as u8 {
                 if !matches!(
@@ -190,6 +192,9 @@ impl Catalog {
                 if mutable {
                     retired.push((addr.0, KeyType::MetadataItem as u8, u64::from(level)));
                 }
+            }
+            if matches!(owner, FS_TREE_OBJECTID | CSUM_TREE_OBJECTID) {
+                original.insert(owner, tree.original_leaves(store).await?);
             }
             let records = items(&tree, store).await?;
             if owner == DATA_RELOC_TREE_OBJECTID
@@ -243,6 +248,7 @@ impl Catalog {
             header,
             roots,
             files,
+            original,
             names,
             dirty: false,
             attr_limit: attr_bytes + super::LIMIT,
@@ -323,7 +329,13 @@ pub(super) fn key((id, kind, offset): Order) -> Key {
     }
 }
 
-/// A reserved root and any leaf children, all new in this generation.
+/// A retained child keeps its existing generation and direct owner reference.
+pub(super) enum Leaf {
+    Retained(KeyPointer),
+    New(Vec<u8>),
+}
+
+/// A new root and only the child blocks that require a physical write.
 pub(super) struct TreeImage {
     pub(super) root: Logical,
     pub(super) level: u8,
@@ -331,9 +343,51 @@ pub(super) struct TreeImage {
 }
 
 impl TreeImage {
+    /// Preserve unchanged leaves even when inserts or deletes shift the
+    /// packing of earlier keys. Merge adjacent dirty ranges before repacking.
+    pub(super) fn changed(
+        mut records: Records,
+        node: usize,
+        original: &[OriginalLeaf],
+    ) -> Result<Vec<Leaf>> {
+        if original.is_empty() || records.is_empty() {
+            return Self::pack(records, node);
+        }
+        let count = records.len();
+        if count > 65536 {
+            return Err(WriteError::NoSpace);
+        }
+        let mut dirty = Records::new();
+        let mut leaves = Vec::new();
+        for (i, leaf) in original.iter().enumerate() {
+            let remaining = original
+                .get(i + 1)
+                .map(|next| records.split_off(&next.first()))
+                .unwrap_or_default();
+            if records.len() < count && leaf.matches(records.iter()) {
+                if !dirty.is_empty() {
+                    leaves.extend(Self::pack(std::mem::take(&mut dirty), node)?);
+                }
+                leaves.push(Leaf::Retained(leaf.pointer));
+            } else {
+                dirty.extend(records);
+            }
+            records = remaining;
+        }
+        if !dirty.is_empty() {
+            leaves.extend(Self::pack(dirty, node)?);
+        }
+        if leaves.len() >= 256
+            || leaves.len() * size_of::<KeyPointer>() > node - size_of::<Header>()
+        {
+            return Err(WriteError::NoSpace);
+        }
+        Ok(leaves)
+    }
+
     /// Packs sorted leaf items from the end of each block. A single internal
     /// root suffices for the supported compact trees.
-    pub(super) fn pack(records: Records, node: usize) -> Result<Vec<Vec<u8>>> {
+    pub(super) fn pack(records: Records, node: usize) -> Result<Vec<Leaf>> {
         if records.len() > 65536 {
             return Err(WriteError::NoSpace);
         }
@@ -347,7 +401,7 @@ impl TreeImage {
                 return Err(WriteError::NoSpace);
             }
             if (count + 1) * size_of::<Item>() + bytes.len() > end {
-                leaves.push(leaf);
+                leaves.push(Leaf::New(leaf));
                 leaf = vec![0; node];
                 count = 0;
                 end = capacity;
@@ -366,7 +420,7 @@ impl TreeImage {
             count += 1;
             header.num_items = (count as u32).into();
         }
-        leaves.push(leaf);
+        leaves.push(Leaf::New(leaf));
         if leaves.len() >= 256 || leaves.len() * size_of::<KeyPointer>() > capacity {
             return Err(WriteError::NoSpace);
         }
@@ -377,7 +431,7 @@ impl TreeImage {
     pub(super) fn encode(
         owner: u64,
         addresses: &[Logical],
-        mut leaves: Vec<Vec<u8>>,
+        mut leaves: Vec<Leaf>,
         template: &Header,
         store: &Store,
     ) -> Result<Self> {
@@ -387,7 +441,7 @@ impl TreeImage {
             return Err(WriteError::NoSpace);
         }
         if level != 0 {
-            let mut root = vec![0; leaves[0].len()];
+            let mut root = vec![0; store.node_size as usize];
             let (header, body) =
                 Header::try_mut_from_prefix(&mut root).map_err(|_| Error::Corrupt)?;
             header.num_items = (leaves.len() as u32).into();
@@ -396,19 +450,27 @@ impl TreeImage {
                 .zip(&addresses[1..])
                 .zip(body.as_chunks_mut::<{ size_of::<KeyPointer>() }>().0)
             {
-                let (first, _) = Item::read_from_prefix(&leaf[size_of::<Header>()..])
-                    .map_err(|_| Error::Corrupt)?;
-                let pointer = KeyPointer {
-                    key: first.key,
-                    block_pointer: addr.0.into(),
-                    generation: generation.into(),
+                let pointer = match leaf {
+                    Leaf::Retained(pointer) => *pointer,
+                    Leaf::New(bytes) => {
+                        let (first, _) = Item::read_from_prefix(&bytes[size_of::<Header>()..])
+                            .map_err(|_| Error::Corrupt)?;
+                        KeyPointer {
+                            key: first.key,
+                            block_pointer: addr.0.into(),
+                            generation: generation.into(),
+                        }
+                    }
                 };
                 *KeyPointer::mut_from_bytes(slot).map_err(|_| Error::Corrupt)? = pointer;
             }
-            leaves.insert(0, root);
+            leaves.insert(0, Leaf::New(root));
         }
         let mut blocks = Vec::new();
-        for (i, (&addr, mut block)) in addresses.iter().zip(leaves).enumerate() {
+        for (i, (&addr, leaf)) in addresses.iter().zip(leaves).enumerate() {
+            let Leaf::New(mut block) = leaf else {
+                continue;
+            };
             let (header, _) =
                 Header::try_mut_from_prefix(&mut block).map_err(|_| Error::Corrupt)?;
             let count = header.num_items;

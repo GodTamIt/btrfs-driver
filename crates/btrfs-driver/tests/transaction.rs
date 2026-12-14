@@ -261,6 +261,66 @@ async fn an_oversized_backreference_fails_before_changing_the_directory() {
 }
 
 #[tokio::test]
+async fn a_small_overwrite_preserves_unrelated_data_and_tree_blocks() {
+    use std::collections::BTreeSet;
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("large.img");
+    let seed = dir.path().join("seed");
+    fs::create_dir(&seed).unwrap();
+    let mut expected = vec![b'a'; 10 << 20];
+    fs::write(seed.join("target"), &expected).unwrap();
+    for i in 0..100 {
+        fs::write(seed.join(format!("other-{i}")), [1; 256]).unwrap();
+    }
+    File::create_new(&image)
+        .unwrap()
+        .set_len(256 << 20)
+        .unwrap();
+    run(Command::new("mkfs.btrfs")
+        .args(["-q", "-m", "dup", "-n", "16384", "--rootdir"])
+        .arg(&seed)
+        .arg(&image));
+    let blocks = || {
+        let output = Command::new("btrfs")
+            .args(["inspect-internal", "dump-tree", "-t", "5"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        let collect = |prefix: &str| {
+            text.lines()
+                .filter_map(|line| line.trim().strip_prefix(prefix))
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>()
+        };
+        (collect("extent data disk byte "), collect("leaf "))
+    };
+    let (data, leaves) = blocks();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"target").unwrap();
+    let start = (5 << 20) - 2;
+    tx.write(file, start as u64, b"edit").await.unwrap();
+    expected[start..start + 4].copy_from_slice(b"edit");
+    let mut actual = vec![0; expected.len()];
+    assert_eq!(tx.read(file, 0, &mut actual).await.unwrap(), expected.len());
+    assert!(actual == expected);
+    tx.commit().await.unwrap();
+    check(&image);
+    let (new_data, new_leaves) = blocks();
+    assert!(data.intersection(&new_data).count() > 0);
+    assert!(leaves.intersection(&new_leaves).count() > 0);
+    let volume = Volume::open_image(&image).await.unwrap();
+    let file = volume.lookup(volume.root(), b"target").await.unwrap();
+    actual.fill(0);
+    assert_eq!(
+        volume.read(file, 0, &mut actual).await.unwrap(),
+        expected.len()
+    );
+    assert!(actual == expected);
+}
+
+#[tokio::test]
 async fn allocation_trees_grow_and_shrink_on_four_kib_nodes() {
     let (_dir, image) = fixture(&["-s", "4096", "-n", "4096"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

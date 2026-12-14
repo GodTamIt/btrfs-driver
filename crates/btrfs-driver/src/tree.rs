@@ -333,6 +333,41 @@ impl Store {
     }
 }
 
+/// A verified leaf held by one editor. Reuse requires equality of every
+/// key and payload, not just a matching key interval or block digest.
+pub(crate) struct OriginalLeaf {
+    /// Pointer in the verified level-one parent.
+    pub(crate) pointer: KeyPointer,
+    block: Arc<Block>,
+}
+
+impl OriginalLeaf {
+    /// The inclusive lower bound for this leaf in the original tree.
+    pub(crate) fn first(&self) -> Order {
+        order(self.pointer.key)
+    }
+
+    /// Compares a complete proposed replacement, including item order.
+    pub(crate) fn matches<'a>(
+        &self,
+        proposed: impl Iterator<Item = (&'a Order, &'a Vec<u8>)>,
+    ) -> bool {
+        let Block::Leaf { items, body } = &*self.block else {
+            return false;
+        };
+        items
+            .iter()
+            .map(|item| {
+                let start = item.offset.get() as usize;
+                (
+                    order(item.key),
+                    &body[start..start + item.size.get() as usize],
+                )
+            })
+            .eq(proposed.map(|(key, bytes)| (*key, bytes.as_slice())))
+    }
+}
+
 /// A tree rooted at one immutable block.
 #[derive(Clone)]
 pub(crate) struct Tree(Expected);
@@ -420,6 +455,27 @@ impl Tree {
             root.ancestors = ancestors.into();
         }
         Ok((Self(root), item))
+    }
+
+    /// Pins the child leaves of a compact tree for path-copy updates. The
+    /// tree root itself always receives the new generation.
+    pub(crate) async fn original_leaves(&self, store: &Store) -> Result<Vec<OriginalLeaf>> {
+        if self.0.level == 0 {
+            return Ok(Vec::new());
+        }
+        if self.0.level != 1 {
+            return Err(Error::Unsupported);
+        }
+        let parent = store.block(self.0.clone()).await?;
+        let Block::Node(pointers) = &*parent else {
+            return Err(Error::Corrupt);
+        };
+        let mut leaves = Vec::with_capacity(pointers.len());
+        for (index, &pointer) in pointers.iter().enumerate() {
+            let block = store.block(self.0.child(pointers, index)).await?;
+            leaves.push(OriginalLeaf { pointer, block });
+        }
+        Ok(leaves)
     }
 
     /// Lists the block addresses, generations and levels of a compact tree.

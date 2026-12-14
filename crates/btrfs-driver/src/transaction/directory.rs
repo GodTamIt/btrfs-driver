@@ -132,13 +132,9 @@ impl Transaction {
                 .get(&inode_key(number))
                 .ok_or(Error::Corrupt)?,
         )?;
-        if let Some(bytes) = self.edits.get(&number) {
-            meta.size = bytes.len() as u64;
-            meta.allocated = if bytes.len() <= super::INLINE {
-                meta.size
-            } else {
-                meta.size.next_multiple_of(self.base.data.store.sector)
-            };
+        if let Some(edit) = self.edits.get(&number) {
+            meta.size = edit.size;
+            meta.allocated = edit.allocated;
         }
         Ok(meta)
     }

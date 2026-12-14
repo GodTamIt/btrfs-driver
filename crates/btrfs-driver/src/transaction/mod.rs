@@ -97,7 +97,7 @@ pub struct Transaction {
     image: ExclusiveDevice,
     base: std::sync::Arc<Volume>,
     catalog: Catalog,
-    edits: BTreeMap<u64, Vec<u8>>,
+    edits: BTreeMap<u64, files::Edit>,
 }
 
 impl Transaction {
@@ -174,10 +174,13 @@ impl Transaction {
         self.catalog.names.number(id)
     }
 
-    /// Reserve one possible replacement extent per edit, in addition to the
+    /// Reserve replacement extents in addition to the
     /// live name indexes. Actual leaf packing is still checked at commit.
     fn check_items(&self, additional: usize) -> Result<()> {
-        if self.catalog.files.len() + self.catalog.names.items() + self.edits.len() + additional
+        if self.catalog.files.len()
+            + self.catalog.names.items()
+            + self.edits.values().map(files::Edit::items).sum::<usize>()
+            + additional
             > 65536
         {
             return Err(WriteError::NoSpace);
@@ -199,74 +202,110 @@ impl Transaction {
     /// reading or verifying unstaged data.
     pub async fn read(&self, id: InodeId, offset: u64, out: &mut [u8]) -> Result<usize> {
         let number = self.number(id)?;
-        let Some(data) = self.edits.get(&number) else {
+        let Some(edit) = self.edits.get(&number) else {
             return self
                 .catalog
                 .read(&self.base.data, number, offset, out)
                 .await;
         };
-        let start = offset.min(data.len() as u64) as usize;
-        let count = out.len().min(data.len() - start);
-        out[..count].copy_from_slice(&data[start..start + count]);
-        Ok(count)
+        let len = edit.size.saturating_sub(offset).min(out.len() as u64) as usize;
+        if len == 0 {
+            return Ok(0);
+        }
+        let end = offset + len as u64;
+        let left = edit.range.start.clamp(offset, end);
+        let right = edit.range.end.clamp(offset, end);
+        let before = (left - offset) as usize;
+        let after = (right - offset) as usize;
+        if before != 0
+            && self
+                .catalog
+                .read(&self.base.data, number, offset, &mut out[..before])
+                .await?
+                != before
+        {
+            return Err(Error::Corrupt.into());
+        }
+        if left < right {
+            let from = (left - edit.range.start) as usize;
+            out[before..after].copy_from_slice(&edit.bytes[from..from + after - before]);
+        }
+        if after != len
+            && self
+                .catalog
+                .read(&self.base.data, number, right, &mut out[after..len])
+                .await?
+                != len - after
+        {
+            return Err(Error::Corrupt.into());
+        }
+        Ok(len)
     }
 
-    /// Stages the complete file only after its original data verifies. A failed
-    /// or cancelled read leaves the previous staged version intact.
-    async fn stage(&mut self, id: InodeId, end: usize, truncate: bool) -> Result<&mut Vec<u8>> {
+    /// Eligibility is independent of available space and the requested offset.
+    pub(crate) fn writable_file(&self, id: InodeId) -> Result<crate::Metadata> {
+        let metadata = self.metadata(id)?;
+        if metadata.kind != Kind::File {
+            return Err(Error::PermissionDenied.into());
+        }
+        self.catalog.editable(self.number(id)?)?;
+        Ok(metadata)
+    }
+
+    /// Merge touching or disjoint edits into one verified replacement window.
+    /// Do not disturb the previous overlay until all source reads succeed.
+    async fn stage(
+        &mut self,
+        id: InodeId,
+        start: u64,
+        end: u64,
+        truncate: bool,
+    ) -> Result<&mut files::Edit> {
         let number = self.number(id)?;
-        let old = match self.edits.get(&number) {
-            Some(data) => data.len(),
-            None => {
-                let meta = self.metadata(id)?;
-                if meta.kind != Kind::File {
-                    return Err(WriteError::Unsupported);
-                }
-                self.catalog.editable(number)?;
-                self.check_items(1)?;
-                usize::try_from(meta.size).map_err(|_| WriteError::NoSpace)?
-            }
-        };
-        let size = if truncate { end } else { end.max(old) };
+        let meta = self.writable_file(id)?;
+        let size = if truncate { end } else { end.max(meta.size) };
+        if size > i64::MAX as u64 {
+            return Err(WriteError::NoSpace);
+        }
+        let mut range = start.min(meta.size)..if truncate { meta.size.max(end) } else { end };
+        let previous = self.edits.get(&number);
+        if let Some(prior) = previous {
+            range.start = range.start.min(prior.range.start);
+            range.end = range.end.max(prior.range.end);
+        }
+        let mut edit =
+            self.catalog
+                .replacement(number, range, size, self.base.data.store.sector)?;
+        let len = usize::try_from(edit.range.end.min(size) - edit.range.start)
+            .map_err(|_| WriteError::NoSpace)?;
         let other: usize = self
             .edits
             .iter()
             .filter(|(n, _)| **n != number)
-            .map(|(_, data)| data.capacity())
+            .map(|(_, e)| e.bytes.capacity())
             .sum();
-        if size > LIMIT.saturating_sub(other) {
+        if len > LIMIT.saturating_sub(other) {
             return Err(WriteError::NoSpace);
         }
-        let data = match self.edits.entry(number) {
-            std::collections::btree_map::Entry::Occupied(entry) => {
-                let data = entry.into_mut();
-                data.try_reserve_exact(size.saturating_sub(data.len()))
-                    .map_err(|_| WriteError::NoSpace)?;
-                data
-            }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let mut bytes = Vec::new();
-                bytes
-                    .try_reserve_exact(size)
-                    .map_err(|_| WriteError::NoSpace)?;
-                bytes.resize(old.min(size), 0);
-                if !bytes.is_empty()
-                    && self
-                        .catalog
-                        .read(&self.base.data, number, 0, &mut bytes)
-                        .await?
-                        != bytes.len()
-                {
-                    return Err(Error::Corrupt.into());
-                }
-                entry.insert(bytes)
-            }
-        };
-        data.resize(size, 0);
-        if truncate {
-            data.shrink_to_fit();
+        edit.bytes
+            .try_reserve_exact(len)
+            .map_err(|_| WriteError::NoSpace)?;
+        edit.bytes.resize(len, 0);
+        self.check_items(
+            edit.items()
+                .saturating_sub(previous.map_or(0, files::Edit::items)),
+        )?;
+        let expected = meta.size.saturating_sub(edit.range.start).min(len as u64) as usize;
+        if expected != 0
+            && self
+                .read(id, edit.range.start, &mut edit.bytes[..expected])
+                .await?
+                != expected
+        {
+            return Err(Error::Corrupt.into());
         }
-        Ok(data)
+        self.edits.insert(number, edit);
+        self.edits.get_mut(&number).ok_or(Error::Corrupt.into())
     }
 
     /// Overwrites a byte range, extending the file with zeros as needed.
@@ -280,11 +319,12 @@ impl Transaction {
             self.number(id)?;
             return Ok(());
         }
-        let start = usize::try_from(offset).map_err(|_| WriteError::InvalidInput)?;
-        let end = start
-            .checked_add(bytes.len())
+        let end = offset
+            .checked_add(bytes.len() as u64)
             .ok_or(WriteError::InvalidInput)?;
-        self.stage(id, end, false).await?[start..end].copy_from_slice(bytes);
+        let edit = self.stage(id, offset, end, false).await?;
+        let start = (offset - edit.range.start) as usize;
+        edit.bytes[start..start + bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
 
@@ -294,12 +334,7 @@ impl Transaction {
     /// # Errors
     /// See [`Self::write`].
     pub async fn set_len(&mut self, id: InodeId, len: u64) -> Result<()> {
-        self.stage(
-            id,
-            usize::try_from(len).map_err(|_| WriteError::NoSpace)?,
-            true,
-        )
-        .await?;
+        self.stage(id, len, len, true).await?;
         Ok(())
     }
 

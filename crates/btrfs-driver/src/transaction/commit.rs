@@ -9,7 +9,7 @@ use super::{
     Result, WriteError,
     allocation::Allocation,
     now,
-    trees::{Catalog, Records, TreeImage},
+    trees::{Catalog, Leaf, Records, TreeImage},
 };
 use crate::{Error, SuperblockLocation, device::CommitTarget, storage::Logical, tree::Store};
 
@@ -71,7 +71,7 @@ impl Layout {
         base: Allocation,
         store: &Store,
         generation: u64,
-        trees: &mut BTreeMap<u64, Vec<Vec<u8>>>,
+        trees: &mut BTreeMap<u64, Vec<Leaf>>,
     ) -> Result<Self> {
         let node = store.node_size as usize;
         let mut seen = std::collections::BTreeSet::new();
@@ -87,6 +87,14 @@ impl Layout {
                 let count = leaves.len().max(1) + usize::from(level);
                 let mut addresses = Vec::with_capacity(count);
                 for i in 0..count {
+                    if i > 0
+                        && let Leaf::Retained(pointer) = &leaves[i - 1]
+                    {
+                        let addr = Logical(pointer.block_pointer.get());
+                        allocation.metadata(addr, owner, pointer.generation.get(), 0)?;
+                        addresses.push(addr);
+                        continue;
+                    }
                     let addr = allocation.reserve(
                         &store.storage,
                         AllocationType::METADATA,
@@ -122,7 +130,11 @@ impl Layout {
 
 impl Catalog {
     /// Build a complete commit, reserving only blocks free at transaction start.
-    pub(super) fn plan(mut self, store: &Store, edits: BTreeMap<u64, Vec<u8>>) -> Result<Plan> {
+    pub(super) fn plan(
+        mut self,
+        store: &Store,
+        edits: BTreeMap<u64, super::files::Edit>,
+    ) -> Result<Plan> {
         let generation = self.generation() + 1;
         let mut plan = Plan {
             generation,
@@ -131,7 +143,7 @@ impl Catalog {
         let time = now()?;
         let removed = std::mem::take(&mut self.names.removed);
         for &number in &removed {
-            self.retire_data(number, store.sector)?;
+            self.retire_data(number, store.sector, 0..u64::MAX)?;
         }
         if !removed.is_empty() {
             self.files.retain(|key, _| !removed.contains(&key.0));
@@ -164,8 +176,14 @@ impl Catalog {
             next = Some(address + store.sector);
         }
         let mut trees = BTreeMap::from([
-            (FS_TREE_OBJECTID, TreeImage::pack(self.files, node)?),
-            (CSUM_TREE_OBJECTID, TreeImage::pack(sums, node)?),
+            (
+                FS_TREE_OBJECTID,
+                TreeImage::changed(self.files, node, &self.original[&FS_TREE_OBJECTID])?,
+            ),
+            (
+                CSUM_TREE_OBJECTID,
+                TreeImage::changed(sums, node, &self.original[&CSUM_TREE_OBJECTID])?,
+            ),
             (FREE_SPACE_TREE_OBJECTID, Vec::new()),
             (EXTENT_TREE_OBJECTID, Vec::new()),
             (
@@ -191,7 +209,7 @@ impl Catalog {
             root.generation = generation.into();
             root.generation_v2 = generation.into();
             root.level = tree.level;
-            root.bytes_used = ((tree.blocks.len() * node) as u64).into();
+            root.bytes_used = ((reservations[&owner].len() * node) as u64).into();
             if owner == FS_TREE_OBJECTID {
                 root.ctransid = generation.into();
                 root.ctime = time;

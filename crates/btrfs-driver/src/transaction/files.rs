@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use btrfs_diskformat::{
     AllocationType, CompressionType, FileExtentItem, FileExtentItemHeader, FileExtentType,
@@ -14,6 +17,24 @@ use super::{
     trees::{Catalog, Records},
 };
 use crate::{Error, Kind, Metadata, extent::Extents, file::Data, storage::Logical, tree::Store};
+
+/// An overlay covers a contiguous interval of whole original extents. The
+/// visible bytes stop at EOF, even when a truncation retires a longer suffix.
+pub(super) struct Edit {
+    pub(super) range: Range<u64>,
+    pub(super) size: u64,
+    pub(super) allocated: u64,
+    pub(super) bytes: Vec<u8>,
+}
+
+/// Keep a later small overwrite from having to stage a large file in full.
+const RUN: usize = 128 << 10;
+
+impl Edit {
+    pub(super) fn items(&self) -> usize {
+        self.bytes.len().div_ceil(RUN)
+    }
+}
 
 pub(super) fn inode_key(number: u64) -> (u64, u8, u64) {
     (number, KeyType::InodeItem as u8, 0)
@@ -179,13 +200,79 @@ impl Catalog {
         Ok(sectors)
     }
 
+    /// Expand the edit to avoid splitting any original allocation. Btrfs
+    /// backreferences are for the original extent, not arbitrary subranges.
+    pub(super) fn replacement(
+        &self,
+        number: u64,
+        mut range: Range<u64>,
+        size: u64,
+        sector: u64,
+    ) -> Result<Edit> {
+        let inode = self.inode(number)?;
+        if size <= super::INLINE as u64 {
+            range.start = 0;
+            range.end = range.end.max(inode.size.get()).max(size);
+        }
+        range.start -= range.start % sector;
+        range.end = range
+            .end
+            .checked_next_multiple_of(sector)
+            .ok_or(WriteError::NoSpace)?;
+        let mut retained = inode.nbytes.get();
+        let key = |offset| (number, KeyType::ExtentData as u8, offset);
+        for (&(_, _, start), bytes) in self.files.range(key(0)..key(range.end)) {
+            let (header, _) =
+                FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+            let (len, charged) = if header.extent_type == FileExtentType::Inline {
+                (header.ram_bytes.get(), true)
+            } else {
+                let extent =
+                    FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+                (extent.num_bytes.get(), extent.disk_bytenr.get() != 0)
+            };
+            let end = start.checked_add(len).ok_or(Error::Corrupt)?;
+            if end <= range.start {
+                continue;
+            }
+            range.start = range.start.min(start);
+            range.end = range.end.max(end);
+            if charged {
+                retained = retained.checked_sub(len).ok_or(Error::Corrupt)?;
+            }
+        }
+        let len = range
+            .end
+            .min(size)
+            .checked_sub(range.start)
+            .ok_or(Error::Corrupt)?;
+        let charge = if size <= super::INLINE as u64 {
+            len
+        } else {
+            len.checked_next_multiple_of(sector)
+                .ok_or(WriteError::NoSpace)?
+        };
+        let allocated = retained.checked_add(charge).ok_or(WriteError::NoSpace)?;
+        Ok(Edit {
+            range,
+            size,
+            allocated,
+            bytes: Vec::new(),
+        })
+    }
+
     /// Retires data only in the new allocation map. The old root still owns
     /// the data until publication, even after a last-link deletion.
-    pub(super) fn retire_data(&mut self, number: u64, sector: u64) -> Result<()> {
+    pub(super) fn retire_data(
+        &mut self,
+        number: u64,
+        sector: u64,
+        range: Range<u64>,
+    ) -> Result<()> {
         let extent = |offset| (number, KeyType::ExtentData as u8, offset);
         let old: Vec<_> = self
             .files
-            .range(extent(0)..=extent(u64::MAX))
+            .range(extent(range.start)..extent(range.end))
             .map(|(&key, _)| key)
             .collect();
         for key in old {
@@ -214,23 +301,24 @@ impl Catalog {
         Ok(())
     }
 
-    /// Replaces all extents of one staged regular file.
+    /// Replaces only the edited interval and preserves other checksums and references.
     pub(super) fn replace(
         &mut self,
         store: &Store,
         plan: &mut Plan,
         number: u64,
-        mut data: Vec<u8>,
+        edit: Edit,
         time: Time,
     ) -> Result<()> {
-        self.retire_data(number, store.sector)?;
+        let start = edit.range.start;
+        self.retire_data(number, store.sector, edit.range)?;
         let extent = |offset| (number, KeyType::ExtentData as u8, offset);
         let generation = self.generation() + 1;
         let mut inode = self.inode(number)?;
         touch(&mut inode, time, generation)?;
-        inode.size = (data.len() as u64).into();
-        inode.nbytes = inode.size;
-        if !data.is_empty() && data.len() <= super::INLINE {
+        inode.size = edit.size.into();
+        inode.nbytes = edit.allocated.into();
+        if !edit.bytes.is_empty() && edit.size <= super::INLINE as u64 {
             let header = FileExtentItemHeader {
                 generation: generation.into(),
                 ram_bytes: inode.size,
@@ -240,35 +328,42 @@ impl Catalog {
                 extent_type: FileExtentType::Inline,
             };
             self.files
-                .insert(extent(0), [header.as_bytes(), &data].concat());
-        } else if !data.is_empty() {
-            let len = (data.len() as u64).next_multiple_of(store.sector);
-            data.resize(len as usize, 0);
-            let addr =
+                .insert(extent(0), [header.as_bytes(), &edit.bytes].concat());
+        } else {
+            for (index, part) in edit.bytes.chunks(RUN).enumerate() {
+                let offset = start + (index * RUN) as u64;
+                let mut data = part.to_vec();
+                let len = (data.len() as u64).next_multiple_of(store.sector);
+                data.resize(len as usize, 0);
+                let addr = self.allocation.reserve(
+                    &store.storage,
+                    AllocationType::DATA,
+                    len,
+                    store.sector,
+                )?;
                 self.allocation
-                    .reserve(&store.storage, AllocationType::DATA, len, store.sector)?;
-            self.allocation.data(addr, len, generation, number, 0)?;
-            for (i, sector) in data.chunks_exact(store.sector as usize).enumerate() {
-                self.checksums.insert(
-                    addr.0 + i as u64 * store.sector,
-                    store.checksum.digest(sector)[..store.checksum.width()].to_vec(),
-                );
+                    .data(addr, len, generation, number, offset)?;
+                for (i, sector) in data.chunks_exact(store.sector as usize).enumerate() {
+                    self.checksums.insert(
+                        addr.0 + i as u64 * store.sector,
+                        store.checksum.digest(sector)[..store.checksum.width()].to_vec(),
+                    );
+                }
+                plan.add(store, addr, AllocationType::DATA, data)?;
+                let item = FileExtentItem {
+                    generation: generation.into(),
+                    ram_bytes: len.into(),
+                    compression: CompressionType::None,
+                    encryption: 0,
+                    other_encoding: 0.into(),
+                    extent_type: FileExtentType::Regular,
+                    disk_bytenr: addr.0.into(),
+                    disk_num_bytes: len.into(),
+                    offset: 0.into(),
+                    num_bytes: len.into(),
+                };
+                self.files.insert(extent(offset), item.as_bytes().to_vec());
             }
-            plan.add(store, addr, AllocationType::DATA, data)?;
-            let item = FileExtentItem {
-                generation: generation.into(),
-                ram_bytes: len.into(),
-                compression: CompressionType::None,
-                encryption: 0,
-                other_encoding: 0.into(),
-                extent_type: FileExtentType::Regular,
-                disk_bytenr: addr.0.into(),
-                disk_num_bytes: len.into(),
-                offset: 0.into(),
-                num_bytes: len.into(),
-            };
-            inode.nbytes = len.into();
-            self.files.insert(extent(0), item.as_bytes().to_vec());
         }
         self.files
             .insert(inode_key(number), inode.as_bytes().to_vec());
