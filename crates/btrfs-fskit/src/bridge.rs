@@ -1,0 +1,346 @@
+//! Mirrors Extension/Bridge.h. Swift keeps the device alive until close, uses
+//! only live handles for shared borrows, and provides independent out parameters.
+
+use std::{ffi::c_void, slice};
+
+use btrfs_driver::{Error, InodeId, Kind, ReadDevice, Volume};
+
+type Read = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> bool;
+
+struct Device {
+    context: *mut c_void,
+    read: Read,
+    bytes: u64,
+}
+
+// SAFETY: The context is a Swift object retained by the owner of the volume,
+// not thread-local state. Dropping Device never releases or dereferences it.
+unsafe impl Send for Device {}
+// SAFETY: The only access to the context is through the synchronized Swift read
+// callback. Each invocation receives its own exclusively borrowed destination.
+unsafe impl Sync for Device {}
+
+impl ReadDevice for Device {
+    fn len_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        if offset > self.bytes || buf.len() as u64 > self.bytes - offset {
+            return Err(Error::Io);
+        }
+        // SAFETY: open guarantees a live context and a synchronous callback that
+        // writes at most buf.len() bytes and retains no pointer to this slice.
+        if unsafe { (self.read)(self.context, offset, buf.as_mut_ptr(), buf.len()) } {
+            Ok(())
+        } else {
+            Err(Error::Io)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+#[repr(C)]
+enum Status {
+    Ok,
+    Io,
+    Corrupt,
+    Unsupported,
+    NotFound,
+    NotDirectory,
+    IsDirectory,
+    End,
+    BadCookie,
+}
+
+impl From<Error> for Status {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Io => Self::Io,
+            Error::Corrupt => Self::Corrupt,
+            Error::Unsupported => Self::Unsupported,
+            Error::NotFound => Self::NotFound,
+            Error::NotDirectory => Self::NotDirectory,
+            Error::IsDirectory => Self::IsDirectory,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Info {
+    handle: *mut Volume,
+    root: u64,
+    total_bytes: u64,
+    uuid: [u8; 16],
+    label: *const u8,
+    label_len: usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Metadata {
+    size: u64,
+    modified: i64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u32,
+    directory: bool,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Entry {
+    inode: u64,
+    name: *const u8,
+    name_len: usize,
+}
+
+/// The caller must keep the synchronized callback and context alive through close.
+// SAFETY: This is the sole definition of the namespaced Bridge.h open symbol.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn btrfs_fskit_open(
+    context: *mut c_void,
+    read: Read,
+    bytes: u64,
+    out: &mut Info,
+) -> Status {
+    let volume = match Volume::open(Device {
+        context,
+        read,
+        bytes,
+    }) {
+        Ok(volume) => Box::new(volume),
+        Err(error) => return error.into(),
+    };
+    *out = Info {
+        root: volume.root().0,
+        total_bytes: volume.total_bytes(),
+        uuid: volume.uuid(),
+        label: volume.label().as_ptr(),
+        label_len: volume.label().len(),
+        handle: Box::into_raw(volume),
+    };
+    Status::Ok
+}
+
+// SAFETY: This is the sole definition of the namespaced Bridge.h close symbol.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn btrfs_fskit_close(handle: *mut Volume) {
+    // SAFETY: Swift returns the Box::into_raw handle once from deinit, after
+    // its last operation and all uses of the borrowed label and names.
+    drop(unsafe { Box::from_raw(handle) });
+}
+
+// SAFETY: This is the sole definition of the namespaced Bridge.h metadata symbol.
+#[unsafe(no_mangle)]
+extern "C" fn btrfs_fskit_metadata(volume: &Volume, inode: u64, out: &mut Metadata) -> Status {
+    let metadata = match volume.metadata(InodeId(inode)) {
+        Ok(metadata) => metadata,
+        Err(error) => return error.into(),
+    };
+    *out = Metadata {
+        size: metadata.size,
+        modified: metadata.modified,
+        mode: metadata.mode,
+        uid: metadata.uid,
+        gid: metadata.gid,
+        nlink: metadata.nlink,
+        directory: metadata.kind == Kind::Directory,
+    };
+    Status::Ok
+}
+
+// SAFETY: This is the sole definition of the namespaced Bridge.h lookup symbol.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn btrfs_fskit_lookup(
+    volume: &Volume,
+    parent: u64,
+    name: *const u8,
+    length: usize,
+    out: &mut u64,
+) -> Status {
+    // SAFETY: Swift passes a non-null Data.withUnsafeBytes borrow of exactly
+    // length bytes, separate from out and valid until lookup returns.
+    let name = unsafe { slice::from_raw_parts(name, length) };
+    match volume.lookup(InodeId(parent), name) {
+        Ok(id) => {
+            *out = id.0;
+            Status::Ok
+        }
+        Err(error) => error.into(),
+    }
+}
+
+/// Cookies are positions in the immutable directory, including the optional
+/// dot entries that FSKit requires only for enumeration without attributes.
+// SAFETY: This is the sole definition of the namespaced Bridge.h entry symbol.
+#[unsafe(no_mangle)]
+extern "C" fn btrfs_fskit_entry(
+    volume: &Volume,
+    parent: u64,
+    index: u64,
+    dots: bool,
+    out: &mut Entry,
+) -> Status {
+    let parent = InodeId(parent);
+    let (id, name) = if dots && index < 2 {
+        let name: &[u8] = if index == 0 { b"." } else { b".." };
+        match volume.lookup(parent, name) {
+            Ok(id) => (id, name),
+            Err(error) => return error.into(),
+        }
+    } else {
+        let entries = match volume.entries(parent) {
+            Ok(entries) => entries,
+            Err(error) => return error.into(),
+        };
+        let index = index as usize - if dots { 2 } else { 0 };
+        if index == entries.len() {
+            return Status::End;
+        }
+        let Some(entry) = entries.get(index) else {
+            return Status::BadCookie;
+        };
+        (entry.id, entry.name.as_slice())
+    };
+    *out = Entry {
+        inode: id.0,
+        name: name.as_ptr(),
+        name_len: name.len(),
+    };
+    Status::Ok
+}
+
+// SAFETY: This is the sole definition of the namespaced Bridge.h read symbol.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn btrfs_fskit_read(
+    volume: &Volume,
+    inode: u64,
+    offset: u64,
+    buffer: *mut u8,
+    length: usize,
+    out: &mut usize,
+) -> Status {
+    // SAFETY: FSKit lends Swift one non-null exclusive buffer for this call.
+    // Swift bounds length by its capacity. Initialize before forming a Rust
+    // slice because FSKit promises writable storage, not initialized bytes.
+    let buf = unsafe {
+        buffer.write_bytes(0, length);
+        slice::from_raw_parts_mut(buffer, length)
+    };
+    match volume.read(InodeId(inode), offset, buf) {
+        Ok(count) => {
+            *out = count;
+            Status::Ok
+        }
+        Err(error) => error.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::File, os::unix::fs::FileExt};
+
+    use super::*;
+
+    extern "C" fn fail_read(_: *mut c_void, _: u64, _: *mut u8, _: usize) -> bool {
+        false
+    }
+
+    #[test]
+    fn failed_device_read_cannot_publish_a_volume() {
+        let mut out = Info::default();
+        let mut token = 0_u8;
+        let context = std::ptr::from_mut(&mut token).cast();
+        // SAFETY: fail_read ignores its context and never retains the buffer.
+        let status = unsafe { btrfs_fskit_open(context, fail_read, 128 << 20, &mut out) };
+        assert_eq!(status, Status::Io);
+        assert!(out.handle.is_null());
+    }
+
+    unsafe extern "C" fn read_image(
+        context: *mut c_void,
+        offset: u64,
+        buffer: *mut u8,
+        length: usize,
+    ) -> bool {
+        // SAFETY: The test keeps file live through close. Device passes the
+        // exclusive slice for the duration of the synchronous read.
+        let (file, bytes) = unsafe {
+            (
+                &*context.cast::<File>(),
+                slice::from_raw_parts_mut(buffer, length),
+            )
+        };
+        file.read_exact_at(bytes, offset).is_ok()
+    }
+
+    #[test]
+    #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+    fn populated_image_through_the_device_callback() {
+        let file = File::open(std::env::var_os("BTRFS_FSKIT_IMAGE").unwrap()).unwrap();
+        let metadata = file.metadata().unwrap();
+        assert!(metadata.is_file());
+        let context = std::ptr::from_ref(&file).cast_mut().cast();
+        let mut info = Info::default();
+        // SAFETY: The callback uses only positional reads on the borrowed file,
+        // which remains open until after the handle is returned.
+        let status = unsafe { btrfs_fskit_open(context, read_image, metadata.len(), &mut info) };
+        assert_eq!(status, Status::Ok);
+        // SAFETY: A successful open published a live handle; only shared borrows
+        // are taken, and none are used after close.
+        let volume = unsafe { &*info.handle };
+        let mut entry = Entry::default();
+        let root = info.root;
+        assert_eq!(
+            btrfs_fskit_entry(volume, root, 1, true, &mut entry),
+            Status::Ok
+        );
+        assert_eq!(entry.inode, root);
+        assert_eq!(
+            btrfs_fskit_entry(volume, root, 2, true, &mut entry),
+            Status::Ok
+        );
+        let directory = entry.inode;
+        assert_eq!(
+            btrfs_fskit_entry(volume, root, 1, false, &mut entry),
+            Status::End
+        );
+        assert_eq!(
+            btrfs_fskit_entry(volume, root, 2, false, &mut entry),
+            Status::BadCookie
+        );
+        let mut inode = 0;
+        // SAFETY: The name is a static five-byte slice, separate from inode.
+        let status =
+            unsafe { btrfs_fskit_lookup(volume, directory, b"hello".as_ptr(), 5, &mut inode) };
+        assert_eq!(status, Status::Ok);
+        let mut attrs = Metadata::default();
+        assert_eq!(btrfs_fskit_metadata(volume, inode, &mut attrs), Status::Ok);
+        assert!(!attrs.directory);
+        assert_eq!(attrs.size, 100005);
+        for (offset, expected) in [(attrs.size - 5, 5), (attrs.size, 0)] {
+            let mut bytes = [0; 10];
+            let mut count = 0;
+            // SAFETY: bytes is exclusively borrowed for this call and distinct
+            // from the count output.
+            let status = unsafe {
+                btrfs_fskit_read(
+                    volume,
+                    inode,
+                    offset,
+                    bytes.as_mut_ptr(),
+                    bytes.len(),
+                    &mut count,
+                )
+            };
+            assert_eq!(status, Status::Ok);
+            assert_eq!(count, expected);
+            assert_eq!(&bytes[..count], &b"hello"[..expected]);
+        }
+        // SAFETY: This is the only close; no operations remain in progress.
+        unsafe { btrfs_fskit_close(info.handle) };
+    }
+}

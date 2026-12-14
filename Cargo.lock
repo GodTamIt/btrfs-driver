@@ -67,6 +67,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "btrfs-fskit"
+version = "0.0.1"
+dependencies = [
+ "btrfs-driver",
+]
+
+[[package]]
 name = "btrfs-fuse"
 version = "0.0.1"
 dependencies = [

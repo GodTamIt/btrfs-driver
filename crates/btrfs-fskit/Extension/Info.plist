@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>EXAppExtensionAttributes</key>
+    <dict>
+        <key>EXExtensionPointIdentifier</key>
+        <string>com.apple.fskit.fsmodule</string>
+        <key>FSShortName</key>
+        <string>btrfs</string>
+        <key>FSSupportsBlockResources</key>
+        <true/>
+        <key>FSSupportsPathURLs</key>
+        <false/>
+        <key>FSActivateOptionSyntax</key>
+        <dict>
+            <key>shortOptions</key>
+            <string>o:r</string>
+        </dict>
+        <key>FSPersonalities</key>
+        <dict>
+            <key>Btrfs</key>
+            <dict>
+                <key>FSName</key>
+                <string>Btrfs</string>
+                <key>FSSubType</key>
+                <integer>0</integer>
+                <key>FSfileObjectsAreCaseSensitive</key>
+                <true/>
+            </dict>
+        </dict>
+        <key>FSMediaTypes</key>
+        <dict>
+            <key>ReadOnlyWholeMedia</key>
+            <dict>
+                <key>FSMediaProperties</key>
+                <dict>
+                    <key>Leaf</key>
+                    <true/>
+                    <key>Whole</key>
+                    <true/>
+                    <key>Writable</key>
+                    <false/>
+                </dict>
+                <key>FSProbeOrder</key>
+                <integer>3500</integer>
+            </dict>
+        </dict>
+    </dict>
+</dict>
+</plist>

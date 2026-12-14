@@ -1,0 +1,22 @@
+[package]
+name = "btrfs-fskit"
+description = "Read-only FSKit block device adapter for macOS"
+edition.workspace = true
+version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+btrfs-driver.workspace = true
+
+# Mirror the workspace lints, but allow the C ABI module to opt into unsafe code.
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"

@@ -1,0 +1,139 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+		A00000000000000000000001 = {
+			isa = PBXProject;
+			buildConfigurationList = C00000000000000000000001;
+			developmentRegion = en;
+			knownRegions = (en, Base, );
+			mainGroup = A00000000000000000000002;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = A00000000000000000000003;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (B00000000000000000000001, B00000000000000000000002, );
+		};
+		A00000000000000000000002 = {
+			isa = PBXGroup;
+			children = (A00000000000000000000004, A00000000000000000000005, A00000000000000000000009, A00000000000000000000003, );
+			sourceTree = "<group>";
+		};
+		A00000000000000000000003 = {
+			isa = PBXGroup;
+			children = (A00000000000000000000007, A00000000000000000000008, );
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A00000000000000000000004 = {isa = PBXFileSystemSynchronizedRootGroup; path = Host; sourceTree = "<group>"; };
+		A00000000000000000000005 = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (A00000000000000000000006, );
+			path = Extension;
+			sourceTree = "<group>";
+		};
+		A00000000000000000000006 = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (Info.plist, );
+			target = B00000000000000000000002;
+		};
+		A00000000000000000000007 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Btrfs.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000008 = {isa = PBXFileReference; explicitFileType = "wrapper.extensionkit-extension"; path = BtrfsExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+
+		A00000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = ../../target/release/libbtrfs_fskit.a; sourceTree = SOURCE_ROOT; };
+
+		B00000000000000000000001 /* Btrfs */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C00000000000000000000002;
+			buildPhases = (B00000000000000000000003, B00000000000000000000009, B00000000000000000000005, );
+			buildRules = ();
+			dependencies = (B00000000000000000000007, );
+			fileSystemSynchronizedGroups = (A00000000000000000000004, );
+			name = Btrfs;
+			productName = Btrfs;
+			productReference = A00000000000000000000007;
+			productType = "com.apple.product-type.application";
+		};
+		B00000000000000000000002 /* BtrfsExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C00000000000000000000003;
+			buildPhases = (B00000000000000000000004, B00000000000000000000010, );
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (A00000000000000000000005, );
+			name = BtrfsExtension;
+			productName = BtrfsExtension;
+			productReference = A00000000000000000000008;
+			productType = "com.apple.product-type.extensionkit-extension";
+		};
+		B00000000000000000000003 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		B00000000000000000000004 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		B00000000000000000000005 = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(EXTENSIONS_FOLDER_PATH)";
+			dstSubfolderSpec = 16;
+			files = (B00000000000000000000006, );
+			name = "Embed ExtensionKit Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B00000000000000000000006 = {isa = PBXBuildFile; fileRef = A00000000000000000000008; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B00000000000000000000007 = {isa = PBXTargetDependency; target = B00000000000000000000002; targetProxy = B00000000000000000000008; };
+		B00000000000000000000008 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A00000000000000000000001;
+			proxyType = 1;
+			remoteGlobalIDString = B00000000000000000000002;
+			remoteInfo = BtrfsExtension;
+		};
+
+		B00000000000000000000009 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		B00000000000000000000010 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000011, ); runOnlyForDeploymentPostprocessing = 0; };
+		B00000000000000000000011 = {isa = PBXBuildFile; fileRef = A00000000000000000000009; };
+
+		C00000000000000000000001 = {isa = XCConfigurationList; buildConfigurations = (C00000000000000000000004, ); defaultConfigurationName = Debug; };
+		C00000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (C00000000000000000000005, ); defaultConfigurationName = Debug; };
+		C00000000000000000000003 = {isa = XCConfigurationList; buildConfigurations = (C00000000000000000000006, ); defaultConfigurationName = Debug; };
+		C00000000000000000000004 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BTRFS_BUNDLE_ID = org.example.Btrfs;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.4;
+				MARKETING_VERSION = 0.0.1;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		C00000000000000000000005 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {PRODUCT_BUNDLE_IDENTIFIER = "$(BTRFS_BUNDLE_ID)"; };
+			name = Debug;
+		};
+		C00000000000000000000006 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Extension/Btrfs.entitlements;
+				INFOPLIST_FILE = Extension/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "Btrfs (read-only)";
+				OTHER_LDFLAGS = ("$(inherited)", "-framework", FSKit, "-liconv", );
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BTRFS_BUNDLE_ID).Extension";
+				SKIP_INSTALL = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = Extension/Bridge.h;
+			};
+			name = Debug;
+		};
+	};
+	rootObject = A00000000000000000000001;
+}

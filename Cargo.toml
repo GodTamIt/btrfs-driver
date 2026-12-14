@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/btrfs-driver",
+    "crates/btrfs-fskit",
     "crates/btrfs-fuse",
     "crates/btrfs-winfsp",
 ]

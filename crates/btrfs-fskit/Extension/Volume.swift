@@ -1,0 +1,220 @@
+import Foundation
+import FSKit
+
+private final class Item: FSItem {
+    let inode: UInt64
+    let parent: UInt64
+
+    init(inode: UInt64, parent: UInt64) {
+        self.inode = inode
+        self.parent = parent
+        super.init()
+    }
+}
+
+final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperations {
+    private let reader: Reader
+    private let lock = NSLock()
+    private let items = NSMapTable<NSNumber, Item>.strongToWeakObjects()
+
+    init(reader: Reader) {
+        self.reader = reader
+        super.init(volumeID: FSVolume.Identifier(uuid: reader.uuid),
+                   volumeName: FSFileName(string: reader.label))
+    }
+
+    var requestedMountOptions: FSVolume.MountOptions { .readOnly }
+    var maximumLinkCount: Int { Int(UInt16.max) }
+    var maximumNameLength: Int { 255 }
+    var truncatesLongNames: Bool { false }
+    var restrictsOwnershipChanges: Bool { true }
+
+    var supportedVolumeCapabilities: FSVolume.SupportedCapabilities {
+        let capabilities = FSVolume.SupportedCapabilities()
+        capabilities.caseFormat = .sensitive
+        capabilities.supports64BitObjectIDs = true
+        capabilities.supportsPersistentObjectIDs = true
+        capabilities.supportsHardLinks = true
+        capabilities.doesNotSupportSettingFilePermissions = true
+        return capabilities
+    }
+
+    var volumeStatistics: FSStatFSResult {
+        let stats = FSStatFSResult(fileSystemTypeName: "btrfs")
+        stats.blockSize = 4096
+        stats.ioSize = 65536
+        stats.totalBytes = reader.totalBytes
+        return stats
+    }
+
+    // All live aliases of an inode must return the same FSItem. FSKit owns
+    // those references; the cache must not extend their lifetime past reclaim.
+    private func item(_ inode: UInt64, parent: UInt64) -> Item {
+        lock.withLock {
+            let key = NSNumber(value: inode)
+            if let live = items.object(forKey: key) { return live }
+            let result = Item(inode: inode, parent: parent)
+            items.setObject(result, forKey: key)
+            return result
+        }
+    }
+
+    private func identifier(_ inode: UInt64) throws -> FSItem.Identifier {
+        if inode == reader.root { return .rootDirectory }
+        guard let id = FSItem.Identifier(rawValue: inode) else { throw POSIXError(.EOVERFLOW) }
+        return id
+    }
+
+    func activate(options: FSTaskOptions,
+                  replyHandler reply: @escaping @Sendable (FSItem?, Error?) -> Void) {
+        reply(item(reader.root, parent: reader.root), nil)
+    }
+
+    func deactivate(options: FSDeactivateOptions, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
+        lock.withLock { items.removeAllObjects() }
+        reply(nil)
+    }
+
+    func mount(options: FSTaskOptions, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
+        reply(nil)
+    }
+
+    func unmount(replyHandler reply: @escaping @Sendable () -> Void) {
+        reply()
+    }
+
+    func synchronize(flags: FSSyncFlags, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
+        reply(nil)
+    }
+
+    func reclaimItem(_ item: FSItem, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
+        reply(nil)
+    }
+
+    func lookupItem(named name: FSFileName, inDirectory directory: FSItem,
+                    replyHandler reply: @escaping @Sendable (FSItem?, FSFileName?, Error?) -> Void) {
+        guard let directory = directory as? Item else { return reply(nil, nil, POSIXError(.EINVAL)) }
+        do {
+            let inode = try reader.lookup(directory.inode, name: name)
+            reply(item(inode, parent: directory.inode), name, nil)
+        } catch {
+            reply(nil, nil, error)
+        }
+    }
+
+    private func attributes(_ request: FSItem.GetAttributesRequest, metadata: BtrfsMetadata,
+                            inode: UInt64, parent: UInt64) throws -> FSItem.Attributes {
+        let attrs = FSItem.Attributes()
+        if request.isAttributeWanted(.fileID) { attrs.fileID = try identifier(inode) }
+        if request.isAttributeWanted(.type) { attrs.type = metadata.directory ? .directory : .file }
+        if request.isAttributeWanted(.size) { attrs.size = metadata.size }
+        if request.isAttributeWanted(.mode) { attrs.mode = metadata.mode & 0o7777 }
+        if request.isAttributeWanted(.uid) { attrs.uid = metadata.uid }
+        if request.isAttributeWanted(.gid) { attrs.gid = metadata.gid }
+        if request.isAttributeWanted(.linkCount) { attrs.linkCount = metadata.nlink }
+        if request.isAttributeWanted(.modifyTime) {
+            attrs.modifyTime = timespec(tv_sec: Int(metadata.modified), tv_nsec: 0)
+        }
+        if request.isAttributeWanted(.parentID) {
+            if inode == reader.root {
+                attrs.parentID = .parentOfRoot
+            } else if metadata.directory {
+                // The directory may have been reached through a lookup of "..".
+                attrs.parentID = try identifier(reader.lookup(inode, name: FSFileName(string: "..")))
+            } else if metadata.nlink == 1 {
+                attrs.parentID = try identifier(parent)
+            }
+        }
+        return attrs
+    }
+
+    func getAttributes(_ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem,
+                       replyHandler reply: @escaping @Sendable (FSItem.Attributes?, Error?) -> Void) {
+        guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
+        do {
+            let metadata = try reader.metadata(item.inode)
+            reply(try attributes(desiredAttributes, metadata: metadata, inode: item.inode, parent: item.parent), nil)
+        } catch {
+            reply(nil, error)
+        }
+    }
+
+    func enumerateDirectory(_ directory: FSItem, startingAt cookie: FSDirectoryCookie,
+                            verifier: FSDirectoryVerifier, attributes request: FSItem.GetAttributesRequest?,
+                            packer: FSDirectoryEntryPacker,
+                            replyHandler reply: @escaping @Sendable (FSDirectoryVerifier, Error?) -> Void) {
+        guard let directory = directory as? Item else { return reply(.initial, POSIXError(.EINVAL)) }
+        do {
+            var index = cookie.rawValue
+            while let (inode, name) = try reader.entry(directory.inode, at: index, dots: request == nil) {
+                let metadata = try reader.metadata(inode)
+                let attrs = try request.map {
+                    try attributes($0, metadata: metadata, inode: inode, parent: directory.inode)
+                }
+                let id = try identifier(inode)
+                index += 1
+                if !packer.packEntry(name: name, itemType: metadata.directory ? .directory : .file,
+                                     itemID: id, nextCookie: FSDirectoryCookie(index), attributes: attrs) {
+                    break
+                }
+            }
+            // One nonzero directory version suffices for this immutable view.
+            reply(FSDirectoryVerifier(1), nil)
+        } catch {
+            reply(.initial, error)
+        }
+    }
+
+    func read(from item: FSItem, at offset: off_t, length: Int, into buffer: FSMutableFileDataBuffer,
+              replyHandler reply: @escaping @Sendable (Int, Error?) -> Void) {
+        guard let item = item as? Item else { return reply(0, POSIXError(.EINVAL)) }
+        do {
+            reply(try reader.read(item.inode, at: offset, length: length, into: buffer), nil)
+        } catch {
+            reply(0, error)
+        }
+    }
+
+    func readSymbolicLink(_ item: FSItem,
+                          replyHandler reply: @escaping @Sendable (FSFileName?, Error?) -> Void) {
+        reply(nil, POSIXError(.EINVAL))
+    }
+
+    func write(contents: Data, to item: FSItem, at offset: off_t,
+               replyHandler reply: @escaping @Sendable (Int, Error?) -> Void) {
+        reply(0, POSIXError(.EROFS))
+    }
+
+    func setAttributes(_ newAttributes: FSItem.SetAttributesRequest, on item: FSItem,
+                       replyHandler reply: @escaping @Sendable (FSItem.Attributes?, Error?) -> Void) {
+        reply(nil, POSIXError(.EROFS))
+    }
+
+    func createItem(named name: FSFileName, type: FSItem.ItemType, inDirectory directory: FSItem,
+                    attributes: FSItem.SetAttributesRequest,
+                    replyHandler reply: @escaping @Sendable (FSItem?, FSFileName?, Error?) -> Void) {
+        reply(nil, nil, POSIXError(.EROFS))
+    }
+
+    func createLink(to item: FSItem, named name: FSFileName, inDirectory directory: FSItem,
+                    replyHandler reply: @escaping @Sendable (FSFileName?, Error?) -> Void) {
+        reply(nil, POSIXError(.EROFS))
+    }
+
+    func createSymbolicLink(named name: FSFileName, inDirectory directory: FSItem,
+                            attributes: FSItem.SetAttributesRequest, linkContents: FSFileName,
+                            replyHandler reply: @escaping @Sendable (FSItem?, FSFileName?, Error?) -> Void) {
+        reply(nil, nil, POSIXError(.EROFS))
+    }
+
+    func removeItem(_ item: FSItem, named name: FSFileName, fromDirectory directory: FSItem,
+                    replyHandler reply: @escaping @Sendable (Error?) -> Void) {
+        reply(POSIXError(.EROFS))
+    }
+
+    func renameItem(_ item: FSItem, inDirectory sourceDirectory: FSItem, named sourceName: FSFileName,
+                    to destinationName: FSFileName, inDirectory destinationDirectory: FSItem, overItem: FSItem?,
+                    replyHandler reply: @escaping @Sendable (FSFileName?, Error?) -> Void) {
+        reply(nil, POSIXError(.EROFS))
+    }
+}
