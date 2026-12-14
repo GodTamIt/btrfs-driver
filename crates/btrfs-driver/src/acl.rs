@@ -228,3 +228,93 @@ impl Volume {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Kind, Timestamp};
+
+    const DIR: Metadata = Metadata {
+        mode: 0o40754,
+        uid: 42,
+        gid: 100,
+        nlink: 1,
+        kind: Kind::Directory,
+        allocated: 0,
+        size: 0,
+        accessed: Timestamp {
+            seconds: 0,
+            nanos: 0,
+        },
+        modified: Timestamp {
+            seconds: 0,
+            nanos: 0,
+        },
+        changed: Timestamp {
+            seconds: 0,
+            nanos: 0,
+        },
+        created: None,
+    };
+
+    fn acl() -> Vec<u8> {
+        let mut result = 2_u32.to_le_bytes().to_vec();
+        for (tag, bits, id) in [
+            (1_u16, 7_u16, u32::MAX),
+            (2, 0, 43),
+            (4, 2, u32::MAX),
+            (8, 4, 101),
+            (8, 3, 102),
+            (16, 5, u32::MAX),
+            (32, 4, u32::MAX),
+        ] {
+            result.extend(tag.to_le_bytes());
+            result.extend(bits.to_le_bytes());
+            result.extend(id.to_le_bytes());
+        }
+        result
+    }
+
+    #[test]
+    fn a_match_precludes_fallback_even_when_the_mask_removes_every_right() {
+        let acl = acl();
+        for (spec, effective) in [
+            ("uid=42,gid=100", 7),
+            ("uid=43,gid=101", 0),
+            ("uid=44,gid=100", 0),
+            ("uid=44,gid=100,groups=101:102", 5),
+            ("uid=44,gid=101", 4),
+            ("uid=0,gid=0", 4),
+        ] {
+            let user = spec.parse().unwrap();
+            assert_eq!(
+                Permissions::evaluate(&DIR, &user, Some(&acl)),
+                Ok(Permissions::bits(effective)),
+                "{spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_records_never_grant_access_even_to_the_owner() {
+        let owner = "uid=42,gid=100".parse().unwrap();
+        let valid = acl();
+        let mut duplicate = valid.clone();
+        duplicate[40..44].copy_from_slice(&101_u32.to_le_bytes());
+        let mut missing_mask = valid.clone();
+        missing_mask.drain(44..52);
+        let mut wrong_mode = valid.clone();
+        wrong_mode[46] = 7;
+        for bytes in [
+            &valid[..valid.len() - 1],
+            &duplicate,
+            &missing_mask,
+            &wrong_mode,
+        ] {
+            assert_eq!(
+                Permissions::evaluate(&DIR, &owner, Some(bytes)),
+                Err(Error::Corrupt)
+            );
+        }
+    }
+}

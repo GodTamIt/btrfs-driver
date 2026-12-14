@@ -7,7 +7,7 @@ use std::{fs, io::Write};
 use btrfs_conformance::{Result, check_compat, generate_compat};
 
 #[test]
-#[ignore = "requires btrfs-progs 7.3, attr and a scratch filesystem supporting sparse files and xattrs"]
+#[ignore = "requires btrfs-progs 7.3, attr, acl and a scratch filesystem supporting sparse files and POSIX ACLs"]
 fn compatibility_matrix() -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let dir = scratch.path().join("images");
