@@ -28,6 +28,7 @@
 
 mod acl;
 mod checksum;
+mod compression;
 mod device;
 mod extent;
 mod file;
@@ -40,6 +41,7 @@ mod tree;
 mod volume;
 
 pub use acl::{AclKind, Credentials, Permissions};
+pub use compression::{Codec, Compression, Decoded};
 pub use device::ReadDevice;
 pub use namespace::{Entry, InodeId, Kind, Metadata, Timestamp};
 pub use superblock::SuperblockLocation;

@@ -159,6 +159,8 @@ impl Expected {
 pub(crate) struct Store {
     /// Address translation and replica retry for file data.
     pub(crate) storage: Storage,
+    /// Stream implementations shared by file reads and transaction validation.
+    pub(crate) codecs: crate::compression::Codecs,
     /// Checksum algorithm for metadata and file data.
     pub(crate) checksum: Checksum,
     /// Bytes per data sector.
@@ -177,10 +179,12 @@ impl Store {
         sb: &SuperBlock,
         capacity: u64,
         mode: ReadMode,
+        codecs: crate::compression::Codecs,
     ) -> Result<Self> {
         let node_size = sb.nodesize.get();
         let mut store = Self {
             storage: Storage::new(members, sb, mode)?,
+            codecs,
             writable_uuid: (mode == ReadMode::RequireAgreement).then(OnceLock::new),
             checksum: Checksum(sb.csum_type),
             sector: sb.sectorsize.get().into(),
@@ -545,7 +549,7 @@ mod tests {
         );
         let device = Disk(File::open(image).unwrap());
         let (members, sb) = Members::assemble(vec![Box::new(device)]).await.unwrap();
-        let store = Store::open(members, &sb, 1 << 20, ReadMode::Recover)
+        let store = Store::open(members, &sb, 1 << 20, ReadMode::Recover, Default::default())
             .await
             .unwrap();
         let key = Tree::roots(&sb).0;

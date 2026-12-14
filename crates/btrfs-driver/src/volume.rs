@@ -35,6 +35,7 @@ pub struct OpenOptions {
     root: Option<u64>,
     credential: Option<Credentials>,
     capacity: u64,
+    codecs: crate::compression::Codecs,
 }
 
 impl Default for OpenOptions {
@@ -43,11 +44,41 @@ impl Default for OpenOptions {
             root: None,
             credential: None,
             capacity: 32 << 20,
+            codecs: Default::default(),
         }
     }
 }
 
 impl OpenOptions {
+    /// Replaces the decoder for one stream format. Other formats keep their
+    /// current backends. Clones share the installed backend, not future changes.
+    /// See [`crate::Compression`] for an example.
+    #[must_use]
+    pub fn compression(
+        mut self,
+        codec: crate::Codec,
+        backend: impl crate::Compression + 'static,
+    ) -> Self {
+        self.codecs.set(codec, backend);
+        self
+    }
+
+    /// Locks an offline image for editing with the configured decoders and cache.
+    /// No Unix access policy applies to the privileged editor.
+    ///
+    /// # Errors
+    /// Rejects a credential or a root other than the top-level filesystem.
+    /// See [`crate::Transaction::open_image`] for image requirements.
+    pub async fn open_transaction(
+        self,
+        path: impl AsRef<std::path::Path>,
+    ) -> std::result::Result<crate::Transaction, crate::WriteError> {
+        if self.credential.is_some() || self.root.is_some_and(|id| id != FS_TREE_OBJECTID) {
+            return Err(crate::WriteError::Unsupported);
+        }
+        crate::Transaction::open_with(self, path.as_ref()).await
+    }
+
     /// Selects the default subvolume and a 32 MiB metadata cache.
     pub fn new() -> Self {
         Self::default()
@@ -119,7 +150,7 @@ impl OpenOptions {
         sb: btrfs_diskformat::SuperBlock,
         mode: ReadMode,
     ) -> Result<Volume> {
-        let store = Store::open(members, &sb, self.capacity, mode).await?;
+        let store = Store::open(members, &sb, self.capacity, mode, self.codecs).await?;
         let roots = Tree::roots(&sb);
         let selected = match self.root {
             None if sb.incompat_flags.get() & IncompatFlags::DEFAULT_SUBVOL.bits() == 0 => {
@@ -300,7 +331,7 @@ impl Volume {
         }
         let key = (object.number, KeyType::ExtentData as u8, 0);
         let bytes = object.tree().get(store, key).await?.ok_or(Error::Corrupt)?;
-        Extents::link(&bytes, metadata.size, store.sector)
+        Extents::link(&bytes, metadata.size, store.sector, &store.codecs)
     }
 
     /// Lists `user.*` attribute names in bytewise order, without trailing NULs.
@@ -386,7 +417,7 @@ impl Volume {
         }
         let key = |start| (object.number, KeyType::ExtentData as u8, start);
         let end = offset + len as u64;
-        let mut extents = Extents::for_range(offset..end);
+        let mut extents = Extents::for_range(offset..end, &store.codecs);
         let tree = object.tree();
         // Only a complete pass can distinguish a hole from a missing extent.
         // The device is immutable, so later reads need only the requested range.

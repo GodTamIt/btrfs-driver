@@ -2,9 +2,8 @@ use std::ops::Range;
 
 use btrfs_diskformat::{CompressionType, FileExtentItem, FileExtentItemHeader, FileExtentType};
 use zerocopy::TryFromBytes;
-use zlib_rs::{Inflate, InflateFlush, Status};
 
-use crate::{Error, Result, file::Data, storage::Logical};
+use crate::{Codec, Decoded, Error, Result, compression::Codecs, file::Data, storage::Logical};
 
 /// Btrfs compresses at most 128 KiB at a time, even for a larger file range.
 const MAX_COMPRESSED: u64 = 128 << 10;
@@ -32,6 +31,7 @@ struct Extent {
 #[derive(Default)]
 pub(crate) struct Extents {
     items: Vec<Extent>,
+    codecs: Codecs,
     range: Option<Range<u64>>,
     end: u64,
     allocated: u64,
@@ -39,8 +39,9 @@ pub(crate) struct Extents {
 
 impl Extents {
     /// Validates all supplied records but retains only those needed for `range`.
-    pub(crate) fn for_range(range: Range<u64>) -> Self {
+    pub(crate) fn for_range(range: Range<u64>, codecs: &Codecs) -> Self {
         Self {
+            codecs: codecs.clone(),
             range: Some(range),
             ..Self::default()
         }
@@ -48,7 +49,7 @@ impl Extents {
 
     /// Decodes an inline link. Some formatters include a terminating NUL
     /// outside the inode's reported size but within its allocation.
-    pub(crate) fn link(bytes: &[u8], size: u64, sector: u64) -> Result<Vec<u8>> {
+    pub(crate) fn link(bytes: &[u8], size: u64, sector: u64, codecs: &Codecs) -> Result<Vec<u8>> {
         let (header, _) =
             FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
         if header.extent_type != FileExtentType::Inline {
@@ -58,7 +59,7 @@ impl Extents {
         if size == 0 || !matches!(stored.checked_sub(size), Some(0 | 1)) {
             return Err(Error::Corrupt);
         }
-        let mut extents = Self::default();
+        let mut extents = Self::for_range(0..stored, codecs);
         extents.push(0, stored, bytes, sector)?;
         let Source::Inline(mut target) = extents.items.pop().ok_or(Error::Corrupt)?.source else {
             return Err(Error::Corrupt);
@@ -99,7 +100,7 @@ impl Extents {
                         ram: len as usize,
                         sector: sector as usize,
                     }
-                    .decode(inline, 1)?
+                    .decode(inline, 1, &self.codecs)?
                 };
                 (len, Source::Inline(contents))
             }
@@ -173,7 +174,7 @@ impl Extents {
                 } => {
                     let mut input = vec![0; *stored];
                     read(data, *addr, &mut input).await?;
-                    let decoded = encoding.decode(&input, encoding.sector)?;
+                    let decoded = encoding.decode(&input, encoding.sector, &self.codecs)?;
                     let bytes = decoded.get(slice.clone()).ok_or(Error::Corrupt)?;
                     let start = skip as usize;
                     let part_bytes = bytes.get(start..start + part.len()).ok_or(Error::Corrupt)?;
@@ -258,7 +259,7 @@ struct Encoding {
 impl Encoding {
     /// Consumes one complete stream. Both lengths are recorded in whole
     /// sectors for disk extents and in exact bytes for inline data.
-    fn decode(&self, input: &[u8], alignment: usize) -> Result<Vec<u8>> {
+    fn decode(&self, input: &[u8], alignment: usize, codecs: &Codecs) -> Result<Vec<u8>> {
         // Linux can compress a whole sector even when the inline item
         // charges only the file's short prefix. Never expose the padding.
         let limit = if alignment == 1 {
@@ -266,36 +267,14 @@ impl Encoding {
         } else {
             self.ram
         };
-        let mut output = Vec::new();
-        let consumed = match self.codec {
+        let mut output = vec![0; limit];
+        let Decoded { consumed, written } = match self.codec {
             CompressionType::None => return Err(Error::Corrupt),
-            CompressionType::Zlib => {
-                output.resize(limit, 0);
-                let mut stream = Inflate::new(true, 15);
-                if stream.decompress(input, &mut output, InflateFlush::Finish)
-                    != Ok(Status::StreamEnd)
-                {
-                    return Err(Error::Corrupt);
-                }
-                output.truncate(stream.total_out() as usize);
-                stream.total_in() as usize
-            }
-            CompressionType::Zstd => {
-                let header = zstd_rs::FrameHeader::parse(input).map_err(|_| Error::Corrupt)?;
-                if header.window_size > MAX_COMPRESSED {
-                    return Err(Error::Corrupt);
-                }
-                zstd_rs::Decompressor::new()
-                    .decompress_frame(input, None, limit, &mut output)
-                    .map_err(|_| Error::Corrupt)?
-            }
-            CompressionType::Lzo => {
-                output.resize(limit, 0);
-                let (used, written) = self.lzo(input, &mut output)?;
-                output.truncate(written);
-                used
-            }
+            CompressionType::Lzo => self.lzo(input, &mut output, codecs)?,
+            CompressionType::Zlib => codecs.decode(Codec::Zlib, input, &mut output)?,
+            CompressionType::Zstd => codecs.decode(Codec::Zstd, input, &mut output)?,
         };
+        output.truncate(written);
         if alignment == 1 && output.len() == self.sector {
             output.truncate(self.ram);
         }
@@ -309,7 +288,7 @@ impl Encoding {
 
     /// The total length includes its own header. Each subsequent length
     /// counts only the LZO1X payload for one sector of decoded data.
-    fn lzo(&self, input: &[u8], output: &mut [u8]) -> Result<(usize, usize)> {
+    fn lzo(&self, input: &[u8], output: &mut [u8], codecs: &Codecs) -> Result<Decoded> {
         fn length(bytes: &[u8]) -> Result<usize> {
             let word = bytes.first_chunk().ok_or(Error::Corrupt)?;
             Ok(u32::from_le_bytes(*word) as usize)
@@ -328,7 +307,11 @@ impl Encoding {
             pos += 4;
             let segment = frame[pos..].get(..len).ok_or(Error::Corrupt)?;
             pos += len;
-            let n = lzo::decompress_into(segment, sector).map_err(|_| Error::Corrupt)?;
+            let result = codecs.decode(Codec::Lzo, segment, sector)?;
+            if result.consumed != len {
+                return Err(Error::Corrupt);
+            }
+            let n = result.written;
             // A length word cannot straddle two stored sectors. mkfs can
             // include this padding in the total even after the last segment.
             let remaining = self.sector - pos % self.sector;
@@ -347,7 +330,10 @@ impl Encoding {
         if pos != total {
             return Err(Error::Corrupt);
         }
-        Ok((total, written))
+        Ok(Decoded {
+            consumed: total,
+            written,
+        })
     }
 }
 
@@ -526,7 +512,7 @@ mod tests {
         let mut stream = vec![0; SECTOR as usize];
         assert_eq!(
             encoder.compress(&contents, &mut stream, zlib_rs::DeflateFlush::Finish),
-            Ok(Status::StreamEnd)
+            Ok(zlib_rs::Status::StreamEnd)
         );
         stream.truncate(encoder.total_out() as usize);
         let mut out = [1; 3];
@@ -584,17 +570,23 @@ mod tests {
             ram: 4096,
             sector: 4096,
         };
-        assert_eq!(encoding.decode(&stream, 4096).unwrap(), vec![b'x'; 4096]);
+        assert_eq!(
+            encoding.decode(&stream, 4096, &Codecs::default()).unwrap(),
+            vec![b'x'; 4096]
+        );
         stream.extend_from_slice(&LZO[4..]);
         stream[..4].copy_from_slice(&4109u32.to_le_bytes());
         stream.resize(8192, 0);
         encoding.ram = 8192;
-        let decoded = encoding.decode(&stream, 4096).unwrap();
+        let decoded = encoding.decode(&stream, 4096, &Codecs::default()).unwrap();
         assert_eq!(&decoded[4094..], b"xxhello");
         for pos in [0, 4, 4096] {
             let mut invalid = stream.clone();
             invalid[pos..pos + 4].fill(0xff);
-            assert_eq!(encoding.decode(&invalid, 4096), Err(Error::Corrupt));
+            assert_eq!(
+                encoding.decode(&invalid, 4096, &Codecs::default()),
+                Err(Error::Corrupt)
+            );
         }
     }
 

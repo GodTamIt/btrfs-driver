@@ -101,10 +101,15 @@ impl Transaction {
     /// Returns an error for a busy image, a non-regular path, inconsistent
     /// superblock mirrors or an unsupported allocation or tree layout.
     pub async fn open_image(path: impl AsRef<Path>) -> Result<Self> {
-        let image = ExclusiveImage::open(path.as_ref()).await?;
+        OpenOptions::new().open_transaction(path).await
+    }
+
+    /// Opens an eligible image after checking the requested mount policy.
+    pub(crate) async fn open_with(options: OpenOptions, path: &Path) -> Result<Self> {
+        let image = ExclusiveImage::open(path).await?;
         let (members, sb) = Members::assemble(vec![Box::new(image.reader())]).await?;
         let primary = Catalog::primary(&image.reader(), &sb).await?;
-        let base = OpenOptions::new()
+        let base = options
             .assemble(members, sb, ReadMode::RequireAgreement)
             .await?;
         let catalog = Catalog::load(primary, &sb, &base.data.store).await?;

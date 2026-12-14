@@ -198,7 +198,7 @@ impl Catalog {
         }
         let mut remaining: BTreeSet<_> = sectors.keys().copied().collect();
         let mut current = None;
-        let mut extents = Extents::for_range(0..0);
+        let mut extents = Extents::for_range(0..0, &store.codecs);
         for (&(number, kind, offset), bytes) in files {
             if !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&number) {
                 return Err(WriteError::Unsupported);
@@ -218,12 +218,12 @@ impl Catalog {
                             let link = files
                                 .get(&(number, KeyType::ExtentData as u8, 0))
                                 .ok_or(Error::Corrupt)?;
-                            Extents::link(link, inode.size.get(), store.sector)?;
+                            Extents::link(link, inode.size.get(), store.sector, &store.codecs)?;
                             Some((number, inode.nbytes.get(), inode.nbytes.get()))
                         }
                         _ => return Err(WriteError::Unsupported),
                     };
-                    extents = Extents::for_range(0..0);
+                    extents = Extents::for_range(0..0, &store.codecs);
                 }
                 Ok(KeyType::ExtentData) => {
                     let (id, size, _) = current.ok_or(Error::Corrupt)?;
