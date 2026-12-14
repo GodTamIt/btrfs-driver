@@ -12,12 +12,19 @@ async-channel.workspace = true
 async-trait.workspace = true
 futures-lite.workspace = true
 btrfs-diskformat.workspace = true
+blake2.workspace = true
 crc.workspace = true
+lzo.workspace = true
+miniz_oxide.workspace = true
+moka.workspace = true
+zstd-rs.workspace = true
+sha2.workspace = true
+xxhash-rust.workspace = true
 zerocopy.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 [lints]
 workspace = true

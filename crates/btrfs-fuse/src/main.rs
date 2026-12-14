@@ -8,11 +8,19 @@ mod linux;
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let (Some(image), Some(mountpoint), None) = (args.next(), args.next(), args.next()) else {
-        eprintln!("usage: btrfs-fuse IMAGE MOUNTPOINT");
+    let image = args.next();
+    let mountpoint = args.next();
+    let subvolume = args
+        .next()
+        .map(|id| id.to_string_lossy().parse())
+        .transpose();
+    let (Some(image), Some(mountpoint), Ok(subvolume), None) =
+        (image, mountpoint, subvolume, args.next())
+    else {
+        eprintln!("usage: btrfs-fuse IMAGE MOUNTPOINT [SUBVOLUME_ID]");
         return ExitCode::FAILURE;
     };
-    match linux::mount(image.as_ref(), mountpoint.as_ref()) {
+    match linux::mount(image.as_ref(), mountpoint.as_ref(), subvolume) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("btrfs-fuse: {error}");

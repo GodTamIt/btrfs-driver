@@ -1,4 +1,4 @@
-//! Read-only access to the top-level subvolume of a single-device Btrfs filesystem.
+//! Read-only access to subvolumes of a single-device Btrfs filesystem.
 //!
 //! [`Volume::open`] accepts any [`ReadDevice`]. The device must remain unchanged
 //! for the lifetime of the volume. [`Volume::open_image`] opens an image file
@@ -17,24 +17,28 @@
 //!
 //! let image = std::env::args_os().nth(1).ok_or("expected an image")?;
 //! let volume = Volume::open_image(image).await?;
-//! for entry in volume.entries(volume.root())? {
-//!     let metadata = volume.metadata(entry.id)?;
+//! for entry in volume.entries(volume.root()).await? {
+//!     let metadata = volume.metadata(entry.id).await?;
 //!     println!("{}\t{}", metadata.size, String::from_utf8_lossy(&entry.name));
 //! }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! # }).unwrap();
 //! ```
 
+mod checksum;
 mod device;
+mod extent;
 mod file;
+mod namespace;
 mod storage;
 mod superblock;
 mod tree;
 mod volume;
 
 pub use device::ReadDevice;
+pub use namespace::{Entry, InodeId, Kind, Metadata, Timestamp};
 pub use superblock::SuperblockLocation;
-pub use volume::{Entry, InodeId, Kind, Metadata, Volume};
+pub use volume::{OpenOptions, Volume};
 
 /// An error returned by a device or filesystem operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +47,7 @@ pub enum Error {
     Io,
     /// A checksum or structural check failed.
     Corrupt,
-    /// The volume uses an unsupported feature or exceeds the indexing limit.
+    /// The volume or requested operation requires an unsupported feature.
     Unsupported,
     /// The requested name or inode does not exist in this volume.
     NotFound,

@@ -1,0 +1,603 @@
+use std::ops::Range;
+
+use btrfs_diskformat::{CompressionType, FileExtentItem, FileExtentItemHeader, FileExtentType};
+use miniz_oxide::inflate::{
+    TINFLStatus,
+    core::{DecompressorOxide, decompress, inflate_flags},
+};
+use zerocopy::TryFromBytes;
+
+use crate::{Error, Result, file::Data, storage::Logical};
+
+/// Btrfs compresses at most 128 KiB at a time, even for a larger file range.
+const MAX_COMPRESSED: u64 = 128 << 10;
+
+enum Source {
+    Inline(Vec<u8>),
+    Disk(Logical),
+    Compressed {
+        addr: Logical,
+        stored: usize,
+        encoding: Encoding,
+        slice: Range<usize>,
+    },
+    Prealloc,
+    Hole,
+}
+
+struct Extent {
+    start: u64,
+    end: u64,
+    source: Source,
+}
+
+/// Ordered, non-overlapping ranges in one file. Gaps are implicit holes.
+#[derive(Default)]
+pub(crate) struct Extents {
+    items: Vec<Extent>,
+    range: Option<Range<u64>>,
+    end: u64,
+    allocated: u64,
+}
+
+impl Extents {
+    /// Validates all supplied records but retains only those needed for `range`.
+    pub(crate) fn for_range(range: Range<u64>) -> Self {
+        Self {
+            range: Some(range),
+            ..Self::default()
+        }
+    }
+
+    /// Appends a file extent item at byte offset `start`. The first item can
+    /// start anywhere. Unwritten preallocation may lie wholly beyond EOF.
+    pub(crate) fn push(&mut self, start: u64, size: u64, bytes: &[u8], sector: u64) -> Result<()> {
+        let (header, inline) =
+            FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+        if header.encryption != 0 || header.other_encoding.get() != 0 {
+            return Err(Error::Unsupported);
+        }
+        if !sector.is_power_of_two() || !(4096..=65536).contains(&sector) || self.end > start {
+            return Err(Error::Corrupt);
+        }
+        let (end, source) = match header.extent_type {
+            FileExtentType::Inline => {
+                if start != 0
+                    || size == 0
+                    || size > sector
+                    || header.ram_bytes.get() != size
+                    || inline.len() as u64 > sector
+                {
+                    return Err(Error::Corrupt);
+                }
+                let contents = if header.compression == CompressionType::None {
+                    if inline.len() as u64 != size {
+                        return Err(Error::Corrupt);
+                    }
+                    inline.to_vec()
+                } else {
+                    Encoding {
+                        codec: header.compression,
+                        ram: size as usize,
+                        sector: sector as usize,
+                    }
+                    .decode(inline, 1)?
+                };
+                (size, Source::Inline(contents))
+            }
+            FileExtentType::Regular | FileExtentType::Prealloc => {
+                let item =
+                    FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+                let end = start
+                    .checked_add(item.num_bytes.get())
+                    .ok_or(Error::Corrupt)?;
+                (end, Source::from_item(&item, start, size, sector)?)
+            }
+        };
+        self.end = end;
+        if !matches!(source, Source::Hole) {
+            self.allocated += end - start;
+        }
+        if self
+            .range
+            .as_ref()
+            .is_none_or(|r| start < r.end && end > r.start)
+        {
+            self.items.push(Extent { start, end, source });
+        }
+        Ok(())
+    }
+
+    /// Returns the bytes charged to the inode by these items. Compressed
+    /// ranges count at their decoded length, including final sector padding
+    /// except for inline data. A shared extent contributes only its slice.
+    pub(crate) fn allocated(&self) -> u64 {
+        self.allocated
+    }
+
+    /// Fills a range already clipped to the file size. The caller supplies
+    /// all items intersecting the range, including any starting before it.
+    pub(crate) async fn read(&self, data: &Data, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.read_with(data, offset, out, Data::read).await
+    }
+
+    /// Reads stored bytes through `read`, which verifies complete sectors
+    /// before returning, including the padding after a compressed stream.
+    async fn read_with<R: ?Sized>(
+        &self,
+        data: &R,
+        offset: u64,
+        out: &mut [u8],
+        read: impl AsyncFn(&R, Logical, &mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let end = offset.checked_add(out.len() as u64).ok_or(Error::Corrupt)?;
+        out.fill(0);
+        let first = self.items.partition_point(|extent| extent.end <= offset);
+        for extent in self.items[first..]
+            .iter()
+            .take_while(|extent| extent.start < end)
+        {
+            let from = extent.start.max(offset);
+            let to = extent.end.min(end);
+            let part = &mut out[(from - offset) as usize..(to - offset) as usize];
+            let skip = from - extent.start;
+            match &extent.source {
+                Source::Inline(bytes) => part.copy_from_slice(&bytes[skip as usize..to as usize]),
+                Source::Disk(addr) => read(data, Logical(addr.0 + skip), part).await?,
+                Source::Compressed {
+                    addr,
+                    stored,
+                    encoding,
+                    slice,
+                } => {
+                    let mut input = vec![0; *stored];
+                    read(data, *addr, &mut input).await?;
+                    let decoded = encoding.decode(&input, encoding.sector)?;
+                    let bytes = decoded.get(slice.clone()).ok_or(Error::Corrupt)?;
+                    let start = skip as usize;
+                    let part_bytes = bytes.get(start..start + part.len()).ok_or(Error::Corrupt)?;
+                    part.copy_from_slice(part_bytes);
+                }
+                Source::Prealloc | Source::Hole => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Source {
+    /// Validates both address spaces before applying an offset. For compressed
+    /// data the offset is relative to the decoded bytes, never the disk address.
+    fn from_item(item: &FileExtentItem, start: u64, size: u64, sector: u64) -> Result<Self> {
+        let disk = item.disk_bytenr.get();
+        let stored = item.disk_num_bytes.get();
+        let offset = item.offset.get();
+        let len = item.num_bytes.get();
+        let ram = item.ram_bytes.get();
+        let prealloc = item.extent_type == FileExtentType::Prealloc;
+        if len == 0
+            || ![start, len, disk, stored, offset]
+                .iter()
+                .all(|n| n.is_multiple_of(sector))
+        {
+            return Err(Error::Corrupt);
+        }
+        if disk == 0 {
+            if prealloc || stored != 0 || offset != 0 || item.compression != CompressionType::None {
+                return Err(Error::Corrupt);
+            }
+            return Ok(Self::Hole);
+        }
+        if stored == 0
+            || disk.checked_add(stored).is_none()
+            || offset.checked_add(len).is_none_or(|end| end > ram)
+            || (!prealloc && start >= size)
+        {
+            return Err(Error::Corrupt);
+        }
+        if item.compression == CompressionType::None {
+            if stored != ram {
+                return Err(Error::Corrupt);
+            }
+            return Ok(if prealloc {
+                Self::Prealloc
+            } else {
+                Self::Disk(Logical(disk + offset))
+            });
+        }
+        if prealloc
+            || stored > MAX_COMPRESSED
+            || ram > MAX_COMPRESSED
+            || !ram.is_multiple_of(sector)
+        {
+            return Err(Error::Corrupt);
+        }
+        // mkfs rounds ram_bytes up to a sector, but can end the stream at EOF.
+        let visible = len.min(size - start);
+        Ok(Self::Compressed {
+            addr: Logical(disk),
+            stored: stored as usize,
+            encoding: Encoding {
+                codec: item.compression,
+                ram: ram as usize,
+                sector: sector as usize,
+            },
+            slice: offset as usize..(offset + visible) as usize,
+        })
+    }
+}
+
+/// Bounds for one compressed stream, not just the slice used by this file.
+struct Encoding {
+    codec: CompressionType,
+    ram: usize,
+    sector: usize,
+}
+
+impl Encoding {
+    /// Consumes one complete stream. Both lengths are recorded in whole
+    /// sectors for disk extents and in exact bytes for inline data.
+    fn decode(&self, input: &[u8], alignment: usize) -> Result<Vec<u8>> {
+        let mut output = Vec::new();
+        let consumed = match self.codec {
+            CompressionType::None => return Err(Error::Corrupt),
+            CompressionType::Zlib => {
+                output.resize(self.ram, 0);
+                let flags = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
+                    | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+                let (status, used, written) = decompress(
+                    &mut Box::<DecompressorOxide>::default(),
+                    input,
+                    &mut output,
+                    0,
+                    flags,
+                );
+                if status != TINFLStatus::Done {
+                    return Err(Error::Corrupt);
+                }
+                output.truncate(written);
+                used
+            }
+            CompressionType::Zstd => {
+                let header = zstd_rs::FrameHeader::parse(input).map_err(|_| Error::Corrupt)?;
+                if header.window_size > MAX_COMPRESSED {
+                    return Err(Error::Corrupt);
+                }
+                zstd_rs::Decompressor::new()
+                    .decompress_frame(input, None, self.ram, &mut output)
+                    .map_err(|_| Error::Corrupt)?
+            }
+            CompressionType::Lzo => {
+                output.resize(self.ram, 0);
+                let (used, written) = self.lzo(input, &mut output)?;
+                output.truncate(written);
+                used
+            }
+        };
+        if consumed.next_multiple_of(alignment) != input.len()
+            || output.len().next_multiple_of(alignment) != self.ram
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(output)
+    }
+
+    /// The total length includes its own header. Each subsequent length
+    /// counts only the LZO1X payload for one sector of decoded data.
+    fn lzo(&self, input: &[u8], output: &mut [u8]) -> Result<(usize, usize)> {
+        fn length(bytes: &[u8]) -> Result<usize> {
+            let word = bytes.first_chunk().ok_or(Error::Corrupt)?;
+            Ok(u32::from_le_bytes(*word) as usize)
+        }
+
+        let total = length(input)?;
+        let frame = input.get(..total).ok_or(Error::Corrupt)?;
+        let mut pos = 4;
+        let mut written = 0;
+        for sector in output.chunks_mut(self.sector) {
+            let len = length(frame.get(pos..).ok_or(Error::Corrupt)?)?;
+            // The LZO1X compressor can expand an incompressible sector.
+            if len > self.sector + self.sector / 16 + 64 + 3 {
+                return Err(Error::Corrupt);
+            }
+            pos += 4;
+            let segment = frame[pos..].get(..len).ok_or(Error::Corrupt)?;
+            pos += len;
+            let n = lzo::decompress_into(segment, sector).map_err(|_| Error::Corrupt)?;
+            // A length word cannot straddle two stored sectors. mkfs can
+            // include this padding in the total even after the last segment.
+            let remaining = self.sector - pos % self.sector;
+            if remaining < 4 && pos < total {
+                let pad = frame[pos..].get(..remaining).ok_or(Error::Corrupt)?;
+                if pad.iter().any(|&byte| byte != 0) {
+                    return Err(Error::Corrupt);
+                }
+                pos += remaining;
+            }
+            if n == 0 || (n != sector.len() && pos != total) {
+                return Err(Error::Corrupt);
+            }
+            written += n;
+        }
+        if pos != total {
+            return Err(Error::Corrupt);
+        }
+        Ok((total, written))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_lite::future::block_on;
+    use zerocopy::IntoBytes;
+
+    use super::*;
+
+    const SECTOR: u64 = 4096;
+    const DISK: u64 = 1 << 20;
+    const LZO: &[u8] = b"\x11\0\0\0\x09\0\0\0\x16hello\x11\0\0";
+    const ZSTD: &[u8] = b"\x28\xb5\x2f\xfd\x20\x05\x29\0\0hello";
+    const ZLIB: &[u8] = b"\x78\x9c\xcb\x48\xcd\xc9\xc9\x07\0\x06\x2c\x02\x15";
+
+    fn regular() -> FileExtentItem {
+        FileExtentItem {
+            generation: 1.into(),
+            extent_type: FileExtentType::Regular,
+            compression: CompressionType::None,
+            encryption: 0,
+            other_encoding: 0.into(),
+            disk_bytenr: DISK.into(),
+            disk_num_bytes: SECTOR.into(),
+            ram_bytes: SECTOR.into(),
+            offset: 0.into(),
+            num_bytes: SECTOR.into(),
+        }
+    }
+
+    fn inline(codec: CompressionType, data: &[u8], size: u64) -> Result<Extents> {
+        let header = FileExtentItemHeader {
+            generation: 1.into(),
+            extent_type: FileExtentType::Inline,
+            compression: codec,
+            encryption: 0,
+            other_encoding: 0.into(),
+            ram_bytes: size.into(),
+        };
+        let mut extents = Extents::default();
+        let item = [header.as_bytes(), data].concat();
+        extents.push(0, size, &item, SECTOR)?;
+        Ok(extents)
+    }
+
+    async fn no_read(_: &(), _: Logical, _: &mut [u8]) -> Result<()> {
+        panic!("unexpected data read")
+    }
+
+    #[test]
+    fn inline_streams_are_exact_and_charged_at_decoded_size() {
+        for (codec, bytes) in [
+            (CompressionType::Zlib, ZLIB),
+            (CompressionType::Zstd, ZSTD),
+            (CompressionType::Lzo, LZO),
+            (CompressionType::None, b"hello"),
+        ] {
+            let extents = inline(codec, bytes, 5).unwrap();
+            assert_eq!(extents.allocated(), 5);
+            let mut out = [0; 3];
+            block_on(extents.read_with(&(), 1, &mut out, no_read)).unwrap();
+            assert_eq!(&out, b"ell");
+            for size in [4, 6, u64::MAX] {
+                assert!(matches!(inline(codec, bytes, size), Err(Error::Corrupt)));
+            }
+            for end in 0..bytes.len() {
+                assert!(matches!(
+                    inline(codec, &bytes[..end], 5),
+                    Err(Error::Corrupt)
+                ));
+            }
+            let extra = [bytes, &[0]].concat();
+            assert!(matches!(inline(codec, &extra, 5), Err(Error::Corrupt)));
+        }
+    }
+
+    #[test]
+    fn gaps_holes_and_unwritten_ranges_need_no_data_sectors() {
+        let hole = FileExtentItem {
+            disk_bytenr: 0.into(),
+            disk_num_bytes: 0.into(),
+            ..regular()
+        };
+        let unwritten = FileExtentItem {
+            extent_type: FileExtentType::Prealloc,
+            ..regular()
+        };
+        let size = 3 * SECTOR;
+        let mut extents = Extents::default();
+        extents.push(SECTOR, size, hole.as_bytes(), SECTOR).unwrap();
+        extents
+            .push(2 * SECTOR, size, unwritten.as_bytes(), SECTOR)
+            .unwrap();
+        extents
+            .push(4 * SECTOR, size, unwritten.as_bytes(), SECTOR)
+            .unwrap();
+        assert_eq!(extents.allocated(), 2 * SECTOR);
+        let mut out = vec![1; size as usize];
+        block_on(extents.read_with(&(), 0, &mut out, no_read)).unwrap();
+        assert!(out.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn regular_slice_reads_only_its_intersection() {
+        let item = FileExtentItem {
+            offset: SECTOR.into(),
+            ram_bytes: (2 * SECTOR).into(),
+            disk_num_bytes: (2 * SECTOR).into(),
+            ..regular()
+        };
+        let mut extents = Extents::default();
+        extents
+            .push(2 * SECTOR, 4 * SECTOR, item.as_bytes(), SECTOR)
+            .unwrap();
+        let mut out = [1; 5];
+        block_on(
+            extents.read_with(&(), 3 * SECTOR - 2, &mut out, async |_, addr, buf| {
+                assert_eq!(addr.0, DISK + 2 * SECTOR - 2);
+                buf.copy_from_slice(b"ab");
+                Ok(())
+            }),
+        )
+        .unwrap();
+        assert_eq!(&out, b"ab\0\0\0");
+        assert_eq!(extents.allocated(), SECTOR);
+    }
+
+    #[test]
+    fn compressed_slice_reads_the_whole_stream_before_applying_both_offsets() {
+        let item = FileExtentItem {
+            compression: CompressionType::Zlib,
+            ram_bytes: (3 * SECTOR).into(),
+            offset: SECTOR.into(),
+            num_bytes: (2 * SECTOR).into(),
+            ..regular()
+        };
+        let mut extents = Extents::default();
+        let start = 7 * SECTOR;
+        extents
+            .push(start, start + SECTOR + 2, item.as_bytes(), SECTOR)
+            .unwrap();
+        assert_eq!(extents.allocated(), 2 * SECTOR);
+        let mut contents = vec![0; 2 * SECTOR as usize];
+        contents.extend_from_slice(b"xy");
+        let stream = miniz_oxide::deflate::compress_to_vec_zlib(&contents, 6);
+        let mut out = [1; 3];
+        let offset = start + SECTOR - 1;
+        block_on(
+            extents.read_with(&stream[..], offset, &mut out, async |input, addr, buf| {
+                assert_eq!(addr.0, DISK);
+                assert_eq!(buf.len() as u64, SECTOR);
+                buf[..input.len()].copy_from_slice(input);
+                Ok(())
+            }),
+        )
+        .unwrap();
+        assert_eq!(&out, b"\0xy");
+        let failure = extents.read_with(&(), offset, &mut out, async |_, _, _| Err(Error::Io));
+        assert_eq!(block_on(failure), Err(Error::Io));
+    }
+
+    #[test]
+    fn prefix_reads_reject_short_streams_even_when_the_prefix_is_present() {
+        for (compression, stream) in [
+            (CompressionType::Zlib, ZLIB),
+            (CompressionType::Zstd, ZSTD),
+            (CompressionType::Lzo, LZO),
+        ] {
+            let item = FileExtentItem {
+                compression,
+                ..regular()
+            };
+            let mut extents = Extents::default();
+            extents.push(0, 6, item.as_bytes(), SECTOR).unwrap();
+            let mut out = [0];
+            let result = block_on(
+                extents.read_with(stream, 0, &mut out, async |input, _, buf| {
+                    buf[..input.len()].copy_from_slice(input);
+                    Ok(())
+                }),
+            );
+            assert_eq!(result, Err(Error::Corrupt));
+        }
+    }
+
+    #[test]
+    fn lzo_segment_headers_skip_the_last_three_bytes_of_a_sector() {
+        // A 4061-byte literal run followed by a 35-byte match ends at 4093.
+        let mut stream = vec![0; 8 + 16];
+        stream[4..8].copy_from_slice(&4085u32.to_le_bytes());
+        stream.push(218);
+        stream.extend([b'x'; 4061]);
+        stream.extend([32, 2, 0, 0, 17, 0, 0]);
+        stream.extend([0; 3]);
+        stream[..4].copy_from_slice(&4096u32.to_le_bytes());
+        let mut encoding = Encoding {
+            codec: CompressionType::Lzo,
+            ram: 4096,
+            sector: 4096,
+        };
+        assert_eq!(encoding.decode(&stream, 4096).unwrap(), vec![b'x'; 4096]);
+        stream.extend_from_slice(&LZO[4..]);
+        stream[..4].copy_from_slice(&4109u32.to_le_bytes());
+        stream.resize(8192, 0);
+        encoding.ram = 8192;
+        let decoded = encoding.decode(&stream, 4096).unwrap();
+        assert_eq!(&decoded[4094..], b"xxhello");
+        for pos in [0, 4, 4096] {
+            let mut invalid = stream.clone();
+            invalid[pos..pos + 4].fill(0xff);
+            assert_eq!(encoding.decode(&invalid, 4096), Err(Error::Corrupt));
+        }
+    }
+
+    #[test]
+    fn rejects_wrapping_misaligned_or_out_of_bounds_records() {
+        let too_large = MAX_COMPRESSED + SECTOR;
+        let last_sector = u64::MAX - SECTOR + 1;
+        let prealloc = FileExtentItem {
+            extent_type: FileExtentType::Prealloc,
+            ..regular()
+        };
+        let compressed = FileExtentItem {
+            compression: CompressionType::Zstd,
+            ..regular()
+        };
+        let mut extents = Extents::default();
+        for item in [
+            FileExtentItem {
+                disk_bytenr: last_sector.into(),
+                ..prealloc
+            },
+            FileExtentItem {
+                disk_bytenr: 0.into(),
+                disk_num_bytes: 0.into(),
+                ..prealloc
+            },
+            FileExtentItem {
+                offset: SECTOR.into(),
+                ..prealloc
+            },
+            FileExtentItem {
+                compression: CompressionType::Lzo,
+                ..prealloc
+            },
+            FileExtentItem {
+                offset: last_sector.into(),
+                ..compressed
+            },
+            FileExtentItem {
+                offset: 1.into(),
+                ..compressed
+            },
+            FileExtentItem {
+                disk_num_bytes: too_large.into(),
+                ..compressed
+            },
+            FileExtentItem {
+                ram_bytes: too_large.into(),
+                ..compressed
+            },
+        ] {
+            assert_eq!(
+                extents.push(0, SECTOR, item.as_bytes(), SECTOR),
+                Err(Error::Corrupt)
+            );
+        }
+        assert_eq!(
+            extents.push(last_sector, u64::MAX, regular().as_bytes(), SECTOR),
+            Err(Error::Corrupt)
+        );
+        assert_eq!(extents.allocated(), 0);
+    }
+}

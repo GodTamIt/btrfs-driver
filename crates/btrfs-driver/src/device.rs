@@ -3,7 +3,7 @@ use std::{fs::File, io, path::Path, sync::Arc, thread};
 use async_channel::{Sender, bounded};
 use async_trait::async_trait;
 
-use crate::{Error, Result, Volume};
+use crate::{Error, OpenOptions, Result, Volume};
 
 /// A stable, read-only view of one physical device, starting at byte zero.
 ///
@@ -182,11 +182,23 @@ impl Volume {
     ///
     /// # futures_lite::future::block_on(async {
     /// let volume = Volume::open_image("fresh.img").await?;
-    /// assert!(volume.entries(volume.root())?.is_empty());
+    /// assert!(volume.entries(volume.root()).await?.is_empty());
     /// # Ok::<(), Error>(())
     /// # }).unwrap();
     /// ```
     pub async fn open_image(path: impl AsRef<Path>) -> Result<Self> {
+        OpenOptions::new().open_image(path).await
+    }
+}
+
+impl OpenOptions {
+    /// Opens a read-only image with the selected root and cache capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] for file or worker errors and propagates errors
+    /// from [`Self::open`].
+    pub async fn open_image(self, path: impl AsRef<Path>) -> Result<Volume> {
         let path = path.as_ref().to_owned();
         let pool = FilePool::new()?;
         let (file, len) = pool
@@ -196,6 +208,6 @@ impl Volume {
                 Ok((Arc::new(file), len))
             })
             .await?;
-        Self::open(Image { file, len, pool }).await
+        self.open(Image { file, len, pool }).await
     }
 }

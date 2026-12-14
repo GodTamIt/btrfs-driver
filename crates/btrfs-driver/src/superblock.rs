@@ -1,10 +1,10 @@
 use btrfs_diskformat::{
-    ChecksumType, IncompatFlags, SuperBlock,
+    IncompatFlags, SuperBlock,
     constants::{MAGIC, SUPERBLOCK_ADDRS},
 };
 use zerocopy::TryFromBytes;
 
-use crate::{Error, ReadDevice, Result, storage::valid_metadata};
+use crate::{Error, ReadDevice, Result, checksum::Checksum};
 
 /// A possible location of a Btrfs superblock on a single device.
 ///
@@ -84,15 +84,16 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
             continue;
         }
         let Ok(copy) = SuperBlock::try_read_from_bytes(&bytes) else {
+            let magic = core::mem::offset_of!(SuperBlock, magic);
+            if bytes[magic..].starts_with(&MAGIC.to_le_bytes()) {
+                failure = Error::Unsupported;
+            }
             continue;
         };
         if copy.magic.get() != MAGIC || copy.bytenr.get() != offset {
             continue;
         }
-        if !matches!(copy.csum_type, ChecksumType::CRC32C) {
-            return Err(Error::Unsupported);
-        }
-        if !valid_metadata(&bytes) {
+        if !Checksum(copy.csum_type).metadata(&bytes) {
             continue;
         }
         if let Some(previous) = best {
@@ -111,6 +112,9 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
     }
     let sb = best.ok_or(failure)?;
     let supported = IncompatFlags::MIXED_BACKREF
+        | IncompatFlags::DEFAULT_SUBVOL
+        | IncompatFlags::COMPRESS_LZO
+        | IncompatFlags::COMPRESS_ZSTD
         | IncompatFlags::BIG_METADATA
         | IncompatFlags::EXTENDED_IREF
         | IncompatFlags::SKINNY_METADATA

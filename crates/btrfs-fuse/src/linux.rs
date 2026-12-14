@@ -1,37 +1,45 @@
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::Path,
-    sync::Arc,
-    time::{Duration, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use btrfs_driver::{Error, InodeId, Kind, Metadata, Volume};
+use btrfs_driver::{Entry, Error, InodeId, Kind, Metadata, OpenOptions, Timestamp, Volume};
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
-    LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen,
-    ReplyStatfs, Request,
+    LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyStatx, ReplyXattr, Request, StatxAttr, StatxMask,
 };
 use tokio::{
     runtime::{Handle, Runtime},
-    sync::Semaphore,
+    sync::{OnceCell, Semaphore},
 };
 
 const TTL: Duration = Duration::from_secs(60);
 const MAX_READ: u32 = 1 << 20;
 const MAX_READS: u32 = 16;
+const MAX_XATTR: usize = 64 << 10;
 
-/// Mounts `image` read-only and blocks until the filesystem is unmounted.
-pub(super) fn mount(image: &Path, mountpoint: &Path) -> Result<(), String> {
+/// Mounts the selected or default subvolume read-only and waits for unmount.
+pub(super) fn mount(image: &Path, mountpoint: &Path, subvolume: Option<u64>) -> Result<(), String> {
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     let volume = runtime
-        .block_on(Volume::open_image(image))
+        .block_on(async {
+            match subvolume {
+                Some(id) => OpenOptions::new().subvolume(id).open_image(image).await,
+                None => Volume::open_image(image).await,
+            }
+        })
         .map_err(|e| format!("{}: {e}", image.display()))?;
     let slots = Arc::new(Semaphore::new(MAX_READS as usize));
     let filesystem = Image {
         volume: Arc::new(volume),
         runtime: runtime.handle().clone(),
         slots: slots.clone(),
+        directories: Mutex::default(),
     };
     let mut config = Config::default();
     config.mount_options.extend([
@@ -54,6 +62,37 @@ struct Image {
     volume: Arc<Volume>,
     runtime: Handle,
     slots: Arc<Semaphore>,
+    directories: Mutex<Directories>,
+}
+
+/// Opening a directory for relative lookups need not enumerate its children.
+#[derive(Default)]
+struct Directories {
+    last: u64,
+    open: HashMap<(FileHandle, InodeId), Arc<OnceCell<Directory>>>,
+}
+
+struct Directory {
+    parent: InodeId,
+    entries: Vec<Entry>,
+}
+
+impl Directories {
+    fn open(&mut self, id: InodeId) -> Result<FileHandle, Errno> {
+        self.last = self.last.checked_add(1).ok_or(Errno::EMFILE)?;
+        let handle = FileHandle(self.last);
+        self.open.insert((handle, id), Arc::default());
+        Ok(handle)
+    }
+
+    fn get(&self, handle: FileHandle, id: InodeId) -> Result<Arc<OnceCell<Directory>>, Errno> {
+        self.open.get(&(handle, id)).cloned().ok_or(Errno::EBADF)
+    }
+
+    fn release(&mut self, handle: FileHandle, id: InodeId) -> Result<(), Errno> {
+        self.open.remove(&(handle, id)).ok_or(Errno::EBADF)?;
+        Ok(())
+    }
 }
 
 impl Image {
@@ -74,24 +113,41 @@ impl Image {
         }
     }
 
-    fn attributes(&self, id: InodeId) -> Result<FileAttr, Errno> {
-        let metadata = self.volume.metadata(id).map_err(errno)?;
+    async fn attributes(&self, id: InodeId) -> Result<StatxAttr, Errno> {
+        let metadata = self.volume.metadata(id).await.map_err(errno)?;
         file_attr(self.node(id), metadata)
     }
 
-    fn list(&self, id: InodeId, offset: u64, reply: &mut ReplyDirectory) -> Result<(), Error> {
-        let entries = self.volume.entries(id)?;
-        let dots = [
-            (id, b".".as_slice()),
-            (self.volume.lookup(id, b"..")?, b"..".as_slice()),
-        ];
-        let children = entries
+    async fn list(
+        &self,
+        id: InodeId,
+        handle: FileHandle,
+        offset: u64,
+        reply: &mut ReplyDirectory,
+    ) -> Result<(), Errno> {
+        let snapshot = self
+            .directories
+            .lock()
+            .map_err(|_| Errno::EIO)?
+            .get(handle, id)?;
+        let directory = snapshot
+            .get_or_try_init(|| async {
+                Ok(Directory {
+                    parent: self.volume.lookup(id, b"..").await?,
+                    entries: self.volume.entries(id).await?,
+                })
+            })
+            .await
+            .map_err(errno)?;
+        let dots = [(id, b".".as_slice()), (directory.parent, b"..".as_slice())];
+        let children = directory
+            .entries
             .iter()
             .map(|entry| (entry.id, entry.name.as_slice()));
         // The image is immutable, so the next index is a stable resume cookie.
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
         for (index, (child, name)) in dots.into_iter().chain(children).enumerate().skip(start) {
-            let kind = file_type(self.volume.metadata(child)?.kind);
+            let kind = file_type(self.volume.metadata(child).await.map_err(errno)?.kind);
             if reply.add(
                 self.node(child),
                 index as u64 + 1,
@@ -107,20 +163,50 @@ impl Image {
 
 impl Filesystem for Image {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let result = self
-            .volume
-            .lookup(self.inode(parent), name.as_bytes())
-            .map_err(errno)
-            .and_then(|id| self.attributes(id));
+        let result = self.runtime.block_on(async {
+            let id = self
+                .volume
+                .lookup(self.inode(parent), name.as_bytes())
+                .await
+                .map_err(errno)?;
+            self.attributes(id).await
+        });
         match result {
-            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+            Ok(attr) => reply.entry(&TTL, &attr.attr, Generation(0)),
             Err(error) => reply.error(error),
         }
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.attributes(self.inode(ino)) {
-            Ok(attr) => reply.attr(&TTL, &attr),
+        match self.runtime.block_on(self.attributes(self.inode(ino))) {
+            Ok(attr) => reply.attr(&TTL, &attr.attr),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn statx(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: Option<FileHandle>,
+        _flags: u32,
+        _mask: StatxMask,
+        reply: ReplyStatx,
+    ) {
+        match self.runtime.block_on(self.attributes(self.inode(ino))) {
+            Ok(attr) => reply.statx(&TTL, &attr),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        let result = self
+            .directories
+            .lock()
+            .map_err(|_| Errno::EIO)
+            .and_then(|mut dirs| dirs.open(self.inode(ino)));
+        match result {
+            Ok(handle) => reply.opened(handle, FopenFlags::empty()),
             Err(error) => reply.error(error),
         }
     }
@@ -129,14 +215,62 @@ impl Filesystem for Image {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        match self.list(self.inode(ino), offset, &mut reply) {
+        match self
+            .runtime
+            .block_on(self.list(self.inode(ino), fh, offset, &mut reply))
+        {
             Ok(()) => reply.ok(),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn releasedir(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        let result = self
+            .directories
+            .lock()
+            .map_err(|_| Errno::EIO)
+            .and_then(|mut dirs| dirs.release(fh, self.inode(ino)));
+        match result {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        match self
+            .runtime
+            .block_on(self.volume.read_link(self.inode(ino)))
+        {
+            Ok(target) => reply.data(&target),
             Err(error) => reply.error(errno(error)),
         }
+    }
+
+    fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        let result = self
+            .runtime
+            .block_on(self.volume.get_xattr(self.inode(ino), name.as_bytes()));
+        reply_xattr(reply, size, xattr_value(result));
+    }
+
+    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        let result = self
+            .runtime
+            .block_on(self.volume.list_xattrs(self.inode(ino)))
+            .map_err(errno)
+            .and_then(xattr_list);
+        reply_xattr(reply, size, result);
     }
 
     fn open(
@@ -201,29 +335,81 @@ impl Filesystem for Image {
     }
 }
 
+fn xattr_value(result: Result<Option<Vec<u8>>, Error>) -> Result<Vec<u8>, Errno> {
+    result.map_err(errno)?.ok_or(Errno::ENODATA)
+}
+
+fn xattr_list(names: Vec<Vec<u8>>) -> Result<Vec<u8>, Errno> {
+    let mut list = Vec::new();
+    for name in names {
+        if name.len() >= MAX_XATTR - list.len() {
+            return Err(Errno::E2BIG);
+        }
+        list.extend(name);
+        list.push(0);
+    }
+    Ok(list)
+}
+
+/// A zero-sized request asks for the length, even for an empty value.
+#[derive(Debug, PartialEq, Eq)]
+enum Xattr {
+    Size(u32),
+    Data(Vec<u8>),
+}
+
+impl Xattr {
+    fn new(data: Vec<u8>, size: u32) -> Result<Self, Errno> {
+        if data.len() > MAX_XATTR {
+            Err(Errno::E2BIG)
+        } else if size == 0 {
+            Ok(Self::Size(data.len() as u32))
+        } else if data.len() > size as usize {
+            Err(Errno::ERANGE)
+        } else {
+            Ok(Self::Data(data))
+        }
+    }
+}
+
+fn reply_xattr(reply: ReplyXattr, size: u32, result: Result<Vec<u8>, Errno>) {
+    match result.and_then(|data| Xattr::new(data, size)) {
+        Ok(Xattr::Size(len)) => reply.size(len),
+        Ok(Xattr::Data(data)) => reply.data(&data),
+        Err(error) => reply.error(error),
+    }
+}
+
 fn file_type(kind: Kind) -> FileType {
     match kind {
         Kind::Directory => FileType::Directory,
         Kind::File => FileType::RegularFile,
+        Kind::Symlink => FileType::Symlink,
     }
 }
 
-fn file_attr(ino: INodeNo, metadata: Metadata) -> Result<FileAttr, Errno> {
-    let delta = Duration::from_secs(metadata.modified.unsigned_abs());
-    let modified = if metadata.modified < 0 {
+fn system_time(time: Timestamp) -> Result<SystemTime, Errno> {
+    let delta = Duration::from_secs(time.seconds.unsigned_abs());
+    let seconds = if time.seconds < 0 {
         UNIX_EPOCH.checked_sub(delta)
     } else {
         UNIX_EPOCH.checked_add(delta)
-    }
-    .ok_or(Errno::EOVERFLOW)?;
-    Ok(FileAttr {
+    };
+    seconds
+        .and_then(|t| t.checked_add(Duration::from_nanos(time.nanos.into())))
+        .ok_or(Errno::EOVERFLOW)
+}
+
+fn file_attr(ino: INodeNo, metadata: Metadata) -> Result<StatxAttr, Errno> {
+    let btime = metadata.created.map(system_time).transpose()?;
+    let attr = FileAttr {
         ino,
         size: metadata.size,
         blocks: metadata.allocated.div_ceil(512),
-        atime: modified,
-        mtime: modified,
-        ctime: modified,
-        crtime: UNIX_EPOCH,
+        atime: system_time(metadata.accessed)?,
+        mtime: system_time(metadata.modified)?,
+        ctime: system_time(metadata.changed)?,
+        crtime: btime.unwrap_or(UNIX_EPOCH),
         kind: file_type(metadata.kind),
         perm: (metadata.mode & 0o7777) as u16,
         nlink: metadata.nlink,
@@ -232,6 +418,10 @@ fn file_attr(ino: INodeNo, metadata: Metadata) -> Result<FileAttr, Errno> {
         rdev: 0,
         blksize: 4096,
         flags: 0,
+    };
+    Ok(StatxAttr {
+        btime,
+        ..attr.into()
     })
 }
 
@@ -250,6 +440,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn directory_handles_retain_independent_snapshots_until_release() {
+        let mut dirs = Directories::default();
+        let id = InodeId(256);
+        let first = dirs.open(id).unwrap();
+        let second = dirs.open(id).unwrap();
+        let snapshot = dirs.get(first, id).unwrap();
+        assert!(
+            snapshot
+                .set(Directory {
+                    parent: id,
+                    entries: vec![]
+                })
+                .is_ok()
+        );
+        assert!(dirs.get(first, id).unwrap().initialized());
+        assert!(!dirs.get(second, id).unwrap().initialized());
+        assert_eq!(dirs.release(first, InodeId(257)), Err(Errno::EBADF));
+        dirs.release(first, id).unwrap();
+        assert!(matches!(dirs.get(first, id), Err(Errno::EBADF)));
+        assert_eq!(dirs.release(first, id), Err(Errno::EBADF));
+        assert!(dirs.get(second, id).is_ok());
+    }
+
+    #[test]
     fn stat_keeps_mode_bits_and_pre_epoch_time() {
         let file = Metadata {
             kind: Kind::File,
@@ -259,13 +473,66 @@ mod tests {
             uid: 1000,
             gid: 1001,
             nlink: 2,
-            modified: -1,
+            modified: Timestamp {
+                seconds: -1,
+                nanos: 123_456_789,
+            },
+            accessed: Timestamp {
+                seconds: 2,
+                nanos: 3,
+            },
+            changed: Timestamp {
+                seconds: 0,
+                nanos: 4,
+            },
+            created: Some(Timestamp {
+                seconds: -2,
+                nanos: 0,
+            }),
         };
-        let attr = file_attr(INodeNo(257), file).unwrap();
+        let stat = file_attr(INodeNo(257), file).unwrap();
+        let attr = stat.attr;
         assert_eq!(attr.kind, FileType::RegularFile);
         assert_eq!(attr.perm, 0o6754);
         assert_eq!((attr.uid, attr.gid, attr.nlink), (1000, 1001, 2));
         assert_eq!(attr.blocks, 8);
-        assert_eq!(attr.mtime, UNIX_EPOCH - Duration::from_secs(1));
+        assert_eq!(attr.mtime, UNIX_EPOCH - Duration::from_nanos(876_543_211));
+        assert_eq!(attr.atime, UNIX_EPOCH + Duration::new(2, 3));
+        assert_eq!(attr.ctime, UNIX_EPOCH + Duration::from_nanos(4));
+        assert_eq!(stat.btime, Some(UNIX_EPOCH - Duration::from_secs(2)));
+
+        let link = Metadata {
+            kind: Kind::Symlink,
+            created: None,
+            ..file
+        };
+        let stat = file_attr(INodeNo(258), link).unwrap();
+        assert_eq!(stat.attr.kind, FileType::Symlink);
+        assert_eq!(stat.btime, None);
+    }
+
+    #[test]
+    fn missing_xattr_is_not_an_empty_value_or_a_missing_inode() {
+        assert_eq!(xattr_value(Ok(None)), Err(Errno::ENODATA));
+        assert_eq!(xattr_value(Ok(Some(vec![]))), Ok(vec![]));
+        assert_eq!(xattr_value(Err(Error::NotFound)), Err(Errno::ENOENT));
+        assert_eq!(xattr_value(Err(Error::Corrupt)), Err(Errno::EIO));
+    }
+
+    #[test]
+    fn xattr_sizes_include_every_name_terminator() {
+        let list = xattr_list(vec![b"user.a".to_vec(), b"user.\xff".to_vec()]).unwrap();
+        assert_eq!(list, b"user.a\0user.\xff\0");
+        assert_eq!(Xattr::new(list.clone(), 0), Ok(Xattr::Size(14)));
+        assert_eq!(Xattr::new(list.clone(), 13), Err(Errno::ERANGE));
+        assert_eq!(Xattr::new(list.clone(), 14), Ok(Xattr::Data(list)));
+        assert_eq!(Xattr::new(vec![], 0), Ok(Xattr::Size(0)));
+        assert_eq!(Xattr::new(vec![], 1), Ok(Xattr::Data(vec![])));
+    }
+
+    #[test]
+    fn xattrs_exceeding_the_linux_limit_fail_even_for_size_probes() {
+        assert_eq!(Xattr::new(vec![0; MAX_XATTR + 1], 0), Err(Errno::E2BIG));
+        assert_eq!(xattr_list(vec![vec![1; MAX_XATTR]]), Err(Errno::E2BIG));
     }
 }

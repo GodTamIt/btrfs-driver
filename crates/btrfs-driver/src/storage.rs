@@ -2,29 +2,15 @@ use std::collections::BTreeMap;
 
 use btrfs_diskformat::{
     AllocationType, Chunk, Key, KeyType, ReplicationPolicy, Stripe, SuperBlock,
-    constants::{CSUM_SIZE, FIRST_CHUNK_TREE_OBJECTID},
+    constants::FIRST_CHUNK_TREE_OBJECTID,
 };
-use crc::{CRC_32_ISCSI, Crc};
 use zerocopy::FromBytes;
 
 use crate::{Error, ReadDevice, Result};
 
 /// A byte address in the filesystem's logical address space, not a device offset.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Logical(pub(crate) u64);
-
-/// Btrfs CRC32C, stored little-endian in both metadata and checksum items.
-pub(crate) fn checksum(bytes: &[u8]) -> [u8; 4] {
-    const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
-    CRC.checksum(bytes).to_le_bytes()
-}
-
-/// Checks a complete superblock or tree block, excluding the checksum field.
-pub(crate) fn valid_metadata(bytes: &[u8]) -> bool {
-    bytes
-        .get(CSUM_SIZE..)
-        .is_some_and(|body| bytes.starts_with(&checksum(body)))
-}
 
 #[derive(PartialEq)]
 struct Mapping {
@@ -154,15 +140,15 @@ impl Storage {
 
     /// Reads one aligned block of the requested allocation class.
     ///
-    /// For DUP, retries the second copy if the first read fails or `valid`
-    /// returns `false`. On error, the contents of `buf` are unspecified.
-    pub(crate) async fn read(
+    /// For DUP, retries the second copy if the first read fails or `verify`
+    /// returns `None`. On error, the contents of `buf` are unspecified.
+    pub(crate) async fn read<T>(
         &self,
         addr: Logical,
         class: AllocationType,
         buf: &mut [u8],
-        valid: impl Fn(&[u8]) -> bool,
-    ) -> Result<()> {
+        verify: impl Fn(&[u8]) -> Option<T>,
+    ) -> Result<T> {
         let (&start, mapping) = self
             .chunks
             .0
@@ -181,8 +167,8 @@ impl Storage {
         for base in [Some(mapping.first), mapping.second].into_iter().flatten() {
             let offset = base + (addr.0 - start.0);
             if self.device.read_exact_at(offset, buf).await.is_ok() {
-                if valid(buf) {
-                    return Ok(());
+                if let Some(value) = verify(buf) {
+                    return Ok(value);
                 }
                 failure = Error::Corrupt;
             }

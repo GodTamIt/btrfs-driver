@@ -1,12 +1,20 @@
 # btrfs-winfsp
 
-`btrfs-winfsp IMAGE MOUNTPOINT` mounts a newly formatted single-device Btrfs
-image read-only on Windows. Use a disposable image file, not a physical disk.
-Keep the image unchanged until you unmount it.
+`btrfs-winfsp IMAGE MOUNTPOINT [SUBVOLUME_ID]` mounts a single-device Btrfs
+image read-only on Windows. Omit the ID to mount the default subvolume or
+supply a numeric ID such as `5` for the top-level subvolume. Use a disposable
+image file, not a physical disk. Keep the image unchanged until you unmount it.
 
 Lookup is case-sensitive. Directory listings exclude non-UTF-8 names, names
 containing Win32 path or stream delimiters, wildcards, or control characters,
-and names ending in a dot or space.
+and names ending in a dot or space. Listings also omit symbolic links.
+Resolving a path that contains a symbolic link returns `STATUS_NOT_SUPPORTED`;
+the adapter neither follows the target nor exposes it as a file or reparse
+point. Btrfs extended attributes are unavailable on this mount.
+
+The adapter reports creation, access, modification, and change times in
+100-nanosecond intervals, rounded down to the preceding tick and clamped
+to the signed Windows time range. A missing creation time is reported as zero.
 
 The adapter does not translate Unix permissions to Windows ACLs. Anyone with
 access to the mount can read its contents. Available space is zero.

@@ -1,18 +1,48 @@
 import Foundation
 import FSKit
 
+private extension BtrfsMetadata {
+    var itemType: FSItem.ItemType {
+        switch kind {
+        case BTRFS_FILE: return .file
+        case BTRFS_DIRECTORY: return .directory
+        case BTRFS_SYMLINK: return .symlink
+        default: return .unknown
+        }
+    }
+}
+
+private extension BtrfsTimestamp {
+    var time: timespec { timespec(tv_sec: Int(seconds), tv_nsec: Int(nanos)) }
+}
+
 private final class Item: FSItem {
     let inode: UInt64
     let parent: UInt64
+    private let lock = NSLock()
+    private var snapshot: DirectorySnapshot?
 
     init(inode: UInt64, parent: UInt64) {
         self.inode = inode
         self.parent = parent
         super.init()
     }
+
+    func entries(using reader: Reader) throws -> DirectorySnapshot {
+        try lock.withLock {
+            if let snapshot { return snapshot }
+            let listing = try reader.snapshot(inode)
+            snapshot = listing
+            return listing
+        }
+    }
+
+    func reclaim() {
+        lock.withLock { snapshot = nil }
+    }
 }
 
-final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperations {
+final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperations, FSVolume.XattrOperations {
     private let reader: Reader
     private let lock = NSLock()
     private let items = NSMapTable<NSNumber, Item>.strongToWeakObjects()
@@ -35,8 +65,8 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpe
         let capabilities = FSVolume.SupportedCapabilities()
         capabilities.caseFormat = .sensitive
         capabilities.supports64BitObjectIDs = true
-        capabilities.supportsPersistentObjectIDs = true
         capabilities.supportsHardLinks = true
+        capabilities.supportsSymbolicLinks = true
         capabilities.doesNotSupportSettingFilePermissions = true
         return capabilities
     }
@@ -90,6 +120,7 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpe
     }
 
     func reclaimItem(_ item: FSItem, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
+        (item as? Item)?.reclaim()
         reply(nil)
     }
 
@@ -108,19 +139,22 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpe
                             inode: UInt64, parent: UInt64) throws -> FSItem.Attributes {
         let attrs = FSItem.Attributes()
         if request.isAttributeWanted(.fileID) { attrs.fileID = try identifier(inode) }
-        if request.isAttributeWanted(.type) { attrs.type = metadata.directory ? .directory : .file }
+        if request.isAttributeWanted(.type) { attrs.type = metadata.itemType }
         if request.isAttributeWanted(.size) { attrs.size = metadata.size }
         if request.isAttributeWanted(.mode) { attrs.mode = metadata.mode & 0o7777 }
         if request.isAttributeWanted(.uid) { attrs.uid = metadata.uid }
         if request.isAttributeWanted(.gid) { attrs.gid = metadata.gid }
         if request.isAttributeWanted(.linkCount) { attrs.linkCount = metadata.nlink }
-        if request.isAttributeWanted(.modifyTime) {
-            attrs.modifyTime = timespec(tv_sec: Int(metadata.modified), tv_nsec: 0)
+        if request.isAttributeWanted(.accessTime) { attrs.accessTime = metadata.accessed.time }
+        if request.isAttributeWanted(.modifyTime) { attrs.modifyTime = metadata.modified.time }
+        if request.isAttributeWanted(.changeTime) { attrs.changeTime = metadata.changed.time }
+        if metadata.has_created && request.isAttributeWanted(.birthTime) {
+            attrs.birthTime = metadata.created.time
         }
         if request.isAttributeWanted(.parentID) {
             if inode == reader.root {
                 attrs.parentID = .parentOfRoot
-            } else if metadata.directory {
+            } else if metadata.kind == BTRFS_DIRECTORY {
                 // The directory may have been reached through a lookup of "..".
                 attrs.parentID = try identifier(reader.lookup(inode, name: FSFileName(string: "..")))
             } else if metadata.nlink == 1 {
@@ -147,18 +181,15 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpe
                             replyHandler reply: @escaping @Sendable (FSDirectoryVerifier, Error?) -> Void) {
         guard let directory = directory as? Item else { return reply(.initial, POSIXError(.EINVAL)) }
         do {
-            var index = cookie.rawValue
-            while let (inode, name) = try reader.entry(directory.inode, at: index, dots: request == nil) {
+            let snapshot = try directory.entries(using: reader)
+            try snapshot.enumerate(from: cookie.rawValue, dots: request == nil) { inode, name, next in
                 let metadata = try reader.metadata(inode)
                 let attrs = try request.map {
                     try attributes($0, metadata: metadata, inode: inode, parent: directory.inode)
                 }
                 let id = try identifier(inode)
-                index += 1
-                if !packer.packEntry(name: name, itemType: metadata.directory ? .directory : .file,
-                                     itemID: id, nextCookie: FSDirectoryCookie(index), attributes: attrs) {
-                    break
-                }
+                return packer.packEntry(name: name, itemType: metadata.itemType,
+                                        itemID: id, nextCookie: FSDirectoryCookie(next), attributes: attrs)
             }
             // One nonzero directory version suffices for this immutable view.
             reply(FSDirectoryVerifier(1), nil)
@@ -179,7 +210,37 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpe
 
     func readSymbolicLink(_ item: FSItem,
                           replyHandler reply: @escaping @Sendable (FSFileName?, Error?) -> Void) {
-        reply(nil, POSIXError(.EINVAL))
+        guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
+        do {
+            reply(try reader.readLink(item.inode), nil)
+        } catch {
+            reply(nil, error)
+        }
+    }
+
+    func getXattr(named name: FSFileName, of item: FSItem,
+                  replyHandler reply: @escaping @Sendable (Data?, Error?) -> Void) {
+        guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
+        do {
+            reply(try reader.getXattr(item.inode, name: name), nil)
+        } catch {
+            reply(nil, error)
+        }
+    }
+
+    func listXattrs(of item: FSItem,
+                    replyHandler reply: @escaping @Sendable ([FSFileName]?, Error?) -> Void) {
+        guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
+        do {
+            reply(try reader.listXattrs(item.inode), nil)
+        } catch {
+            reply(nil, error)
+        }
+    }
+
+    func setXattr(named name: FSFileName, to value: Data?, on item: FSItem, policy: FSVolume.SetXattrPolicy,
+                  replyHandler reply: @escaping @Sendable (Error?) -> Void) {
+        reply(POSIXError(.EROFS))
     }
 
     func write(contents: Data, to item: FSItem, at offset: off_t,

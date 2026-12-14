@@ -1,0 +1,167 @@
+//! Metadata I/O through a traced, read-only image device.
+#![cfg(target_os = "linux")]
+
+use std::{
+    fs::{self, File},
+    os::unix::fs::FileExt,
+    path::Path,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+
+use btrfs_driver::{Error, OpenOptions, ReadDevice, Volume};
+use futures_lite::future::poll_once;
+use tempfile::tempdir;
+
+#[derive(Default)]
+struct Trace {
+    calls: AtomicUsize,
+    pause: AtomicBool,
+    fail: AtomicBool,
+}
+
+struct Device(File, Arc<Trace>);
+
+#[async_trait::async_trait]
+impl ReadDevice for Device {
+    fn len_bytes(&self) -> u64 {
+        self.0.metadata().unwrap().len()
+    }
+
+    async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.1.calls.fetch_add(1, Relaxed);
+        if self.1.pause.load(Relaxed) {
+            return std::future::pending().await;
+        }
+        if self.1.fail.load(Relaxed) {
+            return Err(Error::Io);
+        }
+        self.0.read_exact_at(buf, offset).map_err(|_| Error::Io)
+    }
+}
+
+fn format(dir: &Path, count: usize, suffix: &str) -> std::path::PathBuf {
+    let seed = dir.join("seed");
+    fs::create_dir(&seed).unwrap();
+    for i in 0..count {
+        fs::write(seed.join(format!("{i}{suffix}")), i.to_le_bytes()).unwrap();
+    }
+    let path = dir.join("tree.img");
+    File::create_new(&path).unwrap().set_len(512 << 20).unwrap();
+    let status = Command::new("mkfs.btrfs")
+        .args([
+            "-q",
+            "-s",
+            "4096",
+            "-n",
+            "4096",
+            "-m",
+            "single",
+            "--rootdir",
+        ])
+        .arg(seed)
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    path
+}
+
+async fn traced(path: &Path, capacity: u64) -> (Volume, Arc<Trace>) {
+    let trace = Arc::new(Trace::default());
+    let device = Device(File::open(path).unwrap(), trace.clone());
+    let volume = OpenOptions::new()
+        .cache_bytes(capacity)
+        .open(device)
+        .await
+        .unwrap();
+    (volume, trace)
+}
+
+#[tokio::test]
+async fn shared_miss_recovers_from_cancellation_and_io_failure() {
+    let dir = tempdir().unwrap();
+    let path = format(dir.path(), 300, "");
+    let (volume, trace) = traced(&path, 8 << 20).await;
+    let lookup = || volume.lookup(volume.root(), b"299");
+    trace.calls.store(0, Relaxed);
+    trace.pause.store(true, Relaxed);
+    let mut loader = Box::pin(lookup());
+    let mut waiter = Box::pin(lookup());
+    assert!(poll_once(&mut loader).await.is_none());
+    assert!(poll_once(&mut waiter).await.is_none());
+    assert_eq!(trace.calls.load(Relaxed), 1);
+    trace.fail.store(true, Relaxed);
+    trace.pause.store(false, Relaxed);
+    drop(loader);
+    let result = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .unwrap();
+    assert_eq!(result, Err(Error::Io));
+    trace.fail.store(false, Relaxed);
+    let id = lookup().await.unwrap();
+    trace.fail.store(true, Relaxed);
+    assert_eq!(lookup().await.unwrap(), id);
+}
+
+#[tokio::test]
+async fn a_search_path_need_not_fit_in_cache() {
+    let dir = tempdir().unwrap();
+    let path = format(dir.path(), 300, "");
+    for capacity in [0, 4096] {
+        let (volume, trace) = traced(&path, capacity).await;
+        let id = volume.lookup(volume.root(), b"299").await.unwrap();
+        let mut bytes = [0; size_of::<usize>()];
+        volume.read(id, 0, &mut bytes).await.unwrap();
+        assert_eq!(usize::from_le_bytes(bytes), 299);
+        if capacity == 0 {
+            trace.fail.store(true, Relaxed);
+            assert_eq!(volume.metadata(id).await, Err(Error::Io));
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "creates 20,000 small files and a disposable 512 MiB image"]
+async fn lookup_does_not_scan_a_large_filesystem_tree() {
+    let dir = tempdir().unwrap();
+    let suffix = "x".repeat(220);
+    let path = format(dir.path(), 20_000, &suffix);
+    let output = Command::new("btrfs")
+        .args(["inspect-internal", "dump-tree", "--noscan", "-t", "1"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let dump = String::from_utf8(output.stdout).unwrap();
+    let bytes: usize = dump
+        .split_once("(FS_TREE ROOT_ITEM 0)")
+        .unwrap()
+        .1
+        .split_once("bytes_used ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(bytes > 16 << 20, "test tree contains only {bytes} bytes");
+    let (volume, trace) = traced(&path, 0).await;
+    let id = volume
+        .lookup(volume.root(), format!("19999{suffix}").as_bytes())
+        .await
+        .unwrap();
+    let mut data = [0; size_of::<usize>()];
+    volume.read(id, 0, &mut data).await.unwrap();
+    assert_eq!(usize::from_le_bytes(data), 19_999);
+    let reads = trace.calls.load(Relaxed);
+    assert!(
+        reads < 100,
+        "opening and reading one file issued {reads} device reads"
+    );
+}

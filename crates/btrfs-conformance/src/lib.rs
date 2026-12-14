@@ -2,6 +2,7 @@
 //!
 //! [`check_images`] verifies an image set without mounting it. [`test_mounts`]
 //! supplies private copies of the same images to a host-specific mount callback.
+//! [`check_compat`] checks a separate 16-image checksum and compression matrix.
 
 use std::{
     env,
@@ -13,8 +14,12 @@ use std::{
 use btrfs_driver::Volume;
 use sha2::{Digest, Sha256};
 
+mod compat;
 mod view;
 
+pub use compat::check_compat;
+#[cfg(target_os = "linux")]
+pub use compat::generate_compat;
 use view::{Mount, View};
 
 /// The result of a fixture operation or conformance check.
@@ -23,13 +28,15 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 const CAPACITY: u64 = 256 << 20;
 const INLINE: &[u8] = b"Hello, Btrfs!\n";
 
-/// The two images in a fixture set. Both use the default Btrfs checksum and profiles.
+/// A disposable image for native mount checks.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Fixture {
     /// A root directory with no children.
     Empty,
     /// Inline, empty and multi-sector files, plus an empty directory.
     Populated,
+    /// The SHA-256/Zstandard image in the optional compatibility matrix.
+    Compatibility,
 }
 
 /// Returns a sequence of little-endian counters followed by `hello`.
@@ -46,6 +53,7 @@ impl Fixture {
         match self {
             Self::Empty => "empty.img",
             Self::Populated => "populated.img",
+            Self::Compatibility => "sha256-zstd.img",
         }
     }
 
@@ -53,6 +61,7 @@ impl Fixture {
         match self {
             Self::Empty => "EMPTY",
             Self::Populated => "FSREAD",
+            Self::Compatibility => self.filename(),
         }
     }
 
@@ -78,7 +87,15 @@ impl Fixture {
         Ok(())
     }
 
+    /// Returns the explicit filesystem root for adapters with subvolume selection.
+    pub fn subvolume(self) -> Option<u64> {
+        (self == Self::Compatibility).then_some(5)
+    }
+
     fn check_image(self, path: &Path) -> Result<()> {
+        if self == Self::Compatibility {
+            return compat::check_representative(path);
+        }
         let volume = futures_lite::future::block_on(Volume::open_image(path))?;
         if volume.total_bytes() != CAPACITY || volume.label() != self.label() {
             return Err(format!("unexpected size or label for {}", path.display()).into());
@@ -96,7 +113,11 @@ impl Fixture {
     /// Returns an error if the contents differ from the fixture, a read fails,
     /// or the filesystem does not reject the write attempts as expected.
     pub fn check_mount(self, root: &Path) -> Result<()> {
-        self.check(&Mount(root))?;
+        if self == Self::Compatibility {
+            compat::check_mount(root)?;
+        } else {
+            self.check(&Mount(root))?;
+        }
         let denied = |operation: &str, result: io::Result<File>| -> Result<()> {
             match result {
                 Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => Ok(()),
@@ -162,31 +183,28 @@ pub fn generate(dir: &Path) -> Result<()> {
         if !status.success() {
             return Err(format!("mkfs.btrfs {}: {status}", image.display()).into());
         }
-        manifest.push_str(&digest(&image, fixture)?);
+        manifest.push_str(&digest(&image, fixture.filename())?);
     }
     fs::write(dir.join("SHA256SUMS"), manifest)?;
     Ok(())
 }
 
-fn digest(path: &Path, fixture: Fixture) -> Result<String> {
+fn digest(path: &Path, filename: &str) -> Result<String> {
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() || metadata.len() != CAPACITY {
+        return Err(format!("expected a 256 MiB regular image: {}", path.display()).into());
+    }
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     if io::copy(&mut file, &mut hasher)? != CAPACITY {
         return Err(format!("unexpected image length: {}", path.display()).into());
     }
-    Ok(format!("{:x}  {}\n", hasher.finalize(), fixture.filename()))
+    Ok(format!("{:x}  {filename}\n", hasher.finalize()))
 }
 
 fn verify(path: &Path, fixture: Fixture, manifest: &str) -> Result<()> {
-    let metadata = path.symlink_metadata()?;
-    if !metadata.is_file() || metadata.len() != CAPACITY {
-        return Err(format!("expected a 256 MiB regular image: {}", path.display()).into());
-    }
-    let expected = match fixture {
-        Fixture::Empty => manifest.lines().next(),
-        Fixture::Populated => manifest.lines().nth(1),
-    };
-    if Some(digest(path, fixture)?.trim_end()) != expected {
+    let hash = digest(path, fixture.filename())?;
+    if !manifest.lines().any(|line| line == hash.trim_end()) {
         return Err(format!("SHA-256 mismatch: {}", path.display()).into());
     }
     Ok(())
@@ -224,7 +242,8 @@ pub fn check_images(dir: &Path) -> Result<()> {
 ///
 /// `BTRFS_FIXTURES` specifies the fixture directory. If unset, Linux generates
 /// a temporary set. The callback must unmount the image before returning,
-/// including on error.
+/// including on error. Set `BTRFS_COMPAT` to a compatibility matrix directory
+/// to include an additional compressed image.
 ///
 /// # Errors
 ///
@@ -244,9 +263,11 @@ pub fn test_mounts(mut mount: impl FnMut(&Path, Fixture) -> Result<()>) -> Resul
         #[cfg(not(target_os = "linux"))]
         None => return Err("set BTRFS_FIXTURES to the transferred fixture directory".into()),
     };
-    let manifest = fs::read_to_string(dir.join("SHA256SUMS"))?;
-    for fixture in Fixture::ALL {
-        let source = dir.join(fixture.filename());
+    let base = Fixture::ALL.map(|fixture| (fixture, dir.clone()));
+    let extra = env::var_os("BTRFS_COMPAT").map(|path| (Fixture::Compatibility, path.into()));
+    for (fixture, directory) in base.into_iter().chain(extra) {
+        let manifest = fs::read_to_string(directory.join("SHA256SUMS"))?;
+        let source = directory.join(fixture.filename());
         if !source.symlink_metadata()?.is_file() {
             return Err(format!("not a regular file: {}", source.display()).into());
         }

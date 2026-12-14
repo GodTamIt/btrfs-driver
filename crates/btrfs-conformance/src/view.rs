@@ -5,6 +5,7 @@ use std::{
 };
 
 use btrfs_driver::{Error, InodeId, Kind, Volume};
+use futures_lite::future::block_on;
 
 use crate::Result;
 
@@ -31,20 +32,23 @@ pub(super) trait View: Sync {
         Ok(())
     }
 
+    /// Compares a single read against the same range of the complete file.
+    fn expect_range(&self, path: &str, expected: &[u8], start: usize, count: usize) -> Result<()> {
+        let end = start.saturating_add(count).min(expected.len());
+        let actual = self.read(path, start as u64, count)?;
+        if actual != expected[start.min(end)..end] {
+            return Err(format!("/{path}: incorrect read at {start} for {count} bytes").into());
+        }
+        Ok(())
+    }
+
     /// Checks size, contents, unaligned offsets, short reads, and EOF.
     fn expect_file(&self, path: &str, expected: &[u8]) -> Result<()> {
         let len = expected.len();
         if self.stat(path)? != Some((Kind::File, len as u64)) {
             return Err(format!("/{path}: expected a {len}-byte file").into());
         }
-        let check = |start: usize, count: usize| -> Result<()> {
-            let end = (start + count).min(len);
-            let actual = self.read(path, start as u64, count)?;
-            if actual != expected[start.min(len)..end] {
-                return Err(format!("/{path}: incorrect read at {start} for {count} bytes").into());
-            }
-            Ok(())
-        };
+        let check = |start, count| self.expect_range(path, expected, start, count);
         if len > 8192 {
             // A shared seek cursor can return another reader's bytes.
             std::thread::scope(|scope| -> Result<()> {
@@ -59,9 +63,12 @@ pub(super) trait View: Sync {
     }
 }
 
-fn lookup(volume: &Volume, path: &str) -> std::result::Result<InodeId, Error> {
+/// Resolves a fixture-relative path without following symbolic links.
+pub(super) fn lookup(volume: &Volume, path: &str) -> std::result::Result<InodeId, Error> {
     path.split_terminator('/')
-        .try_fold(volume.root(), |id, name| volume.lookup(id, name.as_bytes()))
+        .try_fold(volume.root(), |id, name| {
+            block_on(volume.lookup(id, name.as_bytes()))
+        })
 }
 
 impl View for Volume {
@@ -70,20 +77,28 @@ impl View for Volume {
             Err(Error::NotFound) => return Ok(None),
             other => other?,
         };
-        let attr = self.metadata(id)?;
+        let attr = block_on(self.metadata(id))?;
         Ok(Some((attr.kind, attr.size)))
     }
 
     fn list(&self, path: &str) -> Result<Vec<String>> {
-        self.entries(lookup(self, path)?)?
-            .iter()
-            .map(|entry| Ok(String::from_utf8(entry.name.clone())?))
+        let parent = lookup(self, path)?;
+        block_on(self.entries(parent))?
+            .into_iter()
+            .map(|entry| {
+                let name = String::from_utf8(entry.name)?;
+                if block_on(self.lookup(parent, name.as_bytes()))? != entry.id {
+                    return Err(format!("entry and lookup disagree for {path}/{name}").into());
+                }
+                Ok(name)
+            })
             .collect()
     }
 
     fn read(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0; len];
-        let n = futures_lite::future::block_on(self.read(lookup(self, path)?, offset, &mut buf))?;
+        // A sparse read must overwrite the caller's bytes, even in a hole.
+        let mut buf = vec![0xa5; len];
+        let n = block_on(self.read(lookup(self, path)?, offset, &mut buf))?;
         buf.truncate(n);
         Ok(buf)
     }

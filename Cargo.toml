@@ -24,7 +24,13 @@ async-channel = "2"
 async-trait = "0.1"
 futures-lite = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
+blake2 = "0.10"
 crc = "3"
+lzo = { version = "0.1.4", default-features = false }
+miniz_oxide = "0.9.1"
+moka = { version = "0.12", features = ["future"] }
+zstd-rs = "0.1.0"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
 zerocopy = "0.8"
 tempfile = "3"
 sha2 = "0.10"

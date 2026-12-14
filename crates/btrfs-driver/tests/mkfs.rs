@@ -47,10 +47,10 @@ async fn fresh_volume_and_damaged_primary() {
     assert_eq!(volume.total_bytes(), CAPACITY);
     assert_eq!(volume.label(), "bringup");
     let root = volume.root();
-    assert_eq!(volume.metadata(root).unwrap().kind, Kind::Directory);
-    assert_eq!(volume.lookup(root, b".."), Ok(root));
-    assert_eq!(volume.lookup(root, b"absent"), Err(Error::NotFound));
-    assert!(volume.entries(root).unwrap().is_empty());
+    assert_eq!(volume.metadata(root).await.unwrap().kind, Kind::Directory);
+    assert_eq!(volume.lookup(root, b"..").await, Ok(root));
+    assert_eq!(volume.lookup(root, b"absent").await, Err(Error::NotFound));
+    assert!(volume.entries(root).await.unwrap().is_empty());
     assert_eq!(
         volume.read(root, 0, &mut [0]).await,
         Err(Error::IsDirectory)
@@ -91,22 +91,26 @@ async fn nested_files_across_leaf_sector_and_eof_boundaries() {
     );
     let volume = Volume::open_image(image).await.unwrap();
     let root = volume.root();
-    assert_eq!(volume.entries(root).unwrap().len(), 151);
-    let sub = volume.lookup(root, b"sub").unwrap();
-    assert_eq!(volume.lookup(sub, b".."), Ok(root));
+    assert_eq!(volume.entries(root).await.unwrap().len(), 151);
+    let sub = volume.lookup(root, b"sub").await.unwrap();
+    assert_eq!(volume.lookup(sub, b"..").await, Ok(root));
     assert!(
         volume
-            .entries(volume.lookup(sub, b"empty").unwrap())
+            .entries(volume.lookup(sub, b"empty").await.unwrap())
+            .await
             .unwrap()
             .is_empty()
     );
-    let file = volume.lookup(root, b"file-149").unwrap();
-    assert_eq!(volume.entries(file), Err(Error::NotDirectory));
+    let file = volume.lookup(root, b"file-149").await.unwrap();
+    assert_eq!(volume.entries(file).await, Err(Error::NotDirectory));
     let mut buf = [0xff; 10000];
     assert_eq!(volume.read(file, 7, &mut buf).await, Ok(3));
     assert_eq!(&buf[..4], b"149\xff");
-    let file = volume.lookup(sub, b"data").unwrap();
-    assert_eq!(volume.metadata(file).unwrap().size, bytes.len() as u64);
+    let file = volume.lookup(sub, b"data").await.unwrap();
+    assert_eq!(
+        volume.metadata(file).await.unwrap().size,
+        bytes.len() as u64
+    );
     for offset in [0, 4095, 12290, 19037, 20000] {
         let len = volume.read(file, offset, &mut buf).await.unwrap();
         let tail = bytes.get(offset as usize..).unwrap_or_default();
@@ -152,7 +156,7 @@ async fn dup_retries_a_different_physical_copy_on_checksum_failure() {
         }
     });
     let volume = Volume::open(device).await.unwrap();
-    assert!(volume.entries(volume.root()).unwrap().is_empty());
+    assert!(volume.entries(volume.root()).await.unwrap().is_empty());
     let reads = reads.lock().unwrap();
     assert_eq!(reads.len(), 2);
     assert_ne!(reads[0], reads[1]);
@@ -174,7 +178,7 @@ async fn partial_reads_verify_the_entire_sector() {
     }))
     .await
     .unwrap();
-    let file = volume.lookup(volume.root(), b"data").unwrap();
+    let file = volume.lookup(volume.root(), b"data").await.unwrap();
     assert_eq!(volume.read(file, 0, &mut [0]).await, Err(Error::Corrupt));
 }
 
@@ -225,7 +229,9 @@ async fn pending_windows_can_be_cancelled_and_retried() {
     })
     .await
     .unwrap();
-    let file = volume.lookup(volume.root(), b"data").unwrap();
+    let file = volume.lookup(volume.root(), b"data").await.unwrap();
+    // Populate the checksum leaf so that the paused requests are data reads.
+    volume.read(file, 0, &mut [0]).await.unwrap();
     let mut buf = vec![0; bytes.len()];
     pause.store(true, Ordering::Relaxed);
     let mut read = Box::pin(volume.read(file, 37, &mut buf));
@@ -268,7 +274,7 @@ async fn a_batched_read_can_recover_different_sectors_from_each_copy() {
         }
     });
     let volume = Volume::open(device).await.unwrap();
-    let file = volume.lookup(volume.root(), b"data").unwrap();
+    let file = volume.lookup(volume.root(), b"data").await.unwrap();
     let mut actual = vec![0; bytes.len()];
     assert_eq!(volume.read(file, 0, &mut actual).await, Ok(bytes.len()));
     assert_eq!(actual, bytes);
@@ -324,7 +330,13 @@ async fn reject_inconsistent_file_records_even_with_valid_checksums() {
     Volume::open_image(&image).await.unwrap();
     let reject = async |inject: fn(u64, &mut [u8])| {
         let device = Fault(File::open(&image).unwrap(), inject);
-        assert!(matches!(Volume::open(device).await, Err(Error::Corrupt)));
+        let volume = Volume::open(device).await.unwrap();
+        let result = async {
+            let id = volume.lookup(volume.root(), b"one").await?;
+            volume.read(id, 4096, &mut [0]).await
+        }
+        .await;
+        assert_eq!(result, Err(Error::Corrupt));
     };
     reject(|_, block| {
         change_leaf(block, KeyType::ExtentData, |bytes| {
@@ -360,10 +372,19 @@ async fn reject_inconsistent_file_records_even_with_valid_checksums() {
 #[tokio::test]
 async fn reject_an_unsupported_checksum_before_tree_access() {
     let dir = tempdir().unwrap();
-    let image = dir.path().join("xxhash.img");
-    format(&image, &["--csum", "xxhash"], None);
+    let image = dir.path().join("unknown.img");
+    format(&image, &[], None);
+    let damaged_primary = Fault(File::open(&image).unwrap(), |offset, bytes| {
+        if offset == SUPERBLOCK_ADDRS[0] {
+            bytes[offset_of!(SuperBlock, csum_type)] = 0xff;
+        }
+    });
+    Volume::open(damaged_primary).await.unwrap();
+    let device = Fault(File::open(image).unwrap(), |_, bytes| {
+        bytes[offset_of!(SuperBlock, csum_type)] = 0xff;
+    });
     assert!(matches!(
-        Volume::open_image(image).await,
+        Volume::open(device).await,
         Err(Error::Unsupported)
     ));
 }

@@ -33,10 +33,47 @@ private func check(_ status: BtrfsStatus) throws {
     case BTRFS_OK: return
     case BTRFS_UNSUPPORTED: throw POSIXError(.ENOTSUP)
     case BTRFS_NOT_FOUND: throw POSIXError(.ENOENT)
+    case BTRFS_NO_ATTRIBUTE: throw POSIXError(.ENOATTR)
     case BTRFS_NOT_DIRECTORY: throw POSIXError(.ENOTDIR)
     case BTRFS_IS_DIRECTORY: throw POSIXError(.EISDIR)
     case BTRFS_BAD_COOKIE: throw FSError(.invalidDirectoryCookie)
     default: throw POSIXError(.EIO)
+    }
+}
+
+/// An immutable listing shared by all enumerations of a live directory item.
+final class DirectorySnapshot {
+    private let handle: OpaquePointer
+
+    fileprivate init(volume: OpaquePointer, parent: UInt64) throws {
+        var snapshot: OpaquePointer?
+        try check(btrfs_fskit_entries(volume, parent, true, &snapshot))
+        guard let snapshot else { throw POSIXError(.EIO) }
+        handle = snapshot
+    }
+
+    deinit {
+        btrfs_fskit_free_entries(handle)
+    }
+
+    func enumerate(from start: UInt64, dots: Bool,
+                   pack: (UInt64, FSFileName, UInt64) throws -> Bool) throws {
+        // Reclaim can drop the item's reference while we copy a borrowed name.
+        defer { withExtendedLifetime(self) {} }
+        let skip: UInt64 = dots ? 0 : 2
+        let (first, overflow) = start.addingReportingOverflow(skip)
+        guard !overflow else { throw FSError(.invalidDirectoryCookie) }
+        var index = first
+        while true {
+            var entry = BtrfsEntry()
+            let status = btrfs_fskit_entry(handle, index, &entry)
+            if status == BTRFS_END { return }
+            try check(status)
+            guard let name = entry.name else { throw POSIXError(.EIO) }
+            let bytes = Data(bytes: name, count: entry.name_len)
+            index += 1
+            if try !pack(entry.inode, FSFileName(data: bytes), index - skip) { return }
+        }
     }
 }
 
@@ -92,14 +129,36 @@ final class Reader {
         }
     }
 
-    func entry(_ parent: UInt64, at index: UInt64, dots: Bool) throws -> (UInt64, FSFileName)? {
+    func snapshot(_ parent: UInt64) throws -> DirectorySnapshot {
         defer { withExtendedLifetime(self) {} }
-        var entry = BtrfsEntry()
-        let status = btrfs_fskit_entry(handle, parent, index, dots, &entry)
-        if status == BTRFS_END { return nil }
-        try check(status)
-        guard let name = entry.name else { throw POSIXError(.EIO) }
-        return (entry.inode, FSFileName(data: Data(bytes: name, count: entry.name_len)))
+        return try DirectorySnapshot(volume: handle, parent: parent)
+    }
+
+    private func data(_ load: (UnsafeMutablePointer<BtrfsBytes>) -> BtrfsStatus) throws -> Data {
+        defer { withExtendedLifetime(self) {} }
+        var bytes = BtrfsBytes()
+        try check(load(&bytes))
+        defer { btrfs_fskit_free_bytes(bytes) }
+        if bytes.length == 0 { return Data() }
+        guard let address = bytes.data else { throw POSIXError(.EIO) }
+        return Data(bytes: address, count: bytes.length)
+    }
+
+    func readLink(_ inode: UInt64) throws -> FSFileName {
+        let target = try data { btrfs_fskit_read_link(handle, inode, $0) }
+        return FSFileName(data: target)
+    }
+
+    func getXattr(_ inode: UInt64, name: FSFileName) throws -> Data {
+        try name.data.withUnsafeBytes { bytes in
+            guard !bytes.isEmpty, let address = bytes.baseAddress else { throw POSIXError(.ENOATTR) }
+            return try data { btrfs_fskit_get_xattr(handle, inode, address, bytes.count, $0) }
+        }
+    }
+
+    func listXattrs(_ inode: UInt64) throws -> [FSFileName] {
+        let names = try data { btrfs_fskit_list_xattrs(handle, inode, $0) }
+        return names.split(separator: 0).map { FSFileName(data: $0) }
     }
 
     func read(_ inode: UInt64, at offset: off_t, length: Int,

@@ -103,22 +103,84 @@ the app. For mount diagnostics, watch the `com.apple.fskit` subsystem in Console
 umount "$mp" && hdiutil detach "$disk" && rmdir "$mp"
 ```
 
+### Check links, timestamps and extended attributes
+
+The shared mount fixtures do not exercise these features. On Linux with
+`btrfs-progs` 7.3, use a new disposable directory on a filesystem that supports
+`user.*` attributes:
+
+```sh
+mkdir root
+python3 - <<'PY'
+import os
+from pathlib import Path
+p = Path('root/file')
+p.write_bytes(b'hello')
+os.symlink('file', 'root/link')
+os.symlink('absent', 'root/dangling')
+os.setxattr(p, 'user.fixture', bytes(range(4)))
+os.setxattr(p, 'user.empty', b'')
+os.utime(p, (1699995000, 1699998766))
+PY
+truncate -s 256M links.img
+SOURCE_DATE_EPOCH=1700000000 mkfs.btrfs -q -s 4096 --rootdir root links.img
+btrfs check --readonly --check-data-csum links.img
+sha256sum links.img > SHA256SUMS
+```
+
+Copy `links.img` and `SHA256SUMS` to a separate directory on the Mac. To
+include this image in the callback test alongside the shared fixture, run
+from the workspace root:
+
+```sh
+BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" BTRFS_FSKIT_LINKS=/absolute/path/to/links.img \
+  cargo test -p btrfs-fskit --lib -- --ignored
+```
+
+From the new image directory, follow the manual mount steps with `links.img`
+in place of `populated.img`. After verifying the read-only mount, run:
+
+```sh
+readlink "$mp/link"                # file
+readlink "$mp/dangling"            # absent
+stat -f '%m' "$mp/file"            # 1699998766
+xattr "$mp/file"                   # user.empty and user.fixture
+xattr -px user.fixture "$mp/file"  # 00 01 02 03
+xattr -p user.empty "$mp/file"     # success, empty value
+xattr -p user.missing "$mp/file"   # no such attribute
+```
+
+Unmount and detach as above, then run `shasum -a 256 -c SHA256SUMS`.
+`mkfs.btrfs --rootdir` writes whole seconds and leaves creation time unset;
+this check does not exercise fractional timestamps or a present birth time.
+
 ## Boundaries and verification
 
 [Apple's FSKit sample](https://developer.apple.com/documentation/fskit/building-a-passthrough-file-system)
 describes the extension lifecycle and packaging. The C interface is synchronous:
-open and file reads block the calling thread while Rust polls the driver futures.
+the calling thread waits for Rust to complete each driver operation.
 Each device has one worker that performs synchronous [physical reads](https://developer.apple.com/documentation/fskit/fsblockdeviceresource)
 through Swift. Requests use a bounded queue. The worker returns an owned buffer
 for each read, so cancellation never leaves the caller's buffer with the worker.
 Close and failed open both wait for the worker to exit before Swift releases
 the device context.
 
-Swift copies byte names before releasing the Rust view. Directory cookies are
-indices in that immutable view; [dot entries](https://developer.apple.com/documentation/fskit/fsvolume/operations/enumeratedirectory(_:startingat:verifier:attributes:packer:replyhandler:))
-are included only without attribute requests. The adapter reports modification
-time, not unavailable timestamps or physical allocation; no free space is
-advertised for writes.
+Each directory `FSItem` loads one immutable listing on first enumeration.
+Concurrent and resumed calls share it and copy names as they pack entries.
+Cookies index the visible entries, skipping the two leading [dot entries](https://developer.apple.com/documentation/fskit/fsvolume/operations/enumeratedirectory(_:startingat:verifier:attributes:packer:replyhandler:))
+when attributes are requested. Reclaim or item deallocation releases the
+cached listing once any active enumerations finish. Object IDs identify
+aliases within a mount and are not persistent across mounts.
+
+The extension returns [symbolic link targets](https://developer.apple.com/documentation/fskit/fsvolume/operations/readsymboliclink(_:replyhandler:))
+as bytes, without resolving them. It lists and reads only `user.*`
+[extended attributes](https://developer.apple.com/documentation/fskit/fsvolume/xattroperations),
+including the prefix. An empty value succeeds; a missing attribute returns
+`ENOATTR`. Setting or removing attributes returns `EROFS`.
+
+Access, modification and change times retain nanosecond precision. The
+extension reports birth time only if recorded. It does not report physical
+allocation or advertise free space for writes.
 
 Cargo builds the bridge and its tests only on macOS. The callback test does
 not attach a disk image or require signing. A native mount requires a signed,

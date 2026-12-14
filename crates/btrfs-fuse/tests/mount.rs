@@ -3,11 +3,11 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     os::unix::{
         ffi::OsStrExt,
-        fs::{FileExt, MetadataExt},
+        fs::{FileExt, MetadataExt, symlink},
     },
     path::Path,
     process::{Child, Command},
@@ -67,7 +67,46 @@ impl Drop for Mount<'_> {
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3; mounts disposable images"]
 fn mount_read_only() -> Result<()> {
-    test_mounts(|image, fixture| with_mount(image, move |root| fixture.check_mount(root)))
+    test_mounts(|image, fixture| {
+        with_mount(image, fixture.subvolume(), move |root| {
+            fixture.check_mount(root)
+        })
+    })
+}
+
+#[test]
+#[ignore = "requires mkfs.btrfs, /dev/fuse and fusermount3"]
+fn directory_streams_resume_independently() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let image = temp.path().join("many.img");
+    let seed = temp.path().join("seed");
+    fs::create_dir(&seed)?;
+    let names: Vec<OsString> = (0..2048).map(|i| format!("entry-{i:04}").into()).collect();
+    for name in &names {
+        File::create_new(seed.join(name))?;
+    }
+    File::create_new(&image)?.set_len(256 << 20)?;
+    let status = Command::new("mkfs.btrfs")
+        .args(["-q", "--rootdir"])
+        .arg(&seed)
+        .arg(&image)
+        .status()?;
+    assert!(status.success(), "mkfs.btrfs: {status}");
+    with_mount(&image, None, move |root| {
+        let name = |entry: std::io::Result<fs::DirEntry>| entry.map(|e| e.file_name());
+        let mut first = fs::read_dir(root)?.map(name);
+        let prefix = first
+            .by_ref()
+            .take(1024)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(prefix, names[..1024]);
+        let second = fs::read_dir(root)?
+            .map(name)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(second, names);
+        assert_eq!(first.collect::<std::io::Result<Vec<_>>>()?, names[1024..]);
+        Ok(())
+    })
 }
 
 #[test]
@@ -80,6 +119,8 @@ fn linux_preserves_non_utf8_names_and_errno() -> Result<()> {
     let name = OsStr::from_bytes(b"notes-\xff");
     let data: Vec<_> = (0..1_048_577_u32).flat_map(u32::to_le_bytes).collect();
     fs::write(seed.join(name), &data)?;
+    let target = OsStr::from_bytes(b"missing-\xfe");
+    symlink(target, seed.join("dangling"))?;
     File::create_new(&image)?.set_len(256 << 20)?;
     let status = Command::new("mkfs.btrfs")
         .args(["-q", "--rootdir"])
@@ -87,11 +128,23 @@ fn linux_preserves_non_utf8_names_and_errno() -> Result<()> {
         .arg(&image)
         .status()?;
     assert!(status.success(), "mkfs.btrfs: {status}");
-    with_mount(&image, move |root| {
-        let names = fs::read_dir(root)?
+    with_mount(&image, Some(5), move |root| {
+        let mut names = fs::read_dir(root)?
             .map(|e| e.unwrap().file_name())
             .collect::<Vec<_>>();
-        assert_eq!(names, [name]);
+        names.sort();
+        assert_eq!(names, [OsStr::new("dangling"), name]);
+        let link = root.join("dangling");
+        assert!(link.symlink_metadata()?.is_symlink());
+        assert_eq!(fs::read_link(&link)?, Path::new(target));
+        assert_eq!(
+            fs::read(&link).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        assert_eq!(
+            fs::read_link(root.join(name)).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
         // Exercise deferred replies at distinct offsets before warming the page cache.
         let file = File::open(root.join(name))?;
         thread::scope(|scope| {
@@ -123,6 +176,7 @@ fn linux_preserves_non_utf8_names_and_errno() -> Result<()> {
 
 fn with_mount(
     image: &Path,
+    subvolume: Option<u64>,
     verify: impl FnOnce(&Path) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -133,6 +187,7 @@ fn with_mount(
         server: Command::new(env!("CARGO_BIN_EXE_btrfs-fuse"))
             .arg(image)
             .arg(&path)
+            .args(subvolume.map(|id| id.to_string()))
             .spawn()
             .unwrap(),
         unmounted: false,

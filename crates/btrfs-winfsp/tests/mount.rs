@@ -53,6 +53,7 @@ fn mount_read_only() -> Result<()> {
             Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"))
                 .arg(image)
                 .arg(&point)
+                .args(fixture.subvolume().map(|id| id.to_string()))
                 .stdin(Stdio::piped())
                 .spawn()?,
         );

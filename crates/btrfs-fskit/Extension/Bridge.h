@@ -5,10 +5,12 @@
 #include <stdint.h>
 
 typedef struct BtrfsVolume BtrfsVolume;
+typedef struct BtrfsDirectory BtrfsDirectory;
 
 typedef enum {
     BTRFS_OK, BTRFS_IO, BTRFS_CORRUPT, BTRFS_UNSUPPORTED, BTRFS_NOT_FOUND,
-    BTRFS_NOT_DIRECTORY, BTRFS_IS_DIRECTORY, BTRFS_END, BTRFS_BAD_COOKIE
+    BTRFS_NOT_DIRECTORY, BTRFS_IS_DIRECTORY, BTRFS_END, BTRFS_BAD_COOKIE,
+    BTRFS_NO_ATTRIBUTE
 } BtrfsStatus;
 
 typedef struct {
@@ -19,12 +21,25 @@ typedef struct {
     size_t label_len;
 } BtrfsInfo;
 
+typedef enum { BTRFS_FILE, BTRFS_DIRECTORY, BTRFS_SYMLINK } BtrfsKind;
+
+typedef struct {
+    int64_t seconds;
+    uint32_t nanos;
+} BtrfsTimestamp;
+
 typedef struct {
     uint64_t size;
-    int64_t modified;
+    BtrfsTimestamp accessed, modified, changed, created;
     uint32_t mode, uid, gid, nlink;
-    bool directory;
+    BtrfsKind kind;
+    bool has_created;
 } BtrfsMetadata;
+
+typedef struct {
+    const void *_Nullable data;
+    size_t length;
+} BtrfsBytes;
 
 typedef struct {
     uint64_t inode;
@@ -39,8 +54,8 @@ typedef bool (*BtrfsRead)(void *_Nonnull context, uint64_t offset,
                           void *_Nonnull buffer, size_t length);
 
 // Out parameters are initialized, exclusive caller storage, valid only on OK.
-// The handle owns the returned label and entry names. Copy before close. Reads
-// may overlap, but close must run exactly once, after all calls have returned.
+// The handle owns the label. Copy before close. Reads may overlap, but close
+// must run exactly once, after all calls have returned.
 BtrfsStatus btrfs_fskit_open(void *_Nonnull context, BtrfsRead _Nonnull read,
                               uint64_t bytes, BtrfsInfo *_Nonnull out);
 void btrfs_fskit_close(BtrfsVolume *_Nonnull volume);
@@ -48,8 +63,26 @@ BtrfsStatus btrfs_fskit_metadata(const BtrfsVolume *_Nonnull volume, uint64_t in
                                   BtrfsMetadata *_Nonnull out);
 BtrfsStatus btrfs_fskit_lookup(const BtrfsVolume *_Nonnull volume, uint64_t parent,
                                 const void *_Nonnull name, size_t length, uint64_t *_Nonnull out);
-BtrfsStatus btrfs_fskit_entry(const BtrfsVolume *_Nonnull volume, uint64_t parent,
-                               uint64_t index, bool dots, BtrfsEntry *_Nonnull out);
+
+// Each successful entries call returns an immutable snapshot independent of
+// the volume. Concurrent entry calls borrow names from it. Free it once, after
+// all calls have returned and the caller has copied the names it needs.
+BtrfsStatus btrfs_fskit_entries(const BtrfsVolume *_Nonnull volume, uint64_t parent,
+                                 bool dots, BtrfsDirectory *_Nullable *_Nonnull out);
+BtrfsStatus btrfs_fskit_entry(const BtrfsDirectory *_Nonnull directory, uint64_t index,
+                               BtrfsEntry *_Nonnull out);
+void btrfs_fskit_free_entries(BtrfsDirectory *_Nonnull directory);
+
+// Return each successful result, even an empty one, unchanged to free_bytes
+// exactly once. Only list_xattrs uses NUL delimiters, one after each name.
+BtrfsStatus btrfs_fskit_read_link(const BtrfsVolume *_Nonnull volume, uint64_t inode,
+                                   BtrfsBytes *_Nonnull out);
+BtrfsStatus btrfs_fskit_get_xattr(const BtrfsVolume *_Nonnull volume, uint64_t inode,
+                                   const void *_Nonnull name, size_t length, BtrfsBytes *_Nonnull out);
+BtrfsStatus btrfs_fskit_list_xattrs(const BtrfsVolume *_Nonnull volume, uint64_t inode,
+                                     BtrfsBytes *_Nonnull out);
+void btrfs_fskit_free_bytes(BtrfsBytes bytes);
+
 BtrfsStatus btrfs_fskit_read(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                               uint64_t offset, void *_Nonnull buffer, size_t length,
                               size_t *_Nonnull out);
