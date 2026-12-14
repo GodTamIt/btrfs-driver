@@ -37,6 +37,13 @@ fuzz dir profile="fuzz-write" seed="1" steps="256":
     BTRFS_GUEST_READER="$PWD/target/debug/btrfs-conformance" BTRFS_FUZZ_SEED="$3" BTRFS_FUZZ_STEPS="$4" \
         nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$1" "$2"
 
+# Exercise a writable FUSE mount on an isolated virtual block device (x86_64 NixOS).
+[linux]
+test-block-write dir:
+    cargo build --locked -p btrfs-fuse
+    BTRFS_GUEST_FUSE="$PWD/target/debug/btrfs-fuse" \
+        nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$1" fuse-write
+
 # Mount verified private copies. Outside Linux, set BTRFS_FIXTURES first.
 test-mount:
     cargo test --locked --workspace --test mount -- --ignored --nocapture

@@ -1,7 +1,7 @@
 # Differential filesystem fuzzing on Linux
 
 Run one seed per private [array guest](ARRAY_FIXTURES.md). All profiles are
-opt-in. `fuzz-write` runs a sequence of transactions against an independent
+opt-in. `fuzz-write` and `fuzz-namespace` run transactions against an independent
 Linux filesystem. `fuzz` populates an image with Linux Btrfs and compares both
 readers. `fuzz-zstd` and `fuzz-zlib` add forced compression to that workload.
 
@@ -18,6 +18,7 @@ From the workspace root:
 ```sh
 scratch=$(mktemp -d /tmp/btrfs-fuzz.XXXX)
 nix develop path:./nix -c just fuzz "$scratch/transactions" fuzz-write 1 1024
+nix develop path:./nix -c just fuzz "$scratch/namespace" fuzz-namespace 1 256
 nix develop path:./nix -c just fuzz "$scratch/reads" fuzz 1 256
 nix develop path:./nix -c just fuzz "$scratch/inline" fuzz-zstd 0 64
 nix develop path:./nix -c just fuzz "$scratch/zlib" fuzz-zlib 2 1024
@@ -36,8 +37,8 @@ done
 ```
 
 `BTRFS_FUZZ_SEED` is a decimal `u64` (default `1`). `BTRFS_FUZZ_STEPS` is the
-number of random choices (`1`–`1024`, default `256`). The read profiles
-start with a fixed setup trace.
+number of random choices (`1`–`1024`, default `256`). The read profiles and
+`fuzz-namespace` start with a fixed setup trace before those choices.
 A choice can include two operations, such as setting and removing an attribute.
 The guest logs each operation before executing it. Each write records its
 own payload seed. The workload includes nested directories, regular files,
@@ -55,20 +56,33 @@ only the successful run in that directory.
 ## Transaction oracle
 
 The guest formats two independent filesystems. The Rust writer edits a regular
-file in the initramfs. Linux mounts a separate virtual disk read-write. Each
-batch contains up to 12 edits across 16 names. The trace includes creation,
-overwrite, extension, truncation, zero-length writes and aborts. Offsets and
-lengths sample inline, sector and stripe boundaries.
+file in the initramfs. Linux mounts a separate virtual disk read-write. Both
+profiles group edits into batches of up to 12 operations.
+
+- `fuzz-write` creates and edits files across 16 names. The trace includes
+  overwrites, extension, truncation, zero-length writes and aborts. Offsets
+  and lengths sample inline, sector and stripe boundaries.
+- `fuzz-namespace` keeps at most 32 live names below the root. It creates
+  nested directories, edits regular files through different names, adds hard
+  links within and across directories, and creates short relative symlinks.
+  It moves and replaces entries, unlinks names, removes empty directories,
+  and sets and removes binary and empty `user.*` attributes on files and
+  directories. The setup includes a committed tree, an aborted directory
+  replacement and a committed file replacement. Random batches can also abort.
 
 For a commit, replay the edits through Linux system calls. For an abort, leave
 the Linux filesystem alone. After **every** batch, reopen the driver's image
 and compare directory membership, file bytes, lengths, modes, owners and link
-counts against Linux. Independent allocations and timestamps need not match.
+counts against Linux. `fuzz-namespace` also checks directory parents, hard-link
+identity in both directions, raw symlink targets and `user.*` names and values.
+One recursive `getfattr` walk per batch collects attributes without following
+symlinks. The generator's model only selects valid edits; it does not supply
+expected results. Independent allocations and timestamps need not match.
 
 After unmounting the oracle, the guest copies the driver's image onto its
 private disk. The same independent checksum check and read-only Linux remount
 as in the read profiles now validate the driver-produced bytes, including
-metadata. Retain `fuzz-write.img` and `fuzz-write.log` on failure. A reduced
+metadata. Retain the profile's `.img` and `.log` files on failure. A reduced
 step count can shorten the final transaction. To reproduce a publication
 failure, retain the complete failing batch.
 

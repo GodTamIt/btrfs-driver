@@ -1,6 +1,6 @@
 //! Differential checks against the Linux Btrfs driver.
 
-use std::{ffi::OsString, fs, path::Path};
+use std::{ffi::OsString, fs, path::Path, process::Command};
 
 use btrfs_conformance::Result;
 
@@ -15,17 +15,22 @@ pub(super) fn populate(seed: OsString, steps: OsString) -> Result<()> {
     let seed = seed.into_string().map_err(|_| "invalid seed")?;
     let steps = steps.into_string().map_err(|_| "invalid steps")?;
     let boot = fs::read_to_string("/proc/cmdline")?;
-    let writing = boot
-        .trim_end()
-        .ends_with(&format!(" -- fuzz-write 1 {seed} {steps}"));
-    if !(writing
-        || ["fuzz", "fuzz-zstd", "fuzz-zlib"].iter().any(|profile| {
-            boot.trim_end()
-                .ends_with(&format!(" -- {profile} 1 {seed} {steps}"))
-        }))
-        || !fs::read_to_string("/proc/mounts")?
-            .lines()
-            .any(|line| line.starts_with("/dev/vda /mnt btrfs rw,"))
+    let profile = [
+        "fuzz",
+        "fuzz-zstd",
+        "fuzz-zlib",
+        "fuzz-write",
+        "fuzz-namespace",
+    ]
+    .into_iter()
+    .find(|profile| {
+        boot.trim_end()
+            .ends_with(&format!(" -- {profile} 1 {seed} {steps}"))
+    })
+    .ok_or("expected the private array guest")?;
+    if !fs::read_to_string("/proc/mounts")?
+        .lines()
+        .any(|line| line.starts_with("/dev/vda /mnt btrfs rw,"))
     {
         return Err("expected the private array guest and its Btrfs mount".into());
     }
@@ -38,10 +43,11 @@ pub(super) fn populate(seed: OsString, steps: OsString) -> Result<()> {
     if fs::read_dir(root)?.next().is_some() {
         return Err("expected a fresh filesystem".into());
     }
-    if writing {
-        futures_lite::future::block_on(write::run(Path::new("/tmp/work.img"), root, seed, steps))
-    } else {
-        generate::populate(root, seed, steps)
+    let image = Path::new("/tmp/work.img");
+    match profile {
+        "fuzz-write" => futures_lite::future::block_on(write::run(image, root, seed, steps)),
+        "fuzz-namespace" => write::run_namespace(image, root, seed, steps),
+        _ => generate::populate(root, seed, steps),
     }
 }
 
@@ -61,6 +67,21 @@ impl Rng {
     fn pick<T: Clone>(&mut self, choices: &[T]) -> T {
         choices[(self.next() % choices.len() as u64) as usize].clone()
     }
+}
+
+/// Pass `setfattr` an encoded value, or remove an existing attribute.
+fn setfattr(path: &Path, name: &str, value: Option<&str>) -> Result<()> {
+    let mut cmd = Command::new("setfattr");
+    if let Some(value) = value {
+        cmd.args(["-n", name, "-v", value]);
+    } else {
+        cmd.args(["-x", name]);
+    }
+    let status = cmd.arg(path).status()?;
+    if !status.success() {
+        return Err(format!("{cmd:?}: {status}").into());
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {

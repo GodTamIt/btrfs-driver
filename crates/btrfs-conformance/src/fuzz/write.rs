@@ -6,11 +6,15 @@ use std::{
 };
 
 use btrfs_conformance::Result;
-use btrfs_driver::{Error, Transaction, Volume};
+use btrfs_driver::{Error, InodeId, Transaction, Volume};
 
 use super::Rng;
 
-#[derive(Debug)]
+mod namespace;
+
+pub(super) use namespace::run as run_namespace;
+
+#[derive(Debug, PartialEq)]
 enum Edit {
     Write { offset: u64, len: usize, seed: u64 },
     Truncate(u64),
@@ -49,6 +53,16 @@ impl Edit {
         }
         bytes.truncate(len);
         bytes
+    }
+
+    async fn stage(&self, tx: &mut Transaction, id: InodeId) -> Result<()> {
+        match *self {
+            Self::Write { offset, len, seed } => {
+                tx.write(id, offset, &Self::payload(len, seed)).await?
+            }
+            Self::Truncate(len) => tx.set_len(id, len).await?,
+        }
+        Ok(())
     }
 
     fn replay(&self, file: &File) -> Result<()> {
@@ -93,12 +107,7 @@ pub(super) async fn run(image: &Path, oracle: &Path, seed: u64, steps: usize) ->
                     id
                 }
             };
-            match edit {
-                Edit::Write { offset, len, seed } => {
-                    tx.write(id, offset, &Edit::payload(len, seed)).await?
-                }
-                Edit::Truncate(len) => tx.set_len(id, len).await?,
-            }
+            edit.stage(&mut tx, id).await?;
             edits.push((name, edit));
         }
         if abort {

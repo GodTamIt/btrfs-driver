@@ -6,7 +6,7 @@ use std::{
         ffi::OsStrExt,
         fs::{FileExt, MetadataExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::UNIX_EPOCH,
 };
@@ -34,10 +34,48 @@ pub(crate) fn compare_mount(image: &Path, root: &Path, seed: u64) -> Result<()> 
     {
         return Err(format!("expected a read-only Btrfs mount at {}", root.display()).into());
     }
+    let (paths, inodes, reads) = walk(image, root, Oracle::Mount(Rng(seed)))?;
+    println!("seed {seed}: {paths} paths, {inodes} inodes, {reads} reads matched Linux Btrfs");
+    Ok(())
+}
+
+/// Compares independently formatted trees between transactions. Only the
+/// generated ASCII pathnames are used as keys in the recursive attribute dump.
+pub(super) fn compare_batch(image: &Path, root: &Path) -> Result<()> {
+    let dump = getfattr(root, true)?;
+    walk(
+        image,
+        root.to_owned(),
+        Oracle::Independent(attributes(&dump)?),
+    )?;
+    Ok(())
+}
+
+fn attributes(dump: &str) -> Result<HashMap<&Path, &str>> {
+    let mut attrs = HashMap::new();
+    for record in dump.split("\n\n").filter(|record| !record.is_empty()) {
+        let (header, values) = record.split_once('\n').ok_or("invalid getfattr record")?;
+        let path = header
+            .strip_prefix("# file: ")
+            .ok_or("invalid getfattr path")?;
+        if attrs.insert(Path::new(path), values).is_some() {
+            return Err(format!("duplicate getfattr path: {path}").into());
+        }
+    }
+    Ok(attrs)
+}
+
+enum Oracle<'a> {
+    Mount(Rng),
+    Independent(HashMap<&'a Path, &'a str>),
+}
+
+/// Returns the numbers of paths, distinct inodes and file reads compared.
+fn walk(image: &Path, root: PathBuf, oracle: Oracle<'_>) -> Result<(usize, usize, usize)> {
     let volume = block_on(Volume::open_image(image))?;
     let mut check = Check {
         volume: &volume,
-        rng: Rng(seed),
+        oracle,
         linux: HashMap::new(),
         driver: HashMap::new(),
         paths: 0,
@@ -53,13 +91,12 @@ pub(crate) fn compare_mount(image: &Path, root: &Path, seed: u64) -> Result<()> 
             pending.push((path.join(name), child, id));
         }
     }
-    println!(
-        "seed {seed}: {} paths, {} inodes, {} reads matched Linux Btrfs",
-        check.paths,
-        check.linux.len(),
-        check.reads
-    );
-    Ok(())
+    if let Oracle::Independent(attrs) = check.oracle
+        && !attrs.is_empty()
+    {
+        return Err(format!("unmatched getfattr paths: {:?}", attrs.keys()).into());
+    }
+    Ok((check.paths, check.linux.len(), check.reads))
 }
 
 /// A read-only bind mount of a writable filesystem is not a stable oracle.
@@ -79,7 +116,7 @@ fn read_only(line: &str, mount: &str) -> bool {
 /// Inode handles are opaque; compare equivalence in both directions.
 struct Check<'a> {
     volume: &'a Volume,
-    rng: Rng,
+    oracle: Oracle<'a>,
     linux: HashMap<u64, InodeId>,
     driver: HashMap<InodeId, u64>,
     paths: usize,
@@ -102,7 +139,7 @@ impl Check<'_> {
             return Err(format!("hard link mismatch: Linux {ino}, driver {id:?}").into());
         }
         let attr = block_on(self.volume.metadata(id))?;
-        metadata(&stat, attr)?;
+        metadata(&stat, attr, matches!(self.oracle, Oracle::Mount(_)))?;
         self.xattrs(path, id)?;
         match attr.kind {
             Kind::Directory => {
@@ -147,20 +184,15 @@ impl Check<'_> {
         Ok(Vec::new())
     }
 
-    fn xattrs(&self, path: &Path, id: InodeId) -> Result<()> {
-        let output = Command::new("getfattr")
-            .args(["-h", "-d", "-e", "hex", "--absolute-names"])
-            .arg(path)
-            .output()?;
-        if !output.status.success() || !output.stderr.is_empty() {
-            return Err(format!(
-                "getfattr: {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
-        }
-        let dump = String::from_utf8(output.stdout)?;
+    fn xattrs(&mut self, path: &Path, id: InodeId) -> Result<()> {
+        let single;
+        let dump = match &mut self.oracle {
+            Oracle::Mount(_) => {
+                single = getfattr(path, false)?;
+                &single
+            }
+            Oracle::Independent(attrs) => attrs.remove(path).unwrap_or_default(),
+        };
         let mut expected = dump
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
@@ -220,11 +252,12 @@ impl Check<'_> {
             }
             Ok(())
         };
+        let Oracle::Mount(rng) = &mut self.oracle else {
+            // The independent oracle contains only bounded generated files.
+            return read(0, usize::try_from(size)? + 1);
+        };
         for _ in 0..6 {
-            read(
-                self.rng.next() % (size + 1),
-                (self.rng.next() % 16384) as usize,
-            )?;
+            read(rng.next() % (size + 1), (rng.next() % 16384) as usize)?;
         }
         read(0, 0)?;
         read(size.saturating_sub(3), 16)?;
@@ -237,7 +270,27 @@ impl Check<'_> {
     }
 }
 
-fn metadata(stat: &fs::Metadata, mut actual: Metadata) -> Result<()> {
+fn getfattr(path: &Path, recursive: bool) -> Result<String> {
+    let mut cmd = Command::new("getfattr");
+    if recursive {
+        cmd.args(["-R", "-P"]);
+    }
+    let output = cmd
+        .args(["-h", "-d", "-e", "hex", "--absolute-names"])
+        .arg(path)
+        .output()?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(format!(
+            "getfattr: {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+fn metadata(stat: &fs::Metadata, mut actual: Metadata, same_image: bool) -> Result<()> {
     let stamp = |seconds, nanos: i64| Timestamp {
         seconds,
         nanos: nanos as u32,
@@ -251,28 +304,31 @@ fn metadata(stat: &fs::Metadata, mut actual: Metadata) -> Result<()> {
     } else {
         return Err("unexpected file type".into());
     };
-    let created = stat.created()?.duration_since(UNIX_EPOCH)?;
-    let expected = Metadata {
+    let mut expected = Metadata {
         kind,
         size: stat.len(),
-        allocated: stat.blocks() * 512,
         mode: stat.mode(),
         uid: stat.uid(),
         gid: stat.gid(),
         nlink: stat.nlink().try_into()?,
-        accessed: stamp(stat.atime(), stat.atime_nsec()),
-        modified: stamp(stat.mtime(), stat.mtime_nsec()),
-        changed: stamp(stat.ctime(), stat.ctime_nsec()),
-        created: (!created.is_zero()).then_some(Timestamp {
+        ..actual
+    };
+    if same_image {
+        let created = stat.created()?.duration_since(UNIX_EPOCH)?;
+        expected.accessed = stamp(stat.atime(), stat.atime_nsec());
+        expected.modified = stamp(stat.mtime(), stat.mtime_nsec());
+        expected.changed = stamp(stat.ctime(), stat.ctime_nsec());
+        expected.created = (!created.is_zero()).then_some(Timestamp {
             seconds: created.as_secs() as i64,
             nanos: created.subsec_nanos(),
-        }),
-    };
-    // Linux charges a whole filesystem block even for a short inline symlink.
-    actual.allocated = actual
-        .allocated
-        .checked_next_multiple_of(stat.blksize())
-        .ok_or("invalid allocation size")?;
+        });
+        expected.allocated = stat.blocks() * 512;
+        // Linux charges a whole filesystem block even for a short inline symlink.
+        actual.allocated = actual
+            .allocated
+            .checked_next_multiple_of(stat.blksize())
+            .ok_or("invalid allocation size")?;
+    }
     if expected != actual {
         return Err(format!("metadata differs: Linux {expected:?}, driver {actual:?}").into());
     }
@@ -282,6 +338,16 @@ fn metadata(stat: &fs::Metadata, mut actual: Metadata) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursive_attributes_are_scoped_to_each_path() {
+        let dump = "# file: /mnt/d/a\nuser.a=0x00ff\nuser.b=0x\n\n# file: /mnt/b\nuser.a=0x41\n\n";
+        let attrs = attributes(dump).unwrap();
+        assert_eq!(attrs[Path::new("/mnt/d/a")], "user.a=0x00ff\nuser.b=0x");
+        assert_eq!(attrs[Path::new("/mnt/b")], "user.a=0x41");
+        assert!(attributes("").unwrap().is_empty());
+        assert!(attributes(&dump.repeat(2)).is_err());
+    }
 
     #[test]
     fn refuse_writable_superblock() {

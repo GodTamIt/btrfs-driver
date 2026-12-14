@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write]\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-namespace] | NEW_DIRECTORY fuse-write\n' "$0" >&2
     exit 1
 fi
 
@@ -17,8 +17,15 @@ if [[ -n ${BTRFS_GUEST_READER:-} ]]; then
     reader=$(realpath "$BTRFS_GUEST_READER")
 fi
 tools=(btrfs mkfs.btrfs setfacl getfacl)
+drivers=(virtio_pci virtio_blk btrfs)
+fuse=
+if [[ $# == 2 && $2 == fuse-write ]]; then
+    fuse=$(realpath "${BTRFS_GUEST_FUSE:?Set BTRFS_GUEST_FUSE to the btrfs-fuse binary}")
+    tools+=(fusermount3)
+    drivers+=(fuse)
+fi
 fuzz_args=
-if [[ $# == 2 && ( $2 == fuzz || $2 == fuzz-zstd || $2 == fuzz-zlib || $2 == fuzz-write ) ]]; then
+if [[ $# == 2 && ( $2 == fuzz || $2 == fuzz-zstd || $2 == fuzz-zlib || $2 == fuzz-write || $2 == fuzz-namespace ) ]]; then
     seed=${BTRFS_FUZZ_SEED:-1}
     steps=${BTRFS_FUZZ_STEPS:-256}
     if [[ -z $reader || ! $seed =~ ^[0-9]{1,20}$ || ! $steps =~ ^[1-9][0-9]{0,3}$ ]] || (( steps > 1024 )); then
@@ -49,6 +56,10 @@ install -m755 "$init" "$root/init"
 for cmd in "${tools[@]}"; do
     cp "$(command -v "$cmd")" "$root/bin/$cmd"
 done
+if [[ -n $fuse ]]; then
+    install -m755 "$fuse" "$root/bin/btrfs-fuse"
+    tools+=(btrfs-fuse)
+fi
 if [[ -n $reader ]]; then
     install -m755 "$reader" "$root/bin/btrfs-conformance"
     tools+=(btrfs-conformance)
@@ -60,7 +71,7 @@ done | sort -u | while read -r library; do
 done
 
 # Preserve load order when a driver shares dependencies with another driver.
-for driver in virtio_pci virtio_blk btrfs; do
+for driver in "${drivers[@]}"; do
     modprobe -d "$modules" -S "${versions[0]##*/}" --show-depends "$driver"
 done | awk '$1 == "insmod" && !seen[$2]++ {print $2}' > "$work/modules"
 : > "$root/modules"
@@ -79,8 +90,11 @@ done < "$work/modules"
 
 for profile in "$@"; do
     case $profile in
-        fuzz|fuzz-zstd|fuzz-zlib|fuzz-write)
+        fuzz|fuzz-zstd|fuzz-zlib|fuzz-write|fuzz-namespace)
             [[ -n $fuzz_args ]] || { printf 'Run fuzz separately\n' >&2; exit 1; }
+            images=("$profile.img") ;;
+        fuse-write)
+            [[ -n $fuse ]] || { printf 'Run fuse-write separately\n' >&2; exit 1; }
             images=("$profile.img") ;;
         snapshot|deleted) images=("$profile.img") ;;
         raid0|raid1) images=("$profile"-{1,2}.img) ;;

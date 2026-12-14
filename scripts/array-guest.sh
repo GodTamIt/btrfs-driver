@@ -16,11 +16,45 @@ done < /modules
 profile=$1
 count=$2
 seed=
+writer=
 case $profile in
-    fuzz|fuzz-zstd|fuzz-zlib|fuzz-write) seed=$3; steps=$4 ;;
+    fuzz|fuzz-zstd|fuzz-zlib) seed=$3; steps=$4 ;;
+    fuzz-write|fuzz-namespace) seed=$3; steps=$4; writer=1 ;;
 esac
 set -- /dev/vd[a-d]
 [ "$#" = "$count" ] && [ -b /dev/vda ] || exit 1
+if [ "$profile" = fuse-write ]; then
+    [ "$count" = 1 ] && [ -c /dev/fuse ] || exit 1
+    mkdir /busy
+    mkfs.btrfs -K -d single -m dup /dev/vda
+    mount -t btrfs -o nodiscard /dev/vda /busy
+    printf 'original' > /busy/file
+    ln /busy/file /busy/alias
+    if btrfs-fuse --write /dev/vda /mnt; then exit 1; fi
+    umount /busy
+    btrfs-fuse --write /dev/vda /mnt &
+    server=$!
+    until grep -q ' /mnt fuse' /proc/mounts; do kill -0 "$server"; sleep 0.1; done
+    [ "$(cat /mnt/file)" = original ]
+    printf 'updated' > /mnt/file
+    printf ' data' >> /mnt/alias
+    [ "$(cat /mnt/file)" = 'updated data' ]
+    truncate -s 8193 /mnt/file
+    printf X | dd of=/mnt/alias bs=1 seek=8192 conv=notrunc,fsync
+    umount /mnt
+    wait "$server"
+    blockdev --setro /dev/vda
+    btrfs check --readonly --check-data-csum /dev/vda
+    mount -t btrfs -o ro,noatime /dev/vda /mnt
+    printf 'updated data' > /expected
+    truncate -s 8192 /expected
+    printf X >> /expected
+    cmp /expected /mnt/file
+    cmp /expected /mnt/alias
+    umount /mnt
+    printf 'VERIFIED %s\n' "$profile"
+    exit 0
+fi
 if [ "$count" = 1 ]; then
     mkfs.btrfs -K -L "$profile" -d single -m dup "$@"
 else
@@ -32,7 +66,7 @@ if [ -n "$seed" ]; then
     options=nodiscard
     if [ "$profile" = fuzz-zstd ] || [ "$profile" = fuzz-zlib ]; then
         options=nodiscard,compress-force=${profile#fuzz-}
-    elif [ "$profile" = fuzz-write ]; then
+    elif [ -n "$writer" ]; then
         truncate -s 256M /tmp/work.img
         mkfs.btrfs -K -d single -m dup /tmp/work.img
     fi
@@ -41,7 +75,7 @@ if [ -n "$seed" ]; then
     btrfs-conformance fuzz-populate "$seed" "$steps" || status=$?
     sync
     umount /mnt
-    if [ "$profile" = fuzz-write ]; then
+    if [ -n "$writer" ]; then
         # Keep the driver's image, not the independently populated oracle,
         # on the private virtual disk for remount and failure reproduction.
         dd if=/tmp/work.img of=/dev/vda bs=1M conv=fsync

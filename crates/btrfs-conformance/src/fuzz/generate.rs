@@ -2,12 +2,11 @@ use std::{
     fs::{self, File, OpenOptions, Permissions},
     os::unix::fs::{FileExt, PermissionsExt, chown, symlink},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use btrfs_conformance::Result;
 
-use super::{Rng, hex};
+use super::{Rng, hex, setfattr};
 
 /// The trace records a payload seed rather than dumping file data to the serial port.
 #[derive(Debug, PartialEq)]
@@ -69,16 +68,7 @@ impl Op {
             }
             Self::Chown(path, uid, gid) => chown(root.join(path), Some(uid), Some(gid))?,
             Self::Xattr(path, name, value) => {
-                let mut cmd = Command::new("setfattr");
-                if let Some(value) = value {
-                    cmd.args(["-n", name, "-v", &value]);
-                } else {
-                    cmd.args(["-x", name]);
-                }
-                let status = cmd.arg(root.join(path)).status()?;
-                if !status.success() {
-                    return Err(format!("{cmd:?}: {status}").into());
-                }
+                setfattr(&root.join(path), name, value.as_deref())?;
             }
             Self::Sync(path) => File::open(root.join(path))?.sync_all()?,
         }
