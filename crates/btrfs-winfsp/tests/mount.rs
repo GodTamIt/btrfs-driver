@@ -24,7 +24,9 @@ use windows::{
             ERROR_PRIVILEGE_NOT_HELD, HANDLE, STATUS_ACCESS_DENIED, STATUS_MEDIA_WRITE_PROTECTED,
             STATUS_SUCCESS,
         },
-        Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_WRITE_EA},
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_EA,
+        },
         System::IO::IO_STATUS_BLOCK,
     },
 };
@@ -113,6 +115,15 @@ fn check_mount(image: &Path, fixture: Fixture, options: &[&str], restricted: boo
                     assert_eq!(fs::read(root.join("archive/hello"))?, b"archive");
                     assert_eq!(
                         fs::File::open(root.join("plain/hello")).unwrap_err().kind(),
+                        ErrorKind::PermissionDenied
+                    );
+                    // Ordinary directory opens need backup semantics. The same
+                    // flag must not grant data access to the ACL-denied file.
+                    let mut backup = fs::File::options();
+                    backup.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
+                    assert!(backup.open(root.join("plain"))?.metadata()?.is_dir());
+                    assert_eq!(
+                        backup.open(root.join("plain/hello")).unwrap_err().kind(),
                         ErrorKind::PermissionDenied
                     );
                     assert!(fs::read_link(root.join("plain/absolute")).is_err());

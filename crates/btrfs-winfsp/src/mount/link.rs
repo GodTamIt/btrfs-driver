@@ -145,7 +145,9 @@ impl Btrfs {
                     }
                     Kind::Directory => current = Some(child),
                     Kind::File if target.pending.is_empty() => current = None,
-                    Kind::File => return Err(STATUS_REPARSE_POINT_NOT_RESOLVED.into()),
+                    Kind::File | Kind::Special(_) => {
+                        return Err(STATUS_REPARSE_POINT_NOT_RESOLVED.into());
+                    }
                 }
                 target.names.push(name);
             }

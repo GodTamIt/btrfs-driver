@@ -102,6 +102,8 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .file_info_timeout(0)
         .dir_info_timeout(0)
         .flush_and_purge_on_cleanup(volume.is_writable())
+        // Mapped opens must reach our per-request privilege check.
+        .allow_open_in_kernel_mode(false)
         .persistent_acls(mappings.is_some())
         .case_sensitive_search(true)
         .case_preserved_names(true)
@@ -341,6 +343,9 @@ impl FileSystemContext for Btrfs {
         granted_access: u32,
         info: &mut OpenFileInfo,
     ) -> Result<Handle> {
+        if self.mappings.is_some() {
+            self.check_mapped_open(options)?;
+        }
         let mut node = self.runtime.block_on(self.resolve(path))?;
         let access = Access::open(
             self.volume.is_writable(),
@@ -561,7 +566,9 @@ impl AsyncFileSystemContext for Btrfs {
         marker: DirMarker<'_>,
         buffer: &mut [u8],
     ) -> Result<u32> {
-        if marker.is_none() || self.volume.is_writable() {
+        // A marker resumes this handle's listing, even if a file has changed.
+        // Only the first page or a restart samples the current metadata.
+        if marker.is_none() {
             self.fill_directory(handle).await?;
         }
         Ok(handle.directory.read(marker, buffer))
@@ -651,7 +658,7 @@ fn file_time(time: Timestamp) -> u64 {
 fn file_info(id: InodeId, metadata: Metadata) -> Result<FileInfo> {
     let (attributes, size) = match metadata.kind {
         Kind::Directory => (FILE_ATTRIBUTE_DIRECTORY, 0),
-        Kind::File => (FILE_ATTRIBUTE_READONLY, metadata.size),
+        Kind::File | Kind::Special(_) => (FILE_ATTRIBUTE_READONLY, metadata.size),
         Kind::Symlink => (FILE_ATTRIBUTE_REPARSE_POINT, 0),
     };
     let allocation_size = size

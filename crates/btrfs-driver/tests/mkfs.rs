@@ -358,6 +358,51 @@ fn change_leaf(block: &mut [u8], kind: KeyType, change: impl Fn(&mut [u8])) {
 }
 
 #[tokio::test]
+async fn metadata_does_not_require_a_readable_stream() {
+    use btrfs_driver::Special;
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("mixed.img");
+    let seed = dir.path().join("seed");
+    fs::create_dir(&seed).unwrap();
+    fs::write(seed.join("ordinary"), b"readable").unwrap();
+    fs::write(seed.join("journal"), [0; 8192]).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(seed.join("pipe"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _socket = std::os::unix::net::UnixListener::bind(seed.join("sock")).unwrap();
+    format(&image, &[], Some(&seed));
+    let volume = Volume::open(Fault(File::open(&image).unwrap(), |_, block| {
+        change_leaf(block, KeyType::InodeItem, |bytes| {
+            let inode = InodeItem::mut_from_bytes(bytes).unwrap();
+            if inode.size.get() == 8192 {
+                inode.flags = btrfs_diskformat::InodeFlags::NO_DATA_SUM.bits().into();
+            }
+        });
+    }))
+    .await
+    .unwrap();
+    let root = volume.root();
+    assert_eq!(volume.entries(root).await.unwrap().len(), 4);
+    for (name, kind) in [
+        (&b"pipe"[..], Kind::Special(Special::Fifo)),
+        (b"sock", Kind::Special(Special::Socket)),
+        (b"journal", Kind::File),
+    ] {
+        let id = volume.lookup(root, name).await.unwrap();
+        assert_eq!(volume.metadata(id).await.unwrap().kind, kind);
+        assert_eq!(volume.read(id, 0, &mut [0]).await, Err(Error::Unsupported));
+    }
+    let id = volume.lookup(root, b"ordinary").await.unwrap();
+    let mut bytes = [0; 8];
+    assert_eq!(volume.read(id, 0, &mut bytes).await, Ok(8));
+    assert_eq!(&bytes, b"readable");
+}
+
+#[tokio::test]
 async fn preserve_fractional_and_pre_epoch_inode_times() {
     let dir = tempdir().unwrap();
     let image = dir.path().join("times.img");

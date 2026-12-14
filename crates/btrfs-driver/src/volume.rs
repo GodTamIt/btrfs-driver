@@ -325,7 +325,7 @@ impl Volume {
     pub async fn read_link(&self, id: InodeId) -> Result<Vec<u8>> {
         let object = self.namespace.object(id)?;
         let store = &self.data.store;
-        let metadata = object.metadata(store).await?;
+        let metadata = object.data_metadata(store).await?;
         if metadata.kind != Kind::Symlink {
             return Err(Error::Unsupported);
         }
@@ -387,7 +387,8 @@ impl Volume {
     /// # Errors
     ///
     /// Returns [`Error::IsDirectory`] for directories, [`Error::Unsupported`]
-    /// for links, or [`Error::NotFound`] for an unknown inode. Device or
+    /// for links, special inodes and files without checksums, or
+    /// [`Error::NotFound`] for an unknown inode. Device or
     /// validation errors leave the contents of `buf` unspecified.
     ///
     /// # Examples
@@ -405,10 +406,10 @@ impl Volume {
         self.check_read(id).await?;
         let object = self.namespace.object(id)?;
         let store = &self.data.store;
-        let metadata = object.metadata(store).await?;
+        let metadata = object.data_metadata(store).await?;
         match metadata.kind {
             Kind::Directory => return Err(Error::IsDirectory),
-            Kind::Symlink => return Err(Error::Unsupported),
+            Kind::Symlink | Kind::Special(_) => return Err(Error::Unsupported),
             Kind::File => {}
         }
         let len = metadata.size.saturating_sub(offset).min(buf.len() as u64) as usize;

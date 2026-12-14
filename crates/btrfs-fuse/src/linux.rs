@@ -55,6 +55,9 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
         directories: Mutex::default(),
     };
     let mut config = Config::default();
+    // A synchronous close or fsync must not park the only dispatcher while
+    // unrelated reads can still use the previous generation.
+    config.n_threads = Some(4);
     config.mount_options.extend([
         MountOption::FSName("btrfs-fuse".into()),
         MountOption::CUSTOM(format!("max_read={MAX_TRANSFER}")),
@@ -623,7 +626,8 @@ fn reply_xattr(reply: ReplyXattr, size: u32, result: Result<Vec<u8>, Errno>) {
 fn file_type(kind: Kind) -> FileType {
     match kind {
         Kind::Directory => FileType::Directory,
-        Kind::File => FileType::RegularFile,
+        // Never instantiate a host device, socket or pipe from disk metadata.
+        Kind::File | Kind::Special(_) => FileType::RegularFile,
         Kind::Symlink => FileType::Symlink,
     }
 }

@@ -19,12 +19,14 @@ use btrfs_conformance::{Result, check_images};
 use btrfs_driver::Volume;
 use tokio::runtime::Runtime;
 use windows::{
-    Wdk::Storage::FileSystem::NtSetEaFile,
+    Wdk::Storage::FileSystem::{
+        FILE_DIRECTORY_INFORMATION, FileDirectoryInformation, NtQueryDirectoryFile, NtSetEaFile,
+    },
     Win32::{
-        Foundation::{HANDLE, STATUS_ACCESS_DENIED},
+        Foundation::{HANDLE, STATUS_ACCESS_DENIED, STATUS_SUCCESS},
         Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING,
-            FILE_FLAG_WRITE_THROUGH,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
+            FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -159,6 +161,12 @@ fn edit(root: &Path) -> Result<()> {
         .ok_or("missing file")?;
     assert_eq!(listed.metadata()?.len(), EXPECTED.len() as u64);
 
+    let directory = fs::File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(root)?;
+    assert_ne!(next_entry(&directory, true)?.0, "zero");
+
     #[repr(align(4096))]
     struct Sector([u8; 4096]);
     let zero = root.join("zero");
@@ -168,7 +176,57 @@ fn edit(root: &Path) -> Result<()> {
         .open(&zero)?;
     direct.write_all(&Sector([0x5a; 4096]).0)?;
     assert_eq!(fs::read(zero)?, [0x5a; 4096]);
+    for (restart, expected) in [(false, 0), (true, 4096)] {
+        let mut entry = next_entry(&directory, restart)?;
+        while entry.0 != "zero" {
+            entry = next_entry(&directory, false)?;
+        }
+        assert_eq!(entry.1, expected);
+    }
     Ok(())
+}
+
+/// Request one entry at a time and explicitly control restart on the same handle.
+fn next_entry(directory: &fs::File, restart: bool) -> Result<(String, u64)> {
+    #[repr(align(8))]
+    struct Record([u8; 1024]);
+    let mut record = Record([0; 1024]);
+    let mut io = IO_STATUS_BLOCK::default();
+    // SAFETY: The directory handle is synchronous. The aligned record and
+    // status block remain writable until NtQueryDirectoryFile returns.
+    #[allow(unsafe_code)]
+    let status = unsafe {
+        NtQueryDirectoryFile(
+            HANDLE(directory.as_raw_handle()),
+            None,
+            None,
+            None,
+            &mut io,
+            record.0.as_mut_ptr().cast(),
+            record.0.len() as u32,
+            FileDirectoryInformation,
+            true,
+            None,
+            restart,
+        )
+    };
+    assert_eq!(status, STATUS_SUCCESS);
+    let bytes = &record.0[..io.Information];
+    let size = std::mem::offset_of!(FILE_DIRECTORY_INFORMATION, EndOfFile);
+    let length = std::mem::offset_of!(FILE_DIRECTORY_INFORMATION, FileNameLength);
+    let name = std::mem::offset_of!(FILE_DIRECTORY_INFORMATION, FileName);
+    let len = u32::from_le_bytes(bytes[length..][..4].try_into()?) as usize;
+    let units: Vec<_> = bytes[name..][..len]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .collect();
+    Ok((
+        String::from_utf16(&units)?,
+        u64::from_le_bytes(bytes[size..][..8].try_into()?),
+    ))
 }
 
 fn deny_ea_change(writer: &fs::File) {

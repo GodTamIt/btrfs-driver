@@ -3,8 +3,11 @@ use std::{collections::BTreeMap, ffi::c_void, fs, io, path::Path};
 use btrfs_driver::{Credentials, InodeId, Mount, Permissions};
 use widestring::U16CStr;
 use windows::{
+    Wdk::Storage::FileSystem::FILE_OPEN_FOR_BACKUP_INTENT,
     Win32::{
-        Foundation::{HLOCAL, STATUS_BUFFER_TOO_SMALL, STATUS_OBJECT_NAME_INVALID},
+        Foundation::{
+            HLOCAL, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_OBJECT_NAME_INVALID,
+        },
         Security::{
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
@@ -15,13 +18,46 @@ use windows::{
     },
     core::{HSTRING, Owned, PWSTR},
 };
-use winfsp::Result;
+use winfsp::{Result, constants::FspTransactKind, filesystem::FileSystemContext};
 
-use super::status;
+use super::{Btrfs, status};
 
 // AccessCheck requires an owner and group. The Null SID gives no caller the
 // owner's implicit rights. D:P is a protected, empty DACL, not a NULL DACL.
 const EMPTY: &str = "O:S-1-0-0G:S-1-0-0D:P";
+
+impl Btrfs {
+    /// The DACL is shared by callers. Reject privileged backup opens on the
+    /// request itself, not by changing the descriptor returned for this path.
+    pub(super) fn check_mapped_open(&self, options: u32) -> Result<()> {
+        // SAFETY: Called only from synchronous Open on the dispatcher thread.
+        // The request kind selects the Create union arm. No borrow escapes.
+        #[allow(unsafe_code)]
+        let allowed = unsafe {
+            self.with_operation_request(|request| {
+                if request.Kind != FspTransactKind::FspFsctlTransactCreateKind as u32 {
+                    return false;
+                }
+                let create = &request.Req.Create;
+                ordinary_open(
+                    options | create.CreateOptions,
+                    create.HasBackupPrivilege() != 0,
+                    create.HasRestorePrivilege() != 0,
+                )
+            })
+        };
+        if allowed != Some(true) {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
+        Ok(())
+    }
+}
+
+// CreateFileW also requires FILE_FLAG_BACKUP_SEMANTICS to open a directory.
+// Without either privilege the usual descriptor check still applies.
+fn ordinary_open(options: u32, backup: bool, restore: bool) -> bool {
+    options & FILE_OPEN_FOR_BACKUP_INTENT.0 == 0 || !(backup || restore)
+}
 
 /// Each SID denotes a single user, never a group whose grants could accumulate.
 pub(super) struct Mappings(BTreeMap<String, Credentials>);
@@ -89,7 +125,7 @@ impl Mappings {
     pub(super) async fn check_link_search(&self, volume: &Mount, id: InodeId) -> Result<()> {
         for user in self.0.values() {
             if !volume.permissions(id, user).await.map_err(status)?.execute {
-                return Err(windows::Win32::Foundation::STATUS_ACCESS_DENIED.into());
+                return Err(STATUS_ACCESS_DENIED.into());
             }
         }
         Ok(())
@@ -225,6 +261,16 @@ mod tests {
     use super::*;
 
     const SID: &str = "S-1-5-21-42-12-37-1001";
+
+    #[test]
+    fn backup_intent_requires_an_unprivileged_request_on_mapped_mounts() {
+        let intent = FILE_OPEN_FOR_BACKUP_INTENT.0;
+        assert!(ordinary_open(intent, false, false));
+        assert!(ordinary_open(0, true, true));
+        assert!(!ordinary_open(intent, true, false));
+        assert!(!ordinary_open(intent, false, true));
+        assert!(!ordinary_open(intent, true, true));
+    }
 
     #[test]
     fn parses_explicit_users_without_inferring_groups() {

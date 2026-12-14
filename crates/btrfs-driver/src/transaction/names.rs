@@ -198,6 +198,10 @@ impl Names {
                         Kind::File => 1,
                         Kind::Directory => 2,
                         Kind::Symlink => 7,
+                        Kind::Special(crate::Special::Character) => 3,
+                        Kind::Special(crate::Special::Block) => 4,
+                        Kind::Special(crate::Special::Fifo) => 5,
+                        Kind::Special(crate::Special::Socket) => 6,
                     },
                 };
                 let bytes = [entry.as_bytes(), name].concat();

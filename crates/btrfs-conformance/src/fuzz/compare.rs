@@ -180,6 +180,7 @@ impl Check<'_> {
                 }
             }
             Kind::File => self.file(path, id, stat.len())?,
+            Kind::Special(_) => return Err("unexpected special inode in fuzz workload".into()),
         }
         Ok(Vec::new())
     }

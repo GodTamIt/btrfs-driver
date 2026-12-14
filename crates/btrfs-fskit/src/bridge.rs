@@ -310,7 +310,7 @@ impl From<btrfs_driver::Metadata> for Metadata {
             gid: metadata.gid,
             nlink: metadata.nlink,
             kind: match metadata.kind {
-                Kind::File => ItemKind::File,
+                Kind::File | Kind::Special(_) => ItemKind::File,
                 Kind::Directory => ItemKind::Directory,
                 Kind::Symlink => ItemKind::Symlink,
             },

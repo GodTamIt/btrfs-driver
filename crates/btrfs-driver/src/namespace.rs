@@ -42,6 +42,22 @@ pub enum Kind {
     File,
     /// A symbolic link. [`Volume::read_link`](crate::Volume::read_link) returns its target.
     Symlink,
+    /// An inert Unix special inode. Its stored metadata can be inspected,
+    /// but a device, socket or pipe is never opened on the host.
+    Special(Special),
+}
+
+/// Special inode types that have metadata but no readable file stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Special {
+    /// Character device node.
+    Character,
+    /// Block device node.
+    Block,
+    /// Named pipe.
+    Fifo,
+    /// Unix-domain socket.
+    Socket,
 }
 
 /// A Unix timestamp. The fractional part is always nonnegative.
@@ -98,17 +114,21 @@ pub struct Metadata {
 impl Metadata {
     /// Decodes an inode item for committed and staged namespace views.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
-        let item = InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+        Self::from_item(InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?)
+    }
+
+    fn from_item(item: InodeItem) -> Result<Self> {
         let mode = item.mode.get();
         let kind = match mode & 0o170000 {
             0o040000 => Kind::Directory,
             0o100000 => Kind::File,
             0o120000 => Kind::Symlink,
+            0o020000 => Kind::Special(Special::Character),
+            0o060000 => Kind::Special(Special::Block),
+            0o010000 => Kind::Special(Special::Fifo),
+            0o140000 => Kind::Special(Special::Socket),
             _ => return Err(Error::Unsupported),
         };
-        if item.flags.get() & InodeFlags::NO_DATA_SUM.bits() != 0 {
-            return Err(Error::Unsupported);
-        }
         let origin = Timestamp::try_from(item.otime)?;
         Ok(Self {
             kind,
@@ -209,6 +229,10 @@ impl<'a> Record<'a> {
         let kind = match self.item.item_type {
             1 => Kind::File,
             2 => Kind::Directory,
+            3 => Kind::Special(Special::Character),
+            4 => Kind::Special(Special::Block),
+            5 => Kind::Special(Special::Fifo),
+            6 => Kind::Special(Special::Socket),
             7 => Kind::Symlink,
             _ => return Err(Error::Unsupported),
         };
@@ -289,6 +313,15 @@ impl Object {
 
     /// Reads the inode and checks its type against the referring directory entry.
     pub(crate) async fn metadata(&self, store: &Store) -> Result<Metadata> {
+        self.read_inode(store, false).await
+    }
+
+    /// Unchecksummed data is not exposed even when its metadata is valid.
+    pub(crate) async fn data_metadata(&self, store: &Store) -> Result<Metadata> {
+        self.read_inode(store, true).await
+    }
+
+    async fn read_inode(&self, store: &Store, data: bool) -> Result<Metadata> {
         if self.stub {
             return Ok(Metadata {
                 kind: Kind::Directory,
@@ -309,7 +342,11 @@ impl Object {
             .get(store, (self.number, KeyType::InodeItem as u8, 0))
             .await?
             .ok_or(Error::Corrupt)?;
-        let metadata = Metadata::decode(&bytes)?;
+        let item = InodeItem::read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
+        if data && item.flags.get() & InodeFlags::NO_DATA_SUM.bits() != 0 {
+            return Err(Error::Unsupported);
+        }
+        let metadata = Metadata::from_item(item)?;
         if metadata.kind != self.kind || metadata.nlink == 0 {
             return Err(Error::Corrupt);
         }
@@ -338,14 +375,12 @@ impl Object {
                 }
                 while !bytes.is_empty() {
                     let r = Record::attribute(&mut bytes, key.offset.get())?;
-                    if (r.name.starts_with(b"user.")
-                        || name == Some(r.name)
-                            && matches!(
-                                r.name,
-                                b"system.posix_acl_access" | b"system.posix_acl_default"
-                            ))
-                        && result.insert(r.name.to_vec(), r.value.to_vec()).is_some()
-                    {
+                    let value = match name {
+                        None if r.name.starts_with(b"user.") => Vec::new(),
+                        Some(requested) if requested == r.name => r.value.to_vec(),
+                        _ => continue,
+                    };
+                    if result.insert(r.name.to_vec(), value).is_some() {
                         return Err(Error::Corrupt);
                     }
                 }
@@ -355,9 +390,14 @@ impl Object {
         Ok(result)
     }
 
-    /// Finds the directory index without scanning siblings. Extended references
-    /// are needed when a single parent has too many hard links for one item.
-    async fn index(&self, store: &Store, child: u64, name: &[u8]) -> Result<u64> {
+    /// Find a single name or verify all aliases of a child in one pass.
+    /// The callback returns true when ordinary references suffice.
+    async fn references(
+        &self,
+        store: &Store,
+        child: u64,
+        mut visit: impl FnMut(&[u8], u64) -> Result<bool>,
+    ) -> Result<()> {
         if let Some(bytes) = self
             .tree()
             .get(store, (child, KeyType::InodeRef as u8, self.number))
@@ -369,13 +409,12 @@ impl Object {
                 let (candidate, tail) = tail
                     .split_at_checked(r.name_len.get().into())
                     .ok_or(Error::Corrupt)?;
-                if candidate == name {
-                    return Ok(r.index.get());
+                if visit(candidate, r.index.get())? {
+                    return Ok(());
                 }
                 rest = tail;
             }
         }
-        let mut index = None;
         let key = |offset| (child, KeyType::InodeExtRef as u8, offset);
         self.tree()
             .range(store, key(0)..=key(u64::MAX), |_, mut bytes| {
@@ -385,17 +424,25 @@ impl Object {
                     let (candidate, tail) = tail
                         .split_at_checked(r.name_len.get().into())
                         .ok_or(Error::Corrupt)?;
-                    if r.parent_objectid.get() == self.number
-                        && candidate == name
-                        && index.replace(r.index.get()).is_some()
-                    {
-                        return Err(Error::Corrupt);
+                    if r.parent_objectid.get() == self.number {
+                        visit(candidate, r.index.get())?;
                     }
                     bytes = tail;
                 }
                 Ok(())
             })
-            .await?;
+            .await
+    }
+
+    async fn index(&self, store: &Store, child: u64, name: &[u8]) -> Result<u64> {
+        let mut index = None;
+        self.references(store, child, |candidate, at| {
+            if candidate == name && index.replace(at).is_some() {
+                return Err(Error::Corrupt);
+            }
+            Ok(index.is_some())
+        })
+        .await?;
         index.ok_or(Error::Corrupt)
     }
 }
@@ -478,7 +525,7 @@ impl Namespace {
         }
         for (parent, number, kind) in links {
             let id = InodeId::child(root.id, number, false);
-            handles.entry(id).or_insert_with(|| {
+            let previous = handles.entry(id).or_insert_with(|| {
                 Arc::new(Object {
                     root: root.clone(),
                     number,
@@ -488,6 +535,12 @@ impl Namespace {
                     verified_extents: AtomicBool::new(false),
                 })
             });
+            if previous.root.id != root.id || previous.number != number {
+                return Err(Error::Unsupported);
+            }
+            if previous.kind != kind || kind == Kind::Directory && previous.parent != parent {
+                return Err(Error::Corrupt);
+            }
         }
         Ok(())
     }
@@ -609,14 +662,29 @@ impl Namespace {
         let target = found.ok_or(Error::NotFound)?;
         let index = if target.subvolume {
             let Some(index) = self.root_index(store, &dir, target, name).await? else {
-                // The placeholder has no root reference carrying a sequence number.
-                return self
-                    .entries(store, parent)
-                    .await?
-                    .into_iter()
-                    .find(|entry| entry.name == name)
-                    .map(|entry| entry.id)
-                    .ok_or(Error::Corrupt);
+                // A snapshot stub has no root reference carrying a sequence
+                // number. Match its index without resolving unrelated children.
+                let key = |index| (dir.number, KeyType::DirIndex as u8, index);
+                let mut matched = false;
+                dir.tree()
+                    .range(store, key(0)..=key(u64::MAX), |_, mut bytes| {
+                        let record = Record::take(&mut bytes)?;
+                        if !bytes.is_empty() {
+                            return Err(Error::Corrupt);
+                        }
+                        if record.name == name {
+                            if matched || record.target()? != target {
+                                return Err(Error::Corrupt);
+                            }
+                            matched = true;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                if !matched {
+                    return Err(Error::Corrupt);
+                }
+                return self.child(store, &dir, parent, target, true).await;
             };
             index
         } else {
@@ -675,12 +743,32 @@ impl Namespace {
         if !pending.is_empty() {
             return Err(Error::Corrupt);
         }
+        // Group hard links so an extended-reference range is traversed once
+        // per inode, not once per name. Never copy a backreference payload.
+        let mut links = HashMap::<u64, HashMap<&[u8], u64>>::new();
+        for (name, (target, index)) in &entries {
+            if !target.subvolume {
+                links.entry(target.number).or_default().insert(name, *index);
+            }
+        }
+        for (number, mut names) in links {
+            dir.references(store, number, |name, index| {
+                if names.remove(name) != Some(index) {
+                    return Err(Error::Corrupt);
+                }
+                Ok(names.is_empty())
+            })
+            .await?;
+            if !names.is_empty() {
+                return Err(Error::Corrupt);
+            }
+        }
         let mut result = Vec::with_capacity(entries.len());
         for (name, (target, index)) in entries {
             let expected = if target.subvolume {
                 self.root_index(store, &dir, target, &name).await?
             } else {
-                Some(dir.index(store, target.number, &name).await?)
+                Some(index)
             };
             if expected.is_some_and(|expected| expected != index) {
                 return Err(Error::Corrupt);

@@ -37,6 +37,9 @@ $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 Only resolvable, numeric user SIDs are accepted. Groups, duplicates, an empty
 map, and maps requiring a descriptor larger than 1,024 bytes fail the mount.
 No account receives implicit Unix root privileges. `SetSecurity` is rejected.
+Mapped mounts deny backup-intent opens when WinFsp reports backup or restore
+privilege. Ordinary directory opens using `FILE_FLAG_BACKUP_SEMANTICS` without
+these privileges remain subject to the same DACL as other opens.
 
 Each mount uses one Tokio runtime and configures WinFsp for up to 100 pending
 requests. File reads fill WinFsp's buffers directly. The host waits for pending
@@ -69,6 +72,10 @@ Creation, deletion, rename, supersede, preallocation, and changes to security,
 EAs, reparse points, attributes or explicit timestamps are not supported.
 Applications that save by creating and renaming a temporary file cannot use
 this mode. Reported free space remains zero.
+
+Directory enumeration retains one listing per open handle. Resuming a scan
+returns the original entries and sizes. Restart the scan or open the directory
+again to see updated sizes and timestamps.
 
 ## Symbolic links
 
@@ -126,7 +133,9 @@ cargo test --locked -p btrfs-winfsp --test mount -- --ignored --nocapture
 
 The test uses private directory mounts and verifies each image after unmount.
 Set `BTRFS_COMPAT` to the absolute path of the [compatibility matrix](../../docs/READ_COMPATIBILITY.md)
-to also check link traversal, dangling links, EA enumeration and write denial.
+to also check link traversal, dangling links, EA enumeration, write denial and
+mapped access with `FILE_FLAG_BACKUP_SEMANTICS`. Run without backup and restore
+privileges enabled. The test does not enable privileges.
 
 To check writes separately, keep the same `BTRFS_FIXTURES` and run:
 

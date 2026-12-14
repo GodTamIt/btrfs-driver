@@ -106,6 +106,9 @@ impl Catalog {
                         return Err(Error::Corrupt.into());
                     }
                     let inode = InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+                    if inode.flags.get() & btrfs_diskformat::InodeFlags::NO_DATA_SUM.bits() != 0 {
+                        return Err(WriteError::Unsupported);
+                    }
                     // An empty mkfs root can charge one node to the directory
                     // without owning any file extents.
                     current = match inode.mode.get() & 0o170000 {
