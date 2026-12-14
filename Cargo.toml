@@ -1,6 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/btrfs-driver", "crates/btrfs-fuse"]
+members = [
+    "crates/btrfs-driver",
+    "crates/btrfs-fuse",
+    "crates/btrfs-winfsp",
+]
 
 [workspace.package]
 edition = "2024"
@@ -17,6 +21,9 @@ zerocopy = "0.8"
 tempfile = "3"
 fuser = "0.20"
 libc = "0.2"
+winfsp = { version = "0.13.2", default-features = false }
+windows = "0.61"
+widestring = "1.2"
 
 [workspace.lints.rust]
 missing_docs = "deny"
