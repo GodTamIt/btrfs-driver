@@ -1,4 +1,5 @@
-#pragma once
+#ifndef BTRFS_FSKIT_BRIDGE_H
+#define BTRFS_FSKIT_BRIDGE_H
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -51,3 +52,5 @@ BtrfsStatus btrfs_fskit_entry(const BtrfsVolume *_Nonnull volume, uint64_t paren
 BtrfsStatus btrfs_fskit_read(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                               uint64_t offset, void *_Nonnull buffer, size_t length,
                               size_t *_Nonnull out);
+
+#endif

@@ -23,7 +23,9 @@ final class ReadOnlyVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOpe
                    volumeName: FSFileName(string: reader.label))
     }
 
-    var requestedMountOptions: FSVolume.MountOptions { .readOnly }
+    var requestedMountOptions: FSVolume.MountOptions = .readOnly {
+        didSet { requestedMountOptions.insert(.readOnly) }
+    }
     var maximumLinkCount: Int { Int(UInt16.max) }
     var maximumNameLength: Int { 255 }
     var truncatesLongNames: Bool { false }

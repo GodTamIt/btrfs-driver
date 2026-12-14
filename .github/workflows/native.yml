@@ -68,13 +68,6 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run platform tests and doctests
         run: cargo test --locked --workspace
-      - name: Build unsigned FSKit extension and container
-        if: runner.os == 'macOS'
-        run: |
-          cargo build --locked --release -p btrfs-fskit
-          xcodebuild -project crates/btrfs-fskit/Btrfs.xcodeproj -scheme Btrfs \
-            -configuration Debug -destination 'platform=macOS' -derivedDataPath "$PWD/target/fskit" \
-            CODE_SIGNING_ALLOWED=NO build
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: btrfs-fixtures
@@ -86,6 +79,14 @@ jobs:
         env:
           BTRFS_FSKIT_IMAGE: ${{ github.workspace }}/fixtures/populated.img
         run: cargo test --locked -p btrfs-fskit --lib -- --ignored
+      - name: Build unsigned FSKit extension and container
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked --release -p btrfs-fskit --target-dir target
+          xcodebuild -project crates/btrfs-fskit/Btrfs.xcodeproj -scheme Btrfs \
+            -configuration Debug -destination 'platform=macOS' -derivedDataPath "$PWD/target/fskit" \
+            CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES build
+          test -x target/fskit/Build/Products/Debug/Btrfs.app/Contents/Extensions/BtrfsExtension.appex/Contents/MacOS/BtrfsExtension
       - name: Mount both images through the native driver
         if: runner.os != 'macOS'
         env:
