@@ -490,7 +490,7 @@ impl Namespace {
         } else {
             (dir.root.clone(), target.number)
         };
-        if root.id == self.selected && number == root.directory {
+        if !stub && root.id == self.selected && number == root.directory {
             return Err(Error::Corrupt);
         }
         // A host inode is 64 bits. Derive it from both on-disk IDs, not from

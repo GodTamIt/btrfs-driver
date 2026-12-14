@@ -2,7 +2,7 @@
 
 use std::{env, path::PathBuf};
 
-use btrfs_driver::{Error, InodeId, OpenOptions, Volume};
+use btrfs_driver::{AclKind, Error, InodeId, OpenOptions, Permissions, Volume};
 use futures_lite::future::block_on;
 
 fn image(name: &str) -> PathBuf {
@@ -74,6 +74,62 @@ fn assembly_rejects_missing_duplicate_and_unrelated_members() {
 }
 
 #[test]
+#[ignore = "requires the deleted profile in BTRFS_ARRAYS"]
+fn deleted_snapshot_source_is_not_required_for_shared_blocks() {
+    block_on(async {
+        let volume = Volume::open_image(image("deleted")).await.unwrap();
+        assert_eq!(
+            volume.lookup(volume.root(), b"source").await,
+            Err(Error::NotFound)
+        );
+        for name in [b"ro", b"rw"] {
+            let parent = volume.lookup(volume.root(), name).await.unwrap();
+            assert_eq!(contents(&volume, parent, b"version.txt").await, b"old\n");
+            let files = volume.lookup(parent, b"files").await.unwrap();
+            assert_eq!(contents(&volume, files, b"511").await, b"file 511\n");
+            assert!(contents(&volume, parent, b"payload.bin").await == payload());
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires BTRFS_ARRAYS from scripts/array-fixtures.sh"]
+fn named_user_mask_limits_permissions_without_changing_stored_acl() {
+    block_on(async {
+        let user = "uid=12345,gid=12345".parse().unwrap();
+        let opts = OpenOptions::new().subvolume(258);
+        let volume = opts.clone().open_image(image("snapshot")).await.unwrap();
+        let file = volume.lookup(volume.root(), b"acl.txt").await.unwrap();
+        let acl = volume.acl(file, AclKind::Access).await.unwrap().unwrap();
+        assert_eq!(
+            volume.permissions(file, &user).await.unwrap(),
+            Permissions {
+                read: true,
+                write: false,
+                execute: false
+            }
+        );
+        let restricted = opts
+            .act_as(user)
+            .open_image(image("snapshot"))
+            .await
+            .unwrap();
+        let id = restricted
+            .lookup(restricted.root(), b"acl.txt")
+            .await
+            .unwrap();
+        assert_eq!(
+            restricted.acl(id, AclKind::Access).await.unwrap(),
+            Some(acl)
+        );
+        assert_eq!(
+            contents(&restricted, restricted.root(), b"acl.txt").await,
+            b"acl\n"
+        );
+    });
+}
+
+#[test]
 #[ignore = "requires BTRFS_ARRAYS from scripts/array-fixtures.sh"]
 fn snapshot_roots_preserve_shared_leaves_and_isolate_nested_subvolumes() {
     block_on(async {
@@ -83,6 +139,12 @@ fn snapshot_roots_preserve_shared_leaves_and_isolate_nested_subvolumes() {
         let source = volume.lookup(root, b"source").await.unwrap();
         let ro = volume.lookup(root, b"ro").await.unwrap();
         let rw = volume.lookup(root, b"rw").await.unwrap();
+        assert_eq!(volume.snapshot_source(source).unwrap(), None);
+        assert!(volume.snapshot_source(ro).unwrap().is_some());
+        assert_eq!(
+            volume.snapshot_source(ro).unwrap(),
+            volume.snapshot_source(rw).unwrap()
+        );
         assert_eq!(contents(&volume, source, b"version.txt").await, b"new\n");
         assert_eq!(contents(&volume, ro, b"version.txt").await, b"old\n");
         assert_eq!(contents(&volume, rw, b"branch.txt").await, b"branch\n");

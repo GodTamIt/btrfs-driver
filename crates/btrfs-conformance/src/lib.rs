@@ -40,6 +40,37 @@ pub enum Fixture {
 }
 
 /// Returns a sequence of little-endian counters followed by `hello`.
+/// Checks a complete set of disposable array members or a populated smoke
+/// fixture. Supply only paths to the virtual media created by the test harness.
+/// Unlike [`check_images`], this accepts block devices without file lengths.
+pub fn check_members(paths: &[std::ffi::OsString]) -> Result<()> {
+    let volume =
+        futures_lite::future::block_on(btrfs_driver::OpenOptions::new().open_paths(paths))?;
+    match volume.label() {
+        "FSREAD" => return Fixture::Populated.check(&volume),
+        "snapshot" | "deleted" => volume.expect_file("ro/version.txt", b"old\n")?,
+        "raid0" | "raid1" | "raid1c3" | "raid1c4" | "raid10" | "raid5" | "raid6" => {
+            volume.expect_file("hello.txt", b"hello\n")?
+        }
+        _ => return Err("not a disposable array fixture".into()),
+    }
+    let expected: Vec<u8> = (0..65536)
+        .flat_map(|n| format!("{n:015}\n").into_bytes())
+        .collect();
+    let path = if paths.len() == 1 {
+        "ro/payload.bin"
+    } else {
+        "payload.bin"
+    };
+    volume.expect_file(path, &expected)?;
+    println!(
+        "{}: verified {} members through the Rust reader",
+        volume.label(),
+        volume.device_count()
+    );
+    Ok(())
+}
+
 fn payload() -> Vec<u8> {
     let mut data: Vec<_> = (0..25_000_u32).flat_map(u32::to_le_bytes).collect();
     data.extend_from_slice(b"hello");

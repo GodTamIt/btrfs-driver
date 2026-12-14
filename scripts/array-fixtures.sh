@@ -12,6 +12,10 @@ qemu=$(command -v qemu-system-x86_64) || { printf 'Missing QEMU; see docs/ARRAY_
 busybox=$(command -v busybox) || { printf 'Missing BusyBox; see docs/ARRAY_FIXTURES.md\n' >&2; exit 1; }
 # Avoid using BusyBox applets or a different glibc's ldd on the host.
 export PATH=/run/current-system/sw/bin LC_ALL=C
+reader=
+if [[ -n ${BTRFS_GUEST_READER:-} ]]; then
+    reader=$(realpath "$BTRFS_GUEST_READER")
+fi
 system=/run/current-system
 modules=$system/kernel-modules
 versions=("$modules"/lib/modules/*)
@@ -20,7 +24,7 @@ mkdir -- "$1"
 cd -- "$1"
 shift
 if (( $# == 0 )); then
-    set -- snapshot raid1 raid0 raid10 raid1c3 raid1c4 raid5 raid6
+    set -- snapshot deleted raid1 raid0 raid10 raid1c3 raid1c4 raid5 raid6
 fi
 
 work=$(mktemp -d /tmp/btrfs-arrays.XXXX)
@@ -30,9 +34,14 @@ mkdir -p "$root"/{bin,dev,proc,sys,mnt,tmp}
 cp "$busybox" "$root/bin/busybox"
 ln -s busybox "$root/bin/sh"
 install -m755 "$init" "$root/init"
+if [[ -n ${reader:-} ]]; then
+    install -m755 "$reader" "$root/bin/btrfs-conformance"
+fi
 for cmd in btrfs mkfs.btrfs setfacl getfacl; do
     cp "$(command -v "$cmd")" "$root/bin/$cmd"
-    ldd "$root/bin/$cmd" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^\//) print $i}'
+done
+for cmd in "$root"/bin/{btrfs*,mkfs.btrfs,setfacl,getfacl}; do
+    ldd "$cmd" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^\//) print $i}'
 done | sort -u | while read -r library; do
     install -D "$library" "$root$library"
 done

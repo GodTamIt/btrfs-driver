@@ -1,10 +1,11 @@
 use std::{ops::RangeInclusive, sync::Arc};
 
 use btrfs_diskformat::{
-    AllocationType, Header, Item, Key, KeyPointer, KeyType, RootItem, SuperBlock,
+    AllocationType, ExtentFlags, ExtentInlineRefHeader, ExtentInlineRefType, ExtentItem, Header,
+    Item, Key, KeyPointer, KeyType, RootItem, SuperBlock,
     constants::{
-        CHUNK_TREE_OBJECTID, FIRST_FREE_OBJECTID, FS_TREE_OBJECTID, LAST_FREE_OBJECTID,
-        ROOT_TREE_OBJECTID, UUID_TREE_OBJECTID,
+        CHUNK_TREE_OBJECTID, EXTENT_TREE_OBJECTID, FIRST_FREE_OBJECTID, FS_TREE_OBJECTID,
+        LAST_FREE_OBJECTID, ROOT_TREE_OBJECTID, UUID_TREE_OBJECTID,
     },
 };
 use moka::future::Cache;
@@ -31,6 +32,10 @@ struct Expected {
     owner: u64,
     /// Source tree IDs paired with the latest generation a snapshot can inherit.
     ancestors: Arc<[(u64, u64)]>,
+    /// A deleted source has no UUID index entry. Its descendants require
+    /// independent proof of a live reference from the extent tree.
+    deleted_through: Option<u64>,
+    parent: Option<Logical>,
     addr: Logical,
     generation: u64,
     level: u8,
@@ -48,6 +53,8 @@ impl Expected {
         Self {
             owner,
             ancestors: Arc::default(),
+            deleted_through: None,
+            parent: None,
             addr: Logical(addr),
             generation,
             level,
@@ -61,6 +68,8 @@ impl Expected {
         Self {
             owner: self.owner,
             ancestors: self.ancestors.clone(),
+            deleted_through: self.deleted_through,
+            parent: self.deleted_through.map(|_| self.addr),
             addr: Logical(pointer.block_pointer.get()),
             generation: pointer.generation.get(),
             level: self.level - 1,
@@ -69,7 +78,7 @@ impl Expected {
         }
     }
 
-    fn decode(&self, bytes: &[u8], fsid: [u8; 16]) -> Result<Block> {
+    fn decode(&self, bytes: &[u8], fsid: [u8; 16], referenced: bool) -> Result<Block> {
         let (header, body) = Header::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
         let count = header.num_items.get() as usize;
         // A snapshot has its own root. Unmodified descendants can still name
@@ -82,7 +91,9 @@ impl Expected {
                 .any(|&(id, through)| id == owner && self.generation <= through);
         if header.fs_uuid != fsid
             || header.logical_address.get() != self.addr.0
-            || owner != self.owner && !shared
+            || owner != self.owner
+                && !shared
+                && !(referenced && (FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&owner))
             || header.generation.get() != self.generation
             || header.level != self.level
             || count == 0 && (self.level != 0 || self.first.is_some())
@@ -150,6 +161,7 @@ pub(crate) struct Store {
     /// Bytes per data sector.
     pub(crate) sector: u64,
     fsid: [u8; 16],
+    roots: Tree,
     node_size: u32,
     cache: Option<Cache<Expected, Arc<Block>>>,
 }
@@ -163,6 +175,7 @@ impl Store {
             checksum: Checksum(sb.csum_type),
             sector: sb.sectorsize.get().into(),
             fsid: sb.fsid,
+            roots: Tree::roots(sb),
             node_size,
             cache: (capacity > 0).then(|| {
                 Cache::builder()
@@ -203,6 +216,46 @@ impl Store {
         Ok(store)
     }
 
+    /// Confirms a surviving snapshot's ownership when its source no longer
+    /// exists. Never infer ownership from an arbitrary filesystem-tree ID.
+    async fn referenced(&self, expected: &Expected) -> Result<bool> {
+        let (Some(parent), Some(fork)) = (expected.parent, expected.deleted_through) else {
+            return Ok(false);
+        };
+        if expected.generation > fork {
+            return Ok(false);
+        }
+        let extents = Tree(self.roots.root_item(self, EXTENT_TREE_OBJECTID).await?.0);
+        let key = (
+            expected.addr.0,
+            KeyType::MetadataItem as u8,
+            u64::from(expected.level),
+        );
+        let Some(record) = extents.get(self, key).await? else {
+            return Ok(false);
+        };
+        let (extent, mut tail) =
+            ExtentItem::read_from_prefix(&record).map_err(|_| Error::Corrupt)?;
+        if extent.refs.get() == 0
+            || extent.generation.get() != expected.generation
+            || extent.flags.get() & ExtentFlags::TREE_BLOCK.bits() == 0
+        {
+            return Err(Error::Corrupt);
+        }
+        let mut found = false;
+        while !tail.is_empty() {
+            let (backref, rest) =
+                ExtentInlineRefHeader::try_read_from_prefix(tail).map_err(|_| Error::Corrupt)?;
+            found |= match backref.ref_type {
+                ExtentInlineRefType::TreeBlockRef => backref.offset.get() == expected.owner,
+                ExtentInlineRefType::SharedBlockRef => backref.offset.get() == parent.0,
+                _ => return Err(Error::Corrupt),
+            };
+            tail = rest;
+        }
+        Ok(found)
+    }
+
     async fn load(&self, expected: Expected) -> Result<Arc<Block>> {
         if expected.level > 7 || !expected.addr.0.is_multiple_of(self.sector) {
             return Err(Error::Corrupt);
@@ -212,13 +265,21 @@ impl Store {
         } else {
             AllocationType::METADATA
         };
+        let referenced = if expected.deleted_through.is_some() {
+            Box::pin(self.referenced(&expected)).await?
+        } else {
+            false
+        };
         let mut bytes = vec![0; self.node_size as usize];
         self.storage
             .read(expected.addr, class, &mut bytes, |buf| {
                 if !self.checksum.metadata(buf) {
                     return None;
                 }
-                expected.decode(buf, self.fsid).ok().map(Arc::new)
+                expected
+                    .decode(buf, self.fsid, referenced)
+                    .ok()
+                    .map(Arc::new)
             })
             .await
     }
@@ -296,7 +357,11 @@ impl Tree {
                         .map_err(|_| Error::Corrupt)
                 };
                 let key = (half(lo)?, KeyType::UuidSubvol as u8, half(hi)?);
-                let source = half(&uuids.get(store, key).await?.ok_or(Error::Unsupported)?)?;
+                let Some(record) = uuids.get(store, key).await? else {
+                    root.deleted_through = Some(current.otransid.get());
+                    break;
+                };
+                let source = half(&record)?;
                 if source != FS_TREE_OBJECTID
                     && !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&source)
                     || source == owner

@@ -6,8 +6,12 @@ use btrfs_conformance::{Result, check_compat, check_images};
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let usage = "usage: btrfs-conformance <generate|check|generate-compat|check-compat> DIRECTORY";
-    let (Some(action), Some(dir), None) = (args.next(), args.next(), args.next()) else {
+    let usage = "usage: btrfs-conformance <generate|check|generate-compat|check-compat> DIRECTORY | check-members MEMBER...";
+    let action = args.next().ok_or(usage)?;
+    if action == "check-members" {
+        return btrfs_conformance::check_members(&args.collect::<Vec<_>>());
+    }
+    let (Some(dir), None) = (args.next(), args.next()) else {
         return Err(usage.into());
     };
     let path = Path::new(&dir);

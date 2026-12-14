@@ -104,4 +104,7 @@ else
     printf 'hello\n' | cmp - /tmp/hello.txt
     cmp /payload.bin /tmp/payload.bin
 fi
+if [ -x /bin/btrfs-conformance ]; then
+    btrfs-conformance check-members "$@"
+fi
 printf 'VERIFIED %s\n' "$profile"
