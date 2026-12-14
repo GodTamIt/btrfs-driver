@@ -1,4 +1,10 @@
-use btrfs_diskformat::{SuperBlock, constants::SUPERBLOCK_ADDRS};
+use btrfs_diskformat::{
+    ChecksumType, IncompatFlags, SuperBlock,
+    constants::{MAGIC, SUPERBLOCK_ADDRS},
+};
+use zerocopy::TryFromBytes;
+
+use crate::{Error, ReadDevice, Result, storage::valid_metadata};
 
 /// A possible location of a Btrfs superblock on a single device.
 ///
@@ -59,4 +65,69 @@ impl SuperblockLocation {
     pub const fn byte_offset(self) -> u64 {
         self.0
     }
+}
+
+/// Selects the newest intact copy before deciding whether its features are
+/// supported. Falling back to an older feature set can expose a stale view.
+pub(crate) fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
+    let mut best: Option<SuperBlock> = None;
+    let mut failure = Error::Corrupt;
+    for location in SuperblockLocation::candidates(device.len_bytes()) {
+        let offset = location.byte_offset();
+        let mut bytes = [0; SuperblockLocation::BYTE_LEN];
+        if device.read_exact_at(offset, &mut bytes).is_err() {
+            failure = Error::Io;
+            continue;
+        }
+        let Ok(copy) = SuperBlock::try_read_from_bytes(&bytes) else {
+            continue;
+        };
+        if copy.magic.get() != MAGIC || copy.bytenr.get() != offset {
+            continue;
+        }
+        if !matches!(copy.csum_type, ChecksumType::CRC32C) {
+            failure = Error::Unsupported;
+            continue;
+        }
+        if !valid_metadata(&bytes) {
+            continue;
+        }
+        if let Some(previous) = best {
+            if previous.fsid != copy.fsid || previous.dev_item.uuid != copy.dev_item.uuid {
+                return Err(Error::Corrupt);
+            }
+            if previous.generation >= copy.generation {
+                continue;
+            }
+        }
+        best = Some(copy);
+    }
+    let sb = best.ok_or(failure)?;
+    let supported = IncompatFlags::MIXED_BACKREF
+        | IncompatFlags::BIG_METADATA
+        | IncompatFlags::EXTENDED_IREF
+        | IncompatFlags::SKINNY_METADATA
+        | IncompatFlags::NO_HOLES;
+    if sb.num_devices.get() != 1
+        || sb.log_root.get() != 0
+        || sb.incompat_flags.get() & !supported.bits() != 0
+    {
+        return Err(Error::Unsupported);
+    }
+    let sector = sb.sectorsize.get();
+    let node = sb.nodesize.get();
+    if !sector.is_power_of_two()
+        || !node.is_power_of_two()
+        || sector < 4096
+        || node < sector
+        || node > 65536
+        || sb.dev_item.fsid != sb.fsid
+        || sb.dev_item.total_bytes.get() > device.len_bytes()
+        || sb.total_bytes != sb.dev_item.total_bytes
+        || sb.bytes_used > sb.total_bytes
+        || sb.chunk_root_generation > sb.generation
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(sb)
 }

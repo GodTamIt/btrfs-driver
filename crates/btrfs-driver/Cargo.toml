@@ -6,8 +6,17 @@ version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["std"]
+std = []
+
 [dependencies]
 btrfs-diskformat.workspace = true
+crc.workspace = true
+zerocopy.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
