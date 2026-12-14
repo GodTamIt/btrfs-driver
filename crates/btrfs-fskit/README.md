@@ -54,6 +54,46 @@ Extensions → File System Extensions. The container app can exit after
 registration. If registration fails, check the extension's signing profile
 and entitlement separately from those of the app.
 
+## Read permissions
+
+**The default is permissive.** Anyone who can reach the mount can read the
+image regardless of Linux ownership, mode or POSIX ACLs. Use a mount point
+inside a private directory and restrict access to the image itself. The
+extension never maps macOS administrators to Linux root.
+
+To enforce Linux permissions for one declared identity, replace the `mount`
+command in the [manual test](#manual-mount-for-troubleshooting) with:
+
+```sh
+mount -t btrfs -o 'rdonly,nosuid,nodev,noexec,-P=act-as:uid=1000;gid=1000;groups=10:20' "$disk" "$mp"
+```
+
+Every caller shares that Linux UID, primary GID and optional supplementary
+GIDs. Quote the argument: `mount(8)` separates options with commas, so `-P`
+uses semicolons between fields and colons between supplementary GIDs. To
+select the default explicitly, use `-P=permissive` instead. Linux mode and
+access ACL checks in `act-as` apply to reads, extended attributes, directory
+enumeration and search. Denied requests return `EACCES`.
+
+`FSActivateOptionSyntax` declares `P:` as a short option with a required
+argument. `mount(8)` passes `-P=value` as `-P` and its argument in
+[`taskOptions`](https://developer.apple.com/documentation/fskit/fstaskoptions/taskoptions).
+The extension accepts the policy at load or activation and fixes it before
+returning the root item. Duplicate, malformed or conflicting policies fail.
+Unmount and unload the resource before changing the policy.
+
+`-P=mapped` fails with `ENOTSUP`. The macOS 26.4 FSKit callbacks, including
+[`checkAccess`](https://developer.apple.com/documentation/fskit/fsvolume/accesscheckoperations/checkaccess(to:requestedaccess:replyhandler:)),
+do not identify the requesting user. The extension process and the user
+mounting the volume are not substitutes. [FSContext](https://developer.apple.com/documentation/fskit/fscontext)
+requires macOS 27 and is not part of the protocols used here.
+
+In both modes, FSKit receives synthetic read-only attributes: mode `0444` for
+files and `0555` for directories and symbolic links, with the macOS `noowners`
+IDs (99:99). These attributes do not predict access in `act-as` mode. The C
+metadata interface retains the original Unix UID, GID and mode. The extension
+neither publishes Linux ACL xattrs nor translates them into macOS ACLs.
+
 ## Mount test
 
 [Download the shared images](../../docs/VALIDATION.md#1-get-the-fixture-set)
@@ -116,6 +156,9 @@ import os
 from pathlib import Path
 p = Path('root/file')
 p.write_bytes(b'hello')
+assert p.stat().st_uid != 12345
+p.parent.chmod(0o755)
+p.chmod(0o600)
 os.symlink('file', 'root/link')
 os.symlink('absent', 'root/dangling')
 os.setxattr(p, 'user.fixture', bytes(range(4)))
@@ -129,11 +172,13 @@ sha256sum links.img > SHA256SUMS
 ```
 
 Copy `links.img` and `SHA256SUMS` to a separate directory on the Mac. To
-include this image in the callback test alongside the shared fixture, run
-from the workspace root:
+check the same image in both modes, run from the workspace root. The
+permissive reader can read the xattrs. The `act-as` reader (UID 12345) can
+stat `file` but cannot open it for reading, read its contents or list xattrs.
 
 ```sh
-BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" BTRFS_FSKIT_LINKS=/absolute/path/to/links.img \
+export BTRFS_FSKIT_LINKS=/absolute/path/to/links.img
+BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" BTRFS_FSKIT_PRIVATE="$BTRFS_FSKIT_LINKS" \
   cargo test -p btrfs-fskit --lib -- --ignored
 ```
 
@@ -150,7 +195,11 @@ xattr -p user.empty "$mp/file"     # success, empty value
 xattr -p user.missing "$mp/file"   # no such attribute
 ```
 
-Unmount and detach as above, then run `shasum -a 256 -c SHA256SUMS`.
+Unmount, detach and reattach the image. Repeat the mount with
+`-o 'rdonly,nosuid,nodev,noexec,-P=act-as:uid=12345;gid=12345'`.
+`stat "$mp/file"` must succeed and `shasum "$mp/file"` must fail with
+permission denied. Unmount and detach as above, then run
+`shasum -a 256 -c SHA256SUMS`.
 `mkfs.btrfs --rootdir` writes whole seconds and leaves creation time unset;
 this check does not exercise fractional timestamps or a present birth time.
 

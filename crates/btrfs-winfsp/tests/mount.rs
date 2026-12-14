@@ -3,15 +3,31 @@
 #![cfg(target_os = "windows")]
 
 use std::{
+    collections::BTreeMap,
     fs,
-    os::windows::fs::MetadataExt,
+    io::ErrorKind,
+    os::windows::{
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt, symlink_file},
+        io::AsRawHandle,
+    },
+    path::Path,
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-use btrfs_conformance::{Result, test_mounts};
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use btrfs_conformance::{Fixture, Result, test_mounts};
+use windows::{
+    Wdk::Storage::FileSystem::{NtQueryEaFile, NtSetEaFile},
+    Win32::{
+        Foundation::{
+            ERROR_PRIVILEGE_NOT_HELD, HANDLE, STATUS_ACCESS_DENIED, STATUS_MEDIA_WRITE_PROTECTED,
+            STATUS_SUCCESS,
+        },
+        Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_WRITE_EA},
+        System::IO::IO_STATUS_BLOCK,
+    },
+};
 
 struct Server(Child);
 
@@ -65,7 +81,13 @@ fn mount_read_only() -> Result<()> {
                 if fs::symlink_metadata(&root)
                     .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
                 {
-                    return fixture.check_mount(&root);
+                    fixture.check_mount(&root)?;
+                    if fixture == Fixture::Compatibility {
+                        let plain = root.join("plain");
+                        check_links(&plain)?;
+                        check_eas(&plain.join("regular"))?;
+                    }
+                    return Ok(());
                 }
                 thread::sleep(Duration::from_millis(50));
             }
@@ -93,4 +115,117 @@ fn mount_read_only() -> Result<()> {
         }
         result
     })
+}
+
+fn check_links(dir: &Path) -> Result<()> {
+    let entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    for (name, target) in [("link", "regular"), ("dangling", "absent")] {
+        let listed = entries.iter().find(|e| e.file_name() == name).ok_or("link not listed")?;
+        assert!(listed.file_type()?.is_symlink_file());
+        let path = dir.join(name);
+        let link = fs::symlink_metadata(&path)?;
+        assert!(link.file_type().is_symlink_file());
+        assert_eq!(link.len(), 0);
+        assert_eq!(fs::read_link(&path)?, Path::new(target));
+    }
+    assert_eq!(fs::read(dir.join("link"))?, fs::read(dir.join("regular"))?);
+    assert_eq!(
+        fs::metadata(dir.join("dangling")).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    let error = symlink_file("regular", dir.join("new-link")).unwrap_err();
+    // A host without symlink privileges may reject this before reaching WinFsp.
+    assert!(
+        matches!(
+            error.kind(),
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+        ) || error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD.0 as i32),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Windows exposes EA enumeration and mutation through the NT API"
+)]
+fn check_eas(path: &Path) -> Result<()> {
+    #[repr(align(4))]
+    struct Buffer([u8; 1024]);
+
+    let file = fs::File::open(path)?;
+    let mut io = IO_STATUS_BLOCK::default();
+    let mut buffer = Buffer([0; 1024]);
+    // SAFETY: The synchronous file and aligned output buffers live through the call.
+    let status = unsafe {
+        NtQueryEaFile(
+            HANDLE(file.as_raw_handle()),
+            &mut io,
+            buffer.0.as_mut_ptr().cast(),
+            buffer.0.len() as u32,
+            false,
+            None,
+            0,
+            None,
+            true,
+        )
+    };
+    assert_eq!(status, STATUS_SUCCESS);
+    let mut records = &buffer.0[..io.Information];
+    let mut attrs = BTreeMap::new();
+    loop {
+        let next = u32::from_le_bytes(records[..4].try_into()?) as usize;
+        let end = 8 + usize::from(records[5]);
+        let length = u16::from_le_bytes(records[6..8].try_into()?) as usize;
+        let name = str::from_utf8(&records[8..end])?;
+        assert_eq!(records[end], 0);
+        let value = &records[end + 1..][..length];
+        assert!(attrs.insert(name, value).is_none());
+        if next == 0 {
+            break;
+        }
+        assert_eq!(next, (end + 1 + length).next_multiple_of(4));
+        records = &records[next..];
+    }
+    assert_eq!(
+        attrs,
+        BTreeMap::from([
+            ("user.07f1fdde41e53057", b"aa".as_slice()),
+            ("user.5f45dbd7d975f825", b"bb".as_slice()),
+            ("user.empty", b"".as_slice()),
+            ("user.fixture", [0, 1, 2, 3].as_slice()),
+        ])
+    );
+
+    let file = match fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_EA.0)
+        .open(path)
+    {
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ReadOnlyFilesystem | ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(());
+        }
+        result => result?,
+    };
+    let change = b"\0\0\0\0\0\x0c\x01\0user.fixture\0\x7f";
+    buffer.0[..change.len()].copy_from_slice(change);
+    // SAFETY: The synchronous handle and one aligned FILE_FULL_EA_INFORMATION
+    // record remain valid until NtSetEaFile completes.
+    let status = unsafe {
+        NtSetEaFile(
+            HANDLE(file.as_raw_handle()),
+            &mut io,
+            buffer.0.as_ptr().cast(),
+            change.len() as u32,
+        )
+    };
+    assert!(
+        matches!(status, STATUS_ACCESS_DENIED | STATUS_MEDIA_WRITE_PROTECTED),
+        "{status:?}"
+    );
+    Ok(())
 }

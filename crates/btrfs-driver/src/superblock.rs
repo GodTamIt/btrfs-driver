@@ -118,11 +118,10 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
         | IncompatFlags::BIG_METADATA
         | IncompatFlags::EXTENDED_IREF
         | IncompatFlags::SKINNY_METADATA
-        | IncompatFlags::NO_HOLES;
-    if sb.num_devices.get() != 1
-        || sb.log_root.get() != 0
-        || sb.incompat_flags.get() & !supported.bits() != 0
-    {
+        | IncompatFlags::NO_HOLES
+        | IncompatFlags::RAID1C34
+        | IncompatFlags::RAID56;
+    if sb.log_root.get() != 0 || sb.incompat_flags.get() & !supported.bits() != 0 {
         return Err(Error::Unsupported);
     }
     let sector = sb.sectorsize.get();
@@ -134,7 +133,12 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
         || node > 65536
         || sb.dev_item.fsid != sb.fsid
         || sb.dev_item.total_bytes.get() > device.len_bytes()
-        || sb.total_bytes != sb.dev_item.total_bytes
+        || sb.dev_item.devid.get() == 0
+        || sb.dev_item.total_bytes.get() == 0
+        || sb.dev_item.bytes_used > sb.dev_item.total_bytes
+        || sb.dev_item.start_offset.get() != 0
+        || sb.num_devices.get() == 0
+        || sb.dev_item.total_bytes > sb.total_bytes
         || sb.bytes_used > sb.total_bytes
         || sb.chunk_root_generation > sb.generation
     {

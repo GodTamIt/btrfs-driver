@@ -7,11 +7,11 @@ use btrfs_diskformat::{
 use zerocopy::TryFromBytes;
 
 use crate::{
-    Entry, Error, InodeId, Kind, Metadata, ReadDevice, Result,
+    Credentials, Entry, Error, InodeId, Kind, Metadata, ReadDevice, Result,
     extent::Extents,
     file::Data,
+    members::Members,
     namespace::Namespace,
-    superblock,
     tree::{Store, Tree},
 };
 
@@ -30,9 +30,10 @@ use crate::{
 /// # Ok::<(), Error>(())
 /// # }).unwrap();
 /// ```
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct OpenOptions {
     root: Option<u64>,
+    credential: Option<Credentials>,
     capacity: u64,
 }
 
@@ -40,6 +41,7 @@ impl Default for OpenOptions {
     fn default() -> Self {
         Self {
             root: None,
+            credential: None,
             capacity: 32 << 20,
         }
     }
@@ -55,6 +57,23 @@ impl OpenOptions {
     #[must_use]
     pub fn subvolume(mut self, id: u64) -> Self {
         self.root = Some(id);
+        self
+    }
+
+    /// Enforces reads, directory listings and searches as one Unix credential.
+    /// Without this option access is permissive: the host controls access to
+    /// the mount. Neither mode grants write access or changes stored identities.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use btrfs_driver::OpenOptions;
+    /// let user = "uid=1000,gid=1000,groups=10:20".parse().unwrap();
+    /// let options = OpenOptions::new().act_as(user);
+    /// ```
+    #[must_use]
+    pub fn act_as(mut self, user: Credentials) -> Self {
+        self.credential = Some(user);
         self
     }
 
@@ -74,8 +93,22 @@ impl OpenOptions {
     /// for unsupported features or a pending log, [`Error::Corrupt`] for invalid
     /// metadata, or [`Error::Io`] for unreadable device ranges.
     pub async fn open(self, device: impl ReadDevice + 'static) -> Result<Volume> {
-        let sb = superblock::select(&device).await?;
-        let store = Store::open(Box::new(device), &sb, self.capacity).await?;
+        self.open_devices(vec![Box::new(device)]).await
+    }
+
+    /// Opens all members of one filesystem in any order.
+    ///
+    /// Supply each member exactly once and keep its contents stable until the
+    /// volume is dropped. A partial or mixed-generation set cannot be mounted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] for an empty set, [`Error::Unsupported`] for
+    /// an incomplete set, and [`Error::Corrupt`] for inconsistent identities,
+    /// roots or stripe geometry. See [`Self::open`] for device errors.
+    pub async fn open_devices(self, devices: Vec<Box<dyn ReadDevice>>) -> Result<Volume> {
+        let (members, sb) = Members::assemble(devices).await?;
+        let store = Store::open(members, &sb, self.capacity).await?;
         let roots = Tree::roots(&sb);
         let selected = match self.root {
             None if sb.incompat_flags.get() & IncompatFlags::DEFAULT_SUBVOL.bits() == 0 => {
@@ -83,7 +116,7 @@ impl OpenOptions {
             }
             other => other,
         };
-        let namespace = Namespace::open(roots, &store, selected).await?;
+        let namespace = Namespace::open(roots.clone(), &store, selected).await?;
         let (checksums, _) = roots
             .resolve(&store, CSUM_TREE_OBJECTID)
             .await
@@ -104,6 +137,7 @@ impl OpenOptions {
             label: String::from_utf8_lossy(&sb.label[..end]).into_owned(),
             total_bytes: sb.total_bytes.get(),
             namespace,
+            credential: self.credential,
             data: Data { store, checksums },
         })
     }
@@ -118,8 +152,12 @@ pub struct Volume {
     uuid: [u8; 16],
     label: String,
     total_bytes: u64,
-    namespace: Namespace,
-    data: Data,
+    /// Registry of identifiers issued to this volume's callers.
+    pub(crate) namespace: Namespace,
+    /// Immutable access policy shared by all handles in the mount.
+    pub(crate) credential: Option<Credentials>,
+    /// Verified store and checksum tree for this generation.
+    pub(crate) data: Data,
 }
 
 impl Volume {
@@ -150,6 +188,12 @@ impl Volume {
         self.namespace.selected
     }
 
+    /// Returns the source subvolume UUID for a snapshot, or `None` for an
+    /// ordinary subvolume. This is independent of its writable or read-only flag.
+    pub fn snapshot_source(&self, id: InodeId) -> Result<Option<[u8; 16]>> {
+        Ok(self.namespace.object(id)?.source())
+    }
+
     /// Returns the volume label, replacing invalid UTF-8 with `�`.
     pub fn label(&self) -> &str {
         &self.label
@@ -160,7 +204,12 @@ impl Volume {
         self.uuid
     }
 
-    /// Returns the formatted capacity in bytes, including space used by metadata.
+    /// Returns the number of assembled physical members, including unallocated devices.
+    pub fn device_count(&self) -> usize {
+        self.data.store.storage.members.len()
+    }
+
+    /// Returns total formatted member capacity in bytes, including redundancy and metadata.
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
@@ -185,6 +234,8 @@ impl Volume {
     /// for a non-directory, or [`Error::Corrupt`] if the two directory indexes
     /// disagree.
     pub async fn entries(&self, parent: InodeId) -> Result<Vec<Entry>> {
+        self.check_read(parent).await?;
+        self.check_search(parent).await?;
         self.namespace.entries(&self.data.store, parent).await
     }
 
@@ -207,6 +258,7 @@ impl Volume {
     /// }
     /// ```
     pub async fn lookup(&self, parent: InodeId, name: &[u8]) -> Result<InodeId> {
+        self.check_search(parent).await?;
         self.namespace.lookup(&self.data.store, parent, name).await
     }
 
@@ -259,6 +311,7 @@ impl Volume {
 
     /// Lists `user.*` attribute names in bytewise order, without trailing NULs.
     pub async fn list_xattrs(&self, id: InodeId) -> Result<Vec<Vec<u8>>> {
+        self.check_read(id).await?;
         Ok(self
             .namespace
             .object(id)?
@@ -282,6 +335,10 @@ impl Volume {
     /// }
     /// ```
     pub async fn get_xattr(&self, id: InodeId, name: &[u8]) -> Result<Option<Vec<u8>>> {
+        if !name.starts_with(b"user.") {
+            return Ok(None);
+        }
+        self.check_read(id).await?;
         Ok(self
             .namespace
             .object(id)?
@@ -320,6 +377,7 @@ impl Volume {
     /// }
     /// ```
     pub async fn read(&self, id: InodeId, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.check_read(id).await?;
         let object = self.namespace.object(id)?;
         let store = &self.data.store;
         let metadata = object.metadata(store).await?;

@@ -1,4 +1,4 @@
-//! Read-only access to subvolumes of a single-device Btrfs filesystem.
+//! Read-only access to subvolumes and snapshots of a Btrfs filesystem.
 //!
 //! [`Volume::open`] accepts any [`ReadDevice`]. The device must remain unchanged
 //! for the lifetime of the volume. [`Volume::open_image`] opens an image file
@@ -25,16 +25,19 @@
 //! # }).unwrap();
 //! ```
 
+mod acl;
 mod checksum;
 mod device;
 mod extent;
 mod file;
+mod members;
 mod namespace;
 mod storage;
 mod superblock;
 mod tree;
 mod volume;
 
+pub use acl::{AclKind, Credentials, Permissions};
 pub use device::ReadDevice;
 pub use namespace::{Entry, InodeId, Kind, Metadata, Timestamp};
 pub use superblock::SuperblockLocation;
@@ -55,6 +58,8 @@ pub enum Error {
     NotDirectory,
     /// A file read targeted a directory.
     IsDirectory,
+    /// The selected credential lacks read or directory search permission.
+    PermissionDenied,
 }
 
 impl core::fmt::Display for Error {
@@ -66,6 +71,7 @@ impl core::fmt::Display for Error {
             Self::NotFound => "no such file or directory",
             Self::NotDirectory => "not a directory",
             Self::IsDirectory => "is a directory",
+            Self::PermissionDenied => "permission denied",
         })
     }
 }

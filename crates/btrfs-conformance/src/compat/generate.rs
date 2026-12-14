@@ -116,7 +116,7 @@ fn seed(root: &Path) -> Result<()> {
 }
 
 fn check_native(root: &Path) -> Result<()> {
-    check_contents(&Mount(root), true)?;
+    check_contents(&Mount(root))?;
     check_links_and_attributes(root)
 }
 

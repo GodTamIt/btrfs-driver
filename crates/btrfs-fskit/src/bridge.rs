@@ -3,10 +3,13 @@
 //! A handle remains valid until close. Output parameters must not alias the
 //! handle, the input buffers, or one another.
 
-use std::{ffi::c_void, ptr, slice, thread};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    ptr, slice, thread,
+};
 
 use async_channel::{Receiver, Sender, bounded};
-use btrfs_driver::{Error, InodeId, Kind, ReadDevice, Volume};
+use btrfs_driver::{Credentials, Error, InodeId, Kind, OpenOptions, ReadDevice, Volume};
 use futures_lite::future::block_on;
 
 type Read = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> bool;
@@ -116,6 +119,8 @@ enum Status {
     End,
     BadCookie,
     NoAttribute,
+    PermissionDenied,
+    InvalidOption,
 }
 
 impl From<Error> for Status {
@@ -127,6 +132,7 @@ impl From<Error> for Status {
             Error::NotFound => Self::NotFound,
             Error::NotDirectory => Self::NotDirectory,
             Error::IsDirectory => Self::IsDirectory,
+            Error::PermissionDenied => Self::PermissionDenied,
         }
     }
 }
@@ -251,13 +257,49 @@ unsafe extern "C" fn btrfs_fskit_open(
     bytes: u64,
     out: &mut Info,
 ) -> Status {
+    // SAFETY: The callback contract is unchanged and the policy is static.
+    unsafe { btrfs_fskit_open_with_policy(context, read, bytes, c"permissive".as_ptr(), out) }
+}
+
+/// Opens with one immutable access policy for the entire volume.
+///
+/// # Safety
+///
+/// In addition to the requirements of [`btrfs_fskit_open`], `policy` must
+/// point to a valid NUL-terminated string until this function returns.
+// SAFETY: This is the sole definition of the namespaced Bridge.h open_with_policy symbol.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn btrfs_fskit_open_with_policy(
+    context: *mut c_void,
+    read: Read,
+    bytes: u64,
+    policy: *const c_char,
+    out: &mut Info,
+) -> Status {
+    // SAFETY: The caller lends a NUL-terminated string for this call.
+    let policy = unsafe { CStr::from_ptr(policy) };
+    let options = match policy.to_str() {
+        Ok("permissive") => OpenOptions::new(),
+        Ok("mapped") => return Status::Unsupported,
+        Ok(value) => {
+            let Some(spec) = value.strip_prefix("act-as:") else {
+                return Status::InvalidOption;
+            };
+            // mount(8) splits the -o argument on commas before invoking FSKit.
+            let Ok(credentials) = spec.replace(';', ",").parse::<Credentials>() else {
+                return Status::InvalidOption;
+            };
+            OpenOptions::new().act_as(credentials)
+        }
+        Err(_) => return Status::InvalidOption,
+    };
     // SAFETY: Swift retains the context through failed open or close, both
     // of which drop the device before returning.
     let device = match unsafe { Device::new(context, read, bytes) } {
         Ok(device) => device,
         Err(error) => return error.into(),
     };
-    let volume = match block_on(Volume::open(device)) {
+    let volume = match block_on(options.open(device)) {
         Ok(volume) => Box::new(volume),
         Err(error) => return error.into(),
     };
@@ -288,6 +330,15 @@ extern "C" fn btrfs_fskit_metadata(volume: &Volume, inode: u64, out: &mut Metada
             *out = metadata.into();
             Status::Ok
         }
+        Err(error) => error.into(),
+    }
+}
+
+// SAFETY: This is the sole definition of the namespaced Bridge.h check_read symbol.
+#[unsafe(no_mangle)]
+extern "C" fn btrfs_fskit_check_read(volume: &Volume, inode: u64) -> Status {
+    match block_on(volume.check_read(InodeId(inode))) {
+        Ok(()) => Status::Ok,
         Err(error) => error.into(),
     }
 }
@@ -472,8 +523,8 @@ mod tests {
             size: 6,
             allocated: 6,
             mode: 0o120777,
-            uid: 0,
-            gid: 0,
+            uid: 1234,
+            gid: 5678,
             nlink: 1,
             accessed: stamp(-2, 999_999_999),
             modified: stamp(1, 2),
@@ -482,6 +533,7 @@ mod tests {
         };
         let attrs = Metadata::from(source);
         assert_eq!(attrs.kind, ItemKind::Symlink);
+        assert_eq!((attrs.mode, attrs.uid, attrs.gid), (0o120777, 1234, 5678));
         assert_eq!(
             (attrs.accessed.seconds, attrs.accessed.nanos),
             (-2, 999_999_999)
@@ -578,6 +630,35 @@ mod tests {
         assert!(out.handle.is_null());
     }
 
+    #[test]
+    fn only_valid_policies_reach_the_device() {
+        for (policy, expected) in [
+            (c"permissive", Status::Io),
+            (c"act-as:uid=1000;gid=1000;groups=10:20", Status::Io),
+            (c"act-as:uid=abc;gid=1000", Status::InvalidOption),
+            (c"act-as:", Status::InvalidOption),
+            (c"mapped", Status::Unsupported),
+            (c"", Status::InvalidOption),
+            (c"unknown", Status::InvalidOption),
+        ] {
+            let mut out = Info::default();
+            let mut token = 0_u8;
+            let context = ptr::from_mut(&mut token).cast();
+            // SAFETY: The policy is static and fail_read retains no pointers.
+            let status = unsafe {
+                btrfs_fskit_open_with_policy(
+                    context,
+                    fail_read,
+                    128 << 20,
+                    policy.as_ptr(),
+                    &mut out,
+                )
+            };
+            assert_eq!(status, expected, "{policy:?}");
+            assert!(out.handle.is_null());
+        }
+    }
+
     unsafe extern "C" fn read_image(
         context: *mut c_void,
         offset: u64,
@@ -600,22 +681,34 @@ mod tests {
     fn images_through_the_device_callback() {
         check_image(
             std::env::var_os("BTRFS_FSKIT_IMAGE").unwrap(),
+            c"permissive",
             check_populated,
         );
         if let Some(path) = std::env::var_os("BTRFS_FSKIT_LINKS") {
-            check_image(path, check_links);
+            check_image(path, c"permissive", check_links);
+        }
+        if let Some(path) = std::env::var_os("BTRFS_FSKIT_PRIVATE") {
+            check_image(path, c"act-as:uid=12345;gid=12345", check_private);
         }
     }
 
-    fn check_image(path: std::ffi::OsString, check: fn(&Volume, u64)) {
+    fn check_image(path: std::ffi::OsString, policy: &CStr, check: fn(&Volume, u64)) {
         let file = File::open(path).unwrap();
         let metadata = file.metadata().unwrap();
         assert!(metadata.is_file());
         let context = std::ptr::from_ref(&file).cast_mut().cast();
         let mut info = Info::default();
-        // SAFETY: The callback uses only positional reads on the borrowed file,
-        // which remains open until after the handle is returned.
-        let status = unsafe { btrfs_fskit_open(context, read_image, metadata.len(), &mut info) };
+        // SAFETY: The policy lives through open. The callback uses only positional
+        // reads on the borrowed file, which remains open until after close.
+        let status = unsafe {
+            btrfs_fskit_open_with_policy(
+                context,
+                read_image,
+                metadata.len(),
+                policy.as_ptr(),
+                &mut info,
+            )
+        };
         assert_eq!(status, Status::Ok);
         // SAFETY: A successful open published a live handle; only shared borrows
         // are taken, and none are used after close.
@@ -653,6 +746,7 @@ mod tests {
         assert_eq!(btrfs_fskit_metadata(volume, inode, &mut attrs), Status::Ok);
         assert_eq!(attrs.kind, ItemKind::File);
         assert_eq!(attrs.size, 100005);
+        assert_eq!(btrfs_fskit_check_read(volume, inode), Status::Ok);
         let mut names = Bytes::default();
         assert_eq!(
             btrfs_fskit_list_xattrs(volume, inode, &mut names),
@@ -687,6 +781,31 @@ mod tests {
             assert_eq!(count, expected);
             assert_eq!(&bytes[..count], &b"hello"[..expected]);
         }
+    }
+
+    fn check_private(volume: &Volume, root: u64) {
+        let mut inode = 0;
+        // SAFETY: The static name is separate from the output.
+        let status = unsafe { btrfs_fskit_lookup(volume, root, b"file".as_ptr(), 4, &mut inode) };
+        assert_eq!(status, Status::Ok);
+        let mut attrs = Metadata::default();
+        assert_eq!(btrfs_fskit_metadata(volume, inode, &mut attrs), Status::Ok);
+        assert_eq!(attrs.mode & 0o777, 0o600);
+        assert_ne!(attrs.uid, 12345);
+        assert_eq!(
+            btrfs_fskit_check_read(volume, inode),
+            Status::PermissionDenied
+        );
+        let mut names = Bytes::default();
+        assert_eq!(
+            btrfs_fskit_list_xattrs(volume, inode, &mut names),
+            Status::PermissionDenied
+        );
+        let mut byte = 0;
+        let mut count = 0;
+        // SAFETY: Both output locations are exclusive for this call.
+        let status = unsafe { btrfs_fskit_read(volume, inode, 0, &mut byte, 1, &mut count) };
+        assert_eq!(status, Status::PermissionDenied);
     }
 
     fn check_links(volume: &Volume, root: u64) {

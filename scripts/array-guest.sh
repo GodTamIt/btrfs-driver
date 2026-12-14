@@ -1,0 +1,107 @@
+#!/bin/sh
+# PID 1 in the private initramfs made by array-fixtures.sh.
+set -eu
+[ "$$" = 1 ] && [ -f /modules ] || exit 1
+umask 022
+export PATH=/bin LC_ALL=C
+/bin/busybox --install -s /bin
+trap 'poweroff -f' EXIT
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+while read -r module; do
+    insmod "$module"
+done < /modules
+
+profile=$1
+count=$2
+set -- /dev/vd[a-d]
+[ "$#" = "$count" ] && [ -b /dev/vda ] || exit 1
+if [ "$count" = 1 ]; then
+    mkfs.btrfs -K -L "$profile" -d single -m dup "$@"
+else
+    mkfs.btrfs -K -L "$profile" -d "$profile" -m "$profile" "$@"
+    btrfs device scan "$@"
+fi
+mount -t btrfs -o nodiscard /dev/vda /mnt
+awk 'BEGIN {for (i=0; i<65536; i++) printf "%015d\n", i}' > /payload.bin
+printf 'f879b2e770d4e56cb2bdb4ebcc16a7d95ad955923b7845bfc6ce1f8eb525dab8  /payload.bin\n' | sha256sum -c -
+if [ "$count" = 1 ]; then
+    btrfs subvolume create /mnt/source
+    btrfs subvolume create /mnt/source/nested
+    printf 'child\n' > /mnt/source/nested/child.txt
+    printf 'old\n' > /mnt/source/version.txt
+    printf 'acl\n' > /mnt/source/acl.txt
+    setfacl -m u:12345:rw-,m::r-- /mnt/source/acl.txt
+    getfacl -cnEp /mnt/source/acl.txt > /acl
+    grep '^user:12345:rw-$' /acl
+    grep '^mask::r--$' /acl
+    cp /payload.bin /mnt/source/
+    mkdir /mnt/source/files
+    for n in $(seq 0 511); do
+        printf 'file %s\n' "$n" > "/mnt/source/files/$n"
+    done
+    btrfs subvolume snapshot -r /mnt/source /mnt/ro
+    btrfs subvolume snapshot /mnt/source /mnt/rw
+    printf 'new\n' > /mnt/source/version.txt
+    printf 'branch\n' > /mnt/rw/branch.txt
+    btrfs subvolume list -qu /mnt
+    btrfs subvolume list -r /mnt > /readonly
+    grep '^ID 258 .* path ro$' /readonly
+    for path in /mnt/ro/nested /mnt/rw/nested; do
+        stat -c '%n inode %i' "$path"
+        [ "$(stat -c %i "$path")" = 2 ]
+        [ ! -e "$path/child.txt" ]
+    done
+    if [ "$profile" = deleted ]; then
+        btrfs subvolume delete -c /mnt/source/nested /mnt/source
+        btrfs subvolume sync /mnt 256 257
+    fi
+else
+    printf 'hello\n' > /mnt/hello.txt
+    cp /payload.bin /mnt/
+fi
+sync
+umount /mnt
+devid=0
+for member in "$@"; do
+    devid=$((devid + 1))
+    btrfs inspect-internal dump-super "$member" > /super
+    grep "^dev_item\.devid[[:space:]]*$devid$" /super
+    grep '^log_root[[:space:]]*0$' /super
+done
+btrfs check --readonly --check-data-csum /dev/vda
+if [ "$count" = 1 ]; then
+    if [ "$profile" = snapshot ]; then
+        mkdir /tmp/source
+        btrfs restore -r 256 /dev/vda /tmp/source
+        printf 'new\n' | cmp - /tmp/source/version.txt
+        printf 'child\n' | cmp - /tmp/source/nested/child.txt
+        cmp /payload.bin /tmp/source/payload.bin
+    fi
+    for id in 258 259; do
+        btrfs inspect-internal dump-tree --noscan -t "$id" /dev/vda > /tree
+        grep -q '^node .* level [1-9]' /tree
+        grep -q '^leaf .* items .* owner 256$' /tree
+        grep -q 'name: system.posix_acl_access$' /tree
+        mkdir "/tmp/$id"
+        # restore follows nested's copied directory item even without a root ref.
+        btrfs restore -r "$id" --path-regex '^/(|acl\.txt|version\.txt|payload\.bin|branch\.txt|files(|/.*))$' \
+            /dev/vda "/tmp/$id"
+        cmp /payload.bin "/tmp/$id/payload.bin"
+        printf 'old\n' | cmp - "/tmp/$id/version.txt"
+        printf 'acl\n' | cmp - "/tmp/$id/acl.txt"
+        printf 'file 511\n' | cmp - "/tmp/$id/files/511"
+    done
+    printf 'branch\n' | cmp - /tmp/259/branch.txt
+else
+    btrfs inspect-internal dump-tree --noscan -t 3 "$@" > /chunks
+    raid=$(printf '%s' "$profile" | tr '[:lower:]' '[:upper:]')
+    for kind in SYSTEM METADATA DATA; do
+        grep "stripe_len 65536 type $kind|$raid$" /chunks
+    done
+    btrfs restore /dev/vda /tmp
+    printf 'hello\n' | cmp - /tmp/hello.txt
+    cmp /payload.bin /tmp/payload.bin
+fi
+printf 'VERIFIED %s\n' "$profile"

@@ -2,15 +2,14 @@ use std::{
     collections::HashMap,
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
-    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use btrfs_driver::{Entry, Error, InodeId, Kind, Metadata, OpenOptions, Timestamp, Volume};
 use fuser::{
-    Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
-    LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty,
+    AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
+    INodeNo, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty,
     ReplyEntry, ReplyOpen, ReplyStatfs, ReplyStatx, ReplyXattr, Request, StatxAttr, StatxMask,
 };
 use tokio::{
@@ -24,16 +23,20 @@ const MAX_READS: u32 = 16;
 const MAX_XATTR: usize = 64 << 10;
 
 /// Mounts the selected or default subvolume read-only and waits for unmount.
-pub(super) fn mount(image: &Path, mountpoint: &Path, subvolume: Option<u64>) -> Result<(), String> {
+pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
+    let mountpoint = &args.mountpoint;
+    let mut options = OpenOptions::new();
+    if let Some(id) = args.subvolume_id {
+        options = options.subvolume(id);
+    }
+    if let Some(user) = args.act_as {
+        options = options.act_as(user);
+    }
+    let members = std::iter::once(&args.image).chain(&args.member);
     let volume = runtime
-        .block_on(async {
-            match subvolume {
-                Some(id) => OpenOptions::new().subvolume(id).open_image(image).await,
-                None => Volume::open_image(image).await,
-            }
-        })
-        .map_err(|e| format!("{}: {e}", image.display()))?;
+        .block_on(options.open_paths(members))
+        .map_err(|e| format!("{}: {e}", args.image.display()))?;
     let slots = Arc::new(Semaphore::new(MAX_READS as usize));
     let filesystem = Image {
         volume: Arc::new(volume),
@@ -46,7 +49,6 @@ pub(super) fn mount(image: &Path, mountpoint: &Path, subvolume: Option<u64>) -> 
         MountOption::FSName("btrfs-fuse".into()),
         MountOption::CUSTOM(format!("max_read={MAX_READ}")),
         MountOption::RO,
-        MountOption::DefaultPermissions,
         MountOption::NoDev,
         MountOption::NoSuid,
         MountOption::NoExec,
@@ -199,7 +201,33 @@ impl Filesystem for Image {
         }
     }
 
+    fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
+        if mask.contains(AccessFlags::W_OK) {
+            return reply.error(Errno::EROFS);
+        }
+        let id = self.inode(ino);
+        let result = self.runtime.block_on(async {
+            if mask.contains(AccessFlags::R_OK) {
+                self.volume.check_read(id).await?;
+            }
+            if mask.contains(AccessFlags::X_OK) {
+                self.volume.check_search(id).await?;
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(errno(e)),
+        }
+    }
+
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        if let Err(e) = self
+            .runtime
+            .block_on(self.volume.check_read(self.inode(ino)))
+        {
+            return reply.error(errno(e));
+        }
         let result = self
             .directories
             .lock()
@@ -276,13 +304,18 @@ impl Filesystem for Image {
     fn open(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         flags: OpenFlags,
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
         if flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY {
             reply.error(Errno::EROFS);
+        } else if let Err(e) = self
+            .runtime
+            .block_on(self.volume.check_read(self.inode(ino)))
+        {
+            reply.error(errno(e));
         } else {
             reply.opened(FileHandle(0), FopenFlags::empty());
         }
@@ -432,6 +465,7 @@ fn errno(error: Error) -> Errno {
         Error::NotFound => Errno::ENOENT,
         Error::NotDirectory => Errno::ENOTDIR,
         Error::IsDirectory => Errno::EISDIR,
+        Error::PermissionDenied => Errno::EACCES,
     }
 }
 

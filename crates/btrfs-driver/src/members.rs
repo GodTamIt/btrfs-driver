@@ -1,0 +1,106 @@
+use std::collections::{BTreeMap, HashSet};
+
+use btrfs_diskformat::{DevItem, Key, SuperBlock, constants::DEV_ITEMS_OBJECTID};
+use zerocopy::FromBytes;
+
+use crate::{Error, ReadDevice, Result, superblock};
+
+/// An on-disk device number, independent of the order supplied at open.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct DeviceId(pub(crate) u64);
+
+/// A complete set of devices at one committed generation. Neither a matching
+/// filesystem UUID nor a valid superblock alone is sufficient to join the set.
+pub(crate) struct Members(BTreeMap<DeviceId, (DevItem, Box<dyn ReadDevice>)>);
+
+impl Members {
+    /// Selects mirrors independently, then reconciles their common roots and geometry.
+    pub(crate) async fn assemble(devices: Vec<Box<dyn ReadDevice>>) -> Result<(Self, SuperBlock)> {
+        let count = devices.len() as u64;
+        let mut members = BTreeMap::new();
+        let mut uuids = HashSet::new();
+        let mut total = 0_u64;
+        let mut selected = None;
+        for device in devices {
+            let sb = superblock::select(&*device).await?;
+            if sb.num_devices.get() != count {
+                return Err(Error::Unsupported);
+            }
+            let common: &SuperBlock = selected.get_or_insert(sb);
+            if sb.fsid != common.fsid
+                || sb.generation != common.generation
+                || sb.root != common.root
+                || sb.root_level != common.root_level
+                || sb.chunk_root != common.chunk_root
+                || sb.chunk_root_level != common.chunk_root_level
+                || sb.chunk_root_generation != common.chunk_root_generation
+                || sb.total_bytes != common.total_bytes
+                || sb.bytes_used != common.bytes_used
+                || sb.sectorsize != common.sectorsize
+                || sb.nodesize != common.nodesize
+                || sb.stripesize != common.stripesize
+                || { sb.csum_type } != { common.csum_type }
+                || sb.incompat_flags != common.incompat_flags
+                || sb.compat_ro_flags != common.compat_ro_flags
+                || sb.sys_chunk_array_size != common.sys_chunk_array_size
+                || sb.sys_chunk_array != common.sys_chunk_array
+                || sb.label != common.label
+            {
+                return Err(Error::Corrupt);
+            }
+            let item = sb.dev_item;
+            total = total
+                .checked_add(item.total_bytes.get())
+                .ok_or(Error::Corrupt)?;
+            if !uuids.insert(item.uuid)
+                || members
+                    .insert(DeviceId(item.devid.get()), (item, device))
+                    .is_some()
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+        let sb = selected.ok_or(Error::NotFound)?;
+        if sb.total_bytes.get() != total {
+            return Err(Error::Corrupt);
+        }
+        Ok((Self(members), sb))
+    }
+
+    /// Returns the number of independently identified members.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns the validated device geometry for a physical stripe.
+    pub(crate) fn item(&self, id: DeviceId) -> Result<&DevItem> {
+        self.0.get(&id).map(|(item, _)| item).ok_or(Error::Corrupt)
+    }
+
+    /// Checks the chunk tree's device record against the member's own superblock.
+    pub(crate) fn validate(&self, key: Key, bytes: &[u8]) -> Result<()> {
+        let record = DevItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+        let member = self.item(DeviceId(key.offset.get()))?;
+        if key.objectid.get() != DEV_ITEMS_OBJECTID
+            || record.devid != member.devid
+            || record.uuid != member.uuid
+            || record.fsid != member.fsid
+            || record.total_bytes != member.total_bytes
+            || record.bytes_used != member.bytes_used
+            || record.start_offset != member.start_offset
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Reads at a physical offset on a previously validated member.
+    pub(crate) async fn read(&self, id: DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.0
+            .get(&id)
+            .ok_or(Error::Corrupt)?
+            .1
+            .read_exact_at(offset, buf)
+            .await
+    }
+}

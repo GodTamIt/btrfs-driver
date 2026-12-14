@@ -1,6 +1,25 @@
 import Foundation
 import FSKit
 
+extension FSTaskOptions {
+    /// A missing option inherits the policy from the previous lifecycle stage.
+    func permissionPolicy() throws -> String? {
+        var policy: String?
+        var arguments = taskOptions.makeIterator()
+        while let argument = arguments.next() {
+            guard argument.hasPrefix("-P") else { continue }
+            guard policy == nil else { throw POSIXError(.EINVAL) }
+            if argument == "-P" {
+                guard let value = arguments.next() else { throw POSIXError(.EINVAL) }
+                policy = value
+            } else {
+                policy = String(argument.dropFirst(argument.hasPrefix("-P=") ? 3 : 2))
+            }
+        }
+        return policy
+    }
+}
+
 @main
 struct BtrfsExtension: UnaryFileSystemExtension {
     var fileSystem: BtrfsFileSystem { BtrfsFileSystem() }
@@ -30,7 +49,7 @@ final class BtrfsFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
         // Force-loading bypasses recognition for formatting.
         guard !options.taskOptions.contains("-f") else { return reply(nil, POSIXError(.ENOTSUP)) }
         do {
-            let volume = try ReadOnlyVolume(reader: Reader(device))
+            let volume = try ReadOnlyVolume(device: device, loadPolicy: options.permissionPolicy())
             try lock.withLock {
                 guard loadedDevice == nil else { throw POSIXError(.EBUSY) }
                 loadedDevice = device.bsdName

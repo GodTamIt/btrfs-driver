@@ -32,6 +32,8 @@ private func check(_ status: BtrfsStatus) throws {
     switch status {
     case BTRFS_OK: return
     case BTRFS_UNSUPPORTED: throw POSIXError(.ENOTSUP)
+    case BTRFS_PERMISSION_DENIED: throw POSIXError(.EACCES)
+    case BTRFS_INVALID_OPTION: throw POSIXError(.EINVAL)
     case BTRFS_NOT_FOUND: throw POSIXError(.ENOENT)
     case BTRFS_NO_ATTRIBUTE: throw POSIXError(.ENOATTR)
     case BTRFS_NOT_DIRECTORY: throw POSIXError(.ENOTDIR)
@@ -81,19 +83,24 @@ final class DirectorySnapshot {
 final class Reader {
     private let device: Device
     private let handle: OpaquePointer
+    let policy: String
     let root: UInt64
     let totalBytes: UInt64
     let uuid: UUID
     let label: String
 
-    init(_ resource: FSBlockDeviceResource) throws {
+    init(_ resource: FSBlockDeviceResource, policy: String = "permissive") throws {
+        guard !policy.utf8.contains(0) else { throw POSIXError(.EINVAL) }
+        self.policy = policy
         let (size, overflow) = resource.blockCount.multipliedReportingOverflow(by: resource.blockSize)
         guard !overflow, size > 0, size <= Int64.max else { throw POSIXError(.EINVAL) }
         let device = Device(resource)
         var info = BtrfsInfo()
         try withExtendedLifetime(device) {
             let context = Unmanaged.passUnretained(device).toOpaque()
-            let status = btrfs_fskit_open(context, readDevice, size, &info)
+            let status = policy.withCString {
+                btrfs_fskit_open_with_policy(context, readDevice, size, $0, &info)
+            }
             // An unrecognized format is distinct from a device I/O error during probing.
             if status == BTRFS_CORRUPT { throw POSIXError(.EINVAL) }
             try check(status)
@@ -110,6 +117,15 @@ final class Reader {
 
     deinit {
         withExtendedLifetime(device) { btrfs_fskit_close(handle) }
+    }
+
+    func reopen(policy: String) throws -> Reader {
+        try Reader(device.resource, policy: policy)
+    }
+
+    func checkRead(_ inode: UInt64) throws {
+        defer { withExtendedLifetime(self) {} }
+        try check(btrfs_fskit_check_read(handle, inode))
     }
 
     func metadata(_ inode: UInt64) throws -> BtrfsMetadata {

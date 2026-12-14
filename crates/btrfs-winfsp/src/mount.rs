@@ -1,30 +1,38 @@
-use std::{
-    ffi::{OsStr, c_void},
-    io,
-};
+use std::{ffi::c_void, io};
 
 use btrfs_driver::{Error, InodeId, Kind, Metadata, OpenOptions, Timestamp, Volume};
 use tokio::runtime::{self, Runtime};
 use widestring::U16CStr;
 use windows::Win32::{
     Foundation::{
-        NTSTATUS, STATUS_END_OF_FILE, STATUS_FILE_CORRUPT_ERROR, STATUS_FILE_IS_A_DIRECTORY,
-        STATUS_FILE_TOO_LARGE, STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED,
-        STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_INVALID,
-        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+        NTSTATUS, STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_FILE_CORRUPT_ERROR,
+        STATUS_FILE_IS_A_DIRECTORY, STATUS_FILE_TOO_LARGE, STATUS_IO_DEVICE_ERROR,
+        STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
+        STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+        STATUS_REPARSE_POINT_NOT_RESOLVED,
     },
     Storage::FileSystem::{
-        FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_WRITE_DATA,
+        FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_WRITE_DATA,
     },
+    System::SystemServices::IO_REPARSE_TAG_SYMLINK,
 };
 use winfsp::{
     Result,
     filesystem::{
         AsyncFileSystemContext, DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity,
-        FileSystemContext, OpenFileInfo, VolumeInfo, WideNameInfo,
+        FileSystemContext, ModificationDescriptor, OpenFileInfo, VolumeInfo, WideNameInfo,
     },
     host::{FileSystemHost, VolumeParams},
 };
+
+mod ea;
+mod link;
+mod security;
+
+use ea::Eas;
+use link::Link;
+use security::{Descriptor, Mappings};
 
 const SECTOR_SIZE: u16 = 4096;
 
@@ -32,20 +40,42 @@ const SECTOR_SIZE: u16 = 4096;
 ///
 /// Dropping the host drains pending requests before unmounting and releasing
 /// the image. The runtime must outlive the host, including on error.
-pub(super) fn run(
-    image: &OsStr,
-    point: &OsStr,
-    subvolume: Option<u64>,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
+pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::new()?;
+    let point = args.mountpoint.as_os_str();
+    let mappings = args
+        .identity_map
+        .as_deref()
+        .map(Mappings::load)
+        .transpose()?;
+    let mut options = OpenOptions::new();
+    if let Some(id) = args.subvolume_id {
+        options = options.subvolume(id);
+    }
+    if let Some(user) = args.act_as {
+        options = options.act_as(user);
+    }
+    let members = std::iter::once(&args.image).chain(&args.member);
     let volume = runtime
-        .block_on(async {
-            match subvolume {
-                Some(id) => OpenOptions::new().subvolume(id).open_image(image).await,
-                None => Volume::open_image(image).await,
+        .block_on(options.open_paths(members))
+        .map_err(|e| format!("{}: {e}", args.image.display()))?;
+    if let Some(path) = &args.symlink_root {
+        if !path.starts_with('/') {
+            return Err("--symlink-root requires an absolute path within the selected tree".into());
+        }
+        let mut dir = volume.root();
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            if !visible(name) {
+                return Err("invalid --symlink-root component".into());
             }
-        })
-        .map_err(|e| format!("{}: {e}", image.display()))?;
+            dir = runtime.block_on(volume.lookup(dir, name.as_bytes()))?;
+            if runtime.block_on(volume.metadata(dir))?.kind != Kind::Directory {
+                return Err(
+                    "--symlink-root must point to a directory without following links".into(),
+                );
+            }
+        }
+    }
     winfsp::winfsp_init().map_err(|_| "cannot load WinFsp; check the installation and PATH")?;
     let mut params = VolumeParams::new();
     params
@@ -56,13 +86,19 @@ pub(super) fn run(
         .max_component_length(255)
         .irp_capacity(100)
         .read_only_volume(true)
+        .persistent_acls(mappings.is_some())
         .case_sensitive_search(true)
         .case_preserved_names(true)
+        .reparse_points(true)
+        .extended_attributes(true)
+        .case_preseve_extended_attributes(true)
         .unicode_on_disk(true);
 
     let context = Btrfs {
         volume,
         runtime: runtime.handle().clone(),
+        symlink_root: args.symlink_root,
+        mappings,
     };
     let mut host = FileSystemHost::<Btrfs>::new_async(params, context)?;
     host.mount(point)
@@ -80,26 +116,49 @@ pub(super) fn run(
 struct Btrfs {
     volume: Volume,
     runtime: runtime::Handle,
+    symlink_root: Option<String>,
+    mappings: Option<Mappings>,
+}
+
+/// Links are relative to this directory entry, not to the first path that
+/// happened to discover the inode.
+struct Node {
+    id: InodeId,
+    depth: usize,
+    info: FileInfo,
+    link: Option<Link>,
 }
 
 /// WinFsp resumes directory reads by name, independently for each open handle.
 struct Handle {
-    id: InodeId,
-    info: FileInfo,
+    node: Node,
+    eas: Eas,
+    descriptor: Option<Descriptor>,
     directory: DirBuffer,
 }
 
 impl Btrfs {
-    /// Rejects symbolic links even when they appear before the final component.
-    async fn resolve(&self, path: &U16CStr) -> Result<(InodeId, FileInfo)> {
+    fn descriptor(&self, path: &U16CStr, id: InodeId) -> Result<Option<Descriptor>> {
+        self.mappings
+            .as_ref()
+            .map(|m| self.runtime.block_on(m.descriptor(&self.volume, path, id)))
+            .transpose()
+    }
+
+    /// WinFsp resolves intermediate reparse points and retries with a literal
+    /// path. Reject aliases before counting components for relative targets.
+    async fn resolve(&self, path: &U16CStr) -> Result<Node> {
         let path = path.to_string().map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
-        let mut names = path.split('\\').filter(|name| !name.is_empty()).peekable();
+        let path = path.strip_prefix('\\').ok_or(STATUS_OBJECT_NAME_INVALID)?;
+        if !path.is_empty() && !path.split('\\').all(visible) {
+            return Err(STATUS_OBJECT_NAME_INVALID.into());
+        }
+        let mut names = path.split_terminator('\\').peekable();
         let mut id = self.volume.root();
-        let mut info = self.info(id).await?;
+        let mut parent = id;
+        let mut depth = 0;
         while let Some(name) = names.next() {
-            if !visible(name) && !matches!(name, "." | "..") {
-                return Err(STATUS_OBJECT_NAME_INVALID.into());
-            }
+            parent = id;
             id = self
                 .volume
                 .lookup(id, name.as_bytes())
@@ -111,32 +170,53 @@ impl Btrfs {
                         status(error)
                     }
                 })?;
-            info = self.info(id).await?;
+            depth += 1;
         }
-        Ok((id, info))
+        self.node(id, parent, depth).await
     }
 
-    async fn info(&self, id: InodeId) -> Result<FileInfo> {
+    async fn node(&self, id: InodeId, parent: InodeId, depth: usize) -> Result<Node> {
         let metadata = self.volume.metadata(id).await.map_err(status)?;
-        file_info(id, metadata)
+        let mut info = file_info(id, metadata)?;
+        let link = if metadata.kind == Kind::Symlink {
+            let link = self.link(id, parent, depth - 1).await?;
+            if link.directory {
+                info.file_attributes |= FILE_ATTRIBUTE_DIRECTORY.0;
+            }
+            Some(link)
+        } else {
+            None
+        };
+        Ok(Node {
+            id,
+            depth,
+            info,
+            link,
+        })
     }
 
     async fn fill_directory(&self, handle: &Handle) -> Result<()> {
-        let entries = self.volume.entries(handle.id).await.map_err(status)?;
+        let dir = &handle.node;
+        let entries = self.volume.entries(dir.id).await.map_err(status)?;
         let mut listing = Vec::with_capacity(entries.len() + 2);
-        if handle.id != self.volume.root() {
-            let parent = self.volume.lookup(handle.id, b"..").await.map_err(status)?;
-            listing.push((".", handle.info.clone()));
-            listing.push(("..", self.info(parent).await?));
+        if dir.id != self.volume.root() {
+            let parent = self.volume.lookup(dir.id, b"..").await.map_err(status)?;
+            let mut info = file_info(parent, self.volume.metadata(parent).await.map_err(status)?)?;
+            info.ea_size = self.eas(parent).await?.packed_size;
+            listing.push((".", dir.info.clone()));
+            listing.push(("..", info));
         }
         for entry in &entries {
             if let Ok(name) = str::from_utf8(&entry.name)
                 && visible(name)
             {
-                let metadata = self.volume.metadata(entry.id).await.map_err(status)?;
-                if metadata.kind != Kind::Symlink {
-                    listing.push((name, file_info(entry.id, metadata)?));
-                }
+                let mut info = match self.node(entry.id, dir.id, dir.depth + 1).await {
+                    Ok(node) => node.info,
+                    Err(e) if e.to_ntstatus() == STATUS_REPARSE_POINT_NOT_RESOLVED.0 => continue,
+                    Err(e) => return Err(e),
+                };
+                info.ea_size = self.eas(entry.id).await?.packed_size;
+                listing.push((name, info));
             }
         }
         // WinFsp's directory lock must not span a suspension or a change of worker.
@@ -157,16 +237,39 @@ impl FileSystemContext for Btrfs {
     fn get_security_by_name(
         &self,
         path: &U16CStr,
-        _descriptor: Option<&mut [c_void]>,
-        _resolve_reparse_points: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
+        descriptor: Option<&mut [c_void]>,
+        resolve_reparse_points: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
-        let (_, info) = self.runtime.block_on(self.resolve(path))?;
-        // A zero-length descriptor tells WinFsp to check attributes but not ACLs.
+        let node = match self.runtime.block_on(self.resolve(path)) {
+            Err(e) if e.to_ntstatus() == STATUS_NOT_A_DIRECTORY.0 => {
+                return resolve_reparse_points(path).ok_or(e);
+            }
+            result => result?,
+        };
+        let size = self
+            .descriptor(path, node.id)?
+            .map_or(Ok(0), |acl| acl.copy(descriptor))?;
         Ok(FileSecurity {
             reparse: false,
-            sz_security_descriptor: 0,
-            attributes: info.file_attributes,
+            sz_security_descriptor: size,
+            attributes: node.info.file_attributes,
         })
+    }
+
+    fn get_security(&self, handle: &Handle, descriptor: Option<&mut [c_void]>) -> Result<u64> {
+        handle
+            .descriptor
+            .as_ref()
+            .map_or(Ok(0), |acl| acl.copy(descriptor))
+    }
+
+    fn set_security(
+        &self,
+        _handle: &Handle,
+        _flags: u32,
+        _descriptor: ModificationDescriptor,
+    ) -> Result<()> {
+        Err(STATUS_MEDIA_WRITE_PROTECTED.into())
     }
 
     fn open(
@@ -176,17 +279,20 @@ impl FileSystemContext for Btrfs {
         granted_access: u32,
         info: &mut OpenFileInfo,
     ) -> Result<Handle> {
-        let (id, attributes) = self.runtime.block_on(self.resolve(path))?;
+        let mut node = self.runtime.block_on(self.resolve(path))?;
         // Don't let a cached file write appear to succeed before the write callback.
-        if attributes.file_attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+        if node.info.file_attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
             && granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA).0 != 0
         {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
         }
-        *info.as_mut() = attributes.clone();
+        let eas = self.runtime.block_on(self.eas(node.id))?;
+        node.info.ea_size = eas.packed_size;
+        *info.as_mut() = node.info.clone();
         Ok(Handle {
-            id,
-            info: attributes,
+            descriptor: self.descriptor(path, node.id)?,
+            node,
+            eas,
             directory: DirBuffer::new(),
         })
     }
@@ -194,8 +300,53 @@ impl FileSystemContext for Btrfs {
     fn close(&self, _handle: Handle) {}
 
     fn get_file_info(&self, handle: &Handle, info: &mut FileInfo) -> Result<()> {
-        *info = handle.info.clone();
+        *info = handle.node.info.clone();
         Ok(())
+    }
+
+    fn get_reparse_point_by_name(
+        &self,
+        path: &U16CStr,
+        is_directory: bool,
+        buffer: &mut [u8],
+    ) -> Result<u64> {
+        let node = self.runtime.block_on(self.resolve(path))?;
+        Link::write(node.link.as_ref(), !is_directory, buffer)
+    }
+
+    fn get_reparse_point(
+        &self,
+        handle: &Handle,
+        _path: &U16CStr,
+        buffer: &mut [u8],
+    ) -> Result<u64> {
+        Link::write(handle.node.link.as_ref(), false, buffer)
+    }
+
+    fn set_reparse_point(&self, _handle: &Handle, _path: &U16CStr, _buffer: &[u8]) -> Result<()> {
+        Err(STATUS_MEDIA_WRITE_PROTECTED.into())
+    }
+
+    fn delete_reparse_point(
+        &self,
+        _handle: &Handle,
+        _path: &U16CStr,
+        _buffer: &[u8],
+    ) -> Result<()> {
+        Err(STATUS_MEDIA_WRITE_PROTECTED.into())
+    }
+
+    fn get_extended_attributes(&self, handle: &Handle, buffer: &mut [u8]) -> Result<u32> {
+        handle.eas.write(buffer)
+    }
+
+    fn set_extended_attributes(
+        &self,
+        _handle: &Handle,
+        _buffer: &[u8],
+        _info: &mut FileInfo,
+    ) -> Result<()> {
+        Err(STATUS_MEDIA_WRITE_PROTECTED.into())
     }
 
     fn get_volume_info(&self, info: &mut VolumeInfo) -> Result<()> {
@@ -254,7 +405,7 @@ impl AsyncFileSystemContext for Btrfs {
     async fn read_async(&self, handle: &Handle, buffer: &mut [u8], offset: u64) -> Result<u32> {
         let count = self
             .volume
-            .read(handle.id, offset, buffer)
+            .read(handle.node.id, offset, buffer)
             .await
             .map_err(status)?;
         if count == 0 && !buffer.is_empty() {
@@ -281,6 +432,20 @@ fn visible(name: &str) -> bool {
         && !name.ends_with(['.', ' '])
         && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
         && !name.bytes().any(|b| b < 32)
+        && !device_name(name)
+}
+
+/// Win32 recognizes DOS devices even with extensions or spaces before a dot.
+fn device_name(name: &str) -> bool {
+    let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
+    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']) || matches!(n, "¹" | "²" | "³"))
 }
 
 /// Converts Unix time to 100 ns ticks since 1601, clamped to signed FILETIME range.
@@ -294,7 +459,7 @@ fn file_info(id: InodeId, metadata: Metadata) -> Result<FileInfo> {
     let (attributes, size) = match metadata.kind {
         Kind::Directory => (FILE_ATTRIBUTE_DIRECTORY, 0),
         Kind::File => (FILE_ATTRIBUTE_READONLY, metadata.size),
-        Kind::Symlink => return Err(STATUS_NOT_SUPPORTED.into()),
+        Kind::Symlink => (FILE_ATTRIBUTE_REPARSE_POINT, 0),
     };
     let allocation_size = size
         .checked_next_multiple_of(u64::from(SECTOR_SIZE))
@@ -302,6 +467,11 @@ fn file_info(id: InodeId, metadata: Metadata) -> Result<FileInfo> {
         .ok_or(STATUS_FILE_TOO_LARGE)?;
     Ok(FileInfo {
         file_attributes: attributes.0,
+        reparse_tag: if metadata.kind == Kind::Symlink {
+            IO_REPARSE_TAG_SYMLINK
+        } else {
+            0
+        },
         index_number: id.0,
         file_size: size,
         allocation_size,
@@ -316,6 +486,7 @@ fn file_info(id: InodeId, metadata: Metadata) -> Result<FileInfo> {
 fn status(error: Error) -> NTSTATUS {
     match error {
         Error::Io => STATUS_IO_DEVICE_ERROR,
+        Error::PermissionDenied => STATUS_ACCESS_DENIED,
         Error::Corrupt => STATUS_FILE_CORRUPT_ERROR,
         Error::Unsupported => STATUS_NOT_SUPPORTED,
         Error::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
@@ -396,13 +567,15 @@ mod tests {
     }
 
     #[test]
-    fn symlink_cannot_be_opened_as_a_regular_file() {
+    fn symlink_reports_a_reparse_tag_and_no_file_data() {
         let link = Metadata {
             kind: Kind::Symlink,
             ..FILE
         };
-        let error = file_info(InodeId(257), link).unwrap_err();
-        assert_eq!(error.to_ntstatus(), STATUS_NOT_SUPPORTED.0);
+        let info = file_info(InodeId(257), link).unwrap();
+        assert_eq!(info.file_attributes, FILE_ATTRIBUTE_REPARSE_POINT.0);
+        assert_eq!(info.reparse_tag, IO_REPARSE_TAG_SYMLINK);
+        assert_eq!((info.file_size, info.allocation_size), (0, 0));
     }
 
     #[test]

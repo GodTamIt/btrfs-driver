@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use btrfs_diskformat::{
     AllocationType, Chunk, Key, KeyType, ReplicationPolicy, Stripe, SuperBlock,
@@ -6,27 +6,97 @@ use btrfs_diskformat::{
 };
 use zerocopy::FromBytes;
 
-use crate::{Error, ReadDevice, Result};
+use crate::{
+    Error, Result,
+    members::{DeviceId, Members},
+};
 
 /// A byte address in the filesystem's logical address space, not a device offset.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Logical(pub(crate) u64);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Physical {
+    device: DeviceId,
+    offset: u64,
+}
+
+/// One row stores `data` consecutive stripe units. Mirrored layouts group
+/// adjacent copies together. Parity layouts rotate the entire row, including P/Q.
+#[derive(Debug, PartialEq)]
+struct Layout {
+    data: usize,
+    copies: usize,
+    parity: usize,
+    unit: u64,
+}
+
+impl Layout {
+    fn parse(chunk: &Chunk, sector: u64) -> Result<Self> {
+        let count = usize::from(chunk.num_stripes.get());
+        let bits = chunk.chunk_type.get() & !AllocationType::all().bits();
+        use btrfs_diskformat::aliases as bg;
+        let (data, copies, parity) = match bits {
+            0 => (1, 1, 0),
+            bg::BTRFS_BLOCK_GROUP_DUP | bg::BTRFS_BLOCK_GROUP_RAID1 => (1, 2, 0),
+            bg::BTRFS_BLOCK_GROUP_RAID1C3 => (1, 3, 0),
+            bg::BTRFS_BLOCK_GROUP_RAID1C4 => (1, 4, 0),
+            bg::BTRFS_BLOCK_GROUP_RAID0 => (count, 1, 0),
+            bg::BTRFS_BLOCK_GROUP_RAID10 if chunk.sub_stripes.get() == 2 => (count / 2, 2, 0),
+            bg::BTRFS_BLOCK_GROUP_RAID5 if count >= 2 => (count - 1, 1, 1),
+            bg::BTRFS_BLOCK_GROUP_RAID6 if count >= 3 => (count - 2, 1, 2),
+            _ => return Err(Error::Corrupt),
+        };
+        let unit = chunk.stripe_len.get();
+        if data == 0
+            || data * copies + parity != count
+            || !unit.is_power_of_two()
+            || unit < sector
+            || unit > 65536
+            || chunk.sector_size.get() as u64 != sector
+            || !chunk.length.get().is_multiple_of(unit * data as u64)
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(Self {
+            data,
+            copies,
+            parity,
+            unit,
+        })
+    }
+
+    /// Translates a logical stripe number into its physical row and column.
+    fn position(&self, stripe: u64, copy: usize) -> (u64, usize) {
+        let row = stripe / self.data as u64;
+        let index = (stripe % self.data as u64) as usize;
+        let column = if self.parity == 0 {
+            index * self.copies + copy
+        } else {
+            let width = self.data + self.parity;
+            (index + (row % width as u64) as usize) % width
+        };
+        (row, column)
+    }
+}
+
 #[derive(PartialEq)]
 struct Mapping {
     end: u64,
-    first: u64,
-    second: Option<u64>,
+    layout: Layout,
+    stripes: Vec<Physical>,
     allocation: u64,
 }
 
-/// Non-overlapping logical ranges with one or two physical copies each.
+/// Non-overlapping logical ranges, with disjoint physical stripes on each member.
 #[derive(Default)]
-pub(crate) struct ChunkMap(BTreeMap<Logical, Mapping>);
+pub(crate) struct ChunkMap {
+    ranges: BTreeMap<Logical, Mapping>,
+    physical: BTreeMap<(DeviceId, u64), u64>,
+}
 
 impl ChunkMap {
-    /// Builds the address map for the chunk tree from the system chunk array.
-    pub(crate) fn system(sb: &SuperBlock) -> Result<Self> {
+    fn system(sb: &SuperBlock, members: &Members) -> Result<Self> {
         let mut bytes = sb
             .sys_chunk_array
             .get(..sb.sys_chunk_array_size.get() as usize)
@@ -34,15 +104,19 @@ impl ChunkMap {
         let mut map = Self::default();
         while !bytes.is_empty() {
             let (key, rest) = Key::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
-            bytes = map.insert(sb, key, rest)?;
+            bytes = map.insert(sb, members, key, rest)?;
+            if map.ranges[&Logical(key.offset.get())].allocation != AllocationType::SYSTEM.bits() {
+                return Err(Error::Corrupt);
+            }
         }
         Ok(map)
     }
 
-    /// Consumes one variable-length chunk record and returns any trailing bytes.
+    /// Consumes a variable-length chunk record and returns any trailing bytes.
     pub(crate) fn insert<'a>(
         &mut self,
         sb: &SuperBlock,
+        members: &Members,
         key: Key,
         bytes: &'a [u8],
     ) -> Result<&'a [u8]> {
@@ -54,54 +128,57 @@ impl ChunkMap {
         let (chunk, mut tail) = Chunk::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
         let flags = chunk.chunk_type.get();
         let allocation = flags & AllocationType::all().bits();
-        let copies = match flags & !AllocationType::all().bits() {
-            0 => 1,
-            profile if profile == ReplicationPolicy::DUP.bits() => 2,
-            _ => return Err(Error::Unsupported),
-        };
+        let sector = u64::from(sb.sectorsize.get());
         let start = Logical(key.offset.get());
         let len = chunk.length.get();
         let end = start.0.checked_add(len).ok_or(Error::Corrupt)?;
-        let sector = u64::from(sb.sectorsize.get());
-        if chunk.num_stripes.get() != copies
-            || allocation.count_ones() != 1
+        if allocation.count_ones() != 1
             || len == 0
             || !start.0.is_multiple_of(sector)
-            || !len.is_multiple_of(sector)
             || self
-                .0
+                .ranges
                 .range(..Logical(end))
                 .next_back()
                 .is_some_and(|(_, previous)| previous.end > start.0)
         {
             return Err(Error::Corrupt);
         }
-        let mut stripe_offset = || {
+        let layout = Layout::parse(&chunk, sector)?;
+        let span = len / layout.data as u64;
+        let mut devices = BTreeSet::new();
+        let mut stripes = Vec::new();
+        for _ in 0..chunk.num_stripes.get() {
             let (stripe, rest) = Stripe::read_from_prefix(tail).map_err(|_| Error::Corrupt)?;
             tail = rest;
+            let id = DeviceId(stripe.devid.get());
+            let member = members.item(id)?;
             let offset = stripe.offset.get();
-            if stripe.devid != sb.dev_item.devid
-                || stripe.dev_uuid != sb.dev_item.uuid
+            let limit = offset.checked_add(span).ok_or(Error::Corrupt)?;
+            if stripe.dev_uuid != member.uuid
                 || !offset.is_multiple_of(sector)
-                || offset
-                    .checked_add(len)
-                    .is_none_or(|end| end > sb.dev_item.total_bytes.get())
+                || limit > member.total_bytes.get()
+                || self
+                    .physical
+                    .range((id, 0)..(id, limit))
+                    .next_back()
+                    .is_some_and(|(_, end)| *end > offset)
             {
                 return Err(Error::Corrupt);
             }
-            Ok(offset)
-        };
-        let first = stripe_offset()?;
-        let second = (copies == 2).then(stripe_offset).transpose()?;
-        if second.is_some_and(|other| first.abs_diff(other) < len) {
+            devices.insert(id);
+            self.physical.insert((id, offset), limit);
+            stripes.push(Physical { device: id, offset });
+        }
+        let dup = flags & ReplicationPolicy::DUP.bits() != 0;
+        if devices.len() != if dup { 1 } else { stripes.len() } {
             return Err(Error::Corrupt);
         }
-        self.0.insert(
+        self.ranges.insert(
             start,
             Mapping {
                 end,
-                first,
-                second,
+                layout,
+                stripes,
                 allocation,
             },
         );
@@ -111,37 +188,36 @@ impl ChunkMap {
 
 /// A logical block reader that verifies each physical copy before use.
 pub(crate) struct Storage {
-    device: Box<dyn ReadDevice>,
+    /// All members are present, including those without allocated stripes.
+    pub(crate) members: Members,
     chunks: ChunkMap,
 }
 
 impl Storage {
     /// Starts with the system array from the selected superblock.
-    pub(crate) fn new(device: Box<dyn ReadDevice>, sb: &SuperBlock) -> Result<Self> {
-        Ok(Self {
-            device,
-            chunks: ChunkMap::system(sb)?,
-        })
+    pub(crate) fn new(members: Members, sb: &SuperBlock) -> Result<Self> {
+        let chunks = ChunkMap::system(sb, &members)?;
+        Ok(Self { members, chunks })
     }
 
     /// Installs the complete map only if it agrees with the bootstrap mappings.
-    pub(crate) fn install(&mut self, chunks: ChunkMap) -> Result<()> {
+    pub(crate) fn install(&mut self, mut chunks: ChunkMap) -> Result<()> {
         if !self
             .chunks
-            .0
+            .ranges
             .iter()
-            .all(|(addr, mapping)| chunks.0.get(addr) == Some(mapping))
+            .all(|(addr, mapping)| chunks.ranges.get(addr) == Some(mapping))
         {
             return Err(Error::Corrupt);
         }
+        chunks.physical.clear();
         self.chunks = chunks;
         Ok(())
     }
 
-    /// Reads one aligned block of the requested allocation class.
-    ///
-    /// For DUP, retries the second copy if the first read fails or `verify`
-    /// returns `None`. On error, the contents of `buf` are unspecified.
+    /// Reads one logical range and checks it as a unit. A failed direct read
+    /// retries other copies, or reconstructs from P on RAID5/6. Reconstructed
+    /// bytes must pass the same verification as a direct read.
     pub(crate) async fn read<T>(
         &self,
         addr: Logical,
@@ -151,7 +227,7 @@ impl Storage {
     ) -> Result<T> {
         let (&start, mapping) = self
             .chunks
-            .0
+            .ranges
             .range(..=addr)
             .next_back()
             .ok_or(Error::Corrupt)?;
@@ -164,9 +240,14 @@ impl Storage {
             return Err(Error::Corrupt);
         }
         let mut failure = Error::Io;
-        for base in [Some(mapping.first), mapping.second].into_iter().flatten() {
-            let offset = base + (addr.0 - start.0);
-            if self.device.read_exact_at(offset, buf).await.is_ok() {
+        let layout = &mapping.layout;
+        let attempts = layout.copies + usize::from(layout.parity > 0);
+        for copy in 0..attempts {
+            if self
+                .transfer(mapping, addr.0 - start.0, copy, buf)
+                .await
+                .is_ok()
+            {
                 if let Some(value) = verify(buf) {
                     return Ok(value);
                 }
@@ -174,5 +255,57 @@ impl Storage {
             }
         }
         Err(failure)
+    }
+
+    async fn transfer(
+        &self,
+        mapping: &Mapping,
+        mut at: u64,
+        copy: usize,
+        mut out: &mut [u8],
+    ) -> Result<()> {
+        let layout = &mapping.layout;
+        // Preserve coalesced reads for SINGLE, DUP and unstriped mirrors.
+        if layout.data == 1 && layout.parity == 0 {
+            let stripe = mapping.stripes[copy];
+            return self
+                .members
+                .read(stripe.device, stripe.offset + at, out)
+                .await;
+        }
+        while !out.is_empty() {
+            let within = at % layout.unit;
+            let count = out.len().min((layout.unit - within) as usize);
+            let (part, tail) = out.split_at_mut(count);
+            let (row, column) = layout.position(at / layout.unit, copy);
+            let offset = row * layout.unit + within;
+            if copy < layout.copies {
+                let stripe = mapping.stripes[column];
+                self.members
+                    .read(stripe.device, stripe.offset + offset, part)
+                    .await?;
+            } else {
+                part.fill(0);
+                let mut scratch = vec![0; count];
+                let width = mapping.stripes.len();
+                // P is the XOR of all data stripes. Q, when present, follows P.
+                for index in 0..=layout.data {
+                    let other = (index + (row % width as u64) as usize) % width;
+                    if other == column {
+                        continue;
+                    }
+                    let stripe = mapping.stripes[other];
+                    self.members
+                        .read(stripe.device, stripe.offset + offset, &mut scratch)
+                        .await?;
+                    for (byte, input) in part.iter_mut().zip(&scratch) {
+                        *byte ^= input;
+                    }
+                }
+            }
+            at += count as u64;
+            out = tail;
+        }
+        Ok(())
     }
 }

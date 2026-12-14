@@ -10,7 +10,7 @@ typedef struct BtrfsDirectory BtrfsDirectory;
 typedef enum {
     BTRFS_OK, BTRFS_IO, BTRFS_CORRUPT, BTRFS_UNSUPPORTED, BTRFS_NOT_FOUND,
     BTRFS_NOT_DIRECTORY, BTRFS_IS_DIRECTORY, BTRFS_END, BTRFS_BAD_COOKIE,
-    BTRFS_NO_ATTRIBUTE
+    BTRFS_NO_ATTRIBUTE, BTRFS_PERMISSION_DENIED, BTRFS_INVALID_OPTION
 } BtrfsStatus;
 
 typedef struct {
@@ -58,7 +58,14 @@ typedef bool (*BtrfsRead)(void *_Nonnull context, uint64_t offset,
 // must run exactly once, after all calls have returned.
 BtrfsStatus btrfs_fskit_open(void *_Nonnull context, BtrfsRead _Nonnull read,
                               uint64_t bytes, BtrfsInfo *_Nonnull out);
+// open defaults to permissive. open_with_policy borrows the NUL-terminated
+// FSKit -P argument for this call only. The policy is immutable until close.
+BtrfsStatus btrfs_fskit_open_with_policy(void *_Nonnull context, BtrfsRead _Nonnull read,
+                                         uint64_t bytes, const char *_Nonnull policy,
+                                         BtrfsInfo *_Nonnull out);
 void btrfs_fskit_close(BtrfsVolume *_Nonnull volume);
+BtrfsStatus btrfs_fskit_check_read(const BtrfsVolume *_Nonnull volume, uint64_t inode);
+// Metadata always contains on-disk Unix ownership and mode, not FSKit attributes.
 BtrfsStatus btrfs_fskit_metadata(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                                   BtrfsMetadata *_Nonnull out);
 BtrfsStatus btrfs_fskit_lookup(const BtrfsVolume *_Nonnull volume, uint64_t parent,

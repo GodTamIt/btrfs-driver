@@ -203,14 +203,16 @@ struct Root {
     id: u64,
     tree: Tree,
     directory: u64,
+    source: Option<[u8; 16]>,
 }
 
 impl Root {
-    async fn load(roots: Tree, store: &Store, id: u64) -> Result<Arc<Self>> {
+    async fn load(roots: &Tree, store: &Store, id: u64) -> Result<Arc<Self>> {
         if id != FS_TREE_OBJECTID && !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&id) {
             return Err(Error::NotFound);
         }
-        let (tree, directory) = roots.resolve(store, id).await?;
+        let (tree, item) = roots.resolve(store, id).await?;
+        let directory = item.root_dirid.get();
         if !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&directory) {
             return Err(Error::Corrupt);
         }
@@ -218,6 +220,7 @@ impl Root {
             id,
             tree,
             directory,
+            source: (item.parent_uuid != [0; 16]).then_some(item.parent_uuid),
         }))
     }
 }
@@ -229,6 +232,8 @@ pub(crate) struct Object {
     pub(crate) number: u64,
     parent: InodeId,
     kind: Kind,
+    /// A snapshot preserves the name, but not the contents, of a nested root.
+    stub: bool,
     /// Whether the complete, immutable extent list agrees with the inode.
     pub(crate) verified_extents: AtomicBool,
 }
@@ -236,11 +241,31 @@ pub(crate) struct Object {
 impl Object {
     /// Returns the tree containing this inode's attributes and extents.
     pub(crate) fn tree(&self) -> Tree {
-        self.root.tree
+        self.root.tree.clone()
+    }
+
+    /// UUID of this object's snapshot source, if its tree is a snapshot.
+    pub(crate) fn source(&self) -> Option<[u8; 16]> {
+        self.root.source
     }
 
     /// Reads the inode and checks its type against the referring directory entry.
     pub(crate) async fn metadata(&self, store: &Store) -> Result<Metadata> {
+        if self.stub {
+            return Ok(Metadata {
+                kind: Kind::Directory,
+                mode: 0o40555,
+                size: 0,
+                allocated: 0,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                created: None,
+                accessed: Timestamp::default(),
+                modified: Timestamp::default(),
+                changed: Timestamp::default(),
+            });
+        }
         let bytes = self
             .tree()
             .get(store, (self.number, KeyType::InodeItem as u8, 0))
@@ -253,12 +278,15 @@ impl Object {
         Ok(metadata)
     }
 
-    /// Lists the user attributes of this inode, preserving empty values.
+    /// Lists `user.*` or looks up an exact ACL name without decoding the payload.
     pub(crate) async fn attributes(
         &self,
         store: &Store,
         name: Option<&[u8]>,
     ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+        if self.stub {
+            return Ok(BTreeMap::new());
+        }
         let key = |offset| (self.number, KeyType::XattrItem as u8, offset);
         let range = match name {
             Some(n) => key(name_hash(n))..=key(name_hash(n)),
@@ -281,7 +309,12 @@ impl Object {
                     {
                         return Err(Error::Corrupt);
                     }
-                    if r.name.starts_with(b"user.")
+                    if (r.name.starts_with(b"user.")
+                        || name == Some(r.name)
+                            && matches!(
+                                r.name,
+                                b"system.posix_acl_access" | b"system.posix_acl_default"
+                            ))
                         && result.insert(r.name.to_vec(), r.value.to_vec()).is_some()
                     {
                         return Err(Error::Corrupt);
@@ -378,12 +411,13 @@ impl Namespace {
                 found.ok_or(Error::Corrupt)?
             }
         };
-        let root = Root::load(roots, store, selected).await?;
+        let root = Root::load(&roots, store, selected).await?;
         let object = Object {
             number: root.directory,
             root,
             kind: Kind::Directory,
             parent: Self::ROOT,
+            stub: false,
             verified_extents: AtomicBool::new(false),
         };
         object.metadata(store).await?;
@@ -419,9 +453,15 @@ impl Namespace {
         dir: &Object,
         target: Target,
         name: &[u8],
-    ) -> Result<u64> {
+    ) -> Result<Option<u64>> {
         let key = (dir.root.id, KeyType::RootRef as u8, target.number);
-        let bytes = self.roots.get(store, key).await?.ok_or(Error::Corrupt)?;
+        let reverse = (target.number, KeyType::RootBackref as u8, dir.root.id);
+        let Some(bytes) = self.roots.get(store, key).await? else {
+            if dir.root.source.is_some() && self.roots.get(store, reverse).await?.is_none() {
+                return Ok(None);
+            }
+            return Err(Error::Corrupt);
+        };
         let (record, entry) = RootRef::read_from_prefix(&bytes).map_err(|_| Error::Corrupt)?;
         if record.dirid.get() != dir.number
             || record.name_len.get() as usize != name.len()
@@ -429,11 +469,10 @@ impl Namespace {
         {
             return Err(Error::Corrupt);
         }
-        let reverse = (target.number, KeyType::RootBackref as u8, dir.root.id);
         if self.roots.get(store, reverse).await?.as_deref() != Some(&bytes) {
             return Err(Error::Corrupt);
         }
-        Ok(record.sequence.get())
+        Ok(Some(record.sequence.get()))
     }
 
     async fn child(
@@ -442,9 +481,10 @@ impl Namespace {
         dir: &Object,
         parent: InodeId,
         target: Target,
+        stub: bool,
     ) -> Result<InodeId> {
-        let (root, number) = if target.subvolume {
-            let root = Root::load(self.roots, store, target.number).await?;
+        let (root, number) = if target.subvolume && !stub {
+            let root = Root::load(&self.roots, store, target.number).await?;
             let number = root.directory;
             (root, number)
         } else {
@@ -456,12 +496,17 @@ impl Namespace {
         // A host inode is 64 bits. Derive it from both on-disk IDs, not from
         // discovery order, and never alias two objects on a hash collision.
         let hash = xxhash_rust::xxh64::xxh64(&number.to_le_bytes(), root.id);
-        let id = InodeId((hash & ((1 << 62) - 1)) | (1 << 62));
+        let id = if stub {
+            InodeId((hash & ((1 << 61) - 1)) | (1 << 61))
+        } else {
+            InodeId((hash & ((1 << 62) - 1)) | (1 << 62))
+        };
         let object = Object {
             root,
             number,
             kind: target.kind,
             parent,
+            stub,
             verified_extents: AtomicBool::new(false),
         };
         object.metadata(store).await?;
@@ -494,6 +539,9 @@ impl Namespace {
             b".." => return Ok(dir.parent),
             _ => {}
         }
+        if dir.stub {
+            return Err(Error::NotFound);
+        }
         let hash = name_hash(name);
         let bytes = dir
             .tree()
@@ -512,7 +560,17 @@ impl Namespace {
         }
         let target = found.ok_or(Error::NotFound)?;
         let index = if target.subvolume {
-            self.root_index(store, &dir, target, name).await?
+            let Some(index) = self.root_index(store, &dir, target, name).await? else {
+                // The placeholder has no root reference carrying a sequence number.
+                return self
+                    .entries(store, parent)
+                    .await?
+                    .into_iter()
+                    .find(|entry| entry.name == name)
+                    .map(|entry| entry.id)
+                    .ok_or(Error::Corrupt);
+            };
+            index
         } else {
             dir.index(store, target.number, name).await?
         };
@@ -526,12 +584,15 @@ impl Namespace {
         if !rest.is_empty() || record.name != name || record.target()? != target {
             return Err(Error::Corrupt);
         }
-        self.child(store, &dir, parent, target).await
+        self.child(store, &dir, parent, target, false).await
     }
 
     /// Compares both on-disk directory views and sorts names by their raw bytes.
     pub(crate) async fn entries(&self, store: &Store, parent: InodeId) -> Result<Vec<Entry>> {
         let dir = self.directory(parent)?;
+        if dir.stub {
+            return Ok(Vec::new());
+        }
         let mut pending = HashMap::new();
         let mut entries = BTreeMap::new();
         let start = (dir.number, KeyType::DirItem as u8, 0);
@@ -571,12 +632,14 @@ impl Namespace {
             let expected = if target.subvolume {
                 self.root_index(store, &dir, target, &name).await?
             } else {
-                dir.index(store, target.number, &name).await?
+                Some(dir.index(store, target.number, &name).await?)
             };
-            if expected != index {
+            if expected.is_some_and(|expected| expected != index) {
                 return Err(Error::Corrupt);
             }
-            let id = self.child(store, &dir, parent, target).await?;
+            let id = self
+                .child(store, &dir, parent, target, expected.is_none())
+                .await?;
             result.push(Entry { id, name });
         }
         Ok(result)

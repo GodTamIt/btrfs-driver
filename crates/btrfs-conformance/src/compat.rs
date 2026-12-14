@@ -66,7 +66,7 @@ impl Image {
         if top.subvolume_id() != 5 || lookup(&top, "..")? != top.root() {
             return Err("incorrect top-level subvolume or parent".into());
         }
-        check_contents(&top, true)?;
+        check_contents(&top)?;
         let archive = lookup(&top, "archive")?;
         let nested = lookup(&top, "default")?;
         if archive == nested || archive == top.root() || nested == top.root() {
@@ -99,7 +99,7 @@ pub(super) fn check_mount(root: &Path) -> Result<()> {
         view.expect_directory("", &["hello"])?;
         return view.expect_file("hello", b"default");
     }
-    check_contents(&view, !cfg!(windows))?;
+    check_contents(&view)?;
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
@@ -113,17 +113,13 @@ pub(super) fn check_mount(root: &Path) -> Result<()> {
 }
 
 /// Shared byte expectations for the source, independent extraction and Rust reader.
-fn check_contents(view: &impl View, links: bool) -> Result<()> {
+fn check_contents(view: &impl View) -> Result<()> {
     view.expect_directory("", &DIRECTORIES)?;
     view.expect_directory("archive", &["hello"])?;
     view.expect_directory("default", &["hello"])?;
     view.expect_directory(
         "plain",
-        if links {
-            &["alias", "dangling", "hello", "link", "regular", "sparse"]
-        } else {
-            &["alias", "hello", "regular", "sparse"]
-        },
+        &["alias", "dangling", "hello", "link", "regular", "sparse"],
     )?;
     for name in DIRECTORIES {
         view.expect_file(&format!("{name}/hello"), name.as_bytes())?;

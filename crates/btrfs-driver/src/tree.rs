@@ -2,14 +2,18 @@ use std::{ops::RangeInclusive, sync::Arc};
 
 use btrfs_diskformat::{
     AllocationType, Header, Item, Key, KeyPointer, KeyType, RootItem, SuperBlock,
-    constants::{CHUNK_TREE_OBJECTID, ROOT_TREE_OBJECTID},
+    constants::{
+        CHUNK_TREE_OBJECTID, FIRST_FREE_OBJECTID, FS_TREE_OBJECTID, LAST_FREE_OBJECTID,
+        ROOT_TREE_OBJECTID, UUID_TREE_OBJECTID,
+    },
 };
 use moka::future::Cache;
 use zerocopy::{FromBytes, TryFromBytes};
 
 use crate::{
-    Error, ReadDevice, Result,
+    Error, Result,
     checksum::Checksum,
+    members::Members,
     storage::{ChunkMap, Logical, Storage},
 };
 
@@ -22,9 +26,11 @@ fn order(key: Key) -> Order {
 
 /// Parent-supplied constraints on a block. A hit is valid only for the same
 /// generation and key interval. The filesystem identity is implicit in `Store`.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Expected {
     owner: u64,
+    /// Source tree IDs paired with the latest generation a snapshot can inherit.
+    ancestors: Arc<[(u64, u64)]>,
     addr: Logical,
     generation: u64,
     level: u8,
@@ -41,6 +47,7 @@ impl Expected {
     fn root(owner: u64, addr: u64, generation: u64, level: u8) -> Self {
         Self {
             owner,
+            ancestors: Arc::default(),
             addr: Logical(addr),
             generation,
             level,
@@ -49,10 +56,11 @@ impl Expected {
         }
     }
 
-    fn child(self, pointers: &[KeyPointer], index: usize) -> Self {
+    fn child(&self, pointers: &[KeyPointer], index: usize) -> Self {
         let pointer = pointers[index];
         Self {
             owner: self.owner,
+            ancestors: self.ancestors.clone(),
             addr: Logical(pointer.block_pointer.get()),
             generation: pointer.generation.get(),
             level: self.level - 1,
@@ -61,12 +69,20 @@ impl Expected {
         }
     }
 
-    fn decode(self, bytes: &[u8], fsid: [u8; 16]) -> Result<Block> {
+    fn decode(&self, bytes: &[u8], fsid: [u8; 16]) -> Result<Block> {
         let (header, body) = Header::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
         let count = header.num_items.get() as usize;
+        // A snapshot has its own root. Unmodified descendants can still name
+        // an ancestor, but may not postdate the fork from that ancestor.
+        let owner = header.tree_id.get();
+        let shared = self.first.is_some()
+            && self
+                .ancestors
+                .iter()
+                .any(|&(id, through)| id == owner && self.generation <= through);
         if header.fs_uuid != fsid
             || header.logical_address.get() != self.addr.0
-            || header.tree_id.get() != self.owner
+            || owner != self.owner && !shared
             || header.generation.get() != self.generation
             || header.level != self.level
             || count == 0 && (self.level != 0 || self.first.is_some())
@@ -140,14 +156,10 @@ pub(crate) struct Store {
 
 impl Store {
     /// Reads the chunk map using the system array. Zero capacity bypasses the cache.
-    pub(crate) async fn open(
-        device: Box<dyn ReadDevice>,
-        sb: &SuperBlock,
-        capacity: u64,
-    ) -> Result<Self> {
+    pub(crate) async fn open(members: Members, sb: &SuperBlock, capacity: u64) -> Result<Self> {
         let node_size = sb.nodesize.get();
         let mut store = Self {
-            storage: Storage::new(device, sb)?,
+            storage: Storage::new(members, sb)?,
             checksum: Checksum(sb.csum_type),
             sector: sb.sectorsize.get().into(),
             fsid: sb.fsid,
@@ -165,13 +177,18 @@ impl Store {
             sb.chunk_root_generation.get(),
             sb.chunk_root_level,
         ));
+        let members = &store.storage.members;
+        let mut records = 0;
         let mut chunks = ChunkMap::default();
         tree.range(
             &store,
             (0, 0, 0)..=(u64::MAX, u8::MAX, u64::MAX),
             |key, bytes| {
-                if key.key_type == KeyType::ChunkItem as u8
-                    && !chunks.insert(sb, key, bytes)?.is_empty()
+                if key.key_type == KeyType::DevItem as u8 {
+                    members.validate(key, bytes)?;
+                    records += 1;
+                } else if key.key_type == KeyType::ChunkItem as u8
+                    && !chunks.insert(sb, members, key, bytes)?.is_empty()
                 {
                     return Err(Error::Corrupt);
                 }
@@ -179,6 +196,9 @@ impl Store {
             },
         )
         .await?;
+        if records != members.len() {
+            return Err(Error::Corrupt);
+        }
         store.storage.install(chunks)?;
         Ok(store)
     }
@@ -206,7 +226,7 @@ impl Store {
     async fn block(&self, expected: Expected) -> Result<Arc<Block>> {
         match &self.cache {
             Some(cache) => cache
-                .try_get_with(expected, self.load(expected))
+                .try_get_with(expected.clone(), self.load(expected))
                 .await
                 .map_err(|e| *e),
             None => self.load(expected).await,
@@ -215,7 +235,7 @@ impl Store {
 }
 
 /// A tree rooted at one immutable block.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Tree(Expected);
 
 #[derive(Clone, Copy)]
@@ -235,18 +255,68 @@ impl Tree {
         ))
     }
 
-    /// Resolves a live root item and its root directory number.
-    pub(crate) async fn resolve(&self, store: &Store, owner: u64) -> Result<(Self, u64)> {
-        let bytes = self
-            .get(store, (owner, KeyType::RootItem as u8, 0))
+    async fn root_item(&self, store: &Store, owner: u64) -> Result<(Expected, RootItem)> {
+        let kind = KeyType::RootItem as u8;
+        let ((id, ty, offset), bytes) = self
+            .floor(store, (owner, kind, u64::MAX))
             .await?
             .ok_or(Error::NotFound)?;
+        if (id, ty) != (owner, kind) {
+            return Err(Error::NotFound);
+        }
         let item = RootItem::read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
-        if item.generation.get() > self.0.generation || item.refs.get() == 0 {
+        if item.generation.get() > self.0.generation
+            || item.refs.get() == 0
+            || offset > item.generation.get()
+            || offset != 0 && (item.parent_uuid == [0; 16] || offset != item.otransid.get())
+        {
             return Err(Error::Corrupt);
         }
         let root = Expected::root(owner, item.bytenr.get(), item.generation.get(), item.level);
-        Ok((Self(root), item.root_dirid.get()))
+        Ok((root, item))
+    }
+
+    /// Resolves a live root and validates each snapshot source through the UUID tree.
+    pub(crate) async fn resolve(&self, store: &Store, owner: u64) -> Result<(Self, RootItem)> {
+        let (mut root, item) = self.root_item(store, owner).await?;
+        if item.parent_uuid != [0; 16]
+            && (owner == FS_TREE_OBJECTID
+                || (FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&owner))
+        {
+            let uuids = Self(self.root_item(store, UUID_TREE_OBJECTID).await?.0);
+            let mut ancestors = Vec::new();
+            let mut current = item;
+            while current.parent_uuid != [0; 16] {
+                let uuid = current.parent_uuid;
+                let (lo, hi) = uuid.split_at(8);
+                let half = |bytes: &[u8]| {
+                    bytes
+                        .try_into()
+                        .map(u64::from_le_bytes)
+                        .map_err(|_| Error::Corrupt)
+                };
+                let key = (half(lo)?, KeyType::UuidSubvol as u8, half(hi)?);
+                let source = half(&uuids.get(store, key).await?.ok_or(Error::Unsupported)?)?;
+                if source != FS_TREE_OBJECTID
+                    && !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&source)
+                    || source == owner
+                    || ancestors.iter().any(|&(id, _)| id == source)
+                {
+                    return Err(Error::Corrupt);
+                }
+                if ancestors.len() >= 256 {
+                    return Err(Error::Unsupported);
+                }
+                let fork = current.otransid.get();
+                current = self.root_item(store, source).await?.1;
+                if current.uuid != uuid || current.otransid.get() > fork {
+                    return Err(Error::Corrupt);
+                }
+                ancestors.push((source, fork));
+            }
+            root.ancestors = ancestors.into();
+        }
+        Ok((Self(root), item))
     }
 
     /// Reads one exact key without traversing unrelated branches.
@@ -267,10 +337,15 @@ impl Tree {
         key: Order,
     ) -> Result<Option<(Order, Vec<u8>)>> {
         let mut found = None;
-        Self::visit(store, self.0, Query::Floor(key), &mut |key, bytes| {
-            found = Some((order(key), bytes.to_vec()));
-            Ok(())
-        })
+        Self::visit(
+            store,
+            self.0.clone(),
+            Query::Floor(key),
+            &mut |key, bytes| {
+                found = Some((order(key), bytes.to_vec()));
+                Ok(())
+            },
+        )
         .await?;
         Ok(found)
     }
@@ -288,7 +363,7 @@ impl Tree {
         }
         Self::visit(
             store,
-            self.0,
+            self.0.clone(),
             Query::Range(*keys.start(), *keys.end()),
             &mut visit,
         )
@@ -301,7 +376,7 @@ impl Tree {
         query: Query,
         visit: &mut impl FnMut(Key, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let block = store.block(expected).await?;
+        let block = store.block(expected.clone()).await?;
         let (start, end) = match query {
             Query::Range(start, end) => (start, end),
             Query::Floor(key) => (key, key),
@@ -342,7 +417,7 @@ mod tests {
     struct Disk(File);
 
     #[async_trait::async_trait]
-    impl ReadDevice for Disk {
+    impl crate::ReadDevice for Disk {
         fn len_bytes(&self) -> u64 {
             self.0.metadata().unwrap().len()
         }
@@ -368,30 +443,30 @@ mod tests {
                 .success()
         );
         let device = Disk(File::open(image).unwrap());
-        let sb = crate::superblock::select(&device).await.unwrap();
-        let store = Store::open(Box::new(device), &sb, 1 << 20).await.unwrap();
+        let (members, sb) = Members::assemble(vec![Box::new(device)]).await.unwrap();
+        let store = Store::open(members, &sb, 1 << 20).await.unwrap();
         let key = Tree::roots(&sb).0;
-        let cached = store.block(key).await.unwrap();
+        let cached = store.block(key.clone()).await.unwrap();
         for invalid in [
             Expected {
                 generation: key.generation + 1,
-                ..key
+                ..key.clone()
             },
             Expected {
                 owner: key.owner + 1,
-                ..key
+                ..key.clone()
             },
             Expected {
                 level: key.level + 1,
-                ..key
+                ..key.clone()
             },
             Expected {
                 first: Some((0, 0, 0)),
-                ..key
+                ..key.clone()
             },
             Expected {
                 upper: Some((0, 0, 0)),
-                ..key
+                ..key.clone()
             },
         ] {
             assert!(matches!(store.block(invalid).await, Err(Error::Corrupt)));

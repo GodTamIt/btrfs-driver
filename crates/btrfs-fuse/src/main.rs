@@ -1,4 +1,4 @@
-//! Mount a Btrfs image read-only through Linux FUSE.
+//! Mount Btrfs images or explicit block devices read-only through Linux FUSE.
 
 use std::process::ExitCode;
 
@@ -6,21 +6,27 @@ use std::process::ExitCode;
 mod linux;
 
 #[cfg(target_os = "linux")]
+#[derive(clap::Parser)]
+#[command(about)]
+struct Args {
+    /// First member image, disk or partition.
+    image: std::path::PathBuf,
+    /// Empty directory owned by the mounting user.
+    mountpoint: std::path::PathBuf,
+    /// Select a subvolume or snapshot by ID instead of the default.
+    subvolume_id: Option<u64>,
+    /// Supply another member of the same filesystem. Repeat for each member.
+    #[arg(long)]
+    member: Vec<std::path::PathBuf>,
+    /// Check access as uid=N,gid=N[,groups=N:N] instead of permissive access.
+    #[arg(long)]
+    act_as: Option<btrfs_driver::Credentials>,
+}
+
+#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    let image = args.next();
-    let mountpoint = args.next();
-    let subvolume = args
-        .next()
-        .map(|id| id.to_string_lossy().parse())
-        .transpose();
-    let (Some(image), Some(mountpoint), Ok(subvolume), None) =
-        (image, mountpoint, subvolume, args.next())
-    else {
-        eprintln!("usage: btrfs-fuse IMAGE MOUNTPOINT [SUBVOLUME_ID]");
-        return ExitCode::FAILURE;
-    };
-    match linux::mount(image.as_ref(), mountpoint.as_ref(), subvolume) {
+    use clap::Parser;
+    match linux::mount(Args::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("btrfs-fuse: {error}");

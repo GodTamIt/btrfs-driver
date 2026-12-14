@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/btrfs-block-device",
     "crates/btrfs-conformance",
     "crates/btrfs-driver",
     "crates/btrfs-fskit",
@@ -16,6 +17,7 @@ repository = "https://github.com/GodTamIt/btrfs-driver"
 publish = false
 
 [workspace.dependencies]
+btrfs-block-device = { path = "crates/btrfs-block-device" }
 btrfs-conformance = { path = "crates/btrfs-conformance" }
 btrfs-driver = { path = "crates/btrfs-driver" }
 # DirItem and FileExtentItemHeader have not been released on crates.io yet.
@@ -26,6 +28,7 @@ futures-lite = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
 blake2 = "0.10"
 crc = "3"
+clap = { version = "4.6", features = ["derive"] }
 lzo = { version = "0.1.4", default-features = false }
 miniz_oxide = "0.9.1"
 moka = { version = "0.12", features = ["future"] }

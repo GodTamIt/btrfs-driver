@@ -7,10 +7,7 @@ image file, not a physical disk. Keep the image unchanged until you unmount it.
 
 Lookup is case-sensitive. Directory listings exclude non-UTF-8 names, names
 containing Win32 path or stream delimiters, wildcards, or control characters,
-and names ending in a dot or space. Listings also omit symbolic links.
-Resolving a path that contains a symbolic link returns `STATUS_NOT_SUPPORTED`;
-the adapter neither follows the target nor exposes it as a file or reparse
-point. Btrfs extended attributes are unavailable on this mount.
+reserved DOS device names, and names ending in a dot or space.
 
 The adapter reports creation, access, modification, and change times in
 100-nanosecond intervals, rounded down to the preceding tick and clamped
@@ -22,6 +19,30 @@ access to the mount can read its contents. Available space is zero.
 Each mount uses one Tokio runtime and configures WinFsp for up to 100 pending
 requests. File reads fill WinFsp's buffers directly. The host waits for pending
 callbacks to finish before it unmounts.
+
+## Symbolic links
+
+WinFsp exposes symbolic links as `IO_REPARSE_TAG_SYMLINK` reparse points.
+The adapter resolves chains inside the selected volume before reporting a
+relative Windows target. `..` stops at the mount root. Links to directories
+carry the directory attribute; dangling links appear as file links.
+
+Absolute Unix targets are hidden by default. With `--symlink-root /prefix`,
+`/etc/config` refers to `prefix\etc\config` inside the mounted volume. Use `/`
+for the volume root. The prefix must name a directory without following links.
+Drive, UNC and device paths are not valid targets. Listings omit unsafe or
+unrepresentable targets and chains longer than 32 links. The mount rejects
+requests to create, replace or delete reparse points.
+
+## Extended attributes
+
+`NtQueryEaFile` returns Btrfs `user.*` attributes as Windows EAs, not alternate
+data streams. Values retain all bytes, including embedded zeros. Enumerate the
+names to distinguish an empty value from a missing attribute. Names keep their
+case, but all names in a case-insensitive collision are omitted. Only printable
+ASCII names of at most 255 bytes without Windows EA delimiters are exposed.
+If the complete list exceeds one WinFsp response, the query returns
+`STATUS_EA_TOO_LARGE`. The file remains readable. EA changes are rejected.
 
 ## Build and run on Windows x64
 
@@ -51,7 +72,9 @@ $env:BTRFS_FIXTURES = (Resolve-Path target/fixtures).Path
 cargo test --locked -p btrfs-winfsp --test mount -- --ignored --nocapture
 ```
 
-The test uses private directory mounts and verifies both images after unmount.
+The test uses private directory mounts and verifies each image after unmount.
+Set `BTRFS_COMPAT` to the absolute path of the [compatibility matrix](../../docs/READ_COMPATIBILITY.md)
+to also check link traversal, dangling links, EA enumeration and write denial.
 
 ## Manual drive-letter mount
 

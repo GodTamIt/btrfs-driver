@@ -1,0 +1,294 @@
+use std::{collections::BTreeMap, ffi::c_void, fs, io, path::Path};
+
+use btrfs_driver::{Credentials, InodeId, Permissions, Volume};
+use widestring::U16CStr;
+use windows::{
+    Win32::{
+        Foundation::{HLOCAL, STATUS_BUFFER_TOO_SMALL, STATUS_OBJECT_NAME_INVALID},
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+                SDDL_REVISION_1,
+            },
+            LookupAccountSidW, PSECURITY_DESCRIPTOR, PSID, SID_NAME_USE, SidTypeUser,
+        },
+    },
+    core::{HSTRING, Owned, PWSTR},
+};
+use winfsp::Result;
+
+use super::status;
+
+// AccessCheck requires an owner and group. The Null SID gives no caller the
+// owner's implicit rights. D:P is a protected, empty DACL, not a NULL DACL.
+const EMPTY: &str = "O:S-1-0-0G:S-1-0-0D:P";
+
+/// Each SID denotes a single user, never a group whose grants could accumulate.
+pub(super) struct Mappings(BTreeMap<String, Credentials>);
+
+impl Mappings {
+    /// Reads UTF-8 `SID uid=N,gid=N[,groups=N:N]` rows. Unresolvable accounts,
+    /// groups, duplicate SIDs and empty tables fail the mount.
+    pub(super) fn load(path: &Path) -> io::Result<Self> {
+        let users = Self::rows(&fs::read_to_string(path)?)?;
+        let mut sddl = String::from(EMPTY);
+        for sid in users.keys() {
+            if !is_user(sid).map_err(|e| invalid(format!("cannot resolve {sid}: {e}")))? {
+                return Err(invalid(format!("{sid} is not a user SID")));
+            }
+            sddl.push_str(&format!("(A;;FRFX;;;{sid})"));
+        }
+        // WinFsp 2.1 starts access checks with 1024 bytes. winfsp-rs cannot
+        // update the required length on STATUS_BUFFER_OVERFLOW, so a retry
+        // would loop forever. A child can only lose ACEs relative to its parent.
+        if Descriptor::from_sddl(&sddl)?.0.len() > 1024 {
+            return Err(invalid(
+                "identity map exceeds WinFsp's 1024-byte descriptor buffer",
+            ));
+        }
+        Ok(Self(users))
+    }
+
+    fn rows(text: &str) -> io::Result<BTreeMap<String, Credentials>> {
+        let mut users = BTreeMap::new();
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim_ascii();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let error =
+                |message: &str| invalid(format!("identity map line {}: {message}", index + 1));
+            let mut fields = line.split_ascii_whitespace();
+            let (Some(sid), Some(spec), None) = (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(error("expected SID uid=N,gid=N[,groups=N:N]"));
+            };
+            // Only canonical decimal components can be interpolated into SDDL.
+            let valid = sid.strip_prefix("S-1-").is_some_and(|parts| {
+                (2..=16).contains(&parts.split('-').count())
+                    && parts
+                        .split('-')
+                        .all(|n| n.parse::<u32>().is_ok_and(|v| v.to_string() == n))
+            });
+            if !valid {
+                return Err(error("expected a numeric S-1-... SID"));
+            }
+            let credentials = spec.parse().map_err(error)?;
+            if users.insert(sid.to_owned(), credentials).is_some() {
+                return Err(error("duplicate SID"));
+            }
+        }
+        if users.is_empty() {
+            return Err(invalid("empty identity map"));
+        }
+        Ok(users)
+    }
+
+    /// `path` is the literal name already resolved to `id` on the unrestricted
+    /// volume. Hard links to the same inode can have different searchable parents.
+    pub(super) async fn descriptor(
+        &self,
+        volume: &Volume,
+        path: &U16CStr,
+        id: InodeId,
+    ) -> Result<Descriptor> {
+        let path = path.to_string().map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
+        let path = path.strip_prefix('\\').ok_or(STATUS_OBJECT_NAME_INVALID)?;
+        let mut names = path.split_terminator('\\').peekable();
+        let mut ancestors = Vec::new();
+        let mut parent = volume.root();
+        while let Some(name) = names.next() {
+            ancestors.push(parent);
+            if names.peek().is_some() {
+                parent = volume
+                    .lookup(parent, name.as_bytes())
+                    .await
+                    .map_err(status)?;
+            }
+        }
+
+        // WinFsp skips intermediate access checks for tokens with traverse privilege.
+        let mut sddl = String::from(EMPTY);
+        'user: for (sid, user) in &self.0 {
+            for &dir in &ancestors {
+                if !volume.permissions(dir, user).await.map_err(status)?.execute {
+                    continue 'user;
+                }
+            }
+            let permissions = volume.permissions(id, user).await.map_err(status)?;
+            allow(&mut sddl, sid, permissions);
+        }
+        Ok(Descriptor::from_sddl(&sddl)?)
+    }
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// Group and user SIDs can have the same numeric shape, even within one domain.
+fn is_user(text: &str) -> windows::core::Result<bool> {
+    let mut sid = PSID::default();
+    let mut kind = SID_NAME_USE::default();
+    let mut name = [0u16; 257];
+    let mut domain = [0u16; 257];
+    // SAFETY: Conversion allocates a LocalFree-owned SID, kept alive throughout
+    // the lookup. Both output capacities count writable UTF-16 units.
+    #[allow(unsafe_code)]
+    unsafe {
+        ConvertStringSidToSidW(&HSTRING::from(text), &mut sid)?;
+        let _owner = Owned::new(HLOCAL(sid.0));
+        LookupAccountSidW(
+            None,
+            sid,
+            Some(PWSTR(name.as_mut_ptr())),
+            &mut (name.len() as u32),
+            Some(PWSTR(domain.as_mut_ptr())),
+            &mut (domain.len() as u32),
+            &mut kind,
+        )?;
+    }
+    Ok(kind == SidTypeUser)
+}
+
+fn allow(sddl: &mut String, sid: &str, permissions: Permissions) {
+    // FILE_READ_DATA and FILE_EXECUTE mean list and traverse on directories.
+    let rights = match (permissions.read, permissions.execute) {
+        (true, true) => "FRFX",
+        (true, false) => "FR",
+        (false, true) => "FX",
+        (false, false) => return,
+    };
+    sddl.push_str(&format!("(A;;{rights};;;{sid})"));
+}
+
+/// A self-relative Windows security descriptor, independent of the callback buffer.
+pub(super) struct Descriptor(Vec<u8>);
+
+impl Descriptor {
+    fn from_sddl(sddl: &str) -> windows::core::Result<Self> {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let mut size = 0;
+        // SAFETY: On success Windows returns a self-relative descriptor of
+        // `size` bytes. Copy it before the HLOCAL owner calls LocalFree.
+        #[allow(unsafe_code)]
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &HSTRING::from(sddl),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                Some(&mut size),
+            )?;
+            let _owner = Owned::new(HLOCAL(descriptor.0));
+            Ok(Self(
+                std::slice::from_raw_parts(descriptor.0.cast(), size as usize).to_vec(),
+            ))
+        }
+    }
+
+    /// Returns the required byte count. A short destination is left untouched.
+    pub(super) fn copy(&self, target: Option<&mut [c_void]>) -> Result<u64> {
+        let size = self.0.len();
+        if let Some(target) = target {
+            let out = target.get_mut(..size).ok_or(STATUS_BUFFER_TOO_SMALL)?;
+            // SAFETY: WinFsp supplies a distinct byte buffer, not typed objects.
+            // The checked prefix has room for the complete descriptor.
+            #[allow(unsafe_code)]
+            unsafe {
+                self.0
+                    .as_ptr()
+                    .copy_to_nonoverlapping(out.as_mut_ptr().cast(), size);
+            }
+        }
+        Ok(size as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::{
+        Security::{SE_DACL_PRESENT, SE_DACL_PROTECTED, SE_SELF_RELATIVE},
+        Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ},
+    };
+
+    use super::*;
+
+    const SID: &str = "S-1-5-21-42-12-37-1001";
+
+    #[test]
+    fn parses_explicit_users_without_inferring_groups() {
+        let text =
+            format!("# users\r\n{SID}\tuid=0,gid=10\r\n{SID}2 uid=42,gid=5,groups=20:30\r\n");
+        let users = Mappings::rows(&text).unwrap();
+        assert_eq!(users[SID].uid, 0);
+        assert!(users[SID].groups.is_empty());
+        assert_eq!(users[&format!("{SID}2")].groups, [20, 30]);
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_malformed_rows() {
+        for text in [
+            "# empty".to_owned(),
+            "BA uid=0,gid=0".to_owned(),
+            "S-1-5-021-1 uid=0,gid=0".to_owned(),
+            format!("{SID})(A;;FA;;;WD uid=0,gid=0"),
+            format!("{SID} uid=0,gid=0\n{SID} uid=1,gid=1"),
+            format!("{SID} uid=0"),
+            format!("{SID} uid=0,gid=0 extra"),
+        ] {
+            assert!(Mappings::rows(&text).is_err(), "{text}");
+        }
+        assert!(!is_user("S-1-5-32-544").unwrap());
+        assert!(!is_user("S-1-1-0").unwrap());
+    }
+
+    #[test]
+    fn native_dacl_grants_only_read_and_execute_and_never_becomes_null() {
+        let read_mask = FILE_GENERIC_READ.0;
+        let execute_mask = FILE_GENERIC_EXECUTE.0;
+        for (read, execute, expected) in [
+            (false, false, 0),
+            (true, false, read_mask),
+            (false, true, execute_mask),
+            (true, true, read_mask | execute_mask),
+        ] {
+            let mut sddl = String::from(EMPTY);
+            allow(
+                &mut sddl,
+                SID,
+                Permissions {
+                    read,
+                    execute,
+                    write: true,
+                },
+            );
+            let descriptor = Descriptor::from_sddl(&sddl).unwrap();
+            let bytes = &descriptor.0;
+            assert_eq!(descriptor.copy(None).unwrap(), bytes.len() as u64);
+            assert_eq!(
+                descriptor.copy(Some(&mut [])).unwrap_err().to_ntstatus(),
+                STATUS_BUFFER_TOO_SMALL.0
+            );
+
+            // SECURITY_DESCRIPTOR_RELATIVE followed at its Dacl offset by
+            // an ACL header and, for nonempty grants, one ACCESS_ALLOWED_ACE.
+            let flags = (SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_PROTECTED).0;
+            assert_eq!(
+                u16::from_le_bytes(bytes[2..4].try_into().unwrap()) & flags,
+                flags
+            );
+            let offset = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+            assert_ne!(offset, 0);
+            let acl = &bytes[offset..];
+            let count = u16::from_le_bytes(acl[4..6].try_into().unwrap());
+            assert_eq!(count, u16::from(expected != 0));
+            if count != 0 {
+                assert_eq!(acl[8], 0);
+                assert_eq!(
+                    u32::from_le_bytes(acl[12..16].try_into().unwrap()),
+                    expected
+                );
+            }
+        }
+    }
+}
