@@ -13,9 +13,9 @@ setting. The compression setting applies to eligible extents, not every file.
 
 ## Generate the matrix
 
-On Linux, use `btrfs-progs` 7.3 with all three codecs, `attr`, and a scratch
-filesystem that supports hard links, symbolic links, sparse files, and `user.*`
-attributes. No mount or administrator privileges are required.
+On Linux, use `btrfs-progs` 7.3 with all three codecs, `attr`, `acl`, and a
+scratch filesystem that supports hard links, symbolic links, sparse files,
+`user.*` attributes and POSIX ACLs. No mount or administrator privileges are required.
 
 ```sh
 nix develop path:./nix
@@ -56,12 +56,16 @@ The reader verifies the manifest before opening each image twice:
 | `regular`, `alias` | One inode with two names and 602,651 bytes of known data. Reads include unaligned offsets, compressed extent boundaries, a final partial sector, and EOF. |
 | `sparse` | `head` at offset zero and `tail` at 256 KiB. Reads return zeros in the gap. Only two 4 KiB sectors are charged to the inode. |
 | `link`, `dangling` | Raw targets `regular` and `absent`. Neither target is followed by the reader. |
+| `dirlink`, `absolute` | Raw targets `../../../archive` and `/hello`. Check link bytes without following either on Unix. |
+| `hello` | Readable under the permissive policy. The access ACL denies UID 100123 despite the other read bit. The directory's default ACL is not an access check. |
 | Attributes of `regular` | Two colliding attribute names in one hash bucket, a binary value, an empty value, and an absent name. |
 
 The [native mount suite](VALIDATION.md) also accepts `BTRFS_COMPAT` pointing
 to this directory. It mounts a private copy of `sha256-zstd.img`. FUSE and
-WinFsp select root 5. WinFsp omits symbolic links and does not map extended
-attributes. FSKit uses the default root and requires a signed, enabled extension.
+WinFsp select root 5. WinFsp checks relative and dangling links, clamps `..`,
+rebases absolute links with `--symlink-root /archive`, and enumerates native
+EAs. Separate Windows mounts check fixed credentials and an explicit user SID.
+FSKit uses the default root and requires a signed, enabled extension.
 The remaining matrix combinations are reader tests, not native mount results.
 
 ## Focused tests
@@ -83,5 +87,5 @@ One test traces device reads during a lookup in a filesystem tree larger than
 past 4 GiB in a sparse file. Neither test mounts an image.
 
 See the [feature table](../README.md#btrfs-feature-status) for the scope of
-read-only support. A read-only subvolume does not establish snapshot support.
-Reading `user.*` attributes does not establish ACL or security label enforcement.
+read-only support. [Array tests](ARRAY_FIXTURES.md) use actual snapshots,
+not just subvolumes with the read-only flag.

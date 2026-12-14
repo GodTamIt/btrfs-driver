@@ -2,16 +2,22 @@
 
 An experimental, read-only Btrfs driver for macOS, Windows and Linux.
 
-The driver reads the default or a selected subvolume of a single-device
-Btrfs image. Use disposable images and keep them unchanged until unmount.
-Do not use live filesystems, valuable data, or untrusted media.
+The driver reads subvolumes and snapshots from single devices and complete
+multi-device sets. Use disposable images or virtual disks. Keep every member
+unchanged until unmount. Do not use live filesystems, valuable data, or
+untrusted media.
+
+**Access is permissive by default.** Anyone who can access the mount can read
+its contents. Select [an access policy](docs/ARCHITECTURE.md#access-policy)
+to enforce Unix mode bits and POSIX access ACLs.
 
 ## Rust API
 
 Opening an image, resolving names, reading metadata, and reading file data
 are asynchronous. The caller supplies the executor. `Volume::open_image` selects
 the default subvolume. Use `OpenOptions::new().subvolume(5).open_image(image)`
-for the top-level tree.
+for the top-level tree. Pass all members to `OpenOptions::open_paths` or
+`OpenOptions::open_devices` in any order. No disk scanning is required.
 
 ```rust
 use btrfs_driver::{Error, Volume};
@@ -34,8 +40,8 @@ buffer ownership, and cancellation.
 | Host | Adapter | Verification |
 | --- | --- | --- |
 | macOS | [FSKit](crates/btrfs-fskit/README.md) | 🧪 Image reads, block-device callbacks and unsigned app build. Signed mounts are unverified. |
-| Windows | [WinFsp](crates/btrfs-winfsp/README.md) | ✅ Read-only mounts on Windows Server 2025 with WinFsp 2.1. |
-| Linux | [FUSE](crates/btrfs-fuse/README.md) | ✅ Read-only mounts with `fusermount3` 3.15 or later. |
+| Windows | [WinFsp](crates/btrfs-winfsp/README.md) | ✅ WinFsp 2.1 mounts, reparse points, EAs, access checks and read-only virtual disk reads on Windows Server 2025. |
+| Linux | [FUSE](crates/btrfs-fuse/README.md) | ✅ Read-only mounts including arrays and snapshots, ACL checks, and virtual block device reads. |
 
 ## Btrfs feature status
 
@@ -44,7 +50,7 @@ buffer ownership, and cancellation.
 | Feature | Status | Scope |
 | --- | :---: | --- |
 | Volume discovery and superblock mirrors | ✅ | The newest valid copy supplies the label, UUID and capacity. |
-| Chunk mapping and device profiles | 🟡 | SINGLE and DUP. A failed DUP read or checksum check retries the other copy. |
+| Chunk mapping and device profiles | ✅ | SINGLE, DUP, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, RAID5 and RAID6 on complete sets. |
 | B-tree reads and metadata integrity | ✅ | Exact, predecessor, and range searches. Child identity, generation, level, and key bounds are checked against the parent. |
 | Verified metadata cache | ✅ | Per-volume Moka cache with a configurable byte target and shared concurrent loads. |
 | Directory traversal and lookup | ✅ | Nested directories, byte names, `.` and `..`. Host name restrictions apply. |
@@ -52,12 +58,14 @@ buffer ownership, and cancellation.
 | Regular file reads | ✅ | Inline data, slices of shared extents, partial reads, sector boundaries, and EOF. |
 | Sparse files and preallocation | ✅ | Gaps, explicit holes, and unwritten preallocation read as zeros. |
 | Data and metadata checksums | ✅ | CRC32C, xxHash64, SHA-256, and BLAKE2b-256. No unchecked file data. |
-| Hard links and symbolic links | ✅ | Shared inode identity and raw inline link targets. WinFsp omits symlinks. |
+| Hard links and symbolic links | ✅ | Shared inode identity and raw inline targets. WinFsp exposes confined links as native reparse points. |
 | Special files | ⬜ | No device nodes, FIFOs, or sockets. |
-| Extended attributes, ACLs and security labels | 🟡 | Read-only `user.*` attributes in the reader, FUSE, and FSKit. No ACL or security label enforcement. |
-| Subvolumes and snapshots | 🟡 | Default, explicit, and nested subvolume roots. No snapshot support. FSKit mounts the default root. |
+| Extended attributes | ✅ | Read `user.*` names and binary values. Windows EAs have [name and size limits](crates/btrfs-winfsp/README.md#extended-attributes). |
+| ACLs and security labels | 🟡 | Preserve POSIX access and default ACLs. Optional fixed credentials or Windows SID mappings. No security label enforcement. |
+| Subvolumes and snapshots | 🟡 | Read default, explicit and nested roots, including existing snapshots. No creation, deletion or rollback. FSKit selects the default root. |
 | Transparent compression | ✅ | zlib, Zstandard, and Btrfs-framed LZO. |
-| Multiple devices, RAID and degraded mounts | ⬜ | No assembly, reconstruction, replacement or device removal. |
+| Multiple devices and recovery | 🟡 | Explicit members, mirror retries and verified parity recovery, including two bad stripes on RAID6. No degraded assembly, replacement or hotplug. |
+| Disk and partition inputs | 🟡 | Explicit Linux and Windows device paths. FSKit uses one read-only whole device. No partition scanning. |
 | Writes, copy-on-write and transactions | ⬜ | No data or namespace mutations, allocation or commit. |
 | Log replay and crash recovery | ⬜ | A pending log prevents the volume from opening. |
 | Reflinks, cloning and deduplication | 🟡 | Reads shared ranges. No clone or deduplication operations. |
@@ -86,7 +94,8 @@ and what CI verifies. The same suite checks names, file sizes, byte ranges and E
 through the Rust reader and each mount. Mount tests use disposable copies, try
 creation and truncation, and compare image hashes after unmount. The separate
 [compatibility matrix](docs/READ_COMPATIBILITY.md) covers all 16 combinations
-of checksum and compression settings.
+of checksum and compression settings. [Array fixtures](docs/ARRAY_FIXTURES.md)
+exercise populated RAID sets and snapshots, including a deleted source.
 
 ## Development
 

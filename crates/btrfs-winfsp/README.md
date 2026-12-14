@@ -1,9 +1,15 @@
 # btrfs-winfsp
 
-`btrfs-winfsp IMAGE MOUNTPOINT [SUBVOLUME_ID]` mounts a single-device Btrfs
-image read-only on Windows. Omit the ID to mount the default subvolume or
-supply a numeric ID such as `5` for the top-level subvolume. Use a disposable
-image file, not a physical disk. Keep the image unchanged until you unmount it.
+`btrfs-winfsp IMAGE MOUNTPOINT [SUBVOLUME_ID]` mounts a Btrfs filesystem
+read-only on Windows. Omit the ID for the default subvolume or supply a numeric
+ID such as `5` for the top-level tree. Repeat `--member PATH` for each additional
+member. Use disposable images or read-only virtual disks. Keep every member
+unchanged until unmount.
+
+The path backend accepts regular files, explicit `\\.\PhysicalDriveN` devices,
+volumes (`\\.\X:` or `\\?\Volume{GUID}`), and partition paths of the form
+`\\?\GLOBALROOT\Device\HarddiskN\PartitionM`. Each member begins at byte zero of
+its path. The adapter does not discover partitions or scan other disks.
 
 Lookup is case-sensitive. Directory listings exclude non-UTF-8 names, names
 containing Win32 path or stream delimiters, wildcards, or control characters,
@@ -13,8 +19,23 @@ The adapter reports creation, access, modification, and change times in
 100-nanosecond intervals, rounded down to the preceding tick and clamped
 to the signed Windows time range. A missing creation time is reported as zero.
 
-The adapter does not translate Unix permissions to Windows ACLs. Anyone with
-access to the mount can read its contents. Available space is zero.
+Available space is zero. By default anyone with access to the mount can read
+its contents. Select at most one [access policy](../../docs/ARCHITECTURE.md#access-policy):
+
+- `--act-as uid=1000,gid=1000,groups=10:20` enforces one credential for all callers.
+- `--identity-map PATH` synthesizes protected, read-only Windows DACLs. Write
+  one `SID uid=N,gid=N[,groups=N:N]` row per user in a UTF-8 file. Blank lines
+  and lines starting with `#` are ignored. For the current Windows account:
+
+```powershell
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+"$sid uid=1000,gid=1000,groups=10:20" | Set-Content -Encoding ascii identity.map
+.\target\debug\btrfs-winfsp.exe raid1-1.img X: --member raid1-2.img --identity-map identity.map
+```
+
+Only resolvable, numeric user SIDs are accepted. Groups, duplicates, an empty
+map, and maps requiring a descriptor larger than 1,024 bytes fail the mount.
+No account receives implicit Unix root privileges. `SetSecurity` is rejected.
 
 Each mount uses one Tokio runtime and configures WinFsp for up to 100 pending
 requests. File reads fill WinFsp's buffers directly. The host waits for pending
@@ -32,7 +53,9 @@ Absolute Unix targets are hidden by default. With `--symlink-root /prefix`,
 for the volume root. The prefix must name a directory without following links.
 Drive, UNC and device paths are not valid targets. Listings omit unsafe or
 unrepresentable targets and chains longer than 32 links. The mount rejects
-requests to create, replace or delete reparse points.
+requests to create, replace or delete reparse points. In mapped mode all
+mapped users must be able to search the directories traversed when resolving
+a link, because WinFsp shares reparse data across callers.
 
 ## Extended attributes
 

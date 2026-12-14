@@ -1,7 +1,8 @@
 # Native validation
 
 The smoke suite checks two images through the Rust API and through a native
-mount. The [compatibility suite](READ_COMPATIBILITY.md) checks 16 additional
+mount. The [array suite](ARRAY_FIXTURES.md) checks additional snapshot and
+multi-device sets in disposable guests. The [compatibility suite](READ_COMPATIBILITY.md) checks 16 additional
 images through the Rust API and one of them through a native mount.
 
 ## 1. Get the fixture set
@@ -71,8 +72,8 @@ BTRFS_FIXTURES="$PWD/target/fixtures" just test-mount
 
 Without `BTRFS_FIXTURES` the Linux test generates a temporary pair. Linux-only
 tests check non-UTF-8 filenames, exact `errno` values, concurrent file reads,
-and independent directory streams. The compatibility mount requires `getfattr`
-from `attr`.
+and independent directory streams. The access tests require `setfacl` from
+`acl`. The compatibility mount requires `getfattr` from `attr`.
 See the [FUSE guide](../crates/btrfs-fuse/README.md) for manual mounting.
 
 ### Windows
@@ -115,7 +116,11 @@ follow the manual steps in the FSKit guide. Do not run Cargo as root.
 [CI](../.github/workflows/native.yml) generates both sets with the pinned
 Linux tools. Every native host builds and tests the reader against all 18
 images. Linux and Windows also mount the two smoke images and the SHA-256
-image with Zstandard compression. The Mac job builds the unsigned Xcode
+image with Zstandard compression. Windows also attaches a fixed VHD containing
+`populated.img` read-only without a drive letter. The job verifies the attached
+device path, read-only flag and size before checking the files through the
+raw device backend. It detaches the VHD and compares its SHA-256 digest.
+The Mac job builds the unsigned Xcode
 project and runs the Rust callback tests.
 An FSKit mount requires a signed, registered extension. The hosted macOS job
 does not mount either image. See [native mounts](../README.md#native-mounts)

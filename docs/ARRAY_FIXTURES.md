@@ -25,16 +25,20 @@ nix shell nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c \
 (cd "$scratch/images" && sha256sum -c SHA256SUMS)
 ```
 
-Omit the profile arguments for `snapshot` and all seven RAID sets. Request
-`deleted` explicitly for the variant without the source subvolume. For example:
+Omit the profile arguments for both snapshot variants and all seven RAID sets.
+To check the raw Linux device backend as well, pass the dynamically linked
+conformance binary to the generator. The guest runs it against the virtual
+block devices after unmount, not against regular files:
 
 ```sh
-nix shell nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c \
-    scripts/array-fixtures.sh "$scratch/all" snapshot deleted raid1 raid0 raid10 raid1c3 raid1c4 raid5 raid6
+nix develop path:./nix -c cargo build --locked -p btrfs-conformance
+BTRFS_GUEST_READER="$PWD/target/debug/btrfs-conformance" \
+    nix shell nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c \
+    scripts/array-fixtures.sh "$scratch/all"
 ```
 
 Each file has a logical length of 256 MiB. The default set occupies about
-120 MiB on a sparse filesystem, but a dense copy takes 5.75 GiB. Keep every
+125 MiB on a sparse filesystem, but a dense copy takes 6 GiB. Keep every
 member of a set together. UUIDs, timestamps, generations and physical layouts
 may differ between runs. `SHA256SUMS` covers the images from this run only;
 it does not authenticate images from another source. If generation fails,
@@ -102,8 +106,9 @@ excludes them from snapshot extraction.
 The guest syncs and unmounts the filesystem, checks `log_root` on each member,
 runs `btrfs check --readonly --check-data-csum` with all members visible, and
 compares bytes extracted by `btrfs restore`. A successful guest prints
-`VERIFIED` and its profile. These checks use btrfs-progs, not the Rust driver.
-They do not test degraded reads or certify every parity or mirror copy.
+`VERIFIED` and its profile. The independent checks use btrfs-progs. With
+`BTRFS_GUEST_READER` set, the Rust reader additionally checks the member set
+and the entire 1 MiB file. Neither check tests missing-member assembly.
 
 Inspect the first example on the host without device scanning:
 
@@ -120,7 +125,9 @@ let `btrfs check` discover its siblings as block devices.
 
 To test the reader separately, point `BTRFS_ARRAYS` at the absolute path of
 the complete set. Run the [array tests](../crates/btrfs-driver/tests/arrays.rs)
-from the workspace root in the development shell:
+from the workspace root in the development shell. Linux also injects corrupt
+reads from each redundant member in turn and all pairs of RAID6 members
+without changing the images:
 
 ```sh
 BTRFS_ARRAYS="$scratch/all" cargo test --locked -p btrfs-driver --test arrays -- --ignored

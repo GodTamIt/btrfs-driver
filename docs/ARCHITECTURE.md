@@ -1,8 +1,8 @@
 # Driver interfaces
 
 `Volume` represents one committed generation rooted at a selected subvolume.
-It owns the device, the namespace, and the verified block cache. The device must
-provide a stable view of the image until the volume is dropped.
+It owns the member set, the namespace, and the verified block cache. Every
+member must provide a stable view until the volume is dropped.
 
 ## Address spaces
 
@@ -35,16 +35,22 @@ cancellation or error. A cancelled open does not publish a partial volume.
 
 ## Opening a volume
 
-`Volume::open` takes ownership of a `ReadDevice`. `Volume::open_image` opens
-a file for reading and obtains its length from file metadata. The image adapter
-uses positional reads on four workers per image. Up to 12 more requests can
-wait in the queue. A worker owns its file handle and read buffer until the
-system call returns, even if the caller drops the future.
+`Volume::open` takes ownership of a `ReadDevice`. `OpenOptions::open_devices`
+accepts a complete set. `Volume::open_image` and `OpenOptions::open_paths`
+open members read-only. Regular files supply a length through file metadata.
+On Linux and Windows `btrfs-block-device` queries explicit block devices for
+capacity and alignment. No device enumeration or partition scan takes place.
+
+All paths in one open share four positional I/O workers and 12 queue slots.
+Workers round raw requests to logical sectors and align their own buffers.
+The worker owns the handle and buffer until the system call returns, even if
+the caller drops the future. A short raw transfer fails the request.
 
 | Layer | Input | Result |
 | --- | --- | --- |
 | Superblock selection | Physical copies on the device | The newest valid generation, subject to feature and geometry checks. |
-| `ChunkMap` | System chunk array, then the chunk tree | Non-overlapping logical ranges with one or two physical copies. The full map must agree with the system array. |
+| `Members` | One selected superblock per path | A complete map keyed by device ID, with distinct member UUIDs and matching filesystem identity, generation, geometry, and roots. |
+| `ChunkMap` | System chunk array, then the chunk tree | Disjoint logical ranges with bounded, non-overlapping physical stripes. Device items and bootstrap mappings must agree with the selected members. |
 | `Tree` | Tree owner, root address, generation, and level | Exact and predecessor lookups or ordered range visits. Each borrowed payload is valid only during the callback. |
 | `Namespace` | A selected root and its directory inode | Mount-local handles for discovered objects. Hard links share a handle, but equal inode numbers in different trees do not. |
 | `Data` | Checksum tree and block store | Verified logical ranges. A predecessor search locates the checksum run covering a sector. |
@@ -81,6 +87,42 @@ directory index. It performs neither case folding nor Unicode normalization.
 a file refer to the same inode. The inode number alone does not identify a
 file across volumes.
 
+## Snapshots
+
+Select a snapshot like any other subvolume. A root item can carry a nonzero
+creation transaction in its key. The snapshot root must name its own tree.
+An inherited child can name a source tree only through the generation at
+which the snapshot forked. The UUID tree links each live source to its root
+item. If a source has been deleted, a shared child needs a matching skinny
+metadata backreference to the snapshot or parent block. Unverifiable sharing
+fails the read. The reader accepts at most 256 live ancestors.
+
+Snapshotting a directory does not recursively snapshot its nested subvolumes.
+A copied subvolume entry without either root reference exposes an empty
+directory, not a route into the original or a subsequently reused root.
+
+## Access policy
+
+- **Storage:** `Volume::metadata` returns the original UID, GID and mode.
+  `Volume::acl` returns the unmodified access or default ACL xattr. The default
+  ACL is an inheritance template, not an access rule.
+- **Presentation:** Adapters synthesize host attributes without changing the
+  storage records. A Windows DACL never becomes a Unix ACL.
+- **Enforcement:** By default, Unix checks are disabled. The host's mount access
+  rules are the boundary. `OpenOptions::act_as` checks a declared UID, primary
+  GID and supplementary groups. UID 0 receives no implicit capabilities.
+  Windows also accepts an explicit [SID mapping](../crates/btrfs-winfsp/README.md).
+  FSKit rejects mapped mode when the caller's identity is unavailable.
+
+The access ACL takes precedence over mode bits. Match the owner, then a named
+user, then matching groups, then other. Apply the mask to named users and
+matching groups. A matching denial does not fall through to other. Malformed
+access ACLs fail the check. Without an ACL use the matching mode class.
+`Volume::lookup` requires directory search permission. `Volume::entries`
+returns usable handles and requires both read and search. Reading data or
+`user.*` values requires read permission. An open device or raw image is not
+protected by a mount policy.
+
 ## File reads
 
 `Volume::read` clips the request to the file length. The first nonempty read
@@ -98,10 +140,15 @@ For a stored extent, `Data` reads up to two 128 KiB ranges concurrently.
 Each range covers complete sectors. Adjacent sectors in one checksum item
 can share a device request. Each sector must pass its own checksum check.
 
-`Storage` checks the allocation class and chunk bounds. For DUP, a failed
-read or validation retries the other physical copy. A failed multi-sector
-read falls back to individual sectors, which can come from different copies.
-Neither copy is modified.
+`Storage` checks allocation class and chunk bounds. A striped read splits at
+stripe boundaries. DUP and RAID1 variants retry the other copies. RAID10
+pairs adjacent mirrors. RAID5 and RAID6 rotate data and parity by row and can
+reconstruct one damaged stripe from P. For two bad stripes, RAID6 uses the
+P and Q residuals to recover a single requested stripe unit, checking each
+candidate against its checksum. A failed multi-sector batch falls back to
+individual sectors. The same validation applies to every reconstructed block.
+No retry changes a device. Missing-member assembly and parity scrubbing are
+not supported.
 
 ## Host adapters
 
