@@ -1,6 +1,6 @@
 use std::{ffi::c_void, io};
 
-use btrfs_driver::{Error, InodeId, Kind, Metadata, OpenOptions, Timestamp, Volume};
+use btrfs_driver::{Error, InodeId, Kind, Metadata, OpenOptions, Timestamp, Volume, priority};
 use tokio::runtime::{self, Runtime};
 use widestring::U16CStr;
 use windows::Win32::{
@@ -397,7 +397,8 @@ impl FileSystemContext for Btrfs {
 
 impl AsyncFileSystemContext for Btrfs {
     fn spawn_task(&self, future: impl Future<Output = ()> + Send + 'static) {
-        self.runtime.spawn(future);
+        self.runtime
+            .spawn(priority::scope(priority::current(), future));
     }
 
     async fn read_directory_async(

@@ -1,8 +1,18 @@
 //! The single-device read compatibility matrix, separate from the mount fixtures.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
-use btrfs_driver::{AclKind, Error, Kind, OpenOptions, Volume};
+use btrfs_driver::{
+    AclKind, Codec, Compression, Decoded, Error, Kind, OpenOptions, Volume,
+    priority::{self, Priority},
+};
 use futures_lite::future::block_on;
 
 use crate::{CAPACITY, Result, View, digest, view::lookup};
@@ -85,6 +95,39 @@ impl Image {
         check_metadata(&top)?;
         check_access(path, &top)
     }
+}
+
+/// Exercise the public backend interface on the same compressed data as the
+/// default reader, including the priority visible to a synchronous decoder.
+fn check_backend(path: &Path, codec: Codec) -> Result<()> {
+    struct Probe(Codec, Arc<AtomicBool>);
+    impl Compression for Probe {
+        fn decompress(&self, input: &[u8], out: &mut [u8]) -> std::result::Result<Decoded, Error> {
+            if priority::current() != Priority::Background {
+                return Err(Error::Io);
+            }
+            self.1.store(true, Ordering::Relaxed);
+            self.0.decompress(input, out)
+        }
+    }
+    let called = Arc::new(AtomicBool::new(false));
+    let options = OpenOptions::new()
+        .subvolume(5)
+        .compression(codec, Probe(codec, called.clone()));
+    let volume = block_on(options.open_image(path))?;
+    let file = lookup(&volume, "plain/regular")?;
+    let mut bytes = [0; 97];
+    let n = block_on(priority::scope(
+        Priority::Background,
+        volume.read(file, 100, &mut bytes),
+    ))?;
+    if !called.load(Ordering::Relaxed) || n != bytes.len() || bytes != regular()[100..197] {
+        return Err(format!(
+            "{codec:?}: replacement decoder was bypassed or returned incorrect data"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn check_access(path: &Path, top: &Volume) -> Result<()> {
@@ -255,6 +298,13 @@ pub fn check_compat(dir: &Path) -> Result<()> {
         if digest(&dir.join(&name), &name)?.trim_end() != line {
             return Err(format!("SHA256SUMS mismatch: {name}").into());
         }
+    }
+    for (name, codec) in [
+        ("zlib", Codec::Zlib),
+        ("zstd", Codec::Zstd),
+        ("lzo", Codec::Lzo),
+    ] {
+        check_backend(&dir.join(format!("crc32c-{name}.img")), codec)?;
     }
     for image in Image::all() {
         let name = image.filename();

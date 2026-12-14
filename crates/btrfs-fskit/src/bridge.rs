@@ -8,8 +8,8 @@ use std::{
     ptr, slice, thread,
 };
 
-use async_channel::{Receiver, Sender, bounded};
-use btrfs_driver::{Credentials, Error, InodeId, Kind, OpenOptions, ReadDevice, Volume};
+use async_channel::{Sender, bounded};
+use btrfs_driver::{Credentials, Error, InodeId, Kind, OpenOptions, ReadDevice, Volume, priority};
 use futures_lite::future::block_on;
 
 type Read = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> bool;
@@ -30,17 +30,18 @@ struct Request {
 }
 
 impl Callback {
-    fn run(self, requests: Receiver<Request>) {
-        while let Ok(request) = requests.recv_blocking() {
+    fn run(self, requests: priority::Receiver<Request>) {
+        while let Some((level, request)) = requests.recv_blocking() {
             if request.reply.is_closed() {
                 continue;
             }
             // A cancelled future can release its caller's buffer mid-callback.
             let mut data = vec![0; request.len];
-            // SAFETY: Device keeps the context live. The synchronous callback
-            // writes at most data.len() bytes and retains no pointer to data.
-            let ok =
-                unsafe { (self.read)(self.context, request.offset, data.as_mut_ptr(), data.len()) };
+            let ok = level.run(|| {
+                // SAFETY: Device keeps the context live. The synchronous callback
+                // writes at most data.len() bytes and retains no pointer to data.
+                unsafe { (self.read)(self.context, request.offset, data.as_mut_ptr(), data.len()) }
+            });
             let _ = request.reply.try_send(ok.then_some(data).ok_or(Error::Io));
         }
     }
@@ -49,7 +50,7 @@ impl Callback {
 /// One serial callback worker per open device.
 struct Device {
     bytes: u64,
-    requests: Sender<Request>,
+    requests: priority::Sender<Request>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -60,7 +61,7 @@ impl Device {
     /// is dropped and obey the buffer contract in `Bridge.h`.
     unsafe fn new(context: *mut c_void, read: Read, bytes: u64) -> Result<Self, Error> {
         let callback = Callback { context, read };
-        let (requests, receiver) = bounded(1);
+        let (requests, receiver) = priority::channel(12);
         let worker = thread::Builder::new()
             .spawn(move || callback.run(receiver))
             .map_err(|_| Error::Io)?;
@@ -98,8 +99,7 @@ impl ReadDevice for Device {
                 len: buf.len(),
                 reply,
             })
-            .await
-            .map_err(|_| Error::Io)?;
+            .await?;
         let data = response.recv().await.map_err(|_| Error::Io)??;
         buf.copy_from_slice(&data);
         Ok(())

@@ -8,6 +8,7 @@ use std::{
 
 use btrfs_driver::{
     AclKind, Entry, Error, InodeId, Kind, Metadata, OpenOptions, Timestamp, Volume,
+    priority::{self, Priority},
 };
 use fuser::{
     AccessFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -100,6 +101,13 @@ impl Directories {
 }
 
 impl Image {
+    fn wait<F: Future>(&self, request: &Request, operation: F) -> F::Output {
+        self.runtime.block_on(priority::scope(
+            Priority::for_thread(request.pid()),
+            operation,
+        ))
+    }
+
     // FUSE reserves node 1 for the root. Other file IDs are outside Btrfs's reserved range.
     fn inode(&self, node: INodeNo) -> InodeId {
         if node == INodeNo::ROOT {
@@ -166,8 +174,8 @@ impl Image {
 }
 
 impl Filesystem for Image {
-    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let result = self.runtime.block_on(async {
+    fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let result = self.wait(req, async {
             let id = self
                 .volume
                 .lookup(self.inode(parent), name.as_bytes())
@@ -181,8 +189,8 @@ impl Filesystem for Image {
         }
     }
 
-    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.runtime.block_on(self.attributes(self.inode(ino))) {
+    fn getattr(&self, req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        match self.wait(req, self.attributes(self.inode(ino))) {
             Ok(attr) => reply.attr(&TTL, &attr.attr),
             Err(error) => reply.error(error),
         }
@@ -190,25 +198,25 @@ impl Filesystem for Image {
 
     fn statx(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         _fh: Option<FileHandle>,
         _flags: u32,
         _mask: StatxMask,
         reply: ReplyStatx,
     ) {
-        match self.runtime.block_on(self.attributes(self.inode(ino))) {
+        match self.wait(req, self.attributes(self.inode(ino))) {
             Ok(attr) => reply.statx(&TTL, &attr),
             Err(error) => reply.error(error),
         }
     }
 
-    fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
+    fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
         if mask.contains(AccessFlags::W_OK) {
             return reply.error(Errno::EROFS);
         }
         let id = self.inode(ino);
-        let result = self.runtime.block_on(async {
+        let result = self.wait(req, async {
             if mask.contains(AccessFlags::R_OK) {
                 self.volume.check_read(id).await?;
             }
@@ -223,11 +231,8 @@ impl Filesystem for Image {
         }
     }
 
-    fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        if let Err(e) = self
-            .runtime
-            .block_on(self.volume.check_read(self.inode(ino)))
-        {
+    fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        if let Err(e) = self.wait(req, self.volume.check_read(self.inode(ino))) {
             return reply.error(errno(e));
         }
         let result = self
@@ -243,16 +248,13 @@ impl Filesystem for Image {
 
     fn readdir(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        match self
-            .runtime
-            .block_on(self.list(self.inode(ino), fh, offset, &mut reply))
-        {
+        match self.wait(req, self.list(self.inode(ino), fh, offset, &mut reply)) {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(error),
         }
@@ -277,19 +279,16 @@ impl Filesystem for Image {
         }
     }
 
-    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        match self
-            .runtime
-            .block_on(self.volume.read_link(self.inode(ino)))
-        {
+    fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
+        match self.wait(req, self.volume.read_link(self.inode(ino))) {
             Ok(target) => reply.data(&target),
             Err(error) => reply.error(errno(error)),
         }
     }
 
-    fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+    fn getxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
         let id = self.inode(ino);
-        let result = self.runtime.block_on(async {
+        let result = self.wait(req, async {
             for kind in [AclKind::Access, AclKind::Default] {
                 if name.as_bytes() == kind.name() {
                     return self.volume.acl(id, kind).await;
@@ -300,11 +299,10 @@ impl Filesystem for Image {
         reply_xattr(reply, size, xattr_value(result));
     }
 
-    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+    fn listxattr(&self, req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
         let id = self.inode(ino);
         let result = self
-            .runtime
-            .block_on(async {
+            .wait(req, async {
                 let mut names = self.volume.list_xattrs(id).await?;
                 for kind in [AclKind::Access, AclKind::Default] {
                     if self.volume.acl(id, kind).await?.is_some() {
@@ -320,7 +318,7 @@ impl Filesystem for Image {
 
     fn open(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         flags: OpenFlags,
         _kill_suid_gid: bool,
@@ -328,10 +326,7 @@ impl Filesystem for Image {
     ) {
         if flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY {
             reply.error(Errno::EROFS);
-        } else if let Err(e) = self
-            .runtime
-            .block_on(self.volume.check_read(self.inode(ino)))
-        {
+        } else if let Err(e) = self.wait(req, self.volume.check_read(self.inode(ino))) {
             reply.error(errno(e));
         } else {
             reply.opened(FileHandle(0), FopenFlags::empty());
@@ -340,7 +335,7 @@ impl Filesystem for Image {
 
     fn read(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
@@ -355,20 +350,21 @@ impl Filesystem for Image {
         if size > MAX_READ {
             return reply.error(Errno::EIO);
         }
+        let priority = Priority::for_thread(req.pid());
         // Reserve before spawning so a busy mount cannot queue unbounded tasks.
         let Ok(slot) = self.runtime.block_on(self.slots.clone().acquire_owned()) else {
             return reply.error(Errno::EIO);
         };
         let id = self.inode(ino);
         let volume = self.volume.clone();
-        self.runtime.spawn(async move {
+        self.runtime.spawn(priority::scope(priority, async move {
             let _slot = slot;
             let mut buf = vec![0; size as usize];
             match volume.read(id, offset, &mut buf).await {
                 Ok(n) => reply.data(&buf[..n]),
                 Err(error) => reply.error(errno(error)),
             }
-        });
+        }));
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
