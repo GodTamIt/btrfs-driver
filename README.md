@@ -1,17 +1,20 @@
 # btrfs-driver
 
-An experimental Btrfs driver for macOS, Windows and Linux. Native mounts are
-read-only. The Rust [transaction API](docs/TRANSACTIONS.md) can edit compact,
-offline image files.
+An experimental Btrfs driver for macOS, Windows and Linux. **Mounts default to
+read-only.** The driver reads subvolumes and snapshots from single devices
+and complete multi-device sets. [Writable mounts](docs/TRANSACTIONS.md#mounted-writes)
+can change existing files on supported single-device layouts. The Rust
+[transaction API](docs/TRANSACTIONS.md) also edits names and attributes offline.
 
-The driver reads subvolumes and snapshots from single devices and complete
-multi-device sets. Use disposable images or virtual disks. Keep every member
-unchanged until unmount. Do not use live filesystems, valuable data, or
-untrusted media.
+**Use only disposable images or virtual disks.** A writable mount changes its
+backing device in place. Never use valuable data, untrusted media, or a
+filesystem in use elsewhere. Keep every member dedicated to the driver
+until unmount. Physical-device support does not imply hardware validation.
 
-**Access is permissive by default.** Anyone who can access the mount can read
-its contents. Select [an access policy](docs/ARCHITECTURE.md#access-policy)
-to enforce Unix mode bits and POSIX access ACLs.
+**Access is permissive by default.** Anyone who can reach a writable mount
+can modify eligible files. Read-only mounts can enforce [Unix access
+policies](docs/ARCHITECTURE.md#access-policy). Writable mounts reject these
+policies rather than silently bypassing them.
 
 ## Rust API
 
@@ -42,43 +45,73 @@ for concurrency, buffer ownership, and cancellation.
 
 ## Native mounts
 
-| Host | Adapter | Verification |
-| --- | --- | --- |
-| macOS | [FSKit](crates/btrfs-fskit/README.md) | 🧪 Image reads, block-device callbacks and unsigned app build. Signed mounts are unverified. |
-| Windows | [WinFsp](crates/btrfs-winfsp/README.md) | ✅ WinFsp 2.1 mounts, reparse points, EAs, access checks and read-only virtual disk reads on Windows Server 2025. |
-| Linux | [FUSE](crates/btrfs-fuse/README.md) | ✅ Read-only mounts including arrays and snapshots, ACL checks, and virtual block device reads. |
+Use `--write` on FUSE or WinFsp and `-W` on FSKit to request writes explicitly.
+FUSE accepts an exclusive Linux block device or image. WinFsp accepts an
+image or a lockable single-partition Windows volume, not a whole physical
+disk for writing. FSKit uses one writable block resource.
+
+| Host    | Adapter                                 | Read verification                                              | Write verification                                                     |
+| ------- | --------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| macOS   | [FSKit](crates/btrfs-fskit/README.md)   | 🧪 Intel and Apple silicon callbacks and unsigned builds.      | 🧪 Write, truncate and reopen via callbacks. Signed mounts unverified. |
+| Windows | [WinFsp](crates/btrfs-winfsp/README.md) | ✅ Image mounts, reparse points, EAs, ACLs and a read-only VHD. | ✅ Image and a locked partition on a disposable VHD.                    |
+| Linux   | [FUSE](crates/btrfs-fuse/README.md)     | ✅ Images, arrays, snapshots, ACLs and virtual block devices.   | ✅ Image and virtual block mounts; Linux Btrfs remount.                 |
+
+✅ Native check passed · 🧪 Partial verification. Callback and build tests
+do not establish that an operating system mounted the filesystem.
 
 ## Btrfs feature status
 
-✅ Supported · 🟡 Partial · ⬜ Not implemented
+✅ Supported within the stated scope · 🟡 Partial · ⬜ Not implemented
 
-| Feature | Status | Scope |
-| --- | :---: | --- |
-| Volume discovery and superblock mirrors | ✅ | The newest valid copy supplies the label, UUID and capacity. |
-| Chunk mapping and device profiles | ✅ | SINGLE, DUP, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, RAID5 and RAID6 on complete sets. |
-| B-tree reads and metadata integrity | ✅ | Exact, predecessor, and range searches. Child identity, generation, level, and key bounds are checked against the parent. |
-| Verified metadata cache | ✅ | Per-volume Moka cache with a configurable byte target and shared concurrent loads. |
-| Directory traversal and lookup | ✅ | Nested directories, byte names, `.` and `..`. Host name restrictions apply. |
-| Inode metadata and timestamps | ✅ | Mode, numeric UID/GID, links, size, allocation, and nanosecond access, modification, change, and optional creation times. Host precision varies. |
-| Regular file reads | ✅ | Inline data, slices of shared extents, partial reads, sector boundaries, and EOF. |
-| Sparse files and preallocation | ✅ | Gaps, explicit holes, and unwritten preallocation read as zeros. |
-| Data and metadata checksums | ✅ | CRC32C, xxHash64, SHA-256, and BLAKE2b-256. No unchecked file data. |
-| Hard links and symbolic links | ✅ | Shared inode identity and raw inline targets. WinFsp exposes confined links as native reparse points. |
-| Special files | ⬜ | No device nodes, FIFOs, or sockets. |
-| Extended attributes | ✅ | Read `user.*` names and binary values. Windows EAs have [name and size limits](crates/btrfs-winfsp/README.md#extended-attributes). |
-| ACLs and security labels | 🟡 | Preserve POSIX access and default ACLs. Optional fixed credentials or Windows SID mappings. No security label enforcement. |
-| Subvolumes and snapshots | 🟡 | Read default, explicit and nested roots, including existing snapshots. No creation, deletion or rollback. FSKit selects the default root. |
-| Transparent compression | ✅ | Replaceable decoders: `zlib-rs`, `zenzstd` and Btrfs-framed LZO. New extents are uncompressed. |
-| Multiple devices and recovery | 🟡 | Explicit members, mirror retries and verified parity recovery, including two bad stripes on RAID6. No degraded assembly, replacement or hotplug. |
-| Disk and partition inputs | 🟡 | Explicit Linux and Windows device paths. FSKit uses one read-only whole device. No partition scanning. |
-| Writes, copy-on-write and transactions | 🟡 | [Offline image edits](docs/TRANSACTIONS.md): create files, overwrite, extend, truncate, commit or abort. No writable mounts, raw devices, arrays or snapshots. |
-| Log replay and crash recovery | ⬜ | A pending log prevents the volume from opening. |
-| Reflinks, cloning and deduplication | 🟡 | Reads shared ranges. No clone or deduplication operations. |
-| Free-space management, discard and zoned storage | 🟡 | Allocate from verified free extents in existing SINGLE and DUP chunks. No chunk creation, trim or zoned writes. |
-| Quotas and qgroups | ⬜ | No accounting or enforcement. |
-| Send and receive | ⬜ | No replication streams. |
-| Scrub, repair and balance | ⬜ | Reads verify checksums but never rewrite replicas. |
-| Defragmentation, resizing and conversion | ⬜ | No maintenance operations. |
+### Device profiles and recovery
+
+| Profile                 | Read | Write | Recovery on a complete set                                                                                |
+| ----------------------- | ---- | ----- | --------------------------------------------------------------------------------------------------------- |
+| SINGLE                  | ✅    | 🟡    | No redundancy. One member for writes.                                                                     |
+| DUP                     | ✅    | 🟡    | Retry another physical copy. Writes require agreement and update both copies.                             |
+| RAID0                   | ✅    | ⬜    | Stripe mapping without redundancy.                                                                        |
+| RAID1, RAID1C3, RAID1C4 | ✅    | ⬜    | Retry verified mirrors, including three- and four-copy layouts.                                           |
+| RAID10                  | ✅    | ⬜    | Retry a mirror within the striped pair.                                                                   |
+| RAID5                   | ✅    | ⬜    | Rotating P parity. Reconstruct the requested stripe after one failed or corrupt read.                     |
+| RAID6                   | ✅    | ⬜    | Rotating P/Q parity. Recover a requested stripe unit despite a second bad stripe, up to 255 data stripes. |
+
+**All members are required at open.** The driver checks each candidate against
+the original checksum or metadata constraints. RAID6 double recovery requires
+the requested range to fit one stripe unit; failed multi-sector data reads
+retry by sector. Reconstruction returns verified bytes without repairing the
+device. There is no degraded assembly, parity writing, parity scrub, rebuild,
+device add/remove/replace or hotplug. System, metadata and data chunks can
+use different profiles. See [array fixtures](docs/ARRAY_FIXTURES.md).
+
+### Filesystem operations and formats
+
+| Feature                        | Status | Scope                                                                                                                                       |
+| ------------------------------ | :----: | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Superblocks and members        | ✅      | Select a verified generation across explicitly supplied members. No automatic device discovery.                                             |
+| B-trees and cache              | ✅      | Exact, predecessor and range lookup. Verify ownership, key bounds, generation and checksums. Coalesce cache misses.                         |
+| Checksums                      | ✅      | CRC32C, xxHash64, SHA-256 and BLAKE2b-256 for data, metadata and superblocks. No unchecked data reads.                                      |
+| Files and directories          | ✅      | Raw byte names, lookup, `.` and `..`, enumeration, stable inode handles, partial reads and EOF.                                             |
+| Inodes and timestamps          | ✅      | Read Unix UID, GID, mode, link count, allocation and timestamps with nanoseconds. Host precision varies.                                    |
+| Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |
+| Sparse files and preallocation | 🟡     | Read gaps, holes and unwritten extents as zeros. Writes materialize gaps. No fallocate or hole punching.                                    |
+| Compression                    | 🟡     | Replaceable readers for zlib (`zlib-rs`), Zstandard (`zenzstd`) and Btrfs-framed LZO. No compressed writes.                                 |
+| Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links only in offline transactions.                    |
+| Extended attributes            | 🟡     | Read binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes). Offline set and remove.            |
+| Permissions and ACLs           | 🟡     | Preserve Unix metadata. Read-only mounts support fixed credentials or explicit Windows SID mappings. No ACL editing.                        |
+| Subvolumes                     | 🟡     | Read default, explicit and nested roots. FSKit selects the default. No creation, deletion or default-root changes.                          |
+| Snapshots                      | 🟡     | Read existing read-only and writable snapshots, including deleted-source trees and nested stubs. No snapshot edits or rollback.             |
+| Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Retain unaffected data and unchanged filesystem and checksum leaves.                                         |
+| Mounted writes                 | 🟡     | Existing files only. One commit per write or truncate; 8 MiB replacement-window budget, not a file size ceiling.                            |
+| Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No subvolume operations.                    |
+| Space management               | 🟡     | Use existing SINGLE or DUP chunks, skinny metadata and extent-based free space. Retire old extents after publication.                       |
+| Reflinks and deduplication     | 🟡     | Read shared extents. No cloning, shared-extent edits or duplicate-range merging.                                                            |
+| Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit mirror recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition. |
+| Tree log and replay            | ⬜     | A pending log prevents opening. No automatic repair or log replay.                                                                          |
+| Special files and inode flags  | 🟡     | List FIFO, socket, device and NODATASUM metadata. No device activation, unchecked file reads or flag changes.                               |
+| Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
+| Quotas and replication         | ⬜     | No qgroup or simple-quota accounting, send or receive.                                                                                      |
+| Maintenance                    | ⬜     | No scrub, repair, balance, relocation, defragmentation, resize, filesystem conversion or label changes.                                     |
+| Additional storage formats     | ⬜     | No mixed data/metadata chunks, zoned allocation, seed/sprout handling, extent tree v2, RAID stripe tree or discard.                         |
 
 See [read-only filesystem requirements](docs/BRINGUP.md) and
 [driver interfaces](docs/ARCHITECTURE.md). [btrfs-diskformat] defines the
@@ -96,13 +129,14 @@ cargo run --locked -p btrfs-conformance -- check target/fixtures
 
 [Native validation](docs/VALIDATION.md) covers prerequisites, native mount commands
 and what CI verifies. The same suite checks names, file sizes, byte ranges and EOF
-through the Rust reader and each mount. Mount tests use disposable copies, try
-creation and truncation, and compare image hashes after unmount. The separate
+through the Rust reader and each mount. Read-only tests require unchanged
+hashes. Writable tests use separate disposable copies and reopen committed data. The separate
 [compatibility matrix](docs/READ_COMPATIBILITY.md) covers all 16 combinations
 of checksum and compression settings. [Array fixtures](docs/ARRAY_FIXTURES.md)
 exercise populated RAID sets and snapshots, including a deleted source.
-[Differential fuzzing](docs/FUZZING.md) compares seeded read and write
-workloads against Linux Btrfs in a disposable guest.
+[Differential fuzzing](docs/FUZZING.md) compares seeded read, write and
+namespace workloads against Linux Btrfs in a disposable guest. CI runs the
+array and snapshot tests plus all five differential profiles.
 
 ## Development
 
@@ -117,6 +151,7 @@ just compat-images        # generate target/compat on Linux
 just check-compat         # read target/compat on any host
 just test-mount           # opt-in; see native prerequisites above
 just fuzz target/fuzz     # opt-in; x86_64 NixOS, new output directory
+just test-block-write target/block-write  # opt-in; private Linux guest
 ```
 
 Use `path:./nix` with versions of Nix whose libgit2 lacks SHA-256 support.

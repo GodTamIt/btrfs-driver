@@ -81,8 +81,9 @@ It requires neither the native driver runtime nor signing credentials.
 
 Mount tests are OS-gated and ignored by normal `cargo test`. Set an **absolute**
 fixture path: Cargo starts integration tests in the package directory. The
-runner copies and verifies each image, mounts it, runs the same content checks,
+read-only runner copies and verifies each image, mounts it, checks contents,
 tests denial of creation and truncation, unmounts, and compares SHA-256 again.
+Separate writable checks use fresh private copies and reopen the changed files.
 The checks deliberately try writes. Use the test harness, never an existing mount.
 If a mount returns an error, the harness prints the retained test directory.
 Confirm that any attachment is detached before deleting that directory.
@@ -103,7 +104,22 @@ Without `BTRFS_FIXTURES` the Linux test generates a temporary pair. Linux-only
 tests check non-UTF-8 filenames, exact `errno` values, concurrent file reads,
 and independent directory streams. The access tests require `setfacl` from
 `acl`. The compatibility mount requires `getfattr` from `attr`.
-See the [FUSE guide](../crates/btrfs-fuse/README.md) for manual mounting.
+The writable test overwrites, truncates and extends an existing file, then
+checks the unmounted image with `btrfs check`. See the
+[FUSE guide](../crates/btrfs-fuse/README.md) for manual mounting.
+
+On an x86_64 NixOS host with the [array guest prerequisites](ARRAY_FIXTURES.md),
+exercise the Linux block path without exposing host disks:
+
+```sh
+scratch=$(mktemp -d /tmp/btrfs-block.XXXX)
+nix develop path:./nix -c just test-block-write "$scratch/guest"
+```
+
+Linux populates the virtual disk. The exclusive FUSE open must fail while it
+is mounted. After unmount, the guest writes through both names of a hard link,
+releases the device, sets it read-only, runs a full checksum check, then
+compares both files after a native Linux Btrfs remount.
 
 ### Windows
 
@@ -113,6 +129,7 @@ Use a local NTFS temporary directory and run in Developer PowerShell:
 ```powershell
 $env:BTRFS_FIXTURES = (Resolve-Path target/fixtures).Path
 cargo test --locked -p btrfs-winfsp --test mount -- --ignored --nocapture
+cargo test --locked -p btrfs-winfsp --test write -- --ignored --nocapture
 ```
 
 The test uses a temporary directory mount, not a drive letter. It closes the
@@ -149,8 +166,22 @@ image with Zstandard compression. Windows also attaches a fixed VHD containing
 `populated.img` read-only without a drive letter. The job verifies the attached
 device path, read-only flag and size before checking the files through the
 raw device backend. It detaches the VHD and compares its SHA-256 digest.
-The Mac job builds the unsigned Xcode
-project and runs the Rust callback tests.
+A second private VHD contains a partition. The writable test checks disk and
+partition identity and geometry, uses the attached volume GUID, writes through
+WinFsp, restores the original payload, then verifies the reopened filesystem.
+The Intel and Apple silicon Mac jobs build the unsigned Xcode project and run the Rust callback tests
+including a private image write, truncate, flush and reopen.
 An FSKit mount requires a signed, registered extension. The hosted macOS job
 does not mount either image. See [native mounts](../README.md#native-mounts)
 for verification status.
+
+The separate Linux guest job runs the complete array suite and five seeded
+workloads with a pinned kernel and matching modules. It requires neither
+host mounts nor a privileged runner. Reproduce it on x86_64 Linux with:
+
+```sh
+scratch=$(mktemp -d /tmp/btrfs-guests.XXXX)
+nix develop path:./nix -c scripts/ci-guest.sh "$scratch/results"
+```
+
+A failing job uploads sparse images and traces as `btrfs-guest-failure`.

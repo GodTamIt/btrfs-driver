@@ -49,8 +49,9 @@ to preserve the scheduling hint across a worker handoff.
 
 A queued metadata load inherits the highest priority of its active waiters,
 including through snapshot reference checks. Completion and cancellation
-withdraw donations. Workers select the most urgent admitted job, FIFO among
-equals, and serve the oldest after 15 bypasses. A running transfer is not
+withdraw donations. Waiting submitters compete for a free slot by live priority.
+Workers select admitted jobs by the same rule. Both stages serve equal priorities
+in arrival order and the oldest after 15 bypasses. A running transfer is not
 preempted. Linux workers use best-effort I/O priorities, Windows uses relative
 thread priorities, and macOS can boost interactive work to user-initiated QoS.
 These are hints, not deadlines or real-time guarantees. If the OS refuses a
@@ -202,9 +203,21 @@ base `Volume`. Regular-file readers hold shared locks. The editor requires
 replica agreement from the bootstrap chunk tree onward. Unlike a read-only
 mount, it cannot choose a preferred history when replicas differ.
 
-The transaction owns staged bytes by inode, separate from verified cached
-blocks. `Catalog` reconstructs live references and compares them with the
-extent, free-space, block group and device indexes. `Allocation` reserves only
+The transaction owns one replacement interval per edited inode, separate
+from verified cached blocks. It extends each interval to cover whole original
+extent references. Unrelated data, checksums and allocation references stay
+in place. Filesystem and checksum trees retain verified leaves whose complete
+key and payload sequences are unchanged. Parent pointers retain their original
+generations for those children. The new root and changed leaves are written
+elsewhere.
+
+Allocation indexes describe their own blocks. The planner reserves a candidate
+layout from the original free pool, regenerates the extent, group and free-space
+trees, and compares the resulting block counts with the reservations. A cycle
+or an exhausted iteration budget fails before writing.
+
+`Catalog` reconstructs live references and compares them with the extent,
+free-space, block group and device indexes. `Allocation` reserves only
 previously free ranges. An aborted reservation never reaches disk. Retired
 blocks become eligible for reuse only in a subsequent generation.
 
@@ -212,6 +225,31 @@ blocks become eligible for reuse only in a subsequent generation.
 write starts. `CommitTarget` accepts positional writes and explicit durability
 barriers. One worker retains the locked file throughout publication, including
 when the caller cancels its future. Reopening creates a new cache and namespace.
+
+The offline editor holds one staged directory graph. It checks both directory
+indexes, ordinary inode references, parent reachability, link counts and sizes
+before admitting mutations. A move validates both parents, the destination and
+the source before changing an edge. The commit rebuilds every name index from
+the same graph and retires a file's data on last unlink.
+
+## Writable mounts
+
+`Mount` accepts a read-only `Volume`, an exclusively opened path, or a host
+`WriteDevice`. The writable path maintains exactly one active transaction
+under an asynchronous writer lock. A reader pins one generation until its
+final await. A writer serializes placement, data change, publication and reopen,
+but readers can still use the old generation during the device flushes. The
+handoff drains all old readers before the next transaction can reuse blocks.
+The mounted namespace is fixed: each reopened volume registers the same
+validated inode handles, including hard links. `Mount::check_write` checks
+eligibility at open; the mutation checks again under the writer lock.
+
+`WriteDevice` extends `ReadDevice` with synchronous full writes and barriers
+on a dedicated worker. The adapter owns resource lifetime and any alignment,
+exclusivity or host flush requirements. Raw file backends submit whole aligned
+transfers. The publication plan is independent of the device API. A publication
+guard fences the mount after uncertain completion or cancellation. No new
+operation can observe the old generation once the handoff completes.
 
 ## Host adapters
 
@@ -225,7 +263,8 @@ The adapters do not parse disk records. Each adapter translates host requests
 into volume operations and maps the result to the host’s completion convention.
 FUSE and WinFsp run deferred requests on a Tokio runtime per mount. The FSKit
 C interface waits for completion on the calling thread. A dedicated worker
-serializes Swift block reads and exits before the device context is released.
+serializes Swift block reads, writes and flushes. Writable callbacks retain
+the device context until the last worker operation finishes.
 
 ## Interface invariants
 

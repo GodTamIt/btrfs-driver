@@ -1,14 +1,49 @@
-# Offline image transactions
+# Writes and transactions
 
-Use `Transaction::open_image` only on a disposable, unmounted, regular file.
-It **changes that file in place**. Keep a separate original. Never supply a live
-filesystem, disk, partition, or image containing valuable data. The editor is
-not a repair tool. Keep all other programs off the image until the operation
-finishes. Unix file locks are advisory.
+**Use disposable media only.** Writes change the supplied storage in place.
+Keep an independent original. Do not use live filesystems, personal data or
+untrusted images. Dedicate the storage to one driver until close. File locks
+are advisory on Unix, and no local lock can exclude other hosts.
 
-`Volume`, `ReadDevice`, FSKit, WinFsp and FUSE remain read-only. The editor
-operates with the authority of the process that owns the image. It does not
-apply a mount's Unix credential or translate host security descriptors.
+## Mounted writes
+
+Native mounts are read-only unless explicitly opened for writing. A writable
+mount supports existing regular files: overwrite, append, zero extension,
+truncation and synchronization. It does not create, remove or rename paths.
+Programs that save by replacing a file with a temporary one need namespace
+operations and cannot save through these mounts.
+
+- [FUSE](../crates/btrfs-fuse/README.md): `--write` accepts a regular image
+  or an explicit Linux block device. The driver requests an exclusive kernel
+  claim and checks write protection. This does not stop arbitrary raw writers.
+- [WinFsp](../crates/btrfs-winfsp/README.md): `--write` accepts an image or
+  a lockable local volume covering one partition. Whole-disk writes, spanned
+  volumes and forced dismounts are not supported.
+- [FSKit](../crates/btrfs-fskit/README.md#writable-mounts): `-W` requires one
+  writable `FSBlockDeviceResource`. The caller must ensure exclusive use.
+  The extension uses synchronous metadata writes and flushes. It has no
+  hardware-cache control or independent exclusive-lock query.
+
+The driver uses host mount access as the security boundary. Writable opens
+do not accept fixed Unix credentials, SID mappings, other subvolumes or
+additional members. Never grant access to a writable mount on the assumption
+that the driver enforces the stored Unix credentials.
+
+`Mount::open_path` owns one lease across all generations. A host resource
+implements [`WriteDevice`](../crates/btrfs-driver/src/device/exclusive.rs)
+and enters through `Mount::open_device`. Device transfer granularity must be a
+power of two no greater than 4 KiB. A mounted write returns after publication,
+flush and verification of the reopened generation. Append and constrained
+writes evaluate EOF under the same lock as the mutation. Each request is a
+separate transaction; a series of writes from an application is not atomic.
+An uncertain publication, cancellation during commit or failed reopen
+fences the mount. Unmount and inspect a copy before proceeding.
+
+## Offline image edits
+
+Use `Transaction::open_image` on an unmounted, regular file. This API
+rejects device paths. The editor operates with the authority of the process
+that owns the image. `Volume` and `ReadDevice` alone never permit writes.
 
 ## Edit a file
 
@@ -40,40 +75,63 @@ async fn edit(path: &Path) -> Result<u64, WriteError> {
 }
 ```
 
-For an existing file, obtain the handle with `tx.base().lookup(root, name)`.
-`base()` always observes the original generation. `tx.read` sees staged data,
-including changes made through another hard link. Use the returned handle to
-edit a new file; it is not in the base directory. A write beyond EOF fills
-the gap with zeros. Truncation discards the removed bytes even if the file is
+Use `tx.lookup(parent, name)` and `tx.entries(parent)` for the staged directory.
+`tx.base()` observes the original generation. `tx.read` sees staged data,
+including changes made through another hard link. An inode handle survives a
+rename; removing its last name invalidates the handle in that transaction.
+A write beyond EOF fills the gap with zeros. Truncation discards the removed bytes even if the file is
 extended again. The writer stores short files inline and larger files as
-whole, uncompressed, checksummed extents. It does not preserve sparse layout.
+uncompressed, checksummed runs of up to 128 KiB. An edit can materialize
+holes within the modified interval. Unrelated extents keep their addresses.
 
 Call `tx.abort()` or drop the uncommitted transaction to discard all edits.
 A failed staging operation does not discard earlier successful operations.
 To require a whole batch to succeed, propagate each staging error before
 calling `commit`. Reopen the image after commit and obtain new handles.
 
+## Stage namespace changes
+
+Create directories with `create_dir` and regular files with `create_file`.
+Pass numeric UID, GID and the low nine permission bits. Use `hard_link` for
+additional names of regular files. `symlink` stores a raw, nonempty Unix target
+of up to 2,048 bytes without a NUL. `read_link` returns the target without
+following it. `rename` can replace another non-directory or an empty directory
+of the same kind. Moving a directory into itself or a descendant fails.
+`unlink` never follows a link; `remove_dir` requires an empty directory.
+
+`set_xattr` and `remove_xattr` change only `user.*` attributes of files and
+directories. `get_xattr` distinguishes empty values from absent names.
+Colliding hashes share a packed item. Each item, including all the names in
+a collision or hard-link bucket, must fit one leaf. Attribute payload growth
+is bounded to 8 MiB per transaction, separately from staged file data.
+
 ## Eligibility and limits
 
-- Supply one regular file exactly the size of the formatted member, with at
+- Supply a device or image exactly the size of the formatted member, with at
   least two matching valid superblocks. A pending log prevents opening.
 - Use a clean top-level filesystem without snapshots, additional subvolumes,
   shared data extents, quotas or relocation in progress. Require skinny
   metadata, an extent-based valid free space tree and SINGLE or DUP chunks.
   The block group index can be separate or part of the extent tree.
-- Filesystem and checksum trees can have one internal level and at most 256
-  blocks each. The other trees must fit one leaf each. The editor admits at
-  most 65,536 items per tree and 65,536 checksummed sectors. These limits also
-  apply to the new generation.
-- Stage at most 8 MiB of file contents per transaction. Budget for the entire
-  resulting file, not just the modified bytes. Each new regular data extent
-  needs one contiguous free run. Copy-on-write also requires room for new
-  metadata before any old space is released.
-- Create regular files in existing directories. Supply numeric UID, GID and
-  permission bits explicitly. Protected files, set-ID files, default ACL
-  inheritance and directory hash collisions are not writable. Existing user
-  attributes and access ACLs are preserved. The editor does not change links,
-  security metadata, directory structure or subvolume roots by name.
+- The chunk tree must fit one leaf. The other trees can have one internal
+  level and up to 256 blocks each, subject to the node's pointer capacity.
+  Allocation and free-space indexes must fit after including their own
+  reservations. A layout that cannot stabilize fails before writing.
+  The editor admits at most 65,536 items per tree and 65,536 checksummed
+  sectors. These limits also apply to the new generation.
+- Stage at most 8 MiB of replacement bytes per transaction. The budget is
+  for one contiguous window per edited file, not the entire file. It includes
+  unchanged bytes within touched extents and gaps between disjoint edits.
+  A small write within a large original extent can exceed the budget. A
+  truncation need not stage data past the new EOF. Each new data run needs
+  contiguous free space, and new metadata must fit before old space is freed.
+- Only regular files, directories and inline symlinks are accepted. The
+  writer checks directory sizes and parentage, link counts, hash buckets,
+  directory indexes and ordinary inode references. Extended inode references
+  and noncanonical index layouts are unsupported.
+- Protected inodes, set-ID files, default ACL inheritance, non-inline compressed
+  data, preallocated ranges and shared or sliced data extents prevent the
+  corresponding edits or writable open. Access ACLs remain byte-for-byte intact.
 
 ## Publication and failures
 
@@ -96,6 +154,26 @@ inspect a copy read-only. The reader can recover a generation from a valid
 mirror. The writer refuses divergent mirrors. A returned flush depends on the
 host filesystem and storage honoring the durability request.
 
+## Interrupted publication
+
+Ordinary writable opens never repair metadata. If a previous commit stopped
+**between complete superblock writes**, work on a separate disposable copy:
+
+```rust
+async fn recover() -> Result<u64, btrfs_driver::MountError> {
+    btrfs_driver::Mount::repair_mirrors("scratch.img").await
+}
+```
+
+The primary must be newest. All stale mirrors must be valid and agree at
+exactly the preceding generation. The driver checks both sets of roots and
+allocation indexes, reproduces the expected superblock transition, and
+verifies every current data checksum, including replica agreement. It flushes
+before updating stale secondary copies and flushes each one separately. It
+does not change the primary or increment the generation. A matching set needs
+no repair. Torn mirrors, damaged data, unrelated histories and an invalid
+primary are not repaired.
+
 ## Verification
 
 Run `cargo test -p btrfs-driver --test transaction` on Linux with `btrfs-progs`.
@@ -106,5 +184,7 @@ superblocks. These simulations do not establish hardware power-loss safety.
 
 Use [the native image check](VALIDATION.md#validate-an-offline-commit) for the
 host file backend. Use [the Linux transaction oracle](FUZZING.md#transaction-oracle)
-to replay a seed on two independently formatted filesystems, check every batch
-and mount the resulting driver image with Linux Btrfs.
+to replay file and namespace operations on two independently formatted
+filesystems, check every batch and mount the resulting driver image with
+Linux Btrfs. The [virtual block test](VALIDATION.md#linux) checks writes to a
+claimed block device through FUSE.

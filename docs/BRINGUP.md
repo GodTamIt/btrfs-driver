@@ -2,6 +2,7 @@
 
 The reader opens a complete, stable set of Btrfs members at one generation.
 Opening a volume does not replay a log, perform repairs, or modify any member.
+[Writable mounts and offline edits](TRANSACTIONS.md) have additional requirements.
 
 ## Opening a volume
 
@@ -28,7 +29,9 @@ raw targets through `read_link`. The shared reader does not follow links.
 
 Reads return inline data, decoded or uncompressed extent data, or zeros for
 holes and unwritten preallocation. A read that crosses EOF returns only the
-available bytes. A read at or beyond EOF
+available bytes. FIFOs, sockets, device nodes and files without data checksums
+remain visible in listings. Reading their contents is unsupported; no disk
+record opens a host device. A regular checked read at or beyond EOF
 returns zero bytes. A checksum failure on all available copies fails the read.
 
 ## Acceptance tests

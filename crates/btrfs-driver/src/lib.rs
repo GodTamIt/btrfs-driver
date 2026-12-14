@@ -1,5 +1,6 @@
-//! Read Btrfs subvolumes and snapshots. Use [`Transaction`] for explicit
-//! copy-on-write edits to supported, offline image files.
+//! Read Btrfs subvolumes and snapshots. Use [`Transaction`] to edit names,
+//! attributes and data in offline images, or [`Mount`] for durable file
+//! updates on an exclusive device. All [`Volume`] operations are read-only.
 //!
 //! [`Volume::open`] accepts any [`ReadDevice`]. The device must remain unchanged
 //! for the lifetime of the volume. [`Volume::open_image`] opens an image file
