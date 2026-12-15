@@ -134,6 +134,41 @@ impl Image {
 }
 
 #[tokio::test]
+async fn writable_eof_must_cover_all_but_final_sector_padding() {
+    for size in [4096, 1_u64 << 63] {
+        let image = Image::new().await;
+        let mut tx = Transaction::open_image(image.file.path()).await.unwrap();
+        let id = tx
+            .create_file(tx.base().root(), b"file", 1, 1, 0o600)
+            .await
+            .unwrap();
+        tx.write(id, 0, &[7; 16384]).await.unwrap();
+        tx.commit().await.unwrap();
+        let file = image.file.as_file();
+        let bytes = read(file, PRIMARY_SUPERBLOCK_ADDR, size_of::<SuperBlock>());
+        let sb = SuperBlock::try_read_from_bytes(&bytes).unwrap();
+        let mut leaf = read(file, image.chunks[0], NODE);
+        let (key, metadata) = chunk(&mut leaf, AllocationType::METADATA);
+        let root = copies(sb.root.get(), key, metadata);
+        let mut roots = read(file, root[0], NODE);
+        let (_, bytes) = item(&mut roots, |key, _| {
+            key.objectid.get() == FS_TREE_OBJECTID && key.key_type == KeyType::RootItem as u8
+        });
+        let fs = RootItem::read_from_bytes(bytes).unwrap();
+        let leaves = copies(fs.bytenr.get(), key, metadata);
+        image
+            .reject(&leaves, |leaf| {
+                let (_, bytes) = item(leaf, |key, bytes| {
+                    key.key_type == KeyType::InodeItem as u8
+                        && InodeItem::read_from_bytes(bytes).unwrap().size.get() == 16384
+                });
+                InodeItem::mut_from_bytes(bytes).unwrap().size = size.into();
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
 async fn divergent_root_leaf_copies() {
     let image = Image::new().await;
     image

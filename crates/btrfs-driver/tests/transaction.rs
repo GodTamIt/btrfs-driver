@@ -377,6 +377,29 @@ async fn stages_aliases_and_publishes_one_generation() {
 }
 
 #[tokio::test]
+async fn punching_through_partial_eof_releases_the_final_reserved_sector() {
+    let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let id = tx
+        .create_file(tx.base().root(), b"reserved", 1, 1, 0o600)
+        .await
+        .unwrap();
+    tx.preallocate(id, 0, 5000, false).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let id = tx.lookup(tx.base().root(), b"reserved").unwrap();
+    assert_eq!(tx.metadata(id).unwrap().allocated, 8192);
+    tx.punch_hole(id, 0, 8192).await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    let meta = tx
+        .metadata(tx.lookup(tx.base().root(), b"reserved").unwrap())
+        .unwrap();
+    assert_eq!((meta.size, meta.allocated), (5000, 0));
+}
+
+#[tokio::test]
 async fn reservations_survive_reopen_partial_writes_and_eof_changes() {
     let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

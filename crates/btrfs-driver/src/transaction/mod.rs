@@ -294,6 +294,8 @@ impl Transaction {
     async fn stage(&mut self, id: InodeId, mut at: Range<u64>, change: Change<'_>) -> Result<()> {
         let number = self.number(id)?;
         let meta = self.writable_file(id)?;
+        // A punch can cover reserved sectors past the final visible byte.
+        let requested_end = at.end.min(1 << 63);
         let size = match change {
             Change::Write(_) => at.end.max(meta.size),
             Change::Resize => at.end,
@@ -325,7 +327,11 @@ impl Transaction {
         let previous = self.edits.get(&number);
         let shrink = matches!(change, Change::Resize) && size < meta.size;
         // A shrinking truncate also retires reservations beyond the old EOF.
-        let end = if shrink { i64::MAX as u64 } else { at.end };
+        let end = if shrink {
+            i64::MAX as u64
+        } else {
+            requested_end
+        };
         let (mut edit, mut data) = self.catalog.replacement(
             number,
             at.start.min(meta.size)..end,
@@ -375,7 +381,12 @@ impl Transaction {
             .sum();
         let mut available = LIMIT.saturating_sub(other);
         let regions = files::regions(data, size, sector, punch.clone());
-        edit.reserve(&regions, sector, shrink, punch.clone())?;
+        edit.reserve(
+            &regions,
+            sector,
+            shrink,
+            punch.as_ref().map(|hole| hole.start..requested_end),
+        )?;
         for range in regions {
             let len = usize::try_from(range.end - range.start).map_err(|_| WriteError::NoSpace)?;
             if len > available {

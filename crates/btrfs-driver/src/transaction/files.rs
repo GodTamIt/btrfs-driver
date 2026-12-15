@@ -337,7 +337,9 @@ impl Catalog {
                     // without owning any file extents.
                     current = match inode.mode.get() & 0o170000 {
                         0o040000 => None,
-                        0o100000 => Some((number, inode.size.get(), inode.nbytes.get())),
+                        0o100000 if inode.size.get() <= i64::MAX as u64 => {
+                            Some((number, inode.size.get(), inode.nbytes.get()))
+                        }
                         0o120000 => {
                             let link = files
                                 .get(&(number, KeyType::ExtentData as u8, 0))
@@ -362,6 +364,13 @@ impl Catalog {
                     }
                     let item =
                         FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+                    // A whole written extent may include final-sector padding,
+                    // but never an unverified sector beyond the visible file.
+                    if item.extent_type == FileExtentType::Regular
+                        && offset + item.num_bytes.get() > size.next_multiple_of(store.sector)
+                    {
+                        return Err(WriteError::Unsupported);
+                    }
                     let address = item.disk_bytenr.get();
                     if address == 0 {
                         continue;
