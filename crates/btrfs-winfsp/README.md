@@ -45,7 +45,7 @@ Each mount uses one Tokio runtime and configures WinFsp for up to 100 pending
 requests. File reads fill WinFsp's buffers directly. The host waits for pending
 callbacks to finish before it unmounts.
 
-## Write existing files
+## Writable mounts
 
 `btrfs-winfsp --write IMAGE MOUNTPOINT` **changes the backing storage in place**.
 Use a private copy of a disposable image and restrict access to the mount.
@@ -60,9 +60,9 @@ It rejects whole Windows disks, busy volumes and unsupported layouts without
 falling back to a read-only mount. Keep all other writers off the storage,
 including writers on other hosts. See [transaction limits](../../docs/TRANSACTIONS.md#eligibility-and-limits).
 
-Open an existing regular file to overwrite bytes, append, truncate or extend
-it. Extensions read as zeros until written. The driver commits each modifying
-request before reporting success and updates the modification and change
+Create or open a regular file to overwrite bytes, append, truncate or extend
+it. Extensions read as zeros until written. The driver commits each data
+change before reporting success and updates the modification and change
 times. WinFsp bypasses the file cache on these mounts. File and volume flushes
 check durability. On Enter or EOF the host drains pending requests and checks
 for commit failures before releasing the lock. After an I/O failure, inspect a
@@ -76,10 +76,27 @@ The driver updates change time itself. [User EAs](#extended-attributes) are
 writable on these same objects. Already open handles, including other names
 of a hard-linked file, see committed timestamps and EAs.
 
-Creation, deletion, rename, supersede, preallocation, and changes to security,
-reparse points or Windows file attributes are not supported.
-Applications that save by creating and renaming a temporary file cannot use
-this mode. Writable mounts report free logical data bytes in existing chunks.
+New files and directories take the parent directory's Unix UID and GID,
+with mode `0600` for files and `0700` for directories, subject to the
+parent's default ACL.
+WinFsp's automatic security descriptor does not become a Unix ACL. An
+explicit security descriptor, initial EAs, reparse data, allocation requests
+or delete-on-open flags cause creation to fail before any name is added.
+Supersede, preallocation and changes to Windows security, reparse points or
+DOS attributes are not supported.
+
+Rename files or directories within the mount. A rename can atomically replace
+a closed regular file with another file. It cannot replace a directory or a
+second name for the source inode. The mount root, reparse points and directories
+on the configured `--symlink-root` path cannot be renamed or deleted.
+
+Use `DeleteFile` or `RemoveDirectory` to remove a file name or empty directory.
+The delete disposition can be cancelled. WinFsp defers removal until the last
+handle to that name is cleaned up; other hard links remain usable. Windows
+cannot report an error from cleanup. If removal fails, the adapter logs it and
+reports an error on subsequent flushes and unmount. POSIX-style unlink and
+`FILE_FLAG_DELETE_ON_CLOSE` are not supported. Writable mounts report free
+logical data bytes in existing chunks.
 
 Directory enumeration retains one listing per open handle. Resuming a scan
 returns the original entries and sizes. Restart the scan or open the directory
@@ -164,12 +181,13 @@ To check writes separately, keep the same `BTRFS_FIXTURES` and run:
 cargo test --locked -p btrfs-winfsp --test write -- --ignored --nocapture
 ```
 
-This test seeds a hard link on a private copy of `populated.img` and mounts
+This test seeds hard links and a symlink on a copy of `populated.img` and mounts
 only that copy. It checks locking, write and truncate visibility across
 handles, append, unbuffered I/O, flush, timestamp and multi-record binary EA
-edits across aliases and on a directory, rejection of invalid batches and
-namespace changes, and a read-only reopen after unmount. It verifies the
-original fixtures again afterwards. It does not test a real disk or volume.
+edits across aliases and on a directory, rejection of invalid batches,
+creation, rename, replacement, delete cancellation, final cleanup and a
+read-only reopen after unmount. It verifies the original fixtures again
+afterwards. It does not test a real disk or volume.
 
 ## Manual drive-letter mount
 

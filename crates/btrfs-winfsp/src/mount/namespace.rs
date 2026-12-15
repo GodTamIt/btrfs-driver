@@ -1,0 +1,497 @@
+use std::{collections::HashMap, sync::Arc};
+
+use btrfs_driver::{Error, InodeId, Kind};
+use widestring::U16CStr;
+use windows::{
+    Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_BY_FILE_ID,
+        FILE_OPEN_IF, FILE_OVERWRITE_IF,
+    },
+    Win32::{
+        Foundation::{
+            STATUS_ACCESS_DENIED, STATUS_DELETE_PENDING, STATUS_DIRECTORY_NOT_EMPTY,
+            STATUS_FILE_DELETED, STATUS_IO_DEVICE_ERROR, STATUS_NOT_SUPPORTED,
+            STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_PATH_NOT_FOUND,
+        },
+        Storage::FileSystem::{
+            DELETE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        },
+    },
+};
+use winfsp::{Result, constants::FspTransactKind, filesystem::FileSystemContext};
+
+use super::{Access, Btrfs, Handle, Node, status, visible, write_status};
+
+/// Hard links share data and EA sizes, but only handles opened through the
+/// same name follow its rename and share its delete disposition.
+#[derive(Default)]
+pub(super) struct State {
+    /// Packed EA sizes changed since open, shared by all names of an inode.
+    pub(super) sizes: HashMap<InodeId, u32>,
+    names: HashMap<InodeId, Vec<Binding>>,
+    cleanup_failed: bool,
+}
+
+struct Binding {
+    token: Arc<()>,
+    path: String,
+    pending: bool,
+}
+
+impl State {
+    /// Registers a writable mount's handle while the name is still locked.
+    pub(super) fn open(&mut self, id: InodeId, path: String) -> Result<Arc<()>> {
+        if let Some(binding) = self
+            .names
+            .get(&id)
+            .and_then(|names| names.iter().find(|binding| binding.path == path))
+        {
+            if binding.pending {
+                return Err(STATUS_DELETE_PENDING.into());
+            }
+            return Ok(Arc::clone(&binding.token));
+        }
+        Ok(self.register(id, path))
+    }
+
+    fn register(&mut self, id: InodeId, path: String) -> Arc<()> {
+        let token = Arc::new(());
+        self.names.entry(id).or_default().push(Binding {
+            token: Arc::clone(&token),
+            path,
+            pending: false,
+        });
+        token
+    }
+
+    /// Close can arrive after a name has been removed and reused.
+    pub(super) fn close(&mut self, id: InodeId, token: Arc<()>) {
+        if let Some(names) = self.names.get_mut(&id) {
+            drop(token);
+            names.retain(|binding| Arc::strong_count(&binding.token) > 1);
+            if names.is_empty() {
+                self.names.remove(&id);
+            }
+        }
+    }
+
+    fn binding(&mut self, handle: &Handle, path: &str) -> Result<&mut Binding> {
+        let token = handle.token.as_ref().ok_or(STATUS_ACCESS_DENIED)?;
+        self.names
+            .get_mut(&handle.node.id)
+            .and_then(|names| {
+                names
+                    .iter_mut()
+                    .find(|b| Arc::ptr_eq(&b.token, token) && b.path == path)
+            })
+            .ok_or_else(|| STATUS_FILE_DELETED.into())
+    }
+
+    /// Return the current spelling, not a stale path captured before a rename.
+    pub(super) fn path(&self, handle: &Handle) -> Result<&str> {
+        let token = handle.token.as_ref().ok_or(STATUS_ACCESS_DENIED)?;
+        self.names
+            .get(&handle.node.id)
+            .and_then(|names| names.iter().find(|b| Arc::ptr_eq(&b.token, token)))
+            .map(|b| b.path.as_str())
+            .ok_or_else(|| STATUS_FILE_DELETED.into())
+    }
+
+    fn check_parent(&self, id: InodeId) -> Result<()> {
+        if self
+            .names
+            .get(&id)
+            .is_some_and(|names| names.iter().any(|b| b.pending))
+        {
+            return Err(STATUS_DELETE_PENDING.into());
+        }
+        Ok(())
+    }
+
+    fn removed(&mut self, id: InodeId, path: &str, last: bool) {
+        if let Some(names) = self.names.get_mut(&id) {
+            names.retain(|binding| binding.path != path);
+            if names.is_empty() {
+                self.names.remove(&id);
+            }
+        }
+        if last {
+            self.sizes.remove(&id);
+        }
+    }
+
+    /// Cleanup has no status result. Keep its first failure visible to flush
+    /// and unmount even if a later publication succeeds.
+    pub(super) fn check_cleanup(&self) -> Result<()> {
+        if self.cleanup_failed {
+            return Err(STATUS_IO_DEVICE_ERROR.into());
+        }
+        Ok(())
+    }
+
+    /// Record an error that cannot be returned to the deleting caller.
+    pub(super) fn cleanup_error(&mut self) {
+        self.cleanup_failed = true;
+    }
+}
+
+/// A literal, mount-relative path. No stream syntax, dot components or Win32
+/// aliases may enter the namespace, including in a rename destination.
+pub(super) fn literal(path: &U16CStr) -> Result<String> {
+    let units = path
+        .as_slice()
+        .strip_prefix(&[u16::from(b'\\')])
+        .ok_or(STATUS_OBJECT_NAME_INVALID)?;
+    let path = String::from_utf16(units).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
+    if !path.is_empty()
+        && !path
+            .split('\\')
+            .all(|name| name.len() <= 255 && visible(name))
+    {
+        return Err(STATUS_OBJECT_NAME_INVALID.into());
+    }
+    Ok(path)
+}
+
+/// Reject compound creates that would require a second commit or discard
+/// requested metadata. WinFsp passes the disposition in the high byte.
+pub(super) fn create_kind(
+    options: u32,
+    attributes: u32,
+    allocation: u64,
+    extra: bool,
+) -> Result<Kind> {
+    let directory = options & FILE_DIRECTORY_FILE.0 != 0;
+    let allowed = (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL).0
+        | if directory {
+            FILE_ATTRIBUTE_DIRECTORY.0
+        } else {
+            0
+        };
+    if ![FILE_CREATE.0, FILE_OPEN_IF.0, FILE_OVERWRITE_IF.0].contains(&(options >> 24))
+        || options & FILE_OPEN_BY_FILE_ID.0 != 0
+        || directory && options & FILE_NON_DIRECTORY_FILE.0 != 0
+        || attributes & !allowed != 0
+        || allocation != 0
+        || extra
+    {
+        return Err(STATUS_NOT_SUPPORTED.into());
+    }
+    Ok(if directory {
+        Kind::Directory
+    } else {
+        Kind::File
+    })
+}
+
+impl Btrfs {
+    /// WinFsp calls CreatePrivateObjectSecurity even for ordinary creates.
+    /// Only the original request distinguishes a caller-supplied descriptor.
+    pub(super) fn check_create_security(&self) -> Result<()> {
+        // SAFETY: Create runs on the dispatcher thread. Check the tag before
+        // reading the union and retain no reference to the operation context.
+        #[allow(unsafe_code)]
+        let plain = unsafe {
+            self.with_operation_request(|request| {
+                if request.Kind != FspTransactKind::FspFsctlTransactCreateKind as u32 {
+                    return false;
+                }
+                let create = &request.Req.Create;
+                create.SecurityDescriptor.Offset == 0
+                    && create.SecurityDescriptor.Size == 0
+                    && create.NamedStream == 0
+            })
+        };
+        if plain != Some(true) {
+            return Err(STATUS_NOT_SUPPORTED.into());
+        }
+        Ok(())
+    }
+
+    /// Do not let a move or removal redirect the configured absolute-link root.
+    fn check_source(&self, handle: &Handle, path: &str) -> Result<()> {
+        self.check_metadata_write(handle, DELETE.0)?;
+        if path.is_empty()
+            || self.symlink_root.as_ref().is_some_and(|root| {
+                let mut prefix = root.split('/').filter(|name| !name.is_empty());
+                path.split('\\').all(|name| prefix.next() == Some(name))
+            })
+        {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
+        Ok(())
+    }
+
+    /// Resolve the parent without following a reparse point in either endpoint.
+    async fn parent<'a>(&self, path: &'a str) -> Result<(InodeId, &'a [u8])> {
+        if path.is_empty() {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
+        let (prefix, name) = path.rsplit_once('\\').unwrap_or(("", path));
+        let mut id = self.volume.root();
+        for part in prefix.split_terminator('\\') {
+            id = self
+                .volume
+                .lookup(id, part.as_bytes())
+                .await
+                .map_err(|error| {
+                    if error == Error::NotFound {
+                        STATUS_OBJECT_PATH_NOT_FOUND
+                    } else {
+                        status(error)
+                    }
+                })?;
+        }
+        Ok((id, name.as_bytes()))
+    }
+
+    /// WinFsp retries through intermediate reparse points with a literal path.
+    pub(super) async fn resolve(&self, path: &str) -> Result<Node> {
+        if path.is_empty() {
+            let root = self.volume.root();
+            return self.node(root, root, 0).await;
+        }
+        let (parent, name) = self.parent(path).await?;
+        let id = self.volume.lookup(parent, name).await.map_err(status)?;
+        self.node(id, parent, path.split('\\').count()).await
+    }
+
+    /// A link's text is immutable, but renaming one of its targets can change
+    /// both the relative reparse data and whether it points to a directory.
+    pub(super) async fn current_link(&self, state: &State, handle: &Handle) -> Result<Node> {
+        let node = self.resolve(state.path(handle)?).await?;
+        if node.id != handle.node.id {
+            return Err(STATUS_FILE_DELETED.into());
+        }
+        Ok(node)
+    }
+
+    async fn source<'a>(&self, id: InodeId, path: &'a str) -> Result<(InodeId, &'a [u8])> {
+        let (parent, name) = self.parent(path).await?;
+        if self.volume.lookup(parent, name).await.map_err(status)? != id {
+            return Err(STATUS_FILE_DELETED.into());
+        }
+        Ok((parent, name))
+    }
+
+    /// Create and register an empty object under one namespace lock. Windows
+    /// credentials are not Unix IDs; use the parent's owner and group.
+    pub(super) async fn create_node(
+        &self,
+        path: String,
+        kind: Kind,
+        access: Access,
+        granted: u32,
+    ) -> Result<Handle> {
+        let mut state = self.mutation.write().await;
+        let (parent, name) = self.parent(&path).await?;
+        state.check_parent(parent)?;
+        let owner = self.volume.metadata(parent).await.map_err(status)?;
+        let id = if kind == Kind::Directory {
+            self.volume
+                .create_dir(parent, name, owner.uid, owner.gid, 0o700)
+                .await
+        } else {
+            self.volume
+                .create_file(parent, name, owner.uid, owner.gid, 0o600)
+                .await
+        }
+        .map_err(write_status)?;
+        let depth = path.split('\\').count();
+        let node = self.node(id, parent, depth).await?;
+        let token = state.register(id, path);
+        Ok(Handle::new(node, access, granted, None, Some(token)))
+    }
+
+    /// SetDelete is reversible. Only the final CleanupDelete removes the name.
+    pub(super) async fn disposition(
+        &self,
+        handle: &Handle,
+        path: &str,
+        delete: bool,
+    ) -> Result<()> {
+        self.check_source(handle, path)?;
+        let mut state = self.mutation.write().await;
+        let binding = state.binding(handle, path)?;
+        if delete {
+            let id = handle.node.id;
+            let (parent, _) = self.source(id, path).await?;
+            self.volume
+                .check_directory_write(parent)
+                .await
+                .map_err(write_status)?;
+            if handle.node.kind == Kind::Directory {
+                self.volume
+                    .check_directory_write(id)
+                    .await
+                    .map_err(write_status)?;
+                if !self.volume.entries(id).await.map_err(status)?.is_empty() {
+                    return Err(STATUS_DIRECTORY_NOT_EMPTY.into());
+                }
+            } else {
+                self.volume.check_write(id).await.map_err(write_status)?;
+            }
+        }
+        binding.pending = delete;
+        Ok(())
+    }
+
+    /// Without POSIX unlink, WinFsp posts CleanupDelete only for the last
+    /// cleanup of this name. Another hard link keeps the inode alive.
+    pub(super) async fn remove(
+        &self,
+        state: &mut State,
+        handle: &Handle,
+        path: &str,
+    ) -> Result<()> {
+        let binding = state.binding(handle, path)?;
+        if !std::mem::take(&mut binding.pending) {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
+        let id = handle.node.id;
+        let (parent, name) = self.source(id, path).await?;
+        let last = self.volume.metadata(id).await.map_err(status)?.nlink == 1;
+        if handle.node.kind == Kind::Directory {
+            self.volume.remove_dir(parent, name).await
+        } else {
+            self.volume.unlink(parent, name).await
+        }
+        .map_err(write_status)?;
+        state.removed(id, path, last);
+        Ok(())
+    }
+
+    /// WinFsp excludes open destinations and open descendants of a directory
+    /// being moved. Reject replacing another alias of the source: the driver's
+    /// same-inode no-op would leave the old name in place.
+    pub(super) async fn move_name(
+        &self,
+        handle: &Handle,
+        path: &str,
+        new: String,
+        replace: bool,
+    ) -> Result<()> {
+        self.check_source(handle, path)?;
+        let mut state = self.mutation.write().await;
+        if state.binding(handle, path)?.pending {
+            return Err(STATUS_DELETE_PENDING.into());
+        }
+        let id = handle.node.id;
+        let (from, name) = self.source(id, path).await?;
+        if path == new {
+            return Ok(());
+        }
+        let (to, target) = self.parent(&new).await?;
+        state.check_parent(to)?;
+        let victim = match self.volume.lookup(to, target).await {
+            Ok(other) => {
+                if !replace || other == id {
+                    return Err(STATUS_OBJECT_NAME_COLLISION.into());
+                }
+                let meta = self.volume.metadata(other).await.map_err(status)?;
+                if meta.kind != Kind::File || handle.node.kind != Kind::File {
+                    return Err(STATUS_ACCESS_DENIED.into());
+                }
+                if state
+                    .names
+                    .get(&other)
+                    .is_some_and(|names| names.iter().any(|b| b.pending && b.path == new))
+                {
+                    return Err(STATUS_DELETE_PENDING.into());
+                }
+                Some((other, new.clone(), meta.nlink == 1))
+            }
+            Err(Error::NotFound) => None,
+            Err(error) => return Err(status(error).into()),
+        };
+        let binding = state.binding(handle, path)?;
+        self.volume
+            .rename(from, name, to, target, replace)
+            .await
+            .map_err(write_status)?;
+        binding.path = new;
+        if let Some((other, path, last)) = victim {
+            state.removed(other, &path, last);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use widestring::U16CString;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+
+    use super::*;
+
+    #[test]
+    fn requires_literal_components_that_fit_in_btrfs() {
+        let path = |text: &str| literal(&U16CString::from_str(text).unwrap());
+        assert_eq!(path(r"\").unwrap(), "");
+        assert_eq!(path(r"\dir\Å").unwrap(), r"dir\Å");
+        for bad in [
+            "",
+            "relative",
+            r"\\name",
+            r"\dir\",
+            r"\dir\..\x",
+            r"\dev\NUL.txt",
+            r"\x:stream",
+        ] {
+            assert!(path(bad).is_err(), "{bad:?}");
+        }
+        assert!(path(&format!(r"\{}", "é".repeat(128))).is_err());
+    }
+
+    #[test]
+    fn refuses_compound_creation_instead_of_publishing_an_empty_file() {
+        let create = FILE_CREATE.0 << 24;
+        let directory = create | FILE_DIRECTORY_FILE.0;
+        assert_eq!(
+            create_kind(create, FILE_ATTRIBUTE_NORMAL.0, 0, false).unwrap(),
+            Kind::File
+        );
+        assert_eq!(
+            create_kind(directory, FILE_ATTRIBUTE_DIRECTORY.0, 0, false).unwrap(),
+            Kind::Directory
+        );
+        for (options, attributes, size, extra) in [
+            (0, 0, 0, false),
+            (create, FILE_ATTRIBUTE_READONLY.0, 0, false),
+            (create, FILE_ATTRIBUTE_DIRECTORY.0, 0, false),
+            (directory | FILE_NON_DIRECTORY_FILE.0, 0, 0, false),
+            (create, 0, 4096, false),
+            (create, 0, 0, true),
+        ] {
+            assert!(create_kind(options, attributes, size, extra).is_err());
+        }
+    }
+
+    #[test]
+    fn pending_names_and_late_closes_do_not_follow_aliases_or_reused_names() {
+        let mut state = State::default();
+        let id = InodeId(42);
+        state.sizes.insert(id, 27);
+        let first = state.open(id, "a".into()).unwrap();
+        let second = state.open(id, "a".into()).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        state.names.get_mut(&id).unwrap()[0].pending = true;
+        state.close(id, first);
+        assert_eq!(
+            state.open(id, "a".into()).unwrap_err().to_ntstatus(),
+            STATUS_DELETE_PENDING.0
+        );
+        let alias = state.open(id, "b".into()).unwrap();
+        state.removed(id, "a", false);
+        assert_eq!(state.sizes[&id], 27);
+        let new = state.open(id, "a".into()).unwrap();
+        assert!(!Arc::ptr_eq(&new, &second));
+        state.close(id, second);
+        assert!(Arc::ptr_eq(&new, &state.open(id, "a".into()).unwrap()));
+        assert!(Arc::ptr_eq(&alias, &state.open(id, "b".into()).unwrap()));
+        state.removed(id, "a", false);
+        state.removed(id, "b", true);
+        assert!(!state.sizes.contains_key(&id));
+        assert!(!state.names.contains_key(&id));
+    }
+}

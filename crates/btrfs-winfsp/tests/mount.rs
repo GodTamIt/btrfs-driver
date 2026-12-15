@@ -132,6 +132,10 @@ fn check_mount(image: &Path, fixture: Fixture, options: &[&str], restricted: boo
                 }
                 fixture.check_mount(&root)?;
                 if fixture == Fixture::Populated {
+                    assert!(fs::create_dir(root.join("new-directory")).is_err());
+                    assert!(fs::rename(root.join("hello.txt"), root.join("moved")).is_err());
+                    assert!(fs::remove_file(root.join("hello.txt")).is_err());
+                    assert!(fs::remove_dir(root.join("empty")).is_err());
                     let result = fs::OpenOptions::new()
                         .access_mode(FILE_WRITE_ATTRIBUTES.0)
                         .open(root.join("hello.txt"))

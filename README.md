@@ -4,9 +4,9 @@ An experimental Btrfs driver for macOS, Windows and Linux. **Mounts default to
 read-only.** The driver reads subvolumes and snapshots from single devices
 and complete multi-device sets. [Writable mounts](docs/TRANSACTIONS.md#mounted-writes)
 can change files on eligible single devices and complete arrays.
-The three adapters support file data, timestamps and user attributes.
+The three adapters support file data, names, timestamps and user attributes.
 Linux FUSE and the Rust [transaction API](docs/TRANSACTIONS.md) also edit
-names and POSIX ACLs.
+POSIX ACLs.
 
 **Use only disposable images or virtual disks.** A writable mount changes its
 backing device in place. Never use valuable data, untrusted media, or a
@@ -54,7 +54,7 @@ disk for writing. FSKit uses one writable block resource.
 
 | Host    | Adapter                                 | Read verification                                              | Write verification                                                     |
 | ------- | --------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| macOS   | [FSKit](crates/btrfs-fskit/README.md)   | 🧪 Intel and Apple silicon callbacks and unsigned builds.      | 🧪 Write, truncate and reopen via callbacks. Signed mounts unverified. |
+| macOS   | [FSKit](crates/btrfs-fskit/README.md)   | 🧪 Intel and Apple silicon callbacks and unsigned builds.      | 🧪 Data and metadata via callbacks. Signed mounts unverified. |
 | Windows | [WinFsp](crates/btrfs-winfsp/README.md) | ✅ Image mounts, reparse points, EAs, ACLs and a read-only VHD. | ✅ Image and a locked partition on a disposable VHD.                    |
 | Linux   | [FUSE](crates/btrfs-fuse/README.md)     | ✅ Images, arrays, snapshots, ACLs and virtual block devices.   | ✅ Image and virtual block mounts; Linux Btrfs remount.                 |
 
@@ -85,9 +85,9 @@ The driver checks each candidate against
 the original checksum or metadata constraints. RAID6 double recovery requires
 the requested range to fit one stripe unit; failed multi-sector data reads
 retry by sector. `Volume::recovered_reads()` counts verified mirror and parity
-recoveries. Reconstruction does not repair the device. [Explicit DUP data
-repair](docs/TRANSACTIONS.md#scrub-and-dup-data-repair) is offline only.
-There is no degraded assembly, parity scrub, rebuild, device add/remove/replace or
+recoveries. Reconstruction does not repair the device. [Explicit data and parity
+repair](docs/TRANSACTIONS.md#scrub-and-repair) is offline only.
+There is no degraded assembly, rebuild, device add/remove/replace or
 hotplug. System, metadata and data chunks can use different profiles. See [array fixtures](docs/ARRAY_FIXTURES.md).
 
 ### Filesystem operations and formats
@@ -102,13 +102,13 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |
 | Sparse files and preallocation | ✅      | Seek data and holes. Sparse extension and punching on `NO_HOLES`. Preallocate with or without `KEEP_SIZE` on non-parity data. |
 | Compression                    | ✅      | Read zlib, Zstandard and Btrfs-framed LZO. [Write whole regular extents](docs/TRANSACTIONS.md#compression) on compression-marked files. |
-| Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links offline and through FUSE.                    |
+| Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links offline, via FUSE or via FSKit.                    |
 | Extended attributes            | 🟡     | Read, set and remove binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes).            |
 | Permissions and ACLs           | 🟡     | Edit access and default ACLs offline and through FUSE. Inherit default ACLs at creation. Credential or SID enforcement is read-only.                        |
 | Subvolumes                     | 🟡     | Read default, explicit and nested roots. FSKit selects the default. No creation, deletion or default-root changes.                          |
 | Snapshots                      | 🟡     | Read existing read-only and writable snapshots, including deleted-source trees and nested stubs. No snapshot edits or rollback.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Retain unaffected data and unchanged filesystem and checksum leaves.                                         |
-| Mounted writes                 | 🟡     | File data on all adapters. FUSE also creates, links, renames and removes names. One commit per mutation; 8 MiB staging budget.                            |
+| Mounted writes                 | 🟡     | File and directory creation, rename and removal on all adapters, with host-specific restrictions. One commit per mutation; 8 MiB staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No subvolume operations.                    |
 | Space management               | 🟡     | Report and allocate logical free data space in existing chunks. Require skinny metadata and extent-based free space.                       |
 | Reflinks and deduplication     | 🟡     | Whole-file clones offline or via FUSE `copy_file_range`. Offline deduplication of matching whole extents. No sliced-extent edits.                                                            |
@@ -117,7 +117,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Special files and inode flags  | 🟡     | List FIFO, socket, device and NODATASUM metadata. Set regular-file compression hints offline. No device activation or unchecked data reads.                               |
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
 | Quotas and replication         | ⬜     | No qgroup or simple-quota accounting, send or receive.                                                                                      |
-| Maintenance                    | 🟡     | Read-only scrub, offline DUP data repair and label changes on eligible images. No balance, relocation, defrag, resize or conversion. |
+| Maintenance                    | 🟡     | Read-only array scrub, offline data and parity repair and label changes. No balance, relocation, defrag, resize or conversion. |
 | Additional storage formats     | 🟡     | Mixed data/metadata groups with equal node and sector sizes. No zoned allocation, seed/sprout, extent tree v2, RAID stripe tree or discard.                         |
 
 [Linux performance measurements](docs/PERFORMANCE.md) compare first and

@@ -182,8 +182,8 @@ A second private VHD contains a partition. The writable test checks disk and
 partition identity and geometry, uses the attached volume GUID, writes through
 WinFsp, restores the original payload, then verifies the reopened filesystem.
 The Intel and Apple silicon Mac jobs build the unsigned Xcode project and run the Rust callback tests
-including data, compound attributes, user attributes, flush and reopen on a
-private image.
+including data, compound attributes, user attributes, namespace changes,
+directory verifiers, flush and reopen on private images.
 An FSKit mount requires a signed, registered extension. The hosted macOS job
 does not mount either image. See [native mounts](../README.md#native-mounts)
 for verification status.

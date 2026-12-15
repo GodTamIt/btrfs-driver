@@ -13,8 +13,7 @@ use windows::Win32::{
         NTSTATUS, STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_FILE_CORRUPT_ERROR,
         STATUS_FILE_IS_A_DIRECTORY, STATUS_FILE_TOO_LARGE, STATUS_IO_DEVICE_ERROR,
         STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
-        STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
-        STATUS_REPARSE_POINT_NOT_RESOLVED,
+        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_REPARSE_POINT_NOT_RESOLVED,
     },
     Storage::FileSystem::{
         FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -25,6 +24,7 @@ use windows::Win32::{
 };
 use winfsp::{
     Result,
+    constants::FspCleanupFlags,
     filesystem::{
         AsyncFileSystemContext, DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity,
         FileSystemContext, ModificationDescriptor, OpenFileInfo, VolumeInfo, WideNameInfo,
@@ -34,10 +34,12 @@ use winfsp::{
 
 mod ea;
 mod link;
+mod namespace;
 mod security;
 mod write;
 
 use link::Link;
+use namespace::{State, create_kind, literal};
 use security::{Descriptor, Mappings};
 use write::{Access, basic_attributes, write_status};
 
@@ -103,6 +105,9 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .file_info_timeout(0)
         .dir_info_timeout(0)
         .flush_and_purge_on_cleanup(volume.is_writable())
+        // SetDelete must precede the last cleanup; we cannot orphan an open inode.
+        .supports_posix_unlink_rename(false)
+        .post_disposition_only_when_necessary(false)
         // Mapped opens must reach our per-request privilege check.
         .allow_open_in_kernel_mode(false)
         .persistent_acls(mappings.is_some())
@@ -113,9 +118,10 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .case_preseve_extended_attributes(true)
         .unicode_on_disk(true);
 
+    let mutation = Arc::new(RwLock::new(State::default()));
     let context = Btrfs {
         volume: Arc::clone(&volume),
-        mutation: RwLock::new(HashMap::new()),
+        mutation: Arc::clone(&mutation),
         runtime: runtime.handle().clone(),
         symlink_root: args.symlink_root,
         mappings,
@@ -137,6 +143,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
     drop(host);
     if volume.is_writable() {
         runtime.block_on(volume.sync())?;
+        mutation.blocking_read().check_cleanup()?;
     }
     input?;
     Ok(())
@@ -145,9 +152,9 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
 /// WinFsp may issue simultaneous callbacks through different names of one file.
 struct Btrfs {
     volume: Arc<Mount>,
-    // Serialize edits with compound queries. Only changed EA sizes override
-    // open-time sizes; hard links share the same entry without caching values.
-    mutation: RwLock<HashMap<InodeId, u32>>,
+    // Serialize compound queries and writable opens with publication and the
+    // handoff of pending names, open bindings and EA sizes to the new generation.
+    mutation: Arc<RwLock<State>>,
     runtime: runtime::Handle,
     symlink_root: Option<String>,
     mappings: Option<Mappings>,
@@ -166,10 +173,30 @@ struct Node {
 /// WinFsp resumes directory reads by name, independently for each open handle.
 struct Handle {
     node: Node,
+    token: Option<Arc<()>>,
     access: Access,
     granted: u32,
     descriptor: Option<Descriptor>,
     directory: DirBuffer,
+}
+
+impl Handle {
+    fn new(
+        node: Node,
+        access: Access,
+        granted: u32,
+        descriptor: Option<Descriptor>,
+        token: Option<Arc<()>>,
+    ) -> Self {
+        Self {
+            node,
+            access,
+            granted,
+            descriptor,
+            token,
+            directory: DirBuffer::new(),
+        }
+    }
 }
 
 impl Btrfs {
@@ -180,34 +207,14 @@ impl Btrfs {
             .transpose()
     }
 
-    /// WinFsp resolves intermediate reparse points and retries with a literal
-    /// path. Reject aliases before counting components for relative targets.
-    async fn resolve(&self, path: &U16CStr) -> Result<Node> {
-        let path = path.to_string().map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
-        let path = path.strip_prefix('\\').ok_or(STATUS_OBJECT_NAME_INVALID)?;
-        if !path.is_empty() && !path.split('\\').all(visible) {
-            return Err(STATUS_OBJECT_NAME_INVALID.into());
-        }
-        let mut names = path.split_terminator('\\').peekable();
-        let mut id = self.volume.root();
-        let mut parent = id;
-        let mut depth = 0;
-        while let Some(name) = names.next() {
-            parent = id;
-            id = self
-                .volume
-                .lookup(id, name.as_bytes())
-                .await
-                .map_err(|error| {
-                    if error == Error::NotFound && names.peek().is_some() {
-                        STATUS_OBJECT_PATH_NOT_FOUND
-                    } else {
-                        status(error)
-                    }
-                })?;
-            depth += 1;
-        }
-        self.node(id, parent, depth).await
+    /// Bypass write-back and stale reads even on a second, read-only handle.
+    fn disable_cache(&self) -> Result<()> {
+        // SAFETY: Open and Create run synchronously on the dispatcher thread and
+        // return the Opened arm of the Create response. No reference escapes.
+        #[allow(unsafe_code)]
+        unsafe { self.with_operation_response(|rsp| rsp.Rsp.Create.Opened.set_DisableCache(1)) }
+            .ok_or(STATUS_IO_DEVICE_ERROR)?;
+        Ok(())
     }
 
     fn info(&self, id: InodeId, metadata: Metadata) -> Result<FileInfo> {
@@ -219,18 +226,22 @@ impl Btrfs {
     }
 
     /// File data, timestamps and EAs can change through any alias.
-    async fn current_info(
-        &self,
-        handle: &Handle,
-        sizes: &HashMap<InodeId, u32>,
-    ) -> Result<FileInfo> {
+    async fn current_info(&self, handle: &Handle, state: &State) -> Result<FileInfo> {
         let node = &handle.node;
-        if !self.volume.is_writable() || !matches!(node.kind, Kind::File | Kind::Directory) {
+        if !self.volume.is_writable() {
             return Ok(node.info.clone());
         }
-        let metadata = self.volume.metadata(node.id).await.map_err(status)?;
-        let mut info = self.info(node.id, metadata)?;
-        info.ea_size = sizes.get(&node.id).copied().unwrap_or(node.info.ea_size);
+        let mut info = if node.kind == Kind::Symlink {
+            self.current_link(state, handle).await?.info
+        } else {
+            let metadata = self.volume.metadata(node.id).await.map_err(status)?;
+            self.info(node.id, metadata)?
+        };
+        info.ea_size = state
+            .sizes
+            .get(&node.id)
+            .copied()
+            .unwrap_or(node.info.ea_size);
         Ok(info)
     }
 
@@ -274,32 +285,38 @@ impl Btrfs {
     }
 
     async fn fill_directory(&self, handle: &Handle) -> Result<()> {
-        let sizes = self.mutation.read().await;
+        let state = self.mutation.read().await;
         let dir = &handle.node;
+        // A restarted scan must use the directory's depth after a move.
+        let depth = if self.volume.is_writable() {
+            state.path(handle)?.split_terminator('\\').count()
+        } else {
+            dir.depth
+        };
         let entries = self.volume.entries(dir.id).await.map_err(status)?;
         let mut listing = Vec::with_capacity(entries.len() + 2);
         if dir.id != self.volume.root() {
             let parent = self.volume.lookup(dir.id, b"..").await.map_err(status)?;
             let mut info = file_info(parent, self.volume.metadata(parent).await.map_err(status)?)?;
-            info.ea_size = self.ea_size(parent, &sizes).await?;
-            listing.push((".", self.current_info(handle, &sizes).await?));
+            info.ea_size = self.ea_size(parent, &state.sizes).await?;
+            listing.push((".", self.current_info(handle, &state).await?));
             listing.push(("..", info));
         }
         for entry in &entries {
             if let Ok(name) = str::from_utf8(&entry.name)
                 && visible(name)
             {
-                let mut info = match self.node(entry.id, dir.id, dir.depth + 1).await {
+                let mut info = match self.node(entry.id, dir.id, depth + 1).await {
                     Ok(node) => node.info,
                     Err(e) if e.to_ntstatus() == STATUS_REPARSE_POINT_NOT_RESOLVED.0 => continue,
                     Err(e) if e.to_ntstatus() == STATUS_ACCESS_DENIED.0 => continue,
                     Err(e) => return Err(e),
                 };
-                info.ea_size = self.ea_size(entry.id, &sizes).await?;
+                info.ea_size = self.ea_size(entry.id, &state.sizes).await?;
                 listing.push((name, info));
             }
         }
-        drop(sizes);
+        drop(state);
         // WinFsp's directory lock must not span a suspension or a change of worker.
         let lock = handle.directory.acquire(true, None)?;
         for (name, info) in listing {
@@ -321,7 +338,11 @@ impl FileSystemContext for Btrfs {
         descriptor: Option<&mut [c_void]>,
         resolve_reparse_points: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
-        let node = match self.runtime.block_on(self.resolve(path)) {
+        let resolved = {
+            let _guard = self.mutation.blocking_read();
+            self.runtime.block_on(self.resolve(&literal(path)?))
+        };
+        let node = match resolved {
             Err(e) if e.to_ntstatus() == STATUS_NOT_A_DIRECTORY.0 => {
                 return resolve_reparse_points(path).ok_or(e);
             }
@@ -363,8 +384,12 @@ impl FileSystemContext for Btrfs {
         if self.mappings.is_some() {
             self.check_mapped_open(options)?;
         }
-        let sizes = self.mutation.blocking_read();
-        let mut node = self.runtime.block_on(self.resolve(path))?;
+        let name = literal(path)?;
+        let mut state = self
+            .volume
+            .is_writable()
+            .then(|| self.mutation.blocking_write());
+        let mut node = self.runtime.block_on(self.resolve(&name))?;
         let access = Access::open(
             self.volume.is_writable(),
             node.kind,
@@ -386,42 +411,40 @@ impl FileSystemContext for Btrfs {
                 .block_on(self.volume.check_search(node.id))
                 .map_err(status)?;
         }
-        node.info.ea_size = self.runtime.block_on(self.ea_size(node.id, &sizes))?;
-        drop(sizes);
-        *info.as_mut() = node.info.clone();
+        let empty = HashMap::new();
+        let sizes = state.as_ref().map_or(&empty, |state| &state.sizes);
+        node.info.ea_size = self.runtime.block_on(self.ea_size(node.id, sizes))?;
+        let descriptor = self.descriptor(path, node.id)?;
         if self.volume.is_writable() && node.kind == Kind::File {
-            // Bypass write-back and stale reads even on a second, read-only handle.
-            // SAFETY: Open runs synchronously on the dispatcher thread and returns
-            // the Opened arm of the Create response. No reference escapes the call.
-            #[allow(unsafe_code)]
-            unsafe {
-                self.with_operation_response(|rsp| rsp.Rsp.Create.Opened.set_DisableCache(1))
-            }
-            .ok_or(STATUS_IO_DEVICE_ERROR)?;
+            self.disable_cache()?;
         }
-        Ok(Handle {
-            access,
-            descriptor: self.descriptor(path, node.id)?,
-            node,
-            granted: granted_access,
-            directory: DirBuffer::new(),
-        })
+        let token = state
+            .as_mut()
+            .map(|state| state.open(node.id, name))
+            .transpose()?;
+        *info.as_mut() = node.info.clone();
+        Ok(Handle::new(node, access, granted_access, descriptor, token))
     }
 
-    fn close(&self, _handle: Handle) {}
+    fn close(&self, handle: Handle) {
+        if let Some(token) = handle.token {
+            self.mutation.blocking_write().close(handle.node.id, token);
+        }
+    }
 
     fn get_file_info(&self, handle: &Handle, info: &mut FileInfo) -> Result<()> {
-        let sizes = self.mutation.blocking_read();
-        *info = self.runtime.block_on(self.current_info(handle, &sizes))?;
+        let state = self.mutation.blocking_read();
+        *info = self.runtime.block_on(self.current_info(handle, &state))?;
         Ok(())
     }
 
     fn flush(&self, handle: Option<&Handle>, info: &mut FileInfo) -> Result<()> {
         self.runtime.block_on(async {
-            let sizes = self.mutation.read().await;
+            let state = self.mutation.read().await;
             self.volume.sync().await.map_err(write_status)?;
+            state.check_cleanup()?;
             if let Some(handle) = handle {
-                *info = self.current_info(handle, &sizes).await?;
+                *info = self.current_info(handle, &state).await?;
             }
             Ok(())
         })
@@ -433,7 +456,8 @@ impl FileSystemContext for Btrfs {
         is_directory: bool,
         buffer: &mut [u8],
     ) -> Result<u64> {
-        let node = self.runtime.block_on(self.resolve(path))?;
+        let _guard = self.mutation.blocking_read();
+        let node = self.runtime.block_on(self.resolve(&literal(path)?))?;
         Link::write(node.link.as_ref(), !is_directory, buffer)
     }
 
@@ -443,6 +467,11 @@ impl FileSystemContext for Btrfs {
         _path: &U16CStr,
         buffer: &mut [u8],
     ) -> Result<u64> {
+        if self.volume.is_writable() && handle.node.kind == Kind::Symlink {
+            let state = self.mutation.blocking_read();
+            let node = self.runtime.block_on(self.current_link(&state, handle))?;
+            return Link::write(node.link.as_ref(), false, buffer);
+        }
         Link::write(handle.node.link.as_ref(), false, buffer)
     }
 
@@ -472,11 +501,11 @@ impl FileSystemContext for Btrfs {
     ) -> Result<()> {
         self.check_metadata_write(handle, FILE_WRITE_EA.0)?;
         self.runtime.block_on(async {
-            let mut sizes = self.mutation.write().await;
+            let mut state = self.mutation.write().await;
             let id = handle.node.id;
             let size = self.edit_eas(id, buffer).await?;
-            sizes.insert(id, size);
-            *info = self.current_info(handle, &sizes).await?;
+            state.sizes.insert(id, size);
+            *info = self.current_info(handle, &state).await?;
             Ok(())
         })
     }
@@ -505,43 +534,76 @@ impl FileSystemContext for Btrfs {
         self.check_metadata_write(handle, FILE_WRITE_ATTRIBUTES.0)?;
         let attrs = basic_attributes(attributes, created, accessed, modified, changed)?;
         self.runtime.block_on(async {
-            let sizes = self.mutation.write().await;
+            let state = self.mutation.write().await;
             self.volume
                 .set_attributes(handle.node.id, attrs)
                 .await
                 .map_err(write_status)?;
-            *info = self.current_info(handle, &sizes).await?;
+            *info = self.current_info(handle, &state).await?;
             Ok(())
         })
     }
 
     fn create(
         &self,
-        _path: &U16CStr,
-        _options: u32,
-        _granted_access: u32,
-        _attributes: u32,
+        path: &U16CStr,
+        options: u32,
+        granted_access: u32,
+        attributes: u32,
         _descriptor: Option<&[c_void]>,
-        _allocation_size: u64,
-        _extra: Option<&[u8]>,
-        _is_reparse_point: bool,
-        _info: &mut OpenFileInfo,
+        allocation_size: u64,
+        extra: Option<&[u8]>,
+        is_reparse_point: bool,
+        info: &mut OpenFileInfo,
     ) -> Result<Handle> {
-        Err(self.denied().into())
+        if !self.volume.is_writable() {
+            return Err(self.denied().into());
+        }
+        let name = literal(path)?;
+        self.check_create_security()?;
+        let kind = create_kind(
+            options,
+            attributes,
+            allocation_size,
+            is_reparse_point || extra.is_some_and(|bytes| !bytes.is_empty()),
+        )?;
+        let access = Access::open(true, kind, options, granted_access)?;
+        if kind == Kind::File {
+            self.disable_cache()?;
+        }
+        let handle = self
+            .runtime
+            .block_on(self.create_node(name, kind, access, granted_access))?;
+        *info.as_mut() = handle.node.info.clone();
+        Ok(handle)
     }
 
-    fn set_delete(&self, _handle: &Handle, _path: &U16CStr, _delete: bool) -> Result<()> {
-        Err(self.denied().into())
+    fn set_delete(&self, handle: &Handle, path: &U16CStr, delete: bool) -> Result<()> {
+        self.runtime
+            .block_on(self.disposition(handle, &literal(path)?, delete))
     }
 
-    fn rename(
-        &self,
-        _handle: &Handle,
-        _path: &U16CStr,
-        _new: &U16CStr,
-        _replace: bool,
-    ) -> Result<()> {
-        Err(self.denied().into())
+    fn cleanup(&self, handle: &Handle, path: Option<&U16CStr>, flags: u32) {
+        if !self.volume.is_writable() || !FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
+            return;
+        }
+        let mut state = self.mutation.blocking_write();
+        let result = self.runtime.block_on(async {
+            let name = match path {
+                Some(path) => literal(path)?,
+                None => state.path(handle)?.to_owned(),
+            };
+            self.remove(&mut state, handle, &name).await
+        });
+        if let Err(error) = result {
+            state.cleanup_error();
+            eprintln!("WinFsp delete cleanup failed: {error}");
+        }
+    }
+
+    fn rename(&self, handle: &Handle, path: &U16CStr, new: &U16CStr, replace: bool) -> Result<()> {
+        self.runtime
+            .block_on(self.move_name(handle, &literal(path)?, literal(new)?, replace))
     }
 
     fn overwrite(
@@ -575,9 +637,9 @@ impl FileSystemContext for Btrfs {
             return Err(self.denied().into());
         }
         self.runtime.block_on(async {
-            let sizes = self.mutation.write().await;
+            let state = self.mutation.write().await;
             if allocation {
-                let current = self.current_info(handle, &sizes).await?;
+                let current = self.current_info(handle, &state).await?;
                 if size > current.allocation_size {
                     return Err(STATUS_NOT_SUPPORTED.into());
                 }
@@ -591,7 +653,7 @@ impl FileSystemContext for Btrfs {
                 .set_len(handle.node.id, size)
                 .await
                 .map_err(write_status)?;
-            *info = self.current_info(handle, &sizes).await?;
+            *info = self.current_info(handle, &state).await?;
             Ok(())
         })
     }
@@ -633,12 +695,12 @@ impl AsyncFileSystemContext for Btrfs {
         let position = handle
             .access
             .position(offset, write_to_eof, constrained_io)?;
-        let sizes = self.mutation.write().await;
+        let state = self.mutation.write().await;
         if !buffer.is_empty() {
             let start = match position {
                 Some(WritePosition::Offset(at)) => Some(at),
                 Some(WritePosition::Append) => {
-                    Some(self.current_info(handle, &sizes).await?.file_size)
+                    Some(self.current_info(handle, &state).await?.file_size)
                 }
                 Some(WritePosition::Within(_)) | None => None,
             };
@@ -658,7 +720,7 @@ impl AsyncFileSystemContext for Btrfs {
                 .map_err(write_status)?,
             None => 0,
         };
-        *info = self.current_info(handle, &sizes).await?;
+        *info = self.current_info(handle, &state).await?;
         Ok(count as u32)
     }
 

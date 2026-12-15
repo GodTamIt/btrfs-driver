@@ -25,13 +25,22 @@ use windows::{
         NtSetEaFile,
     },
     Win32::{
-        Foundation::{HANDLE, NTSTATUS, STATUS_EA_TOO_LARGE, STATUS_SUCCESS},
+        Foundation::{HANDLE, HLOCAL, NTSTATUS, STATUS_EA_TOO_LARGE, STATUS_SUCCESS},
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        },
         Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
+            CreateDirectoryW, DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
             FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA,
+            FileDispositionInfo, SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
+    core::{HSTRING, Owned, w},
 };
 
 const EXPECTED: &[u8] = b"ab\0\0XY!";
@@ -51,12 +60,16 @@ fn write_and_reopen() -> Result<()> {
         &mut fs::File::open(source)?,
         &mut fs::File::create_new(&image)?,
     )?;
-    // Seed an alias on the private copy. WinFsp does not create names.
+    // WinFsp cannot create hard links or reparse points.
     let runtime = Runtime::new()?;
     runtime.block_on(async {
         let mount = Mount::open_path(&image).await?;
         let file = mount.lookup(mount.root(), b"hello.txt").await?;
         mount.hard_link(file, mount.root(), b"alias").await?;
+        mount.hard_link(file, mount.root(), b"discard").await?;
+        mount
+            .symlink(mount.root(), b"link", b"hello.txt", 1000, 1000)
+            .await?;
         Result::Ok(())
     })?;
     let point = temp.path().join("mount");
@@ -94,6 +107,26 @@ fn write_and_reopen() -> Result<()> {
                 Some(vec![0, 0xff, 1])
             );
         }
+        assert_eq!(volume.metadata(file).await?.nlink, 2);
+        let root = volume.root();
+        for name in [b"discard".as_slice(), b"staging", b"pending", b"secured"] {
+            assert_eq!(
+                volume.lookup(root, name).await,
+                Err(btrfs_driver::Error::NotFound)
+            );
+        }
+        let saved = volume.lookup(root, b"saved").await?;
+        let moved = volume.lookup(saved, b"moved").await?;
+        let final_file = volume.lookup(moved, b"final").await?;
+        let parent = volume.metadata(root).await?;
+        for (id, mode) in [(saved, 0o700), (moved, 0o700), (final_file, 0o600)] {
+            let meta = volume.metadata(id).await?;
+            assert_eq!((meta.uid, meta.gid), (parent.uid, parent.gid));
+            assert_eq!(meta.mode & 0o777, mode);
+        }
+        let mut data = [0; 16];
+        let n = volume.read(final_file, 0, &mut data).await?;
+        assert_eq!(&data[..n], b"replacement");
         let zero = volume.lookup(volume.root(), b"zero").await?;
         let mut sector = [0; 4096];
         assert_eq!(volume.read(zero, 0, &mut sector).await?, sector.len());
@@ -105,7 +138,7 @@ fn write_and_reopen() -> Result<()> {
 
 fn mount_and_edit(image: &Path, point: &Path) -> Result<()> {
     let mut server = Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"))
-        .arg("--write")
+        .args(["--write", "--symlink-root", "/empty"])
         .arg(image)
         .arg(point)
         .stdin(Stdio::piped())
@@ -154,9 +187,12 @@ fn edit(root: &Path) -> Result<()> {
     let mut reader = fs::File::open(&path)?;
     let before = reader.metadata()?;
     assert!(!before.permissions().readonly());
-    assert!(fs::File::create_new(root.join("new")).is_err());
-    assert!(fs::remove_file(&path).is_err());
-    assert!(fs::rename(&path, root.join("renamed")).is_err());
+    assert!(fs::File::create_new(&path).is_err());
+    let discard = root.join("discard");
+    fs::remove_file(&discard)?;
+    fs::write(&discard, b"not an alias")?;
+    assert_eq!(fs::read(&discard)?, b"not an alias");
+    fs::remove_file(discard)?;
     assert!(
         fs::File::options()
             .write(true)
@@ -217,6 +253,118 @@ fn edit(root: &Path) -> Result<()> {
         }
         assert_eq!(entry.1, expected);
     }
+    namespace(root)
+}
+
+fn namespace(root: &Path) -> Result<()> {
+    let secured = root.join("secured");
+    reject_security(&secured)?;
+    assert!(
+        fs::File::options()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+            .open(&secured)
+            .is_err()
+    );
+    assert!(!secured.try_exists()?);
+    assert!(
+        fs::File::options()
+            .write(true)
+            .create_new(true)
+            .attributes(FILE_ATTRIBUTE_HIDDEN.0)
+            .open(&secured)
+            .is_err()
+    );
+    assert!(!secured.try_exists()?);
+    assert!(fs::File::create_new(root.join("hello.txt:stream")).is_err());
+    assert!(fs::remove_file(root.join("link")).is_err());
+    assert_eq!(fs::read_link(root.join("link"))?, Path::new("hello.txt"));
+    assert!(fs::remove_dir(root.join("empty")).is_err());
+    assert!(fs::rename(root.join("empty"), root.join("redirected")).is_err());
+
+    let staging = root.join("staging");
+    fs::create_dir(&staging)?;
+    assert!(fs::create_dir(&staging).is_err());
+    let saved = root.join("saved");
+    fs::create_dir(&saved)?;
+    let old = staging.join("final");
+    fs::File::create_new(&old)?.write_all(b"original")?;
+    assert!(fs::remove_dir(&staging).is_err());
+    let temp = saved.join("temp");
+    fs::write(&temp, b"replacement")?;
+    let busy = fs::File::open(&old)?;
+    assert!(fs::rename(&temp, &old).is_err());
+    assert_eq!(fs::read(&old)?, b"original");
+    drop(busy);
+    fs::rename(&temp, &old)?;
+    assert!(!temp.try_exists()?);
+    let moved = saved.join("moved");
+    fs::rename(&staging, &moved)?;
+    assert!(!staging.try_exists()?);
+    assert!(fs::rename(&saved, moved.join("cycle")).is_err());
+    assert_eq!(fs::read(moved.join("final"))?, b"replacement");
+    fs::create_dir(&staging)?;
+    fs::remove_dir(&staging)?;
+    assert!(!staging.try_exists()?);
+
+    let pending = root.join("pending");
+    fs::write(&pending, b"still open")?;
+    let mut reader = fs::File::open(&pending)?;
+    let deleter = fs::File::options().access_mode(DELETE.0).open(&pending)?;
+    disposition(&deleter, true)?;
+    assert!(fs::File::open(&pending).is_err());
+    disposition(&deleter, false)?;
+    assert_eq!(fs::read(&pending)?, b"still open");
+    disposition(&deleter, true)?;
+    drop(deleter);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"still open");
+    assert!(fs::File::open(&pending).is_err());
+    drop(reader);
+    assert!(!pending.try_exists()?);
+    fs::File::create_new(&pending)?;
+    fs::remove_file(pending)?;
+    Ok(())
+}
+
+fn disposition(file: &fs::File, delete: bool) -> Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+    // SAFETY: The synchronous call borrows a valid handle and matching record.
+    #[allow(unsafe_code)]
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )?;
+    }
+    Ok(())
+}
+
+fn reject_security(path: &Path) -> Result<()> {
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: Keep the self-relative descriptor allocated until CreateDirectoryW
+    // returns. Owned frees it with LocalFree on every exit path.
+    #[allow(unsafe_code)]
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:P(A;;FA;;;WD)"),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )?;
+        let _owner = Owned::new(HLOCAL(descriptor.0));
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            ..SECURITY_ATTRIBUTES::default()
+        };
+        assert!(CreateDirectoryW(&HSTRING::from(path.as_os_str()), Some(&attributes)).is_err());
+    }
+    assert!(!path.try_exists()?);
     Ok(())
 }
 

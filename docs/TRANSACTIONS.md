@@ -12,7 +12,8 @@ hosts. Never mix members from independent copies of the same filesystem.
 
 Native mounts are read-only unless explicitly opened for writing. A writable
 mount supports existing regular files: overwrite, append, zero extension,
-truncation and synchronization. WinFsp and FSKit require existing paths.
+truncation and synchronization. The native adapters can also create, rename
+and remove files and directories, with different host constraints.
 
 - [FUSE](../crates/btrfs-fuse/README.md): `--write` accepts images and explicit
   Linux block devices. Repeat `--member` for all other members. It supports file and directory creation,
@@ -26,12 +27,15 @@ truncation and synchronization. WinFsp and FSKit require existing paths.
 - [WinFsp](../crates/btrfs-winfsp/README.md): `--write` accepts an image or
   a lockable local volume covering one partition. Whole-disk writes, spanned
   volumes and forced dismounts are not supported. Access and last-write
-  times can be changed together. Writable EAs map to `user.*` names.
+  times can be changed together. Writable EAs map to `user.*` names. A
+  pending deletion can be cancelled; final cleanup removes the name.
+  Explicit security descriptors and reparse point changes are unsupported.
 - [FSKit](../crates/btrfs-fskit/README.md#writable-mounts): `-W` requires one
   writable `FSBlockDeviceResource`. The caller must ensure exclusive use.
   The extension uses synchronous metadata writes and flushes. It has no
   hardware-cache control or independent exclusive-lock query. FSKit supports
-  compound ownership, mode, size and time changes and binary `user.*` edits.
+  compound ownership, mode, size and time changes, binary `user.*` edits and
+  hard and symbolic links. An open object's last name cannot be removed.
 
 The driver uses host mount access as the security boundary. Writable opens
 do not accept fixed Unix credentials, SID mappings or other subvolumes. Never grant access to a writable mount on the assumption
@@ -58,7 +62,8 @@ limits can prevent a write even with enough free data bytes.
 
 Use `Transaction::open_image` on an unmounted, regular file or
 `Transaction::open_images` with every member image once, in any order.
-Array opens verify all live checksummed sectors and every mirrored copy. A
+Array opens verify all live checksummed sectors, mirrored copies and parity
+positions covering checksummed data or metadata. A
 mounted writer does this once per lease set, not after each commit.
 Both APIs reject device paths. The editor operates with the authority of the process
 that owns the image. `Volume` and `ReadDevice` alone never permit writes.
@@ -279,15 +284,20 @@ members, preventing ordinary assembly. Never attempt to repair one member
 of an array in isolation. A returned flush depends on the
 host filesystem and storage honoring the durability request.
 
-## Scrub and DUP data repair
+## Scrub and repair
 
-`Volume::scrub_image` opens one stable member read-only. It requires the same
+`Volume::scrub_image` opens one stable member read-only. For a complete set,
+use `Volume::scrub_paths` with all paths in any order. Both require the same
 layout as the editor, including agreement of all superblock and metadata
 copies. Metadata errors stop the scan. The returned `ScrubReport` counts
 physical data read and checksum errors, including errors masked by a good
 mirror during ordinary reads. Check `is_clean()` even when the call succeeds.
 Checksums cover stored bytes, not decompression or application-level validity.
 A shared extent counts once; unwritten sectors have no checksums to verify.
+RAID5 and RAID6 scans count P and Q separately at sector positions covering
+written data or live metadata. A parity mismatch does not identify the bad
+member. The report distinguishes checksum-verified reconstructions from
+unrecoverable data.
 
 ```rust
 async fn inspect(path: &str) -> Result<bool, btrfs_driver::Error> {
@@ -296,12 +306,15 @@ async fn inspect(path: &str) -> Result<bool, btrfs_driver::Error> {
 }
 ```
 
-For a checksum mismatch on DUP, work on a **separate disposable image copy**.
-`Transaction::repair_data(path)` takes an exclusive lease, rescans the whole
-image and repairs only checksum-invalid sectors from verified copies. An
-unreadable sector, conflicting valid copies, no good copy or more than 8 MiB
-of repairs prevents all writes. Successful repair flushes the changes and
-rechecks the image without changing its generation. The return value counts
+For repairs, work on **separate disposable copies of every image**.
+`Transaction::repair_data(path)` and `Transaction::repair_data_images(paths)`
+take exclusive leases and rescan the complete set. Data can come from a
+verified mirror or a checksum-verified parity reconstruction. P/Q can be
+regenerated only when no data lane requires reconstruction. The driver
+scrubs a read-only preview with all proposed corrections before writing.
+An unreadable sector, conflicting valid copies, no good data, over 8 MiB
+of repairs or any remaining error prevents all writes. Successful repair
+flushes every device and scrubs again without changing the generation. The return value counts
 replaced physical sectors. Repair is not atomic. Interruption may leave a
 partially repaired image. Never retry on the assumption that nothing changed.
 Neither ordinary reads nor writable opens perform repairs.
