@@ -135,9 +135,9 @@ impl MetadataFormat {
             }
         }
         for leaf in trees.get_mut(&EXTENT_TREE_OBJECTID).ok_or(Error::Corrupt)? {
-            let Leaf::New(bytes) = leaf else {
-                return Err(Error::Corrupt.into());
-            };
+            // A new allocation was free in the previous generation. Its
+            // record cannot be in a byte-identical retained leaf.
+            let Leaf::New(bytes) = leaf else { continue };
             let (header, body) = Header::try_mut_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
             for i in 0..header.num_items.get() as usize {
                 let (item, _) = Item::read_from_prefix(&body[i * size_of::<Item>()..])

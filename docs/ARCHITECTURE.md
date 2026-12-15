@@ -253,8 +253,8 @@ at either sector boundary. Compressed streams and whole private reservations
 expand it to whole file items. Inside each interval,
 staged runs override the original data and intervening gaps read as zeros.
 Unrelated data, checksums and allocation
-references stay in place. Filesystem and checksum trees retain verified leaves whose complete
-key and payload sequences are unchanged. Parent pointers retain their original
+references stay in place. Filesystem, checksum, quota and allocation trees
+retain verified leaves whose complete key and payload sequences are unchanged. Parent pointers retain their original
 generations for those children. The new root and changed leaves are written
 elsewhere.
 
@@ -293,8 +293,10 @@ remain exempt.
 
 Allocation indexes describe their own blocks. The planner reserves a candidate
 layout from the original free pool, regenerates the extent, group and free-space
-trees, and compares the resulting block counts with the reservations. A cycle
-or an exhausted iteration budget fails before writing.
+trees, and compares both block counts and retained leaf positions and
+addresses with the reservations. A leaf can describe its own retirement. If
+the choices oscillate, retry with freshly packed allocation indexes. Failure
+to stabilize within the iteration budget aborts before writing.
 
 `Catalog` checks every filesystem tree, including those not reachable from
 the mount's selected root. Each has its own namespace and inode numbers.

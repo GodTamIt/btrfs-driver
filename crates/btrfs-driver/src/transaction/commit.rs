@@ -17,7 +17,7 @@ use crate::{
     device::{ExclusiveDevice, PublicationTarget},
     members::DeviceId,
     storage::{Logical, Physical, StripeWrites},
-    tree::Store,
+    tree::{OriginalLeaf, Store},
 };
 
 /// A complete set of checked physical writes. No allocation or tree mutation
@@ -105,12 +105,41 @@ impl Layout {
         store: &Store,
         generation: u64,
         trees: &mut BTreeMap<u64, Vec<Leaf>>,
+        original: &BTreeMap<u64, Vec<OriginalLeaf>>,
     ) -> Result<Option<Self>> {
         let node = store.node_size as usize;
         let mut seen = std::collections::BTreeSet::new();
+        let indexes = [
+            EXTENT_TREE_OBJECTID,
+            BLOCK_GROUP_TREE_OBJECTID,
+            FREE_SPACE_TREE_OBJECTID,
+        ];
+        // Equal counts alone do not imply a fixed point: changing which
+        // leaves survive changes both the backrefs and the free intervals.
+        let shape = |trees: &BTreeMap<u64, Vec<Leaf>>| {
+            indexes.map(|owner| {
+                let leaves = trees.get(&owner).map_or(&[][..], Vec::as_slice);
+                let retained = leaves
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, leaf)| match leaf {
+                        Leaf::Retained(p) => Some((i, p.block_pointer.get())),
+                        Leaf::New(_) => None,
+                    })
+                    .collect::<Vec<_>>();
+                (leaves.len().max(1), retained)
+            })
+        };
+        let pack = |owner, records| {
+            TreeImage::changed(
+                records,
+                node,
+                original.get(&owner).map_or(&[], Vec::as_slice),
+            )
+        };
         for _ in 0..16 {
-            let shape: Vec<_> = trees.values().map(|leaves| leaves.len().max(1)).collect();
-            if !seen.insert(shape.clone()) {
+            let shape_before = shape(trees);
+            if !seen.insert(shape_before.clone()) {
                 break;
             }
             let mut allocation = base.clone();
@@ -154,23 +183,39 @@ impl Layout {
             let (groups, free, used) =
                 allocation.account(&store.storage, node as u64, store.sector)?;
             if let Some(leaves) = trees.get_mut(&BLOCK_GROUP_TREE_OBJECTID) {
-                *leaves = TreeImage::pack(groups, node)?;
+                *leaves = pack(BLOCK_GROUP_TREE_OBJECTID, groups)?;
             } else {
                 allocation.extents.extend(groups);
             }
             super::reflink::keyed::encode(&mut allocation.extents, node)?;
             trees.insert(
                 EXTENT_TREE_OBJECTID,
-                TreeImage::pack(format.encode(allocation.extents, node)?, node)?,
+                pack(
+                    EXTENT_TREE_OBJECTID,
+                    format.encode(allocation.extents, node)?,
+                )?,
             );
             if let Some(leaves) = trees.get_mut(&FREE_SPACE_TREE_OBJECTID) {
                 let space = super::space::encode(free, store.sector, None)?;
-                *leaves = TreeImage::pack(space, node)?;
+                *leaves = pack(FREE_SPACE_TREE_OBJECTID, space)?;
             }
-            if trees.values().map(Vec::len).eq(shape) {
+            if shape(trees) == shape_before {
                 format.finish(trees, &reservations, node)?;
                 return Ok(Some(Self { reservations, used }));
             }
+        }
+        // A retained leaf can describe its own retirement. If that choice
+        // oscillates, retry once with a fully repacked set of indexes.
+        if indexes
+            .iter()
+            .any(|id| original.get(id).is_some_and(|v| !v.is_empty()))
+        {
+            for owner in indexes {
+                if let Some(leaves) = trees.get_mut(&owner) {
+                    leaves.clear();
+                }
+            }
+            return Self::solve(base, format, store, generation, trees, &BTreeMap::new());
         }
         Err(WriteError::NoSpace)
     }
@@ -274,7 +319,14 @@ impl Catalog {
                 generation,
                 selected,
             )?;
-            trees.insert(QUOTA_TREE_OBJECTID, TreeImage::pack(records, node)?);
+            let original = self
+                .original
+                .get(&QUOTA_TREE_OBJECTID)
+                .map_or(&[][..], Vec::as_slice);
+            trees.insert(
+                QUOTA_TREE_OBJECTID,
+                TreeImage::changed(records, node, original)?,
+            );
         }
         let layout = if self.physical.expanded.is_some() {
             None
@@ -285,6 +337,7 @@ impl Catalog {
                 store,
                 generation,
                 &mut trees,
+                &self.original,
             )?
         };
         if layout.is_none() && self.physical.expanded.is_none() {
@@ -316,6 +369,7 @@ impl Catalog {
                 store,
                 generation,
                 &mut trees,
+                &self.original,
             )?
             .ok_or(WriteError::NoSpace)?
         };

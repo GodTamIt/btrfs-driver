@@ -1722,6 +1722,26 @@ async fn filesystem_tree_grows_past_one_pointer_block_and_collapses_after_deleti
     check(&image);
     let (deep, leaves) = shape();
     assert!(deep && leaves >= 300);
+    let allocations = || {
+        let tree = Command::new("btrfs")
+            .args(["inspect-internal", "dump-tree", "-t", "extent"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(tree.status.success());
+        String::from_utf8(tree.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("leaf ")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let original = allocations();
     let mut tx = btrfs_driver::OpenOptions::new()
         .cache_bytes(0)
         .open_transaction(&image)
@@ -1737,6 +1757,9 @@ async fn filesystem_tree_grows_past_one_pointer_block_and_collapses_after_deleti
     }
     tx.commit().await.unwrap();
     check(&image);
+    let edited = allocations();
+    assert!(!original.is_disjoint(&edited));
+    assert_ne!(original, edited);
     let mut tx = Transaction::open_image(&image).await.unwrap();
     for n in 0..300 {
         let name = format!("deep-{n}");

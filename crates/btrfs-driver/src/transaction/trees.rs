@@ -253,7 +253,7 @@ impl Catalog {
             {
                 return Err(WriteError::Unsupported);
             }
-            let retain = owner == selected || owner == CSUM_TREE_OBJECTID;
+            let retain = mutable;
             let (records, Inventory { blocks, leaves }) = items(&tree, store, retain).await?;
             if item.bytes_used.get() != node * blocks.len() as u64 {
                 return Err(WriteError::Unsupported);
