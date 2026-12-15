@@ -158,7 +158,7 @@ if [ "$profile" = send ]; then
     exit 0
 fi
 
-if [ "$profile" = bench ]; then
+if [ "$profile" = bench ] || [ "$profile" = bench-buffered ]; then
     [ "$count" = 2 ] && [ -b /dev/vdb ] && [ -c /dev/fuse ] || exit 1
     printf 'BENCH kernel=%s\n' "$(uname -r)"
     for device in "$@"; do
@@ -173,7 +173,11 @@ if [ "$profile" = bench ]; then
             mount -t btrfs -o nodiscard,noatime "$device" /mnt
         else
             backend=fuse
-            start_fuse "$device"
+            if [ "$profile" = bench-buffered ]; then
+                start_fuse "$device" --buffered
+            else
+                start_fuse "$device"
+            fi
         fi
         (cd /mnt && mount-bench "$backend")
         umount /mnt

@@ -60,11 +60,11 @@ test-send dir:
 
 # Compare release FUSE and kernel Btrfs in a private KVM guest (x86_64 NixOS).
 [linux]
-bench-mount dir:
+bench-mount dir profile="bench":
     cargo build --locked --release -p btrfs-fuse
     cargo build --locked --release -p btrfs-conformance --example mount-bench
     BTRFS_GUEST_FUSE="$PWD/target/release/btrfs-fuse" BTRFS_GUEST_BENCH="$PWD/target/release/examples/mount-bench" \
-        nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$1" bench
+        nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$1" "$2"
 
 # Mount verified private copies. Outside Linux, set BTRFS_FIXTURES first.
 test-mount:

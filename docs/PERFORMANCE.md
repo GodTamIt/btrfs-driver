@@ -58,7 +58,7 @@ The driver's metadata cache and guest block cache can still help. QEMU uses
 `cache=none` to request direct host I/O, not to flush host or hardware caches.
 The first pass is not a cold-storage measurement.
 
-Linux can batch buffered writes until `fsync`. The driver [commits, flushes
+Linux can batch buffered writes until `fsync`. By default the driver [commits, flushes
 and reopens](TRANSACTIONS.md#mounted-writes) before replying to each FUSE
 write request. One application transfer can span multiple requests. Compare
 `overwrite-sync` for the same application durability points, not identical
@@ -163,6 +163,25 @@ leaves. Both still verify and publish every write. Median MiB/s:
 The overwrite medians increased, but the ranges overlap. The guest has very
 little metadata and does not measure scaling to a large tree. For the native
 Windows workload, see [WinFsp measurements](WINDOWS_PERFORMANCE.md#hosted-measurements).
+
+### Buffered write comparison
+
+Pass `bench-buffered` as the second argument to `just bench-mount` to
+measure FUSE `--write --buffered`. This changes when writes become durable:
+the application must check `fsync` rather than relying on a successful write.
+Four verified pairs in alternating order used identical release binaries on
+Linux `7.3.6-xanmod1` and fresh disks for each trial. Median MiB/s:
+
+| Operation | Linux Btrfs | FUSE (immediate) | Linux Btrfs | FUSE (buffered) |
+| --- | ---: | ---: | ---: | ---: |
+| `read-first` | 506.08 | 1,024.12 | 675.41 | 984.03 |
+| `read-repeat` | 10,324.22 | 1,192.19 | 13,448.34 | 1,198.18 |
+| `overwrite-batch` | 255.18 | 39.09 | 264.14 | 181.91 |
+| `overwrite-sync` | 61.87 | 41.52 | 75.64 | 44.41 |
+
+Every buffered batched overwrite (95.41–220.76 MiB/s) exceeded its immediate
+counterpart (37.56–44.48 MiB/s). Syncing every block leaves no opportunity
+to batch. The sync results include an immediate trial at 3.80 MiB/s.
 
 These short, fixed-order runs measure the mounted paths, not raw disk speed
 or FUSE overhead in isolation. Host load, storage, virtualization and extent
