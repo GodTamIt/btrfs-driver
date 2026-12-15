@@ -148,6 +148,22 @@ two copies on each benchmark disk. All ten runs passed. Median MiB/s:
 The reduction in device requests did not produce a clear throughput change.
 The single-pass FUSE first read ranged from 282.34 to 1,040.06 MiB/s.
 
+Four pairs of verified trials alternated release binaries built at `e0008e9`
+and `20266e2` with one workload binary. The second build promotes unchanged
+metadata during handoff and retains unchanged internal branches and allocation
+leaves. Both still verify and publish every write. Median MiB/s:
+
+| Operation | Linux Btrfs | FUSE (`e0008e9`) | Linux Btrfs | FUSE (`20266e2`) |
+| --- | ---: | ---: | ---: | ---: |
+| `read-first` | 501.89 | 998.11 | 534.18 | 922.12 |
+| `read-repeat` | 13,306.37 | 1,168.83 | 13,238.46 | 1,186.77 |
+| `overwrite-batch` | 218.59 | 48.18 | 232.75 | 50.01 |
+| `overwrite-sync` | 78.48 | 46.95 | 77.86 | 51.22 |
+
+The overwrite medians increased, but the ranges overlap. The guest has very
+little metadata and does not measure scaling to a large tree. For the native
+Windows workload, see [WinFsp measurements](WINDOWS_PERFORMANCE.md#hosted-measurements).
+
 These short, fixed-order runs measure the mounted paths, not raw disk speed
 or FUSE overhead in isolation. Host load, storage, virtualization and extent
 layout affect the results. Repeat on the same host and kernel before
