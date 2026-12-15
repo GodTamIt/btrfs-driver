@@ -386,6 +386,21 @@ impl Mount {
             .map(drop)
     }
 
+    /// Checks whether a file accepts [`WritePosition::Append`]. This does not
+    /// authorize overwrites, truncation or other metadata changes.
+    ///
+    /// # Errors
+    /// See [`Self::check_write`]. Append-only files are allowed.
+    pub async fn check_append(&self, id: InodeId) -> std::result::Result<(), WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let state = writer.transaction.lock().await;
+        state
+            .as_ref()
+            .ok_or(WriteError::Indeterminate)?
+            .appendable_file(id)
+            .map(drop)
+    }
+
     /// Writes and commits one byte range. An empty range never extends a file.
     ///
     /// # Errors
@@ -422,11 +437,18 @@ impl Mount {
         mut bytes: Cow<'_, [u8]>,
     ) -> std::result::Result<usize, WriteError> {
         self.change(async move |tx| {
-            let meta = tx.writable_file(id)?;
             let offset = match position {
-                WritePosition::Offset(offset) => offset,
-                WritePosition::Append => meta.size,
+                WritePosition::Offset(offset) => {
+                    tx.writable_file(id)?;
+                    offset
+                }
+                WritePosition::Append => {
+                    let count = bytes.len();
+                    tx.append_input(id, bytes).await?;
+                    return Ok(count);
+                }
                 WritePosition::Within(offset) => {
+                    let meta = tx.writable_file(id)?;
                     let len = meta.size.saturating_sub(offset).min(bytes.len() as u64) as usize;
                     match &mut bytes {
                         Cow::Owned(data) => data.truncate(len),

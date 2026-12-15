@@ -238,6 +238,33 @@ async fn overlapping_quota_hierarchies_charge_bytes_once_and_disable_cleanly() {
 }
 
 #[tokio::test]
+async fn root_inode_protection_applies_to_the_name_in_another_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let branch = tx.create_subvolume(root, b"locked", 1, 2, 0o755).unwrap();
+    tx.create_dir(root, b"other", 1, 2, 0o755).unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = OpenOptions::new()
+        .subvolume(branch)
+        .open_transaction(&image)
+        .await
+        .unwrap();
+    tx.set_protection(tx.base().root(), btrfs_driver::FileFlags::IMMUTABLE)
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let denied = WriteError::Base(Error::PermissionDenied);
+    assert_eq!(tx.rename(root, b"locked", root, b"moved"), Err(denied));
+    assert_eq!(tx.exchange(root, b"other", root, b"locked"), Err(denied));
+    assert_eq!(tx.delete_subvolume(root, b"locked"), Err(denied));
+    assert_eq!(tx.subvolume_id(root, b"locked"), Ok(branch));
+    tx.abort();
+    check(&image);
+}
+
+#[tokio::test]
 async fn exchange_checks_both_ancestor_paths_and_moves_root_references() {
     let dir = tempfile::tempdir().unwrap();
     let image = fresh(dir.path());

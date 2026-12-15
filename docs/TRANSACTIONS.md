@@ -221,8 +221,15 @@ An explicit transaction still becomes durable only at `commit`.
 
 Turning `COMPRESS` on selects zlib. Turning it off removes the explicit
 codec. Unrelated flag changes preserve an existing compression property
-and all preallocation hints. Immutable, append-only and no-COW flags are
-reported but cannot be changed.
+and all preallocation hints. No-COW state is reported but cannot be changed.
+
+Use the privileged offline `Transaction::set_protection` to replace only
+`IMMUTABLE` and `APPEND`, or clear both with `FileFlags::empty()`. Mounted
+flag setters cannot change them. Immutable takes precedence over append-only.
+Append-only files require `Transaction::append` or `WritePosition::Append`;
+an explicit offset is rejected even at EOF. Append-only directories accept
+new names but not removal, replacement or exchange. A protected subvolume
+root cannot be renamed or deleted through its parent.
 
 ## Compression
 

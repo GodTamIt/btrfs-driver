@@ -95,7 +95,9 @@ New files and directories [inherit the compression policy](../../docs/TRANSACTIO
 Use `lsattr` to read inode flags and `chattr` to change `S`, `D`, `d`, `A`
 and `c` on regular files and directories (`D` is directory-only). The
 [flag setter](../../docs/TRANSACTIONS.md#inode-flags) rejects changes to
-immutable, append-only and no-COW state. With `--permissions`, only the
+immutable, append-only and no-COW state. Open append-only files with
+`O_APPEND` and without `O_TRUNC`. Append-only directories accept additions
+but not removals, replacements or exchanges. With `--permissions`, only the
 inode owner can change flags or the compression property.
 Change ownership, ordinary permission bits,
 access time and modification time. Set and remove Linux POSIX access and

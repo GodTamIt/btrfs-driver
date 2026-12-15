@@ -15,17 +15,35 @@ use super::{
 use crate::{CompressionProperty, Entry, Error, InodeId, Kind, Metadata, extent::Extents};
 
 const HINTS: u64 = InodeFlags::COMPRESS.bits() | InodeFlags::NO_COMPRESS.bits();
+const PROTECTED: u64 = InodeFlags::APPEND.bits() | InodeFlags::IMMUTABLE.bits();
+
+enum Intent {
+    Modify,
+    Append,
+    Protection,
+}
 
 impl Catalog {
     /// Refuse metadata changes whose security or inheritance rules the
     /// offline editor cannot preserve.
     pub(super) fn editable(&self, number: u64) -> Result<InodeItem> {
+        self.check_edit(number, Intent::Modify)
+    }
+
+    fn check_edit(&self, number: u64, intent: Intent) -> Result<InodeItem> {
         let inode = self.inode(number)?;
         let flags = inode.flags.get();
+        if !matches!(intent, Intent::Protection)
+            && (flags & InodeFlags::IMMUTABLE.bits() != 0
+                || flags & InodeFlags::APPEND.bits() != 0 && !matches!(intent, Intent::Append))
+        {
+            return Err(Error::PermissionDenied.into());
+        }
         let hint = flags & HINTS;
         let kind = inode.mode.get() & 0o170000;
-        let mut allowed =
-            HINTS | (InodeFlags::SYNC | InodeFlags::NO_ATIME | InodeFlags::NO_DUMP).bits();
+        let mut allowed = HINTS
+            | PROTECTED
+            | (InodeFlags::SYNC | InodeFlags::NO_ATIME | InodeFlags::NO_DUMP).bits();
         match kind {
             0o100000 => allowed |= InodeFlags::PREALLOC.bits(),
             0o040000 => allowed |= InodeFlags::DIR_SYNC.bits(),
@@ -61,7 +79,13 @@ impl Catalog {
         time: Time,
     ) -> Result<InodeItem> {
         self.names.directory(number)?;
-        let mut inode = self.editable(number)?;
+        // Exchange has zero net size but removes two names.
+        let intent = if removed == 0 && added != 0 {
+            Intent::Append
+        } else {
+            Intent::Modify
+        };
+        let mut inode = self.check_edit(number, intent)?;
         inode.size = inode
             .size
             .get()
@@ -93,7 +117,10 @@ impl Catalog {
     }
 
     fn check_move(&self, link: Link, mut to: u64) -> Result<()> {
-        if link.root_offset.is_none() && link.kind == Kind::Directory {
+        if link.root_offset.is_some() {
+            return self.check_root_entry(link.number);
+        }
+        if link.kind == Kind::Directory {
             loop {
                 if to == link.number {
                     return Err(WriteError::InvalidInput);
@@ -125,6 +152,42 @@ impl Catalog {
 }
 
 impl Transaction {
+    /// Replaces the immutable and append-only bits on a file or directory.
+    /// Pass an empty set to clear both. Only the privileged offline editor
+    /// can change protection; mounted flag setters cannot do so.
+    ///
+    /// # Errors
+    /// Rejects other flags, special inodes, stale handles,
+    /// set-ID modes and unsupported security attributes.
+    pub fn set_protection(&mut self, id: InodeId, flags: crate::FileFlags) -> Result<()> {
+        if flags.bits() & !PROTECTED != 0
+            || !matches!(self.metadata(id)?.kind, Kind::File | Kind::Directory)
+        {
+            return Err(WriteError::InvalidInput);
+        }
+        let number = self.number(id)?;
+        let mut inode = self.catalog.check_edit(number, Intent::Protection)?;
+        if inode.flags.get() & PROTECTED == flags.bits() {
+            return Ok(());
+        }
+        inode.flags = (inode.flags.get() & !PROTECTED | flags.bits()).into();
+        let modified = inode.mtime;
+        touch(&mut inode, now()?, self.catalog.generation() + 1)?;
+        inode.mtime = modified;
+        self.catalog.save(number, inode);
+        Ok(())
+    }
+
+    /// An append is authorized separately from an overwrite at the current EOF.
+    pub(crate) fn appendable_file(&self, id: InodeId) -> Result<Metadata> {
+        let metadata = self.metadata(id)?;
+        if metadata.kind != Kind::File {
+            return Err(Error::PermissionDenied.into());
+        }
+        self.catalog.check_edit(self.number(id)?, Intent::Append)?;
+        Ok(metadata)
+    }
+
     /// Looks up one raw name in the staged directory, including `.` and `..`.
     /// Does not follow symbolic links. A moved directory sees its new parent.
     ///

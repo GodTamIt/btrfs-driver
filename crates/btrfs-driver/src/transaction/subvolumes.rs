@@ -492,6 +492,7 @@ impl Transaction {
         if id == default_root(&catalog.roots)? {
             return Err(WriteError::InvalidInput);
         }
+        catalog.check_root_entry(id)?;
         let branch = catalog.subvolumes.others.get(&id).ok_or(Error::Corrupt)?;
         if branch.names.links().any(|(_, number, _)| {
             catalog
@@ -537,6 +538,24 @@ impl Transaction {
 }
 
 impl Catalog {
+    /// Moving or removing a subvolume changes the name of its root inode,
+    /// which is stored in the child tree, not the containing directory.
+    pub(super) fn check_root_entry(&self, id: u64) -> Result<()> {
+        let branch = self.subvolumes.others.get(&id).ok_or(Error::Corrupt)?;
+        let bytes = branch
+            .files
+            .get(&inode_key(FIRST_FREE_OBJECTID))
+            .ok_or(Error::Corrupt)?;
+        let root = crate::Metadata::decode(bytes)?;
+        if root
+            .flags
+            .intersects(crate::FileFlags::IMMUTABLE | crate::FileFlags::APPEND)
+        {
+            return Err(Error::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     /// Root references are keyed by the two tree IDs, not by the containing
     /// directory. Moving within this tree replaces both payloads in place.
     pub(super) fn link_root(&mut self, dir: u64, name: &[u8], id: u64, index: u64) {

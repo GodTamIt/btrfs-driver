@@ -830,7 +830,11 @@ impl Filesystem for Image {
             self.namespace(req, async |_| {
                 let mask = open_access(flags, true)?;
                 if mask.contains(AccessFlags::W_OK) {
-                    self.volume.check_write(id).await.map_err(write_errno)?;
+                    if flags.0 & libc::O_APPEND != 0 && flags.0 & libc::O_TRUNC == 0 {
+                        self.volume.check_append(id).await.map_err(write_errno)?;
+                    } else {
+                        self.volume.check_write(id).await.map_err(write_errno)?;
+                    }
                 } else if self.volume.metadata(id).await.map_err(errno)?.kind != Kind::File {
                     return Err(Errno::EINVAL);
                 }

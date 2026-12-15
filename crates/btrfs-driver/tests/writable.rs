@@ -71,6 +71,66 @@ async fn concurrent_appends_use_the_committed_eof_and_keep_existing_handles() {
 }
 
 #[tokio::test]
+async fn protection_distinguishes_explicit_appends_from_offsets_and_directory_replacements() {
+    use btrfs_driver::{FileFlags, Transaction};
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let denied = WriteError::Base(Error::PermissionDenied);
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.lookup(root, b"log").unwrap();
+    let dest = tx.create_dir(root, b"dir", 1, 2, 0o700).unwrap();
+    tx.set_protection(file, FileFlags::APPEND).unwrap();
+    tx.set_protection(dest, FileFlags::APPEND).unwrap();
+    tx.append(file, b"A").await.unwrap();
+    tx.append(file, b"B").await.unwrap();
+    assert_eq!(tx.write(file, 5, b"X").await, Err(denied));
+    assert_eq!(tx.unlink(root, b"other"), Err(denied));
+    let child = tx.create_file(dest, b"child", 1, 2, 0o600).await.unwrap();
+    tx.create_file(dest, b"two", 1, 2, 0o600).await.unwrap();
+    assert_eq!(tx.exchange(dest, b"child", dest, b"two"), Err(denied));
+    assert_eq!(tx.rename(dest, b"child", root, b"outside"), Err(denied));
+    assert_eq!(tx.unlink(dest, b"child"), Err(denied));
+    tx.set_protection(child, FileFlags::IMMUTABLE).unwrap();
+    assert_eq!(tx.append(child, b"X").await, Err(denied));
+    assert_eq!(tx.set_xattr(child, b"user.name", b"X"), Err(denied));
+    tx.commit().await.unwrap();
+    let mount = Mount::open_path(&path).await.unwrap();
+    let file = mount.lookup(root, b"other").await.unwrap();
+    assert_eq!(mount.check_write(file).await, Err(denied));
+    mount.check_append(file).await.unwrap();
+    assert_eq!(
+        mount.write(file, WritePosition::Offset(5), b"X").await,
+        Err(denied)
+    );
+    assert_eq!(mount.set_len(file, 6).await, Err(denied));
+    assert_eq!(
+        mount.set_file_flags(file, FileFlags::empty(), None).await,
+        Err(denied)
+    );
+    mount
+        .write_owned(file, WritePosition::Append, b"C".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(&mount.read_bytes(file, 0, 10).await.unwrap()[..], b"oldABC");
+    drop(mount);
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let file = tx.lookup(root, b"log").unwrap();
+    tx.set_protection(file, FileFlags::empty()).unwrap();
+    tx.write(file, 0, b"new").await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        Command::new("btrfs")
+            .args(["check", "--readonly", "--check-data-csum"])
+            .arg(path)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[tokio::test]
 async fn owned_writes_preserve_partial_runs_and_clip_at_eof() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());

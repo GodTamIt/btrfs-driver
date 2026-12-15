@@ -118,9 +118,9 @@ bitflags::bitflags! {
         const NO_COW = InodeFlags::NO_DATA_COW.bits();
         /// Complete updates synchronously.
         const SYNC = InodeFlags::SYNC.bits();
-        /// Reject modifications, including link changes. Reported only.
+        /// Reject modifications, including link changes.
         const IMMUTABLE = InodeFlags::IMMUTABLE.bits();
-        /// Restrict writes to appends. The editor rejects changes to such inodes.
+        /// Permit only explicit appends or additions to a directory.
         const APPEND = InodeFlags::APPEND.bits();
         /// Exclude this inode from dumps that honor the flag.
         const NO_DUMP = InodeFlags::NO_DUMP.bits();

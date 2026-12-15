@@ -144,6 +144,7 @@ pub struct Transaction {
 
 enum Change<'a> {
     Write(Cow<'a, [u8]>),
+    Append(Cow<'a, [u8]>),
     Resize,
     Preallocate { keep_size: bool, zero: bool },
     Defragment,
@@ -409,12 +410,20 @@ impl Transaction {
     /// truncation can retire a large suffix without allocating its contents.
     async fn stage(&mut self, id: InodeId, mut at: Range<u64>, change: Change<'_>) -> Result<()> {
         let number = self.number(id)?;
-        let meta = self.writable_file(id)?;
+        let meta = if matches!(change, Change::Append(_)) {
+            let meta = self.appendable_file(id)?;
+            if at.start != meta.size {
+                return Err(WriteError::InvalidInput);
+            }
+            meta
+        } else {
+            self.writable_file(id)?
+        };
         // A punch can cover reserved sectors past the final visible byte.
         let requested_end = at.end.min(1 << 63);
         let sector = self.base.data.store.sector;
         let size = match change {
-            Change::Write(_) => at.end.max(meta.size),
+            Change::Write(_) | Change::Append(_) => at.end.max(meta.size),
             Change::Resize => at.end,
             Change::Defragment => meta.size,
             Change::Preallocate { keep_size, .. } => {
@@ -532,7 +541,7 @@ impl Transaction {
             .iter()
             .any(|run| run.start < at.end && run.end > at.start);
         let mut input = match change {
-            Change::Write(bytes) => {
+            Change::Write(bytes) | Change::Append(bytes) => {
                 data.push(at.clone());
                 Some(bytes)
             }
@@ -637,6 +646,28 @@ impl Transaction {
     /// beyond the staging limit. Propagates errors reading the original data.
     pub async fn write(&mut self, id: InodeId, offset: u64, bytes: &[u8]) -> Result<()> {
         self.write_input(id, offset, Cow::Borrowed(bytes)).await
+    }
+
+    /// Appends at the staged EOF, including on append-only files. An explicit
+    /// offset passed to [`Self::write`] never qualifies as an append.
+    ///
+    /// # Errors
+    /// Rejects immutable or non-regular files. See [`Self::write`] for size
+    /// and verification limits.
+    pub async fn append(&mut self, id: InodeId, bytes: &[u8]) -> Result<()> {
+        self.append_input(id, Cow::Borrowed(bytes)).await
+    }
+
+    /// Resolves the staged EOF and takes ownership when called by the mount.
+    pub(crate) async fn append_input(&mut self, id: InodeId, bytes: Cow<'_, [u8]>) -> Result<()> {
+        let offset = self.metadata(id)?.size;
+        if bytes.is_empty() {
+            return self.appendable_file(id).map(drop);
+        }
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .ok_or(WriteError::InvalidInput)?;
+        self.stage(id, offset..end, Change::Append(bytes)).await
     }
 
     /// Stages a borrowed or transferred payload with the same size and verification limits.

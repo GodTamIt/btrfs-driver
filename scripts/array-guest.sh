@@ -383,6 +383,11 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
         fallocate -o 1048576 -l 8192 /busy/hidden
     fi
     if [ "$profile" = fuse-write ]; then
+        mkdir /busy/additions
+        printf 'locked' > /busy/immutable
+        printf 'start' > /busy/append
+        chattr +i /busy/immutable
+        chattr +a /busy/append /busy/additions
         mkdir /busy/fragmented
         for i in $(seq 1 128); do
             dd if=/dev/zero of="/busy/fragmented/$i" bs=4096 count=1 conv=fsync 2>/dev/null
@@ -417,6 +422,12 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     btrfs inspect-internal dump-tree -t chunk /dev/vda > /oldchunks
     start_fuse /dev/vda
     if [ "$profile" = fuse-write ]; then
+        if (printf 'forbidden' > /mnt/append); then exit 1; fi
+        if (printf 'forbidden' >> /mnt/immutable); then exit 1; fi
+        printf 'end' >> /mnt/append
+        printf 'added' > /mnt/additions/file
+        if rm /mnt/additions/file; then exit 1; fi
+        if mv /mnt/immutable /mnt/other; then exit 1; fi
         printf 'bitmap' > /mnt/fragmented/2
         rm /mnt/fragmented/4
     fi
@@ -539,6 +550,13 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     getfacl -cnE /mnt/saved > /access
     grep '^user:122:rw-$' /access
     grep '^mask::r--$' /access
+    if [ "$profile" = fuse-write ]; then
+        [ "$(cat /mnt/immutable)" = locked ]
+        [ "$(cat /mnt/append)" = startend ]
+        [ "$(cat /mnt/additions/file)" = added ]
+        lsattr -d /mnt/immutable | grep -q '^[-]*i'
+        lsattr -d /mnt/append | grep -q '^[-]*a'
+    fi
     lsattr -d /mnt/reserved | grep -q 'S.*dA'
     lsattr -d /mnt/flags | grep -q 'D.*c'
     btrfs property get /mnt/flags/child compression | grep -q '^compression=zlib$'
