@@ -1,0 +1,85 @@
+name: Signed FSKit mounts
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fskit-signed
+  cancel-in-progress: false
+
+jobs:
+  fixtures:
+    if: github.repository == 'GodTamIt/btrfs-driver' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Generate smoke images and the native compatibility case
+        run: |
+          nix develop path:./nix -c just fixtures fixtures
+          nix develop path:./nix -c just compat-images compat
+          mkdir fixtures/compat
+          mv compat/SHA256SUMS compat/sha256-zstd.img fixtures/compat/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fskit-fixtures
+          path: fixtures/
+          if-no-files-found: error
+          retention-days: 1
+
+  mount:
+    needs: fixtures
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'GodTamIt/btrfs-driver' && github.ref == 'refs/heads/main' && github.ref_protected
+    environment: fskit-signed
+    # Restrict the group to this workflow at refs/heads/main, not just the repository.
+    runs-on:
+      group: btrfs-fskit
+      labels: [self-hosted, macOS]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fskit-fixtures
+          path: fixtures
+      - name: Build and register the signed app for this revision
+        shell: bash
+        env:
+          TEAM: ${{ vars.FSKIT_TEAM_ID }}
+          BUNDLE: ${{ vars.FSKIT_BUNDLE_ID }}
+        run: |
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && $(id -u) != 0 ]]
+          [[ "$TEAM" =~ ^[A-Z0-9]{10}$ && "$BUNDLE" =~ ^[a-zA-Z0-9.-]+$ ]]
+          derived="$PWD/target/fskit-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          cargo build --locked --release -p btrfs-fskit --target-dir target
+          xcodebuild -project crates/btrfs-fskit/Btrfs.xcodeproj -scheme Btrfs \
+            -configuration Debug -destination 'platform=macOS' -derivedDataPath "$derived" \
+            "DEVELOPMENT_TEAM=$TEAM" "BTRFS_BUNDLE_ID=$BUNDLE" CODE_SIGNING_REQUIRED=YES build
+          app="$derived/Build/Products/Debug/Btrfs.app"
+          appex="$app/Contents/Extensions/BtrfsExtension.appex"
+          codesign --verify --strict --deep "$app"
+          codesign --verify --strict -R="anchor apple generic and identifier \"$BUNDLE.Extension\" and certificate leaf[subject.OU] = \"$TEAM\"" "$appex"
+          codesign --display --entitlements - --xml "$appex" > "$derived/entitlements.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.fskit.fsmodule' "$derived/entitlements.plist")" = true
+          open -gn "$app"
+          printf 'BTRFS_FSKIT_EXECUTABLE=%s\n' "$appex/Contents/MacOS/BtrfsExtension" >> "$GITHUB_ENV"
+      - name: Mount verified private copies read-only and writable
+        shell: bash
+        env:
+          BTRFS_FIXTURES: ${{ github.workspace }}/fixtures
+          BTRFS_COMPAT: ${{ github.workspace }}/fixtures/compat
+        run: |
+          set -euo pipefail
+          test -x "$BTRFS_FSKIT_EXECUTABLE"
+          cargo test --locked -p btrfs-fskit --test mount --test write -- --ignored --nocapture --test-threads=1

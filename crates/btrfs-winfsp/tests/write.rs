@@ -3,19 +3,19 @@
 #![cfg(target_os = "windows")]
 
 use std::{
-    env, fs,
+    fs,
     io::{Read, Seek, SeekFrom, Write},
     os::windows::{
         fs::{FileTimesExt, MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-use btrfs_conformance::{Result, check_images};
+use btrfs_conformance::{Result, write};
 use btrfs_driver::{FileFlags, Mount, Timestamp, Transaction, Volume};
 use tokio::runtime::Runtime;
 use windows::{
@@ -48,22 +48,14 @@ const EXPECTED: &[u8] = b"ab\0\0XY!";
 #[test]
 #[ignore = "requires WinFsp, NTFS temporary storage and BTRFS_FIXTURES"]
 fn write_and_reopen() -> Result<()> {
-    let fixtures = PathBuf::from(env::var_os("BTRFS_FIXTURES").ok_or("missing BTRFS_FIXTURES")?);
-    let source = fixtures.join("populated.img");
-    if !source.symlink_metadata()?.is_file() {
-        return Err("expected a regular populated.img fixture".into());
-    }
-    check_images(&fixtures)?;
-    let temp = tempfile::tempdir()?;
-    let image = temp.path().join("scratch.img");
-    std::io::copy(
-        &mut fs::File::open(source)?,
-        &mut fs::File::create_new(&image)?,
-    )?;
+    write::test_mount(edit_and_reopen)
+}
+
+fn edit_and_reopen(image: &Path) -> Result<()> {
     // WinFsp cannot create hard links or reparse points.
     let runtime = Runtime::new()?;
     runtime.block_on(async {
-        let mut tx = Transaction::open_image(&image).await?;
+        let mut tx = Transaction::open_image(image).await?;
         let root = tx.base().root();
         for (name, flags) in [
             (b"journal".as_slice(), FileFlags::APPEND),
@@ -74,7 +66,7 @@ fn write_and_reopen() -> Result<()> {
             tx.set_protection(file, flags)?;
         }
         tx.commit().await?;
-        let mount = Mount::open_path(&image).await?;
+        let mount = Mount::open_path(image).await?;
         let file = mount.lookup(mount.root(), b"hello.txt").await?;
         mount.hard_link(file, mount.root(), b"alias").await?;
         mount.hard_link(file, mount.root(), b"discard").await?;
@@ -83,13 +75,10 @@ fn write_and_reopen() -> Result<()> {
             .await?;
         Result::Ok(())
     })?;
-    let point = temp.path().join("mount");
-    if let Err(e) = mount_and_edit(&image, &point) {
-        return Err(format!("{e}; test directory retained at {}", temp.keep().display()).into());
-    }
+    mount_and_edit(image, &image.with_file_name("mount"))?;
 
     runtime.block_on(async {
-        let volume = Volume::open_image(&image).await?;
+        let volume = Volume::open_image(image).await?;
         let journal = volume.lookup(volume.root(), b"journal").await?;
         assert_eq!(&volume.read_bytes(journal, 0, 16).await?[..], b"base-added");
         assert_eq!(volume.metadata(journal).await?.flags, FileFlags::APPEND);
@@ -145,9 +134,8 @@ fn write_and_reopen() -> Result<()> {
         let mut sector = [0; 4096];
         assert_eq!(volume.read(zero, 0, &mut sector).await?, sector.len());
         assert_eq!(sector, [0x5a; 4096]);
-        Ok::<(), btrfs_driver::Error>(())
-    })?;
-    check_images(&fixtures)
+        Result::Ok(())
+    })
 }
 
 fn mount_and_edit(image: &Path, point: &Path) -> Result<()> {
@@ -197,6 +185,7 @@ fn attached(point: &Path) -> bool {
 }
 
 fn edit(root: &Path) -> Result<()> {
+    write::check_mount(root)?;
     let frozen = root.join("frozen");
     assert!(frozen.metadata()?.permissions().readonly());
     assert!(fs::File::options().append(true).open(&frozen).is_err());

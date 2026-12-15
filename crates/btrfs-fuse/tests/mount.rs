@@ -3,7 +3,6 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    env,
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::Write,
@@ -11,13 +10,13 @@ use std::{
         ffi::OsStrExt,
         fs::{FileExt, MetadataExt, symlink},
     },
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, Command},
     thread,
     time::{Duration, Instant},
 };
 
-use btrfs_conformance::{Result, check_images, generate, test_mounts};
+use btrfs_conformance::{Result, test_mounts, write};
 use rustix::fs::{FallocateFlags, SeekFrom, copy_file_range, fallocate, seek, statvfs};
 
 const POLL: Duration = Duration::from_millis(20);
@@ -80,23 +79,15 @@ fn mount_read_only() -> Result<()> {
 #[test]
 #[ignore = "requires btrfs-progs, /dev/fuse and fusermount3; modifies a private copy"]
 fn write_files_and_names_then_reopen() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let fixtures = match env::var_os("BTRFS_FIXTURES") {
-        Some(path) => PathBuf::from(path),
-        None => {
-            let path = temp.path().join("fixtures");
-            generate(&path)?;
-            path
-        }
-    };
-    check_images(&fixtures)?;
-    let image = temp.path().join("scratch.img");
-    fs::copy(fixtures.join("populated.img"), &image)?;
+    write::test_mount(edit_and_remount)
+}
 
-    let backing = File::open(&image)?;
-    with_options(&image, ["--write"], move |root| {
+fn edit_and_remount(image: &Path) -> Result<()> {
+    let backing = File::open(image)?;
+    with_options(image, ["--write"], move |root| {
         use std::os::unix::fs::PermissionsExt;
 
+        write::check_mount(root)?;
         let path = root.join("hello.txt");
         let reader = File::open(&path)?;
         assert_eq!(fs::read(&path)?, b"Hello, Btrfs!\n");
@@ -340,7 +331,8 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         assert_eq!(draft.metadata()?.mode() & 0o777, 0o640);
         Ok(())
     })?;
-    with_mount(&image, None, |root| {
+    with_mount(image, None, |root| {
+        write::check_remount(root)?;
         assert_eq!(statvfs(root)?.f_bavail, 0);
         assert_eq!(fs::read(root.join("hello.txt"))?, b"new data");
         let meta = root.join("hello.txt").metadata()?;
@@ -396,7 +388,7 @@ fn write_files_and_names_then_reopen() -> Result<()> {
     })?;
     let status = Command::new("btrfs")
         .args(["check", "--readonly", "--check-data-csum"])
-        .arg(&image)
+        .arg(image)
         .status()?;
     assert!(status.success(), "btrfs check: {status}");
     Ok(())

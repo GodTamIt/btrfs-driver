@@ -167,9 +167,62 @@ export BTRFS_FIXTURES="$PWD/target/fixtures"
 # Callback tests on private copies: data, attributes, namespace, cookies and reopen.
 # No disk attachment.
 BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" cargo test -p btrfs-fskit --lib -- --ignored
-# Requires the signed, enabled extension above.
-cargo test -p btrfs-fskit --test mount -- --ignored --nocapture
+# Requires the signed, enabled extension above. Read-only attachments only.
+cargo test --locked -p btrfs-fskit --test mount -- --ignored --nocapture
+# Separate opt-in: allow writes to a fresh private copy of populated.img.
+cargo test --locked -p btrfs-fskit --test write -- --ignored --nocapture
 ```
+
+Use a trusted fixture set and an ordinary account with permission to mount and
+unmount its own disk images. Never run Cargo as root or supply a disk or an
+existing mount. The harness checks the copy against `SHA256SUMS` and the Rust
+reader. It matches the canonical image path to the whole device in `hdiutil`,
+checks virtual media, capacity and access with `diskutil`, then verifies the
+mount point and flags before testing files.
+
+The read-only suite checks both smoke images, rejected writes and unchanged
+image hashes. Set `BTRFS_COMPAT` to the absolute path of the [compatibility
+matrix](../../docs/READ_COMPATIBILITY.md) to check the default subvolume of
+`sha256-zstd.img` too.
+
+The writable test uses `-W` and `noowners` inside a private directory so the
+Linux fixture owner's UID need not match the Mac account.
+It runs the [same checks as FUSE and WinFsp](../btrfs-conformance/src/write.rs):
+overwrite across a sector boundary, truncate, zero extension, append, visibility
+through an open reader, synchronization, rename over another file and removal.
+It unmounts and detaches, reattaches read-only to check the result, then
+reopens the detached image with the Rust reader and checks the original hash.
+If a run fails or is interrupted, inspect `hdiutil info` and `mount` before
+removing any retained directory. Never detach by a remembered device number.
+
+### Manual signed workflow
+
+[Signed FSKit mounts](../../.github/workflows/fskit-signed.yml) runs only by
+manual dispatch on protected `main`. The ordinary hosted workflow does not
+use a signing account or run these mounts. Before connecting a runner:
+
+1. Restrict the `btrfs-fskit` runner group to this repository and **only**
+   `GodTamIt/btrfs-driver/.github/workflows/fskit-signed.yml@refs/heads/main`.
+   Do not register the Mac as a general repository runner or let pull requests
+   use it. A workflow's own branch check cannot constrain a different workflow.
+   If the group cannot enforce this restriction, run the tests locally instead.
+2. Protect `main`. Restrict the `fskit-signed` environment to `main` and require
+   a trusted reviewer. Set its `FSKIT_TEAM_ID` and `FSKIT_BUNDLE_ID` variables
+   to the values used in [Build and enable](#build-and-enable).
+3. Use a dedicated Mac logged into the provisioned GUI account. Install the
+   native Rust toolchain, select Xcode, provision both targets and enable the
+   extension once. Leave the signing identity and profiles on the Mac. Ensure
+   the runner can sign and mount without a prompt. Quit the setup app and
+   remove conflicting registrations before testing another build.
+
+Select **Signed FSKit mounts → Run workflow → main**. Review the dispatched
+commit before approving access. The Linux job supplies both smoke images and
+`sha256-zstd.img` from that commit. The Mac checks out the same SHA, builds
+into a run-specific path, verifies the signatures and entitlement, and opens
+the app. During each mount the test checks `ps` for the executable named by
+`BTRFS_FSKIT_EXECUTABLE` and rejects other builds of the extension. A missing
+permission or an inactive build fails the test rather than falling back to
+callback coverage.
 
 ## Manual mount for troubleshooting
 
@@ -272,9 +325,10 @@ this check does not exercise fractional timestamps or a present birth time.
 [Apple's FSKit sample](https://developer.apple.com/documentation/fskit/building-a-passthrough-file-system)
 describes the extension lifecycle and packaging. The C interface is synchronous:
 the calling thread waits for Rust to complete each driver operation.
-One worker serializes each device's reads, writes and flushes through a bounded
-priority queue. The worker owns transfer buffers, so cancellation never leaves
-it with a caller's pointer. The original C opens borrow a read-only context
+A read worker owns the buffers for its bounded priority queue. The driver's
+publication worker passes writes and flushes directly to Swift. The two
+workers serialize callbacks per device. Neither holds a caller's buffer after
+cancellation. The original C opens borrow a read-only context
 through close or failed open. The writable open takes a retained context and
 releases it after the final callback, even on failure. Shutdown stops admission
 and waits for outstanding requests and callback ownership to drain.
@@ -315,5 +369,5 @@ extension reports birth time only if recorded. It does not report physical
 allocation. Writable mounts report free logical data bytes in existing chunks.
 
 Cargo builds the bridge and its tests only on macOS. The callback tests use
-files, not FSKit or physical media, and do not require signing. The native
-mount test is read-only and requires a signed, registered extension.
+files, not FSKit or physical media, and do not require signing. Both native
+mount tests require a signed, registered extension.

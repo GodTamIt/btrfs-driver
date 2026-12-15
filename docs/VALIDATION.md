@@ -79,6 +79,11 @@ It requires neither the native driver runtime nor signing credentials.
 
 ## 3. Validate a native mount
 
+The writable tests for all three adapters call `btrfs_conformance::write`
+on a private populated fixture. They check concurrent handles, truncation,
+zero extension, append, flush, exclusive creation, replacement and removal.
+A fresh Rust reader checks the saved bytes and names after unmount.
+
 Mount tests are OS-gated and ignored by normal `cargo test`. Set an **absolute**
 fixture path: Cargo starts integration tests in the package directory. The
 read-only runner copies and verifies each image, mounts it, checks contents,
@@ -196,7 +201,9 @@ The Intel and Apple silicon Mac jobs build the unsigned Xcode project and run th
 including data, compound attributes, user attributes, namespace changes,
 directory verifiers, flush and reopen on private images.
 An FSKit mount requires a signed, registered extension. The hosted macOS job
-does not mount either image. See [native mounts](../README.md#native-mounts)
+does not mount either image. The separate [signed workflow](../.github/workflows/fskit-signed.yml)
+requires a [provisioned Mac](../crates/btrfs-fskit/README.md) and explicit
+dispatch on protected `main`. See [native mounts](../README.md#native-mounts)
 for verification status.
 
 The separate Linux guest job runs the complete array suite, writable FUSE

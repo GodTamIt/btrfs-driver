@@ -1,57 +1,21 @@
-//! Opt-in native mount through the signed, enabled Btrfs FSKit extension.
+//! Opt-in read-only mounts through the signed, enabled Btrfs FSKit extension.
 
 #![cfg(target_os = "macos")]
 
-use std::{fs, io::Cursor, path::Path, process::Command};
+use std::path::Path;
 
-use btrfs_conformance::{Fixture, Result};
+use btrfs_conformance::{Result, test_mounts};
 use plist::{Dictionary, Value};
 
-fn run(command: &mut Command) -> Result<Vec<u8>> {
-    let output = command.output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "{command:?}: {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
-    }
-    Ok(output.stdout)
-}
+mod common;
+use common::{Access, recover, with_mount};
 
-/// Returns the unique whole-disk device, excluding partitions and `/dev/disk0`.
-fn whole_disk(image: &Dictionary) -> Option<&str> {
-    let mut disks = image
-        .get("system-entities")?
-        .as_array()?
-        .iter()
-        .filter_map(|entry| {
-            let device = entry.as_dictionary()?.get("dev-entry")?.as_string()?;
-            let n = device.strip_prefix("/dev/disk")?;
-            (!n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
-                .then_some(device)
-        });
-    let disk = disks.next()?;
-    disks.next().is_none().then_some(disk)
-}
-
-/// Returns the device for an exact, unique image path in `hdiutil info`.
-fn recover(info: &Value, image: &Path) -> Option<String> {
-    let mut matches = info
-        .as_dictionary()?
-        .get("images")?
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_dictionary)
-        .filter(|record| {
-            record
-                .get("image-path")
-                .and_then(Value::as_string)
-                .is_some_and(|path| Path::new(path) == image)
-        });
-    let disk = whole_disk(matches.next()?)?;
-    matches.next().is_none().then(|| disk.to_owned())
+#[test]
+#[ignore = "requires the signed, registered Btrfs FSKit extension and permission to mount disk images"]
+fn mount_read_only() -> Result<()> {
+    test_mounts(|image, fixture| {
+        with_mount(image, Access::ReadOnly, |root| fixture.check_mount(root))
+    })
 }
 
 #[test]
@@ -87,105 +51,31 @@ fn recovery_requires_a_unique_image_and_whole_disk() {
     }
 }
 
-fn attach(image: &Path) -> Result<String> {
-    let response = run(Command::new("/usr/bin/hdiutil")
-        .args([
-            "attach",
-            "-readonly",
-            "-nomount",
-            "-imagekey",
-            "diskimage-class=CRawDiskImage",
-            "-plist",
-        ])
-        .arg(image))?;
-    if let Ok(Value::Dictionary(record)) = Value::from_reader(Cursor::new(response))
-        && let Some(disk) = whole_disk(&record)
-    {
-        return Ok(disk.to_owned());
-    }
-    let info = run(Command::new("/usr/bin/hdiutil").args(["info", "-plist"]))?;
-    recover(&Value::from_reader(Cursor::new(info))?, image).ok_or_else(|| {
-        format!(
-            "cannot identify device for {image:?}; inspect hdiutil info before detaching manually"
-        )
-        .into()
-    })
-}
-
-/// An image attachment that attempts a non-forced detach on drop.
-struct Attachment<'a> {
-    device: String,
-    mounted: Option<&'a Path>,
-}
-
-impl Attachment<'_> {
-    fn cleanup(&mut self) -> Result<()> {
-        let unmount = self
-            .mounted
-            .map(|path| run(Command::new("/sbin/umount").arg(path)))
-            .transpose();
-        let detach = run(Command::new("/usr/bin/hdiutil")
-            .arg("detach")
-            .arg(&self.device));
-        if detach.is_ok() {
-            self.device.clear();
-        }
-        if (unmount.is_ok() || detach.is_ok())
-            && let Some(path) = self.mounted.take()
-        {
-            fs::remove_dir(path)?;
-        }
-        unmount?;
-        detach?;
-        Ok(())
-    }
-}
-
-impl Drop for Attachment<'_> {
-    fn drop(&mut self) {
-        if !self.device.is_empty()
-            && let Err(error) = self.cleanup()
-        {
-            eprintln!("FSKit cleanup failed: {error}");
-        }
-    }
-}
-
 #[test]
-#[ignore = "requires the signed, registered Btrfs FSKit extension and permission to mount disk images"]
-fn mount_read_only() -> Result<()> {
-    btrfs_conformance::test_mounts(|image: &Path, fixture: Fixture| {
-        let dir = tempfile::tempdir()?;
-        let mountpoint = dir.path().canonicalize()?;
-        let mut disk = Attachment {
-            device: attach(image)?,
-            mounted: None,
-        };
-        run(Command::new("/sbin/mount")
-            .args(["-t", "btrfs", "-o", "rdonly,nosuid,nodev,noexec"])
-            .arg(&disk.device)
-            .arg(&mountpoint))
-        .map_err(|e| {
-            format!("{e}; if sudo is required, follow the manual mount steps in README.md")
-        })?;
-        // TempDir must not recursively clean a mount if umount fails.
-        let _ = dir.keep();
-        disk.mounted = Some(&mountpoint);
-        let prefix = format!("{} on {} (", disk.device, mountpoint.display());
-        let mounts = String::from_utf8(run(&mut Command::new("/sbin/mount"))?)?;
-        if !mounts.lines().any(|line| {
-            line.strip_prefix(&prefix)
-                .and_then(|options| options.strip_suffix(')'))
-                .is_some_and(|options| options.split(", ").any(|o| o == "read-only"))
-        }) {
-            return Err(format!(
-                "expected a read-only mount of {} on {mountpoint:?}",
-                disk.device
-            )
-            .into());
-        }
-        fixture.check_mount(&mountpoint)?;
-        disk.cleanup()?;
-        Ok(())
-    })
+fn writable_requires_a_matching_virtual_device_and_mount() {
+    let disk = "/dev/disk3";
+    let mut info = Dictionary::new();
+    info.insert("DeviceNode".into(), disk.into());
+    info.insert("VirtualOrPhysical".into(), "Virtual".into());
+    info.insert("TotalSize".into(), 4096_u64.into());
+    info.insert("Whole".into(), true.into());
+    info.insert("Writable".into(), true.into());
+    assert!(Access::Writable.matches_disk(&info, disk, 4096));
+    assert!(!Access::ReadOnly.matches_disk(&info, disk, 4096));
+    assert!(!Access::Writable.matches_disk(&info, disk, 8192));
+    assert!(!Access::Writable.matches_disk(&info, "/dev/disk4", 4096));
+    info.insert("VirtualOrPhysical".into(), "Physical".into());
+    assert!(!Access::Writable.matches_disk(&info, disk, 4096));
+
+    let point = Path::new("/private/test");
+    let line = "/dev/disk3 on /private/test (btrfs, local, nodev, noexec, nosuid)";
+    assert!(Access::Writable.matches_mount(line, disk, point));
+    assert!(!Access::ReadOnly.matches_mount(line, disk, point));
+    assert!(!Access::Writable.matches_mount(line, "/dev/disk4", point));
+    assert!(!Access::Writable.matches_mount(line, disk, Path::new("/private")));
+    assert!(!Access::Writable.matches_mount(&line.replace("btrfs", "apfs"), disk, point));
+    assert!(!Access::Writable.matches_mount(&line.replace("noexec", "exec"), disk, point));
+    let ro = line.replace("local", "read-only");
+    assert!(Access::ReadOnly.matches_mount(&ro, disk, point));
+    assert!(!Access::Writable.matches_mount(&ro, disk, point));
 }

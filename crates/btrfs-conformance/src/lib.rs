@@ -1,14 +1,15 @@
-//! Conformance tests for the Btrfs reader and native filesystem adapters.
+//! Conformance tests for the Btrfs driver and native filesystem adapters.
 //!
 //! [`check_images`] verifies an image set without mounting it. [`test_mounts`]
 //! supplies private copies of the same images to a host-specific mount callback.
+//! [`write::test_mount`] checks edits after the adapter releases its image.
 //! [`check_compat`] checks a separate 16-image checksum and compression matrix.
 
 use std::{
     env,
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use btrfs_driver::Volume;
@@ -16,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 mod compat;
 mod view;
+pub mod write;
 
 pub use compat::check_compat;
 #[cfg(target_os = "linux")]
@@ -133,6 +135,42 @@ impl Fixture {
             return Err(format!("unexpected size or label for {}", path.display()).into());
         }
         self.check(&volume)
+    }
+
+    /// Supplies only verified copies to native adapters. The callback checks
+    /// either the copy or the untouched source against the original manifest.
+    fn with_copy(
+        self,
+        dir: &Path,
+        temp: &mut tempfile::TempDir,
+        check: impl FnOnce(&Path, &str) -> Result<()>,
+    ) -> Result<()> {
+        let manifest = fs::read_to_string(dir.join("SHA256SUMS"))?;
+        let source = dir.join(self.filename());
+        let metadata = source.symlink_metadata()?;
+        if !metadata.is_file() || metadata.len() != CAPACITY {
+            return Err(format!("expected a 256 MiB regular image: {}", source.display()).into());
+        }
+        let image = temp.path().join(self.filename());
+        io::copy(
+            &mut File::open(source)?.take(CAPACITY + 1),
+            &mut File::create_new(&image)?,
+        )?;
+        verify(&image, self, &manifest)?;
+        self.check_image(&image)?;
+
+        // Never recurse through an attached mount on panic or failed cleanup.
+        temp.disable_cleanup(true);
+        if let Err(error) = check(&image, &manifest) {
+            return Err(format!(
+                "{error}; test directory retained at {}",
+                temp.path().display()
+            )
+            .into());
+        }
+        temp.disable_cleanup(false);
+        fs::remove_file(image)?;
+        Ok(())
     }
 
     /// Checks the contents and write protection of a mounted fixture.
@@ -270,6 +308,31 @@ pub fn check_images(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Keep other users out even if a test runs with a permissive umask.
+fn scratch() -> io::Result<tempfile::TempDir> {
+    let builder = &mut tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
+fn fixtures(_temp: &Path) -> Result<PathBuf> {
+    if let Some(dir) = env::var_os("BTRFS_FIXTURES") {
+        return Ok(dir.into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = _temp.join("fixtures");
+        generate(&dir)?;
+        Ok(dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("set BTRFS_FIXTURES to the transferred fixture directory".into())
+}
+
 /// Calls `mount` once per fixture with a verified, private copy of the image.
 ///
 /// `BTRFS_FIXTURES` specifies the fixture directory. If unset, Linux generates
@@ -283,41 +346,15 @@ pub fn check_images(dir: &Path) -> Result<()> {
 /// `mount` returns an error. A callback error or a digest mismatch after
 /// unmount leaves the private directory in place for inspection.
 pub fn test_mounts(mut mount: impl FnMut(&Path, Fixture) -> Result<()>) -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let dir: std::path::PathBuf = match env::var_os("BTRFS_FIXTURES") {
-        Some(dir) => dir.into(),
-        #[cfg(target_os = "linux")]
-        None => {
-            let dir = temp.path().join("fixtures");
-            generate(&dir)?;
-            dir
-        }
-        #[cfg(not(target_os = "linux"))]
-        None => return Err("set BTRFS_FIXTURES to the transferred fixture directory".into()),
-    };
+    let mut temp = scratch()?;
+    let dir = fixtures(temp.path())?;
     let base = Fixture::ALL.map(|fixture| (fixture, dir.clone()));
     let extra = env::var_os("BTRFS_COMPAT").map(|path| (Fixture::Compatibility, path.into()));
     for (fixture, directory) in base.into_iter().chain(extra) {
-        let manifest = fs::read_to_string(directory.join("SHA256SUMS"))?;
-        let source = directory.join(fixture.filename());
-        if !source.symlink_metadata()?.is_file() {
-            return Err(format!("not a regular file: {}", source.display()).into());
-        }
-        let image = temp.path().join(fixture.filename());
-        io::copy(
-            &mut File::open(&source)?.take(CAPACITY + 1),
-            &mut File::create_new(&image)?,
-        )?;
-        verify(&image, fixture, &manifest)?;
-        fixture.check_image(&image)?;
-        let result = mount(&image.canonicalize()?, fixture);
-        let integrity = verify(&image, fixture, &manifest);
-        if let Err(error) = result.and(integrity) {
-            // A host that failed to detach may still need the backing path.
-            let path = temp.keep();
-            return Err(format!("{error}; test directory retained at {}", path.display()).into());
-        }
-        fs::remove_file(&image)?;
+        fixture.with_copy(&directory, &mut temp, |image, manifest| {
+            let result = mount(&image.canonicalize()?, fixture);
+            result.and(verify(image, fixture, manifest))
+        })?;
         println!(
             "{}: native mount passed, image unchanged",
             fixture.filename()
