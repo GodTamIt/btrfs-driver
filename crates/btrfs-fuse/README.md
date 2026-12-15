@@ -10,8 +10,14 @@ Use an empty mountpoint owned by the mounting user. Keep all members off
 other mounts and do not modify them externally.
 
 The mount uses `noexec`, `nosuid`, and `nodev`. Only the mounting user has
-access. The default policy does not check Unix permissions. Use `--act-as`
-to enforce the stored mode and access ACL against an explicit credential:
+access. The default policy does not check Unix permissions. Use `--permissions`
+to have Linux check the calling process's credentials, including its groups
+and capabilities, against stored modes and POSIX ACLs. This works on both
+read-only and writable mounts. The mount fails if the kernel cannot negotiate
+`FUSE_POSIX_ACL`. It does not grant other users access to the mount.
+
+Alternatively, use `--act-as` on a read-only mount to check an explicit
+credential instead of the caller's. Do not combine it with `--permissions`:
 
 ```sh
 target/debug/btrfs-fuse raid1-1.img mnt --member raid1-2.img --act-as uid=1000,gid=1000,groups=10:20
@@ -80,8 +86,8 @@ The mounting user can overwrite, append to, extend and truncate existing
 regular files, including with `O_TRUNC`. On `NO_HOLES` filesystems, extend
 sparsely and use `fallocate --punch-hole` to reclaim whole sectors without
 changing file length. Use `fallocate` with or without `--keep-size` to reserve
-unwritten sectors on these filesystems when data groups do not use parity. The mount does not enforce stored
-Unix permissions. Set, replace and remove binary `user.*` attributes on
+unwritten sectors on these filesystems when data groups do not use parity.
+Set, replace and remove binary `user.*` attributes on
 eligible files and directories. Change ownership, ordinary permission bits,
 access time and modification time. Set and remove Linux POSIX access and
 default ACLs. `chmod` updates the mask on an extended ACL. Writable mounts

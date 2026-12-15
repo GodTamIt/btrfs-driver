@@ -324,6 +324,7 @@ impl Mount {
         get_xattr(id: InodeId, name: &[u8]) -> Option<Vec<u8>>;
         list_xattrs(id: InodeId) -> Vec<Vec<u8>>;
         acl(id: InodeId, kind: AclKind) -> Option<Vec<u8>>;
+        checked_acl(id: InodeId, kind: AclKind) -> Option<Vec<u8>>;
         permissions(id: InodeId, user: &Credentials) -> Permissions;
         check_read(id: InodeId) -> ();
         check_search(id: InodeId) -> ();

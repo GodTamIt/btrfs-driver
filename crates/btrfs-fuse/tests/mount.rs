@@ -472,6 +472,97 @@ fn access_checks_are_independent_of_mount_owner() -> Result<()> {
     })
 }
 
+#[test]
+#[ignore = "requires unprivileged FUSE, mkfs.btrfs and ACL tools"]
+fn kernel_permissions_use_named_acls_for_writes_and_search() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let seed = dir.path().join("seed");
+    let image = dir.path().join("permissions.img");
+    fs::create_dir(&seed)?;
+    let uid = seed.metadata()?.uid();
+    assert_ne!(uid, 0, "the kernel honors root's DAC override");
+    fs::write(seed.join("file"), b"original")?;
+    fs::create_dir(seed.join("private"))?;
+    fs::write(seed.join("private/child"), b"child")?;
+    for name in ["file", "private"] {
+        assert!(
+            Command::new("setfacl")
+                .arg("-m")
+                .arg(format!("u:{uid}:r--,g::rwx,m::rwx,o::rwx"))
+                .arg(seed.join(name))
+                .status()?
+                .success()
+        );
+    }
+    File::create_new(&image)?.set_len(256 << 20)?;
+    assert!(
+        Command::new("mkfs.btrfs")
+            .args(["-q", "--rootdir"])
+            .arg(&seed)
+            .arg(&image)
+            .status()?
+            .success()
+    );
+    // The owner is distinct so the named entry, not the owning group or
+    // other bits, determines the mounting user's rights.
+    with_options(&image, ["--write"], move |root| {
+        for name in ["file", "private"] {
+            std::os::unix::fs::chown(root.join(name), Some(uid ^ 1), None)?;
+        }
+        Ok(())
+    })?;
+    with_options(&image, ["--write", "--permissions"], |root| {
+        let file = root.join("file");
+        assert_eq!(fs::read(&file)?, b"original");
+        assert_eq!(
+            File::options()
+                .write(true)
+                .open(&file)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EACCES)
+        );
+        assert_eq!(
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o777))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPERM)
+        );
+        assert_eq!(
+            fs::read(root.join("private/child"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EACCES)
+        );
+        let own = root.join("own");
+        fs::write(&own, b"allowed")?;
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o400))?;
+        assert_eq!(
+            fs::write(&own, b"not allowed").unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        assert_eq!(fs::read(&own)?, b"allowed");
+        let parent = root.join("inherited");
+        fs::create_dir(&parent)?;
+        assert!(
+            Command::new("setfacl")
+                .args(["-m", "d:u::r-x,d:g::---,d:o::---"])
+                .arg(&parent)
+                .status()?
+                .success()
+        );
+        let child = parent.join("child");
+        File::create_new(&child)?;
+        assert_eq!(child.metadata()?.mode() & 0o777, 0o400);
+        assert_eq!(
+            fs::write(&child, b"denied").unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        Ok(())
+    })
+}
+
 fn with_mount(
     image: &Path,
     subvolume: Option<u64>,

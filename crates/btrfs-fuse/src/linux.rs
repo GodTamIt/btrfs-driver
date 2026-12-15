@@ -51,6 +51,7 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     .map_err(|e| format!("{}: {e}", args.image.display()))?;
     let slots = Arc::new(Semaphore::new(MAX_TRANSFERS as usize));
     let filesystem = Image {
+        permissions: args.permissions,
         volume: Arc::new(volume),
         runtime: runtime.handle().clone(),
         slots: slots.clone(),
@@ -73,6 +74,9 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
         MountOption::NoExec,
         MountOption::AutoUnmount,
     ]);
+    if args.permissions {
+        config.mount_options.push(MountOption::DefaultPermissions);
+    }
     let result = fuser::mount(filesystem, mountpoint, &config);
     // Dispatch has stopped, but deferred replies can still own the FUSE channel.
     let _drained = runtime.block_on(slots.acquire_many(MAX_TRANSFERS));
@@ -80,6 +84,7 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
 }
 
 struct Image {
+    permissions: bool,
     volume: Arc<Mount>,
     runtime: Handle,
     slots: Arc<Semaphore>,
@@ -314,6 +319,12 @@ impl Image {
 
 impl Filesystem for Image {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
+        if self.permissions {
+            // Mode bits alone can grant access denied by a named ACL entry.
+            config
+                .add_capabilities(InitFlags::FUSE_POSIX_ACL)
+                .map_err(|_| std::io::Error::other("FUSE cannot enforce POSIX ACLs"))?;
+        }
         if self.volume.is_writable() {
             config
                 .set_max_write(MAX_TRANSFER)
@@ -710,7 +721,11 @@ impl Filesystem for Image {
         let result = self.wait(req, async {
             for kind in [AclKind::Access, AclKind::Default] {
                 if name.as_bytes() == kind.name() {
-                    return self.volume.acl(id, kind).await;
+                    return if self.permissions {
+                        self.volume.checked_acl(id, kind).await
+                    } else {
+                        self.volume.acl(id, kind).await
+                    };
                 }
             }
             self.volume.get_xattr(id, name.as_bytes()).await

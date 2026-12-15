@@ -168,6 +168,13 @@ directory, not a route into the original or a subsequently reused root.
   Windows also accepts an explicit [SID mapping](../crates/btrfs-winfsp/README.md).
   FSKit rejects mapped mode when the caller's identity is unavailable.
 
+FUSE `--permissions` delegates access decisions to Linux, not the explicit
+credential evaluator. It requires both `default_permissions` and POSIX ACL
+negotiation. `Mount::checked_acl` validates the ACL and its corresponding
+mode in one generation before passing the record to the kernel. This policy
+uses the caller's real supplementary groups and Linux capabilities, and
+applies to writable mounts too.
+
 The access ACL takes precedence over mode bits. Match the owner, then a named
 user, then matching groups, then other. Apply the mask to named users and
 matching groups. A matching denial does not fall through to other. Malformed

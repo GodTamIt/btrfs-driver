@@ -21,6 +21,9 @@ struct Args {
     /// Check access as uid=N,gid=N[,groups=N:N] instead of permissive access.
     #[arg(long)]
     act_as: Option<btrfs_driver::Credentials>,
+    /// Have Linux enforce stored Unix modes and POSIX ACLs for the caller.
+    #[arg(long, conflicts_with = "act_as")]
+    permissions: bool,
     /// Exclusively open all supplied members to edit files, names and attributes.
     #[arg(long, conflicts_with = "act_as")]
     write: bool,
@@ -66,6 +69,14 @@ mod tests {
         assert_eq!(multi.member.len(), 2);
         let selected = Args::try_parse_from(write.clone().chain(["257"])).unwrap();
         assert_eq!(selected.subvolume_id, Some(257));
+        let enforced = Args::try_parse_from(write.clone().chain(["--permissions"])).unwrap();
+        assert!(enforced.permissions);
+        let result = Args::try_parse_from(args.into_iter().chain([
+            "--permissions",
+            "--act-as",
+            "uid=1000,gid=100",
+        ]));
+        assert_eq!(result.err().unwrap().kind(), ErrorKind::ArgumentConflict);
         let result = Args::try_parse_from(write.chain(["--act-as", "uid=1000,gid=100"]));
         assert_eq!(result.err().unwrap().kind(), ErrorKind::ArgumentConflict);
     }

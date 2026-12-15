@@ -38,9 +38,10 @@ and remove files and directories, with different host constraints.
   hard and symbolic links. Retained modes keep an unlinked regular file
   alive until the final close. An open directory cannot be removed.
 
-The driver uses host mount access as the security boundary. Writable opens
-do not accept fixed Unix credentials or SID mappings. Never grant access to a writable mount on the assumption
-that the driver enforces the stored Unix credentials.
+By default the driver uses host mount access as the security boundary.
+On Linux, `--permissions` requests kernel checks against the stored mode and
+POSIX ACLs. Writable opens do not accept fixed Unix credentials or SID
+mappings. The privileged Rust editor does not enforce the caller's credentials.
 
 `Mount::open_path` and `Mount::open_paths` own one lease per member across all generations. A host resource
 implements [`WriteDevice`](../crates/btrfs-driver/src/device/exclusive.rs)

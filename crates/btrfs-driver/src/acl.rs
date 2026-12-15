@@ -245,6 +245,27 @@ impl Volume {
             .remove(name))
     }
 
+    /// Returns the stored ACL after checking its record layout and the inode
+    /// attributes it represents. Use this when the host enforces permissions.
+    ///
+    /// # Errors
+    /// Returns [`Error::Corrupt`] for malformed records, access ACLs inconsistent
+    /// with the mode or default ACLs on non-directories. See [`Self::acl`].
+    pub async fn checked_acl(&self, id: InodeId, kind: AclKind) -> Result<Option<Vec<u8>>> {
+        let Some(bytes) = self.acl(id, kind).await? else {
+            return Ok(None);
+        };
+        let acl = AccessAcl::parse(&bytes)?;
+        let meta = self.metadata(id).await?;
+        if match kind {
+            AclKind::Access => acl.mode() != meta.mode & 0o777 || meta.kind == crate::Kind::Symlink,
+            AclKind::Default => meta.kind != crate::Kind::Directory,
+        } {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some(bytes))
+    }
+
     /// Evaluates the inode's access ACL, or its mode when there is no ACL.
     /// The caller must also check search permission on the containing directories.
     /// Malformed ACLs fail closed with [`Error::Corrupt`].

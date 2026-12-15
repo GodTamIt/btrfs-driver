@@ -14,9 +14,9 @@ filesystem in use elsewhere. Keep every member dedicated to the driver
 until unmount. Physical-device support does not imply hardware validation.
 
 **Access is permissive by default.** Anyone who can reach a writable mount
-can modify eligible files. Read-only mounts can enforce [Unix access
-policies](docs/ARCHITECTURE.md#access-policy). Writable mounts reject these
-policies rather than silently bypassing them.
+can modify eligible files. On Linux, use `btrfs-fuse --permissions` for
+kernel mode and ACL checks, including on writable mounts. Fixed [Unix access
+policies](docs/ARCHITECTURE.md#access-policy) remain read-only.
 
 ## Rust API
 
@@ -104,7 +104,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Compression                    | ✅      | Read zlib, Zstandard and Btrfs-framed LZO. [Write whole regular extents](docs/TRANSACTIONS.md#compression) on compression-marked files. |
 | Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links offline, via FUSE or via FSKit.                    |
 | Extended attributes            | 🟡     | Read, set and remove binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes).            |
-| Permissions and ACLs           | 🟡     | Edit access and default ACLs offline and through FUSE. Inherit default ACLs at creation. Credential or SID enforcement is read-only.                        |
+| Permissions and ACLs           | 🟡     | Edit and inherit POSIX ACLs. Linux FUSE can enforce caller permissions. Fixed credentials and SID mapping are read-only.                        |
 | Subvolumes                     | 🟡     | Select and move roots via Rust or FUSE. [Create, delete and change defaults or read-only flags](docs/TRANSACTIONS.md#subvolumes-and-snapshots) via Rust.                          |
 | Snapshots                      | 🟡     | Create snapshots and edit writable branches with shared leaves, including deleted-source snapshots. No shared internal-node writes.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Grow and shrink multilevel trees. Retain unchanged filesystem and checksum leaves.                                         |
