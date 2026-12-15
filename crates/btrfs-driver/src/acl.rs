@@ -240,7 +240,7 @@ impl Volume {
         Ok(self
             .namespace
             .object(id)?
-            .attributes(&self.data.store, Some(name))
+            .attributes(&self.data.store, crate::namespace::Attributes::Named(name))
             .await?
             .remove(name))
     }

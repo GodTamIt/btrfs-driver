@@ -359,6 +359,10 @@ async fn conditional_attributes_are_atomic_across_aliases() {
         mount.get_xattr(alias, name).await.unwrap().as_deref(),
         Some(winner.as_slice())
     );
+    assert_eq!(
+        mount.user_xattrs(file).await.unwrap()[name.as_slice()],
+        *winner
+    );
     mount
         .set_xattr(alias, name, b"", XattrMode::Replace)
         .await
@@ -367,6 +371,7 @@ async fn conditional_attributes_are_atomic_across_aliases() {
         mount.set_xattr(file, name, b"new", XattrMode::Create).await,
         Err(WriteError::Exists)
     );
+    assert!(mount.user_xattrs(file).await.unwrap()[name.as_slice()].is_empty());
     mount.remove_xattr(file, name).await.unwrap();
     assert_eq!(
         mount

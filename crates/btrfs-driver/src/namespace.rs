@@ -353,6 +353,18 @@ impl Root {
     }
 }
 
+/// Choose a single hash bucket or a user-namespace scan. Name-only
+/// enumeration should not allocate buffers for the values.
+#[derive(Clone, Copy)]
+pub(crate) enum Attributes<'a> {
+    /// All user attribute names, without values.
+    Names,
+    /// Every user attribute, including stored empty values.
+    User,
+    /// One complete name, including namespaces such as POSIX ACLs.
+    Named(&'a [u8]),
+}
+
 /// A resolved inode and the directory through which it is reachable.
 pub(crate) struct Object {
     root: Arc<Root>,
@@ -429,19 +441,19 @@ impl Object {
         Ok(metadata)
     }
 
-    /// Lists `user.*` or looks up an exact ACL name without decoding the payload.
+    /// Checks every matching hash bucket, including collisions.
     pub(crate) async fn attributes(
         &self,
         store: &Store,
-        name: Option<&[u8]>,
+        query: Attributes<'_>,
     ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
         if self.stub {
             return Ok(BTreeMap::new());
         }
         let key = |offset| (self.number, KeyType::XattrItem as u8, offset);
-        let range = match name {
-            Some(n) => key(name_hash(n))..=key(name_hash(n)),
-            None => key(0)..=key(u64::MAX),
+        let range = match query {
+            Attributes::Named(n) => key(name_hash(n))..=key(name_hash(n)),
+            Attributes::Names | Attributes::User => key(0)..=key(u64::MAX),
         };
         let mut result = BTreeMap::new();
         self.tree()
@@ -451,9 +463,10 @@ impl Object {
                 }
                 while !bytes.is_empty() {
                     let r = Record::attribute(&mut bytes, key.offset.get())?;
-                    let value = match name {
-                        None if r.name.starts_with(b"user.") => Vec::new(),
-                        Some(requested) if requested == r.name => r.value.to_vec(),
+                    let value = match query {
+                        Attributes::Names if r.name.starts_with(b"user.") => Vec::new(),
+                        Attributes::User if r.name.starts_with(b"user.") => r.value.to_vec(),
+                        Attributes::Named(requested) if requested == r.name => r.value.to_vec(),
                         _ => continue,
                     };
                     if result.insert(r.name.to_vec(), value).is_some() {

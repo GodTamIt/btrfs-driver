@@ -14,7 +14,7 @@ use crate::{
     extent::{Extents, Frames},
     file::Data,
     members::Members,
-    namespace::Namespace,
+    namespace::{Attributes, Namespace},
     storage::ReadMode,
     tree::{Store, Tree},
 };
@@ -486,7 +486,10 @@ impl Volume {
         self.check_read(id).await?;
         self.namespace
             .object(id)?
-            .attributes(&self.data.store, Some(CompressionProperty::NAME))
+            .attributes(
+                &self.data.store,
+                Attributes::Named(CompressionProperty::NAME),
+            )
             .await?
             .get(CompressionProperty::NAME)
             .map(|value| CompressionProperty::try_from(value.as_slice()))
@@ -505,13 +508,20 @@ impl Volume {
         self.check_read(id).await?;
         self.namespace
             .object(id)?
-            .attributes(&self.data.store, None)
+            .attributes(&self.data.store, Attributes::User)
             .await
     }
 
     /// Lists `user.*` attribute names in bytewise order, without trailing NULs.
     pub async fn list_xattrs(&self, id: InodeId) -> Result<Vec<Vec<u8>>> {
-        Ok(self.user_xattrs(id).await?.into_keys().collect())
+        self.check_read(id).await?;
+        Ok(self
+            .namespace
+            .object(id)?
+            .attributes(&self.data.store, Attributes::Names)
+            .await?
+            .into_keys()
+            .collect())
     }
 
     /// Reads one `user.*` attribute. A missing or unexposed name returns `None`;
@@ -535,7 +545,7 @@ impl Volume {
         Ok(self
             .namespace
             .object(id)?
-            .attributes(&self.data.store, Some(name))
+            .attributes(&self.data.store, Attributes::Named(name))
             .await?
             .remove(name))
     }
