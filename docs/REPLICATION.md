@@ -1,4 +1,4 @@
-# Standalone send streams
+# Send and receive streams
 
 `Volume::send` serializes one **read-only subvolume** into a [Btrfs version
 1 send stream](https://btrfs.readthedocs.io/en/latest/dev/dev-send-stream.html).
@@ -40,6 +40,22 @@ data. The receiver can create symlinks and special files and set ownership.
   inode and each serialized command to 64 KiB. Directory listings, inode
   handles and outstanding hard-link names use memory proportional to the
   namespace. File data does not accumulate in the driver.
+
+## Incremental send
+
+Use `snapshot.send_incremental(b"delta", &parent, out).await` to describe a
+second read-only root relative to an earlier one from the same filesystem.
+Send the full parent first. The receiving filesystem must still have its
+unmodified read-only copy. Parent matching uses the source UUID and source
+transaction, not the name on the receiving side.
+
+The driver removes obsolete paths before adding new ones. It retains one
+common name for each reusable hard-link set. For files with matching sparse
+layout it compares verified bytes in bounded windows and omits equal windows
+and unchanged prefixes and suffixes. This can reduce transfer size but still
+reads both inputs. Version 1 has no hole-punch command. A changed sparse map
+requires a truncate followed by replay of the written ranges. Files with no
+surviving common name can also need full data transfer.
 
 ## Atomic receive
 
@@ -91,7 +107,8 @@ Run `nix develop path:./nix -c just test-send NEW_DIRECTORY` with the
 [guest prerequisites](ARRAY_FIXTURES.md). Linux creates a compressed sparse
 file, hard and symbolic links, binary attributes, ACLs and special files in a
 read-only snapshot. The driver emits a stream from the unmounted virtual
-disk. `btrfs receive` applies it to a second disposable filesystem mounted
+disk, followed by an incremental update. `btrfs receive` applies both to a
+second disposable filesystem mounted
 `nodev`. In the opposite direction, Linux emits a stream with `btrfs send
 --proto 1` and an incremental update with `-p`. Rust imports both into a
 new image on a third virtual disk.

@@ -53,6 +53,10 @@ if [ "$profile" = send ]; then
     getfacl -cnE /mnt/source/alias > /acl
     getfacl -cnE /mnt/source/dir > /default
     cp /mnt/source/alias /expected
+    cp /data /mnt/source/common
+    cp /data /mnt/source/unchanged
+    mkdir -p /mnt/source/old/child
+    printf 'old' > /mnt/source/old/child/content
     btrfs subvolume create /mnt/source/nested
     printf ignored > /mnt/source/nested/file
     btrfs subvolume snapshot -r /mnt/source /mnt/backup
@@ -66,15 +70,24 @@ if [ "$profile" = send ]; then
     setfattr -x user.binary /mnt/source/alias
     setfattr -n user.next -v 'delta' /mnt/source/alias
     cp /mnt/source/alias /changed
+    printf 'partial' | dd of=/mnt/source/common bs=1 seek=70000 conv=notrunc,fsync
+    cp /mnt/source/common /partial
+    rm -r /mnt/source/old
+    printf 'replaced' > /mnt/source/old
     btrfs subvolume snapshot -r /mnt/source /mnt/delta
+    delta=$(btrfs inspect-internal rootid /mnt/delta)
     btrfs send --proto 1 -p /mnt/backup -f /tmp/delta.stream /mnt/delta
     btrfs receive --dump -f /tmp/delta.stream
     umount /mnt
     blockdev --setro /dev/vda
     btrfs-conformance send-stream /dev/vda "$frozen" backup > /tmp/stream
     btrfs receive --dump -f /tmp/stream
+    btrfs-conformance send-stream /dev/vda "$delta" delta "$frozen" > /tmp/rust-delta
+    btrfs receive --dump -f /tmp/rust-delta
+    [ "$(stat -c %s /tmp/rust-delta)" -lt "$(stat -c %s /tmp/stream)" ]
     mount -t btrfs -o nodiscard,nodev,noatime /dev/vdb /mnt
     btrfs receive -f /tmp/stream /mnt
+    btrfs receive -f /tmp/rust-delta /mnt
     umount /mnt
     truncate -s 256M /tmp/work.img
     mkfs.btrfs -K /tmp/work.img
@@ -104,15 +117,17 @@ if [ "$profile" = send ]; then
         printf '\377\000\177' > /binary
         getfattr --only-values -n user.binary /mnt/backup/dir/file > /received-binary
         cmp /binary /received-binary
-        if [ "$disk" = /dev/vdc ]; then
-            cmp /changed /mnt/delta/alias
-            cmp /changed /mnt/delta/link
-            [ "$(stat -c %i /mnt/delta/alias)" = "$(stat -c %i /mnt/delta/dir/new)" ]
-            [ ! -e /mnt/delta/fifo ] && [ ! -e /mnt/delta/dir/file ] || exit 1
-            [ "$(getfattr --only-values -n user.next /mnt/delta/alias)" = delta ]
-            if getfattr -n user.binary /mnt/delta/alias; then exit 1; fi
-            btrfs property get /mnt/delta ro | grep -q '^ro=true$'
-        fi
+        cmp /data /mnt/backup/common
+        cmp /data /mnt/delta/unchanged
+        cmp /partial /mnt/delta/common
+        [ "$(cat /mnt/delta/old)" = replaced ]
+        cmp /changed /mnt/delta/alias
+        cmp /changed /mnt/delta/link
+        [ "$(stat -c %i /mnt/delta/alias)" = "$(stat -c %i /mnt/delta/dir/new)" ]
+        [ ! -e /mnt/delta/fifo ] && [ ! -e /mnt/delta/dir/file ] || exit 1
+        [ "$(getfattr --only-values -n user.next /mnt/delta/alias)" = delta ]
+        if getfattr -n user.binary /mnt/delta/alias; then exit 1; fi
+        btrfs property get /mnt/delta ro | grep -q '^ro=true$'
         umount /mnt
     done
     printf 'VERIFIED %s\n' "$profile"

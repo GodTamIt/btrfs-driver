@@ -1,5 +1,6 @@
-//! Full, standalone sends of immutable filesystem trees.
+//! Full and incremental sends of immutable filesystem trees.
 
+mod incremental;
 pub(crate) mod wire;
 
 use std::{collections::BTreeMap, fmt, io};
@@ -26,6 +27,8 @@ pub enum SendError {
     TooLarge,
     /// The selected subvolume is writable.
     Writable,
+    /// The parent belongs to a different filesystem or has the same identity.
+    InvalidParent,
 }
 
 impl From<Error> for SendError {
@@ -46,6 +49,7 @@ impl fmt::Display for SendError {
             Self::InvalidName => f.write_str("invalid send subvolume name"),
             Self::TooLarge => f.write_str("send stream limit exceeded"),
             Self::Writable => f.write_str("send requires a read-only subvolume"),
+            Self::InvalidParent => f.write_str("invalid incremental send parent"),
         }
     }
 }
@@ -104,15 +108,29 @@ impl Volume {
         name: &[u8],
         output: &mut W,
     ) -> Result<()> {
+        self.send_to(name, None, output).await
+    }
+
+    /// Writes a version 1 snapshot stream relative to a different read-only
+    /// tree on the same filesystem. The receiver must already have the exact
+    /// parent. Files with unchanged data coverage send only differing windows.
+    /// Changes to sparse layout or hard links can require complete file data.
+    ///
+    /// # Errors
+    /// Rejects a different filesystem or identical source UUIDs. Both views
+    /// must satisfy [`Self::send`]. Discard partial output on error or cancellation.
+    pub async fn send_incremental<W: AsyncWrite + Unpin + ?Sized>(
+        &self,
+        name: &[u8],
+        parent: &Volume,
+        output: &mut W,
+    ) -> Result<()> {
+        self.send_to(name, Some(parent), output).await
+    }
+
+    async fn send_identity(&self) -> Result<([u8; 16], u64)> {
         if self.credential.is_some() {
             return Err(Error::PermissionDenied.into());
-        }
-        if !(1..=255).contains(&name.len())
-            || matches!(name, b"." | b"..")
-            || name.contains(&0)
-            || name.contains(&b'/')
-        {
-            return Err(SendError::InvalidName);
         }
         let store = &self.data.store;
         let (roots, _) = store.root_tree();
@@ -128,6 +146,33 @@ impl Volume {
         if uuid == [0; 16] || item.generation_v2 != item.generation {
             return Err(Error::Unsupported.into());
         }
+        Ok((uuid, transid))
+    }
+
+    async fn send_to<W: AsyncWrite + Unpin + ?Sized>(
+        &self,
+        name: &[u8],
+        parent: Option<&Volume>,
+        output: &mut W,
+    ) -> Result<()> {
+        if !(1..=255).contains(&name.len())
+            || matches!(name, b"." | b"..")
+            || name.contains(&0)
+            || name.contains(&b'/')
+        {
+            return Err(SendError::InvalidName);
+        }
+        let (uuid, transid) = self.send_identity().await?;
+        let base = if let Some(old) = parent {
+            let (source, transaction) = old.send_identity().await?;
+            if self.uuid() != old.uuid() || source == uuid {
+                return Err(SendError::InvalidParent);
+            }
+            Some((old, source, transaction))
+        } else {
+            None
+        };
+        let store = &self.data.store;
         let root = self.root();
         let mut stack = vec![Directory {
             id: root,
@@ -136,16 +181,30 @@ impl Volume {
             children: self.entries(root).await?.into_iter(),
         }];
         let mut stream = Stream::begin(output).await?;
-        stream
-            .command(
-                C::Subvolume,
-                &[
-                    (A::Path, name),
-                    (A::Uuid, &uuid),
-                    (A::Transid, &transid.to_le_bytes()),
-                ],
-            )
-            .await?;
+        let transid = transid.to_le_bytes();
+        let fields = [
+            (A::Path, name),
+            (A::Uuid, uuid.as_slice()),
+            (A::Transid, transid.as_slice()),
+        ];
+        let retained = if let Some((old, source, transaction)) = base {
+            stream
+                .command(
+                    C::Snapshot,
+                    &[
+                        fields[0],
+                        fields[1],
+                        fields[2],
+                        (A::CloneUuid, &source),
+                        (A::CloneTransid, &transaction.to_le_bytes()),
+                    ],
+                )
+                .await?;
+            incremental::prepare(self, old, &mut stream).await?
+        } else {
+            stream.command(C::Subvolume, &fields).await?;
+            BTreeMap::new()
+        };
         let mut path = Vec::new();
         let mut seen = BTreeMap::<InodeId, Links>::new();
         while let Some(dir) = stack.last_mut() {
@@ -169,11 +228,15 @@ impl Volume {
             if path.len() > 4095 {
                 return Err(SendError::TooLarge);
             }
+            let kept = retained.get(&id);
+            let anchor = kept.and_then(|entry| entry.anchor.as_deref());
             if let Some(links) = seen.get_mut(&id) {
                 links.remaining = links.remaining.checked_sub(1).ok_or(Error::Corrupt)?;
-                stream
-                    .command(C::Link, &[(A::Path, &path), (A::Link, &links.first)])
-                    .await?;
+                if anchor != Some(path.as_slice()) {
+                    stream
+                        .command(C::Link, &[(A::Path, &path), (A::Link, &links.first)])
+                        .await?;
+                }
                 if links.remaining == 0 {
                     links.first = Vec::new();
                 }
@@ -195,11 +258,14 @@ impl Volume {
                     },
                 },
             );
+            let previous = parent.zip(kept.map(|entry| entry.old));
             let ino = object.number.to_le_bytes();
             let base = [(A::Path, path.as_slice()), (A::Inode, ino.as_slice())];
             match meta.kind {
                 Kind::Directory => {
-                    stream.command(C::Directory, &base).await?;
+                    if previous.is_none() {
+                        stream.command(C::Directory, &base).await?;
+                    }
                     stack.push(Directory {
                         id,
                         meta,
@@ -209,8 +275,17 @@ impl Volume {
                     continue;
                 }
                 Kind::File => {
-                    stream.command(C::File, &base).await?;
-                    self.send_file(&mut stream, id, meta.size, &path).await?;
+                    if previous.is_none() {
+                        stream.command(C::File, &base).await?;
+                    } else if let Some(existing) = anchor
+                        && existing != path
+                    {
+                        stream
+                            .command(C::Link, &[(A::Path, &path), (A::Link, existing)])
+                            .await?;
+                    }
+                    self.send_file(&mut stream, id, meta.size, &path, previous)
+                        .await?;
                 }
                 Kind::Symlink => {
                     let target = self.read_link(id).await?;
@@ -256,7 +331,19 @@ impl Volume {
         id: InodeId,
         size: u64,
         path: &[u8],
+        mut previous: Option<(&Volume, InodeId)>,
     ) -> Result<()> {
+        if let Some((parent, old)) = previous
+            && !incremental::same_coverage(self, id, parent, old).await?
+        {
+            stream
+                .command(
+                    C::Truncate,
+                    &[(A::Path, path), (A::Size, &0u64.to_le_bytes())],
+                )
+                .await?;
+            previous = None;
+        }
         let mut at = 0;
         while at < size {
             let Some(start) = self.seek(id, at, SeekKind::Data).await? else {
@@ -276,20 +363,42 @@ impl Volume {
                 if data.len() != len {
                     return Err(Error::Corrupt.into());
                 }
+                let changed = if let Some((parent, old)) = previous {
+                    let prior = parent.read_bytes(old, at, len).await?;
+                    if prior.len() != len {
+                        return Err(Error::Corrupt.into());
+                    }
+                    if prior == data {
+                        at += len as u64;
+                        continue;
+                    }
+                    let mut pairs = prior.iter().zip(data.iter());
+                    let first = pairs.position(|(a, b)| a != b).ok_or(Error::Corrupt)?;
+                    let suffix = pairs.rev().take_while(|(a, b)| a == b).count();
+                    first..len - suffix
+                } else {
+                    0..len
+                };
+                let offset = at + changed.start as u64;
                 stream
                     .command(
                         C::Write,
                         &[
                             (A::Path, path),
-                            (A::Offset, &at.to_le_bytes()),
-                            (A::Data, &data),
+                            (A::Offset, &offset.to_le_bytes()),
+                            (A::Data, &data[changed]),
                         ],
                     )
                     .await?;
                 at += len as u64;
             }
         }
-        if at != size {
+        let prior_len = if let Some((parent, old)) = previous {
+            parent.metadata(old).await?.size
+        } else {
+            at
+        };
+        if prior_len != size {
             stream
                 .command(
                     C::Truncate,
@@ -300,13 +409,11 @@ impl Volume {
         Ok(())
     }
 
-    async fn send_attributes<W: AsyncWrite + Unpin + ?Sized>(
+    async fn send_xattrs(
         &self,
-        stream: &mut Stream<'_, W>,
         id: InodeId,
         meta: &Metadata,
-        path: &[u8],
-    ) -> Result<()> {
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
         let object = self.namespace.object(id)?;
         let key = |hash| (object.number, KeyType::XattrItem as u8, hash);
         let mut attrs = BTreeMap::new();
@@ -350,6 +457,17 @@ impl Volume {
                 },
             )
             .await?;
+        Ok(attrs)
+    }
+
+    async fn send_attributes<W: AsyncWrite + Unpin + ?Sized>(
+        &self,
+        stream: &mut Stream<'_, W>,
+        id: InodeId,
+        meta: &Metadata,
+        path: &[u8],
+    ) -> Result<()> {
+        let attrs = self.send_xattrs(id, meta).await?;
         stream
             .command(
                 C::Chown,

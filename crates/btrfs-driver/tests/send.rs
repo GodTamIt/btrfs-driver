@@ -358,6 +358,88 @@ async fn incremental_receive_binds_the_parent_identity_and_clones_its_original_p
 }
 
 #[tokio::test]
+async fn incremental_send_keeps_one_anchor_when_an_alias_splits_and_a_new_one_sorts_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = image(dir.path(), "source.img");
+    let mut tx = Transaction::open_image(&source).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"y", 1, 2, 0o640).await.unwrap();
+    tx.hard_link(file, root, b"z").unwrap();
+    tx.set_xattr(file, b"user.stale", b"old").unwrap();
+    tx.write(file, 0, &vec![0x55; 256 << 10]).await.unwrap();
+    let gap = tx.create_file(root, b"sparse", 1, 2, 0o600).await.unwrap();
+    tx.write(gap, 0, &[7; 8192]).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&source).await.unwrap();
+    let base = tx.snapshot(5, root, b"base", true).unwrap();
+    tx.unlink(root, b"z").unwrap();
+    let detached = tx.create_file(root, b"z", 2, 3, 0o600).await.unwrap();
+    tx.write(detached, 0, b"different").await.unwrap();
+    tx.hard_link(file, root, b"a").unwrap();
+    tx.remove_xattr(file, b"user.stale").unwrap();
+    tx.write(file, 65535, b"crossing").await.unwrap();
+    tx.punch_hole(gap, 0, 8192).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&source).await.unwrap();
+    let delta = tx.snapshot(5, root, b"delta", true).unwrap();
+    tx.commit().await.unwrap();
+    let old = OpenOptions::new()
+        .subvolume(base)
+        .open_image(&source)
+        .await
+        .unwrap();
+    let new = OpenOptions::new()
+        .subvolume(delta)
+        .open_image(&source)
+        .await
+        .unwrap();
+    let mut complete = Vec::new();
+    let mut update = Vec::new();
+    old.send(b"base", &mut complete).await.unwrap();
+    new.send_incremental(b"delta", &old, &mut update)
+        .await
+        .unwrap();
+    assert!(update.len() < 4096);
+    let destination = image(dir.path(), "destination.img");
+    let mut received = 0;
+    for stream in [complete, update] {
+        let tx = Transaction::open_image(&destination).await.unwrap();
+        received = tx.receive(root, &mut stream.as_slice()).await.unwrap();
+    }
+    let volume = OpenOptions::new()
+        .subvolume(received)
+        .open_image(&destination)
+        .await
+        .unwrap();
+    let alias = volume.lookup(root, b"a").await.unwrap();
+    assert_eq!(volume.lookup(root, b"y").await.unwrap(), alias);
+    assert_eq!(volume.metadata(alias).await.unwrap().nlink, 2);
+    assert_eq!(volume.get_xattr(alias, b"user.stale").await.unwrap(), None);
+    assert_eq!(
+        &volume.read_bytes(alias, 65534, 10).await.unwrap()[..],
+        b"UcrossingU"
+    );
+    let separate = volume.lookup(root, b"z").await.unwrap();
+    assert_ne!(separate, alias);
+    assert_eq!(
+        &volume.read_bytes(separate, 0, 12).await.unwrap()[..],
+        b"different"
+    );
+    let hole = volume.lookup(root, b"sparse").await.unwrap();
+    assert_eq!(volume.metadata(hole).await.unwrap().allocated, 0);
+    assert_eq!(volume.metadata(hole).await.unwrap().size, 8192);
+    assert!(
+        Command::new("btrfs")
+            .args(["check", "--readonly", "--check-data-csum"])
+            .arg(destination)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[tokio::test]
 async fn coalesced_writes_count_payload_not_spare_vector_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let path = image(dir.path(), "receive.img");
