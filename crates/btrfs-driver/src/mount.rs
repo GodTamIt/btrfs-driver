@@ -90,9 +90,9 @@ impl XattrMode {
 /// [`Transaction`]. Keep all other software off the device. Use disposable
 /// media only. Writable access is privileged and uses no translated identity.
 ///
-/// Each read holds one committed generation until it returns. A successful
-/// mutation is durable and visible to subsequent reads, including through
-/// handles opened before the mutation. Removing the last name invalidates
+/// Each read holds one committed generation until it returns. Except for
+/// [`Self::write_buffered_owned`], a successful mutation is durable before
+/// returning. Subsequent reads see it through existing handles. Removing the last name invalidates
 /// the handle unless a retained file is still open. Use [`Self::retain_file`]
 /// and [`Self::retain_directory`] to order opens against removal. An uncertain
 /// commit, a failure to load the published generation or cancellation disables I/O
@@ -125,6 +125,8 @@ struct Writer {
     options: OpenOptions,
     devices: Vec<ExclusiveDevice>,
     free_data: AtomicU64,
+    /// Set after accepting a buffered write, cleared only after handoff.
+    pending: AtomicBool,
     transaction: Mutex<Option<Box<Transaction>>>,
     open: Arc<OpenFiles>,
     /// Order opens against removal and replacement, not data publication.
@@ -317,6 +319,7 @@ impl Mount {
                 options,
                 devices,
                 free_data: AtomicU64::new(tx.free_data()),
+                pending: AtomicBool::new(false),
                 open: tx.handle_history().open.clone(),
                 removal: RwLock::new(()),
                 transaction: Mutex::new(Some(Box::new(tx))),
@@ -339,7 +342,8 @@ impl Mount {
         &self.label
     }
 
-    /// Pins the current generation for a compound read. Publication can run
+    /// Flushes earlier buffered writes and pins the current generation for
+    /// a compound read. Publication can run
     /// concurrently, but the writer cannot finish the handoff until the view
     /// is dropped. Use only the view for subsequent reads. Do not wait for
     /// another mount operation while holding it, even another call to `pin`.
@@ -358,8 +362,15 @@ impl Mount {
     /// ```
     ///
     /// # Errors
-    /// Returns [`Error::Io`] if an uncertain publication fenced the mount.
+    /// Returns [`Error::Io`] on a failed buffered flush or a fenced mount.
     pub async fn pin(&self) -> Result<ReadView<'_>> {
+        if self
+            .writer
+            .as_ref()
+            .is_some_and(|w| w.pending.load(Ordering::Acquire))
+        {
+            Box::pin(self.sync()).await.map_err(|_| Error::Io)?;
+        }
         let view = self.current.read().await;
         if self.fenced.load(Ordering::Acquire) {
             return Err(Error::Io);
@@ -523,38 +534,93 @@ impl Mount {
         self.write_input(id, position, Cow::Owned(bytes)).await
     }
 
+    /// Accepts a write into the mount's current data batch. Unlike
+    /// [`Self::write_owned`], success need not mean durable publication.
+    /// Call [`Self::sync`] and check its result before dropping the mount.
+    /// An unsynchronized batch can be lost on drop or process exit.
+    ///
+    /// Appends resolve the staged EOF. A read, ordinary mutation, synchronous
+    /// inode or exhausted staging budget forces publication. The mount never
+    /// exposes a partially published batch to readers.
+    ///
+    /// # Errors
+    /// See [`Self::write`]. A staging error leaves prior writes intact.
+    /// Allocation, quota and device errors can surface on a later flush.
+    /// Failure or cancellation during publication fences the mount rather
+    /// than allowing reads of a generation missing acknowledged bytes.
+    pub async fn write_buffered_owned(
+        &self,
+        id: InodeId,
+        position: WritePosition,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<usize, WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let mut state = writer.transaction.lock().await;
+        let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
+        let sync = tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
+        let count = if tx.is_dirty() {
+            // Borrow until we know whether this request fits alongside the
+            // accepted writes. Never discard the batch to retry a request.
+            match Self::place(tx, id, position, Cow::Borrowed(&bytes)).await {
+                Err(WriteError::NoSpace) => {
+                    self.publish(writer, &mut state).await?;
+                    let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
+                    Self::place(tx, id, position, Cow::Owned(bytes)).await?
+                }
+                result => result?,
+            }
+        } else {
+            Self::place(tx, id, position, Cow::Owned(bytes)).await?
+        };
+        if count != 0 {
+            if sync {
+                self.publish(writer, &mut state).await?;
+            } else {
+                writer.pending.store(true, Ordering::Release);
+            }
+        }
+        Ok(count)
+    }
+
     async fn write_input(
         &self,
         id: InodeId,
         position: WritePosition,
+        bytes: Cow<'_, [u8]>,
+    ) -> std::result::Result<usize, WriteError> {
+        self.change(async move |tx| Self::place(tx, id, position, bytes).await)
+            .await
+    }
+
+    async fn place(
+        tx: &mut Transaction,
+        id: InodeId,
+        position: WritePosition,
         mut bytes: Cow<'_, [u8]>,
     ) -> std::result::Result<usize, WriteError> {
-        self.change(async move |tx| {
-            let offset = match position {
-                WritePosition::Offset(offset) => {
-                    tx.writable_file(id)?;
-                    offset
+        let offset = match position {
+            WritePosition::Offset(offset) => {
+                tx.writable_file(id)?;
+                offset
+            }
+            WritePosition::Append => {
+                let count = bytes.len();
+                tx.append_input(id, bytes).await?;
+                return Ok(count);
+            }
+            WritePosition::Within(offset) => {
+                let meta = tx.writable_file(id)?;
+                let len = meta.size.saturating_sub(offset).min(bytes.len() as u64) as usize;
+                match &mut bytes {
+                    Cow::Owned(data) => data.truncate(len),
+                    Cow::Borrowed(data) => *data = &data[..len],
                 }
-                WritePosition::Append => {
-                    let count = bytes.len();
-                    tx.append_input(id, bytes).await?;
-                    return Ok(count);
-                }
-                WritePosition::Within(offset) => {
-                    let meta = tx.writable_file(id)?;
-                    let len = meta.size.saturating_sub(offset).min(bytes.len() as u64) as usize;
-                    match &mut bytes {
-                        Cow::Owned(data) => data.truncate(len),
-                        Cow::Borrowed(data) => *data = &data[..len],
-                    }
-                    offset
-                }
-            };
-            let count = bytes.len();
-            tx.write_input(id, offset, bytes).await?;
-            Ok(count)
-        })
-        .await
+                offset
+            }
+        };
+        let count = bytes.len();
+        tx.write_input(id, offset, bytes).await?;
+        Ok(count)
     }
 
     /// Changes the length in bytes and commits the result. Growth is zero-filled.
@@ -1282,15 +1348,18 @@ impl Mount {
         self.change(async |tx| tx.remove_xattr(id, name)).await
     }
 
-    /// Waits for the current publication. All acknowledged writes are durable.
+    /// Publishes any buffered writes and waits for durability of all earlier
+    /// changes. An empty batch does not advance the generation.
     ///
     /// # Errors
-    /// Returns [`WriteError::Indeterminate`] when the generation is uncertain.
+    /// Propagates [`Transaction::commit`] failures. A failed buffered flush
+    /// fences the mount. Further writes return [`WriteError::Indeterminate`].
     pub async fn sync(&self) -> std::result::Result<(), WriteError> {
-        if let Some(writer) = &self.writer
-            && writer.transaction.lock().await.is_none()
-        {
-            return Err(WriteError::Indeterminate);
+        if let Some(writer) = &self.writer {
+            let mut state = writer.transaction.lock().await;
+            if state.as_ref().ok_or(WriteError::Indeterminate)?.is_dirty() {
+                self.publish(writer, &mut state).await?;
+            }
         }
         Ok(())
     }
@@ -1303,13 +1372,24 @@ impl Mount {
     ) -> std::result::Result<T, WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let mut state = writer.transaction.lock().await;
-        let Some(tx) = state.as_mut() else {
-            return Err(WriteError::Indeterminate);
-        };
-        let value = stage(tx).await?;
-        if !tx.is_dirty() {
-            return Ok(value);
+        if writer.pending.load(Ordering::Relaxed) {
+            self.publish(writer, &mut state).await?;
         }
+        let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
+        let value = stage(tx).await?;
+        if tx.is_dirty() {
+            self.publish(writer, &mut state).await?;
+        }
+        Ok(value)
+    }
+
+    /// Called only with the transaction lock held. Never resume from the
+    /// previous generation after a failure to flush acknowledged writes.
+    async fn publish(
+        &self,
+        writer: &Writer,
+        state: &mut Option<Box<Transaction>>,
+    ) -> std::result::Result<(), WriteError> {
         // New bytes go only to free or unwritten sectors. Readers can keep
         // using the current generation during publication and verification.
         let mut tx = state.take().ok_or(WriteError::Indeterminate)?;
@@ -1320,8 +1400,10 @@ impl Mount {
             installed: false,
         };
         let result = tx.commit().await;
-        if result == Err(WriteError::Indeterminate) {
-            return Err(WriteError::Indeterminate);
+        if let Err(error) = result
+            && (error == WriteError::Indeterminate || writer.pending.load(Ordering::Relaxed))
+        {
+            return Err(error);
         }
         let next = Transaction::reopen(
             writer.options.clone(),
@@ -1341,7 +1423,8 @@ impl Mount {
         *current = next.mounted_view();
         writer.free_data.store(next.free_data(), Ordering::Release);
         *state = Some(Box::new(next));
+        writer.pending.store(false, Ordering::Release);
         publication.installed = true;
-        result.map(|_| value)
+        result.map(drop)
     }
 }

@@ -52,9 +52,11 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     }
     .map_err(|e| format!("{}: {e}", args.image.display()))?;
     let slots = Arc::new(Semaphore::new(MAX_TRANSFERS as usize));
+    let volume = Arc::new(volume);
     let filesystem = Image {
         permissions: args.permissions,
-        volume: Arc::new(volume),
+        buffered: args.buffered,
+        volume: volume.clone(),
         runtime: runtime.handle().clone(),
         slots: slots.clone(),
         handles: Mutex::default(),
@@ -82,11 +84,15 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let result = fuser::mount(filesystem, mountpoint, &config);
     // Dispatch has stopped, but deferred replies can still own the FUSE channel.
     let _drained = runtime.block_on(slots.acquire_many(MAX_TRANSFERS));
+    runtime
+        .block_on(volume.sync())
+        .map_err(|e| format!("final sync: {e}"))?;
     result.map_err(|e| format!("{}: {e}", mountpoint.display()))
 }
 
 struct Image {
     permissions: bool,
+    buffered: bool,
     volume: Arc<Mount>,
     runtime: Handle,
     slots: Arc<Semaphore>,
@@ -955,9 +961,16 @@ impl Filesystem for Image {
         let id = self.inode(ino);
         let volume = self.volume.clone();
         let bytes = data.to_vec();
+        let buffered =
+            self.buffered && flags.0 & (libc::O_SYNC | libc::O_DSYNC | libc::O_DIRECT) == 0;
         self.runtime.spawn(priority::scope(priority, async move {
             let _slot = slot;
-            match volume.write_owned(id, position, bytes).await {
+            let result = if buffered {
+                volume.write_buffered_owned(id, position, bytes).await
+            } else {
+                volume.write_owned(id, position, bytes).await
+            };
+            match result {
                 Ok(n) => reply.written(n as u32),
                 Err(error) => reply.error(write_errno(error)),
             }

@@ -128,10 +128,22 @@ or replacing an open directory returns `EBUSY`. A directory
 stream retains the names and types from its first read.
 
 All file handles use FUSE direct I/O and attributes expire immediately.
-Each successful mutation is durable before the reply. A single
+By default each successful mutation is durable before the reply. A single
 system call can span several FUSE requests. `fsync`, `fdatasync` and flush
 report synchronization errors. After an I/O error, unmount and inspect the
 image before retrying; a failed publication can already be visible.
+
+### Buffered writes
+
+`--write --buffered` lets ordinary writes share a driver transaction.
+This does not enable the kernel write-back cache. A successful write can
+still be in memory. **Use `fsync` and check its result** before relying on
+the data. A crash can lose the unsynchronized batch. Reads, metadata
+queries, other mutations, close and clean unmount also flush the batch.
+An exhausted staging budget triggers a flush and one retry. `O_SYNC`,
+`O_DSYNC`, `O_DIRECT` and synchronous inodes retain immediate publication.
+A failed buffered flush disables further mount I/O; unmount and inspect a
+copy rather than retrying a possibly committed append.
 
 ## Mount tests
 

@@ -47,12 +47,21 @@ mappings. The privileged Rust editor does not enforce the caller's credentials.
 `Mount::open_path` and `Mount::open_paths` own one lease per member across all generations. A host resource
 implements [`WriteDevice`](../crates/btrfs-driver/src/device/exclusive.rs)
 and enters through `Mount::open_device` or `Mount::open_devices`. Device transfer granularity must be a
-power of two no greater than 4 KiB. A mounted write returns after publication,
+power of two no greater than 4 KiB. By default a mounted write returns after publication,
 flush and verification of the reopened generation. Append and constrained
 writes evaluate EOF under the same lock as the mutation. Each request is a
 separate transaction; a series of writes from an application is not atomic.
 An uncertain publication, cancellation during commit or failed reopen
 fences the mount. Unmount and inspect a copy before proceeding.
+
+`Mount::write_buffered_owned` and FUSE `--write --buffered` opt into deferred
+publication. Appends and constrained writes use the staged size. `Mount::sync`,
+reading a generation and ordinary changes publish earlier buffered writes
+first. If the next write exceeds the staging budget, the mount publishes
+the batch and retries the request once. Synchronous inodes always commit
+immediately. A successful buffered write is **not durable** until a successful
+flush. Check `sync` before dropping the mount. On a failed flush the mount
+reports the error and fences further I/O, including on allocation failure.
 
 Pair each `Mount::retain_file` with `release_file` to keep a regular file
 accessible after its last name disappears. The mount orders retention against

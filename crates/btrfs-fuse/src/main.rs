@@ -27,6 +27,9 @@ struct Args {
     /// Exclusively open all supplied members to edit files, names and attributes.
     #[arg(long, conflicts_with = "act_as")]
     write: bool,
+    /// Batch ordinary writes until sync, close, a read or a conflicting change.
+    #[arg(long, requires = "write")]
+    buffered: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -69,6 +72,12 @@ mod tests {
         assert_eq!(multi.member.len(), 2);
         let selected = Args::try_parse_from(write.clone().chain(["257"])).unwrap();
         assert_eq!(selected.subvolume_id, Some(257));
+        assert!(Args::try_parse_from(args.into_iter().chain(["--buffered"])).is_err());
+        assert!(
+            Args::try_parse_from(write.clone().chain(["--buffered"]))
+                .unwrap()
+                .buffered
+        );
         let enforced = Args::try_parse_from(write.clone().chain(["--permissions"])).unwrap();
         assert!(enforced.permissions);
         let result = Args::try_parse_from(args.into_iter().chain([

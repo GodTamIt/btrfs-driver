@@ -7,7 +7,10 @@ use std::{
     os::unix::fs::FileExt,
     path::Path,
     process::Command,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -446,7 +449,7 @@ async fn only_a_verified_interrupted_publication_can_resume() {
 
 struct Callback {
     file: File,
-    barriers: AtomicUsize,
+    barriers: Arc<AtomicUsize>,
     stop: usize,
     entered: Sender<()>,
     resume: Receiver<()>,
@@ -487,6 +490,101 @@ impl WriteDevice for Callback {
 }
 
 #[tokio::test]
+async fn buffered_writes_share_a_generation_and_flush_before_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let barriers = Arc::new(AtomicUsize::new(0));
+    let mount = Mount::open_device(Callback {
+        file: File::options().read(true).write(true).open(&path).unwrap(),
+        barriers: barriers.clone(),
+        stop: usize::MAX,
+        entered: bounded(1).0,
+        resume: bounded(1).1,
+        released: bounded(1).0,
+    })
+    .await
+    .unwrap();
+    let root = mount.root();
+    let file = mount.lookup(root, b"log").await.unwrap();
+    let alias = mount.lookup(root, b"other").await.unwrap();
+    let flushes = || barriers.load(Ordering::Relaxed);
+    let append =
+        |bytes: &[u8]| mount.write_buffered_owned(file, WritePosition::Append, bytes.to_vec());
+    append(b"first").await.unwrap();
+    assert!(
+        mount
+            .write_buffered_owned(root, WritePosition::Offset(0), vec![0])
+            .await
+            .is_err()
+    );
+    append(b"second").await.unwrap();
+    assert_eq!(
+        mount
+            .write_buffered_owned(alias, WritePosition::Within(13), b"!outside".to_vec())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(flushes(), 0);
+    mount.sync().await.unwrap();
+    assert_eq!(flushes(), 3);
+    mount.sync().await.unwrap();
+    assert_eq!(flushes(), 3);
+    append(b"tail").await.unwrap();
+    assert_eq!(
+        &mount.read_bytes(alias, 0, 32).await.unwrap()[..],
+        b"oldfirstsecon!tail"
+    );
+    assert_eq!(flushes(), 6);
+    append(b"discard").await.unwrap();
+    mount.set_len(file, 18).await.unwrap();
+    assert_eq!(flushes(), 12);
+    mount
+        .set_file_flags(file, btrfs_driver::FileFlags::SYNC, None)
+        .await
+        .unwrap();
+    let before = flushes();
+    append(b"sync").await.unwrap();
+    assert_eq!(flushes(), before + 3);
+    drop(mount);
+    let volume = Volume::open_image(path).await.unwrap();
+    let id = volume.lookup(root, b"log").await.unwrap();
+    assert_eq!(
+        &volume.read_bytes(id, 0, 32).await.unwrap()[..],
+        b"oldfirstsecon!tailsync"
+    );
+}
+
+#[tokio::test]
+async fn buffered_flush_failure_never_exposes_old_bytes_as_an_acknowledged_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let (entered, _paused) = bounded(1);
+    let mount = Mount::open_device(Callback {
+        file: File::options().read(true).write(true).open(&path).unwrap(),
+        barriers: Arc::default(),
+        stop: 1,
+        entered,
+        resume: bounded(1).1,
+        released: bounded(1).0,
+    })
+    .await
+    .unwrap();
+    let file = mount.lookup(mount.root(), b"log").await.unwrap();
+    mount
+        .write_buffered_owned(file, WritePosition::Append, b"new".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(mount.sync().await, Err(WriteError::Io));
+    assert_eq!(mount.read_bytes(file, 0, 6).await, Err(Error::Io));
+    assert_eq!(mount.sync().await, Err(WriteError::Indeterminate));
+    drop(mount);
+    let volume = Volume::open_image(path).await.unwrap();
+    let file = volume.lookup(volume.root(), b"log").await.unwrap();
+    assert_eq!(&volume.read_bytes(file, 0, 6).await.unwrap()[..], b"old");
+}
+
+#[tokio::test]
 async fn cancellation_during_publication_fences_readers_until_remount() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());
@@ -495,7 +593,7 @@ async fn cancellation_during_publication_fences_readers_until_remount() {
     let (released, done) = bounded(1);
     let device = Callback {
         file: File::options().read(true).write(true).open(&path).unwrap(),
-        barriers: AtomicUsize::new(0),
+        barriers: Arc::default(),
         stop: 2,
         entered,
         resume: wait,

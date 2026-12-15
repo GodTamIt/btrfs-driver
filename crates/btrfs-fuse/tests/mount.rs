@@ -82,6 +82,34 @@ fn write_files_and_names_then_reopen() -> Result<()> {
     write::test_mount(edit_and_remount)
 }
 
+#[test]
+#[ignore = "requires btrfs-progs, /dev/fuse and fusermount3; modifies a private copy"]
+fn buffered_writes_roll_over_and_survive_flush_and_close() -> Result<()> {
+    write::test_mount(|image| {
+        with_options(image, ["--write", "--buffered"], |root| {
+            write::check_mount(root)?;
+            let file = File::create_new(root.join("bulk"))?;
+            for i in 0..10 {
+                file.write_all_at(&vec![i; 1 << 20], u64::from(i) << 20)?;
+            }
+            file.sync_data()?;
+            file.write_all_at(b"close", (8 << 20) - 2)?;
+            Ok(())
+        })?;
+        with_mount(image, None, |root| {
+            write::check_remount(root)?;
+            let mut expected: Vec<u8> = (0..10)
+                .flat_map(|i| std::iter::repeat_n(i, 1 << 20))
+                .collect();
+            expected[(8 << 20) - 2..(8 << 20) + 3].copy_from_slice(b"close");
+            if fs::read(root.join("bulk"))? != expected {
+                return Err("buffered data changed across remount".into());
+            }
+            Ok(())
+        })
+    })
+}
+
 fn edit_and_remount(image: &Path) -> Result<()> {
     let backing = File::open(image)?;
     with_options(image, ["--write"], move |root| {
