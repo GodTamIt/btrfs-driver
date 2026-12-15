@@ -437,13 +437,17 @@ impl Transaction {
         } else {
             requested_end
         };
-        let (mut edit, mut data) = self.catalog.replacement(
-            number,
-            at.start.min(meta.size)..end,
-            size,
-            sector,
-            previous,
-        )?;
+        // KEEP_SIZE never exposes the padding at the old EOF. Rewriting that
+        // sector for a distant reservation would pin its old allocation and
+        // needlessly consume an extra sector in a new one.
+        let start = if matches!(change, Change::Preallocate { keep_size: true }) {
+            at.start
+        } else {
+            at.start.min(meta.size)
+        };
+        let (mut edit, mut data) =
+            self.catalog
+                .replacement(number, start..end, size, sector, previous)?;
         if matches!(change, Change::Preallocate { .. }) {
             edit.unwritten.push(at.clone());
         }

@@ -778,6 +778,12 @@ async fn data_growth_publishes_the_new_mapping_and_recovers_an_interrupted_mirro
         let mount = Mount::open_path(&image).await.unwrap();
         let file = mount.lookup(mount.root(), b"hello").await.unwrap();
         let other = mount.lookup(mount.root(), b"large").await.unwrap();
+        // Keep an unaligned EOF in the same allocation as the preceding
+        // sectors, independent of how mkfs split the seed file.
+        mount
+            .write(other, WritePosition::Offset(0), &[8; 20000])
+            .await
+            .unwrap();
         let original = 4 << 20;
         mount
             .preallocate(
