@@ -33,8 +33,12 @@ fn fixture(options: &[&str]) -> (TempDir, PathBuf) {
         .unwrap()
         .set_len(256 << 20)
         .unwrap();
-    run(Command::new("mkfs.btrfs")
-        .args(["-q", "-m", "dup"])
+    let mut mkfs = Command::new("mkfs.btrfs");
+    if !options.contains(&"-m") {
+        mkfs.args(["-m", "dup"]);
+    }
+    run(mkfs
+        .arg("-q")
         .args(options)
         .arg("--rootdir")
         .arg(root)
@@ -817,6 +821,44 @@ async fn checksums_span_more_than_sixty_five_thousand_sectors() {
         tx.base().read_bytes(id, offset - 1, 6).await.unwrap(),
         &b"SeditS"[..]
     );
+}
+
+#[tokio::test]
+async fn mixed_groups_share_one_reservation_pool_across_generations() {
+    for profile in ["single", "dup"] {
+        let (_dir, image) = fixture(&[
+            "-M", "-m", profile, "-d", profile, "-s", "4096", "-n", "4096",
+        ]);
+        let mut tx = Transaction::open_image(&image).await.unwrap();
+        let root = tx.base().root();
+        for i in 0..100 {
+            let id = tx
+                .create_file(root, format!("file-{i}").as_bytes(), 1, 2, 0o644)
+                .await
+                .unwrap();
+            tx.write(id, 0, &[i; 4096]).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        check(&image);
+        let mut tx = Transaction::open_image(&image).await.unwrap();
+        let root = tx.base().root();
+        for i in 0..99 {
+            tx.unlink(root, format!("file-{i}").as_bytes()).unwrap();
+        }
+        let id = tx.lookup(root, b"file-99").unwrap();
+        tx.write(id, 4094, b"edge").await.unwrap();
+        tx.commit().await.unwrap();
+        check(&image);
+        let report = Volume::scrub_image(&image).await.unwrap();
+        assert!(report.is_clean());
+        assert_eq!(
+            report.physical_sectors,
+            report.data_sectors * if profile == "dup" { 2 } else { 1 }
+        );
+        let volume = Volume::open_image(&image).await.unwrap();
+        let id = volume.lookup(volume.root(), b"file-99").await.unwrap();
+        assert_eq!(volume.read_bytes(id, 4093, 5).await.unwrap()[..], *b"cedge");
+    }
 }
 
 #[tokio::test]

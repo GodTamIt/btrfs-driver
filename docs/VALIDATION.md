@@ -181,7 +181,7 @@ does not mount either image. See [native mounts](../README.md#native-mounts)
 for verification status.
 
 The separate Linux guest job runs the complete array suite, the writable
-FUSE block test and five seeded workloads with a pinned kernel and matching
+FUSE block test and six seeded workloads with a pinned kernel and matching
 modules. It requires neither
 host mounts nor a privileged runner. Reproduce it on x86_64 Linux with:
 

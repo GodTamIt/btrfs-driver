@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-namespace] | NEW_DIRECTORY fuse-write | NEW_DIRECTORY bench\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-namespace] | NEW_DIRECTORY fuse-write | NEW_DIRECTORY bench\n' "$0" >&2
     exit 1
 fi
 
@@ -39,7 +39,7 @@ if [[ $# == 2 && ( $2 == fuse-write || $2 == bench ) ]]; then
     fi
 fi
 fuzz_args=
-if [[ $# == 2 && ( $2 == fuzz || $2 == fuzz-zstd || $2 == fuzz-zlib || $2 == fuzz-write || $2 == fuzz-namespace ) ]]; then
+if [[ $# == 2 && ( $2 == fuzz || $2 == fuzz-zstd || $2 == fuzz-zlib || $2 == fuzz-write || $2 == fuzz-mixed || $2 == fuzz-namespace ) ]]; then
     seed=${BTRFS_FUZZ_SEED:-1}
     steps=${BTRFS_FUZZ_STEPS:-256}
     if [[ -z $reader || ! $seed =~ ^[0-9]{1,20}$ || ! $steps =~ ^[1-9][0-9]{0,3}$ ]] || (( steps > 1024 )); then
@@ -112,7 +112,7 @@ for profile in "$@"; do
     accel=${BTRFS_GUEST_ACCEL:-kvm:tcg}
     cache=
     case $profile in
-        fuzz|fuzz-zstd|fuzz-zlib|fuzz-write|fuzz-namespace)
+        fuzz|fuzz-zstd|fuzz-zlib|fuzz-write|fuzz-mixed|fuzz-namespace)
             [[ -n $fuzz_args ]] || { printf 'Run fuzz separately\n' >&2; exit 1; }
             images=("$profile.img") ;;
         fuse-write)

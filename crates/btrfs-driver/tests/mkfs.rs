@@ -10,7 +10,7 @@ use std::{
 };
 
 use btrfs_diskformat::{
-    DirItem, FileExtentItem, Header, InodeItem, Item, KeyType, SuperBlock,
+    DirItem, FileExtentItem, Header, IncompatFlags, InodeItem, Item, KeyType, SuperBlock,
     constants::{CSUM_SIZE, FS_TREE_OBJECTID, SUPERBLOCK_ADDRS},
 };
 use btrfs_driver::{Error, Kind, ReadDevice, Timestamp, Volume};
@@ -335,6 +335,28 @@ async fn a_batched_read_can_recover_different_sectors_from_each_copy() {
 fn reseal(block: &mut [u8]) {
     let sum = Crc::<u32>::new(&CRC_32_ISCSI).checksum(&block[CSUM_SIZE..]);
     block[..4].copy_from_slice(&sum.to_le_bytes());
+}
+
+#[tokio::test]
+async fn mixed_feature_must_match_the_chunk_classes() {
+    let dir = tempdir().unwrap();
+    for mixed in [false, true] {
+        let image = dir.path().join(format!("mixed-{mixed}.img"));
+        let mut options = vec!["-s", "4096", "-n", "4096", "-m", "single", "-d", "single"];
+        if mixed {
+            options.push("-M");
+        }
+        format(&image, &options, None);
+        let device = Fault(File::open(image).unwrap(), |offset, buf| {
+            if SUPERBLOCK_ADDRS.contains(&offset) {
+                let sb = SuperBlock::try_mut_from_bytes(buf).unwrap();
+                sb.incompat_flags =
+                    (sb.incompat_flags.get() ^ IncompatFlags::MIXED_GROUPS.bits()).into();
+                reseal(buf);
+            }
+        });
+        assert!(matches!(Volume::open(device).await, Err(Error::Corrupt)));
+    }
 }
 
 #[tokio::test]

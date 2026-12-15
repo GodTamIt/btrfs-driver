@@ -114,7 +114,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
 | Quotas and replication         | ⬜     | No qgroup or simple-quota accounting, send or receive.                                                                                      |
 | Maintenance                    | 🟡     | Read-only scrub, offline DUP data repair and label changes on eligible images. No balance, relocation, defrag, resize or conversion. |
-| Additional storage formats     | ⬜     | No mixed data/metadata chunks, zoned allocation, seed/sprout handling, extent tree v2, RAID stripe tree or discard.                         |
+| Additional storage formats     | 🟡     | Mixed data/metadata groups with equal node and sector sizes. No zoned allocation, seed/sprout, extent tree v2, RAID stripe tree or discard.                         |
 
 [Linux performance measurements](docs/PERFORMANCE.md) compare first and
 repeat reads, batched overwrites and per-write `fsync` on disposable disks.
@@ -142,7 +142,7 @@ of checksum and compression settings. [Array fixtures](docs/ARRAY_FIXTURES.md)
 exercise populated RAID sets and snapshots, including a deleted source.
 [Differential fuzzing](docs/FUZZING.md) compares seeded read, write and
 namespace workloads against Linux Btrfs in a disposable guest. CI runs the
-array, snapshot and writable FUSE block tests plus all five differential profiles.
+array, snapshot and writable FUSE block tests plus all six differential profiles.
 
 ## Development
 

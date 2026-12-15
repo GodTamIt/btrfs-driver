@@ -14,7 +14,8 @@ Opening a volume does not replay a log, perform repairs, or modify any member.
   must be distinct. Missing members prevent opening even on a mirrored array.
 - System, metadata, and data chunks can use different profiles. Supported
   profiles are SINGLE, DUP, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, RAID5,
-  and RAID6. Mixed data/metadata chunks are unsupported.
+  and RAID6. Mixed data/metadata chunks require `MIXED_GROUPS` and equal
+  node and sector sizes. System chunks remain separate.
 - The sector size must be at least 4 KiB. The node size must be between the
   sector size and 64 KiB, inclusive. Both must be powers of two.
 - The selected root must identify a live filesystem tree. The default root

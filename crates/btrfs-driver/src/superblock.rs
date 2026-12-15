@@ -112,6 +112,7 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
     }
     let sb = best.ok_or(failure)?;
     let supported = IncompatFlags::MIXED_BACKREF
+        | IncompatFlags::MIXED_GROUPS
         | IncompatFlags::DEFAULT_SUBVOL
         | IncompatFlags::COMPRESS_LZO
         | IncompatFlags::COMPRESS_ZSTD
@@ -131,6 +132,7 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
         || sector < 4096
         || node < sector
         || node > 65536
+        || node != sector && sb.incompat_flags.get() & IncompatFlags::MIXED_GROUPS.bits() != 0
         || sb.dev_item.fsid != sb.fsid
         || sb.dev_item.total_bytes.get() > device.len_bytes()
         || sb.dev_item.devid.get() == 0

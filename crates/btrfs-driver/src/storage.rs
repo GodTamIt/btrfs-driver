@@ -4,7 +4,7 @@ use std::{
 };
 
 use btrfs_diskformat::{
-    AllocationType, Chunk, Key, KeyType, ReplicationPolicy, Stripe, SuperBlock,
+    AllocationType, Chunk, IncompatFlags, Key, KeyType, ReplicationPolicy, Stripe, SuperBlock,
     constants::FIRST_CHUNK_TREE_OBJECTID,
 };
 use zerocopy::FromBytes;
@@ -91,6 +91,14 @@ struct Mapping {
     allocation: u64,
 }
 
+impl Mapping {
+    /// Mixed groups satisfy either data or metadata requests. System access
+    /// remains restricted to the separately validated bootstrap chunks.
+    fn supports(&self, class: &AllocationType) -> bool {
+        !class.is_empty() && self.allocation & class.bits() == class.bits()
+    }
+}
+
 /// Non-overlapping logical ranges, with disjoint physical stripes on each member.
 #[derive(Default)]
 pub(crate) struct ChunkMap {
@@ -135,7 +143,14 @@ impl ChunkMap {
         let start = Logical(key.offset.get());
         let len = chunk.length.get();
         let end = start.0.checked_add(len).ok_or(Error::Corrupt)?;
-        if allocation.count_ones() != 1
+        let mixed = sb.incompat_flags.get() & IncompatFlags::MIXED_GROUPS.bits() != 0;
+        let valid_class = if mixed {
+            allocation == AllocationType::SYSTEM.bits()
+                || allocation == (AllocationType::DATA | AllocationType::METADATA).bits()
+        } else {
+            allocation.count_ones() == 1
+        };
+        if !valid_class
             || len == 0
             || !start.0.is_multiple_of(sector)
             || self
@@ -268,9 +283,7 @@ impl Storage {
         if self.members.len() != 1 || mapping.layout.data != 1 || mapping.layout.parity != 0 {
             return Err(Error::Unsupported);
         }
-        if mapping.allocation != class.bits()
-            || addr.0.checked_add(len).is_none_or(|end| end > mapping.end)
-        {
+        if !mapping.supports(class) || addr.0.checked_add(len).is_none_or(|end| end > mapping.end) {
             return Err(Error::Corrupt);
         }
         Ok(mapping
@@ -299,7 +312,7 @@ impl Storage {
         let [stripe] = mapping.stripes.as_slice() else {
             return Ok(None);
         };
-        if mapping.allocation != class.bits() {
+        if !mapping.supports(&class) {
             return Err(Error::Corrupt);
         }
         if addr
@@ -335,7 +348,7 @@ impl Storage {
             .range(..=addr)
             .next_back()
             .ok_or(Error::Corrupt)?;
-        if mapping.allocation != class.bits()
+        if !mapping.supports(&class)
             || addr
                 .0
                 .checked_add(buf.len() as u64)

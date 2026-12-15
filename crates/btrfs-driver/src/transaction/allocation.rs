@@ -232,7 +232,7 @@ impl Allocation {
     pub(super) fn free_data(&self) -> u64 {
         self.available
             .iter()
-            .filter(|(kind, _)| *kind == AllocationType::DATA.bits())
+            .filter(|(kind, _)| kind & AllocationType::DATA.bits() != 0)
             .map(|(_, gap)| gap.end - gap.start)
             .sum()
     }
@@ -247,7 +247,7 @@ impl Allocation {
         align: u64,
     ) -> Result<Logical> {
         for (kind, gap) in &mut self.available {
-            if *kind != class.bits() {
+            if *kind & class.bits() != class.bits() {
                 continue;
             }
             let Some(mut addr) = gap.start.checked_next_multiple_of(align) else {

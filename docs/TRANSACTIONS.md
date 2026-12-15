@@ -202,6 +202,9 @@ applies the caller's umask only when there is no template.
   quotas or relocation in progress. Require skinny
   metadata, an extent-based valid free space tree and SINGLE or DUP chunks.
   The block group index can be separate or part of the extent tree.
+  Mixed data/metadata groups require equal node and sector sizes. One
+  reservation pool supplies file data and tree blocks, so both consume
+  reported free data space.
 - The chunk tree must fit one leaf. The other trees can have one internal
   level and up to 256 blocks each, subject to the node's pointer capacity.
   Allocation and free-space indexes must fit after including their own

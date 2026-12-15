@@ -19,7 +19,7 @@ seed=
 writer=
 case $profile in
     fuzz|fuzz-zstd|fuzz-zlib) seed=$3; steps=$4 ;;
-    fuzz-write|fuzz-namespace) seed=$3; steps=$4; writer=1 ;;
+    fuzz-write|fuzz-mixed|fuzz-namespace) seed=$3; steps=$4; writer=1 ;;
 esac
 set -- /dev/vd[a-d]
 [ "$#" = "$count" ] && [ -b /dev/vda ] || exit 1
@@ -157,6 +157,8 @@ if [ "$profile" = fuse-write ]; then
 fi
 if [ "$profile" = legacy ]; then
     mkfs.btrfs -K -L "$profile" -n 4096 -O ^skinny-metadata -d single -m dup "$@"
+elif [ "$profile" = fuzz-mixed ]; then
+    mkfs.btrfs -K -L "$profile" -M -n 4096 -s 4096 -m dup -d dup "$@"
 elif [ "$count" = 1 ]; then
     mkfs.btrfs -K -L "$profile" -d single -m dup "$@"
 else
@@ -170,7 +172,11 @@ if [ -n "$seed" ]; then
         options=nodiscard,compress-force=${profile#fuzz-}
     elif [ -n "$writer" ]; then
         truncate -s 256M /tmp/work.img
-        mkfs.btrfs -K -d single -m dup /tmp/work.img
+        if [ "$profile" = fuzz-mixed ]; then
+            mkfs.btrfs -K -M -n 4096 -s 4096 -m dup -d dup /tmp/work.img
+        else
+            mkfs.btrfs -K -d single -m dup /tmp/work.img
+        fi
     fi
     mount -t btrfs -o "$options" /dev/vda /mnt
     status=0
