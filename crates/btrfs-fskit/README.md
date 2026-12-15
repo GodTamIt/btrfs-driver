@@ -104,8 +104,9 @@ extension never substitutes its own credentials.
 
 Create hard links to regular files. Unlink individual names, remove empty
 directories or rename across directories. A plain rename can atomically
-replace a compatible item only if it matches FSKit's earlier lookup. Removing
-or replacing the last name of an open item returns `EBUSY` until FSKit
+replace a compatible item only if it matches FSKit's earlier lookup. Open
+directories still return `EBUSY` on removal or replacement. An unlinked or
+replaced regular file remains accessible until FSKit
 [closes it with no retained modes](https://developer.apple.com/documentation/fskit/fsvolume/opencloseoperations/closeitem(_:modes:replyhandler:)).
 This includes access retained for memory mappings. Exchange and other flagged
 renames are unsupported.

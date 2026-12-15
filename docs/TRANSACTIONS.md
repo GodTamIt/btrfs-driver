@@ -35,7 +35,8 @@ and remove files and directories, with different host constraints.
   The extension uses synchronous metadata writes and flushes. It has no
   hardware-cache control or independent exclusive-lock query. FSKit supports
   compound ownership, mode, size and time changes, binary `user.*` edits and
-  hard and symbolic links. An open object's last name cannot be removed.
+  hard and symbolic links. Retained modes keep an unlinked regular file
+  alive until the final close. An open directory cannot be removed.
 
 The driver uses host mount access as the security boundary. Writable opens
 do not accept fixed Unix credentials or SID mappings. Never grant access to a writable mount on the assumption

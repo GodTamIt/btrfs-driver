@@ -108,7 +108,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Subvolumes                     | 🟡     | Select and move roots via Rust or FUSE. [Create, delete and change defaults or read-only flags](docs/TRANSACTIONS.md#subvolumes-and-snapshots) via Rust.                          |
 | Snapshots                      | 🟡     | Create snapshots and edit writable branches with shared leaves, including deleted-source snapshots. No shared internal-node writes.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Grow and shrink multilevel trees. Retain unchanged filesystem and checksum leaves.                                         |
-| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE preserves open files after unlink. One commit per mutation; 8 MiB data staging budget.                            |
+| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. One commit per mutation; 8 MiB data staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No cross-root moves.                    |
 | Space management               | 🟡     | Report and allocate logical free data space in existing chunks. Require skinny metadata and extent-based free space.                       |
 | Reflinks and deduplication     | 🟡     | Clone aligned ranges via Rust or FUSE `copy_file_range`. Verify and deduplicate ranges via Rust. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |

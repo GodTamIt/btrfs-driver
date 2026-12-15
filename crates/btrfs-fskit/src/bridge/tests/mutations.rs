@@ -190,12 +190,17 @@ fn edit_names(volume: &Session, root: u64) {
     let replace = |over| rename(volume, new, (dir, b"\xff"), (root, b"alias"), over);
     assert_eq!(replace(None), Status::Exists);
     assert_eq!(replace(Some(new)), Status::NotFound);
+    assert_eq!(btrfs_fskit_open_item(volume, old, true, false), Status::Ok);
     assert_eq!(btrfs_fskit_close_item(volume, old, true), Status::Ok);
-    assert_eq!(remove(volume, old, root, b"alias"), Status::Busy);
-    assert_eq!(replace(Some(old)), Status::Busy);
-    assert_eq!(lookup(volume, root, b"alias"), Ok(old));
-    assert_eq!(btrfs_fskit_close_item(volume, old, false), Status::Ok);
     assert_eq!(replace(Some(old)), Status::Ok);
+    assert_eq!(metadata(volume, old).nlink, 0);
+    assert_eq!(metadata(volume, old).parent, 0);
+    let mut count = 0;
+    // SAFETY: The input and count are separate and live through the call.
+    let status = unsafe { btrfs_fskit_write(volume, old, 0, b"held".as_ptr(), 4, &mut count) };
+    assert_eq!((status, count), (Status::Ok, 4));
+    assert_eq!(metadata(volume, new).size, 0);
+    assert_eq!(btrfs_fskit_close_item(volume, old, false), Status::Ok);
     assert_eq!(lookup(volume, root, b"alias"), Ok(new));
     assert_eq!(metadata(volume, new).parent, root);
     assert_eq!(
@@ -237,10 +242,10 @@ fn race_open_and_unlink(volume: &Session, root: u64) {
         start.wait();
         let result = unlink();
         match (open.join().unwrap(), result) {
-            (Status::Ok, Status::Busy) => {
-                assert_eq!(metadata(volume, id).nlink, 1);
+            (Status::Ok, Status::Ok) => {
+                assert_eq!(metadata(volume, id).nlink, 0);
                 assert_eq!(btrfs_fskit_close_item(volume, id, false), Status::Ok);
-                assert_eq!(unlink(), Status::Ok);
+                assert_eq!(volume.metadata(InodeId(id)), Err(Status::NotFound));
             }
             (Status::NotFound, Status::Ok) => (),
             pair => panic!("inconsistent open/unlink: {pair:?}"),

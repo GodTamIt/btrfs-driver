@@ -33,7 +33,7 @@ pub(super) struct Session {
 #[derive(Default)]
 struct Namespace {
     // closeItem reports modes to retain, not the number of handles closed.
-    open: HashSet<InodeId>,
+    open: HashMap<InodeId, Kind>,
     // Remember only discovered names. When a hard link disappears the surviving
     // parent may be unknown; omit parentID rather than reporting a stale one.
     names: HashMap<InodeId, HashSet<(InodeId, Vec<u8>)>>,
@@ -89,7 +89,7 @@ impl Namespace {
         let metadata = block_on(mount.metadata(id))?;
         let directory = metadata.kind == Kind::Directory;
         let last = directory || metadata.nlink == 1;
-        if last && self.open.contains(&id) {
+        if last && metadata.kind != Kind::File && self.open.contains_key(&id) {
             return Err(Status::Busy);
         }
         Ok(Victim { directory, last })
@@ -162,7 +162,12 @@ impl Session {
         if read {
             block_on(self.mount.check_read(id))?;
         }
-        namespace.open.insert(id);
+        if let std::collections::hash_map::Entry::Vacant(slot) = namespace.open.entry(id) {
+            if metadata.kind == Kind::File && self.mount.is_writable() {
+                block_on(self.mount.retain_file(id))?;
+            }
+            slot.insert(metadata.kind);
+        }
         Ok(())
     }
 
@@ -328,8 +333,11 @@ pub(super) extern "C" fn btrfs_fskit_close_item(
     let Ok(mut namespace) = volume.lock() else {
         return Status::Io;
     };
-    if !retained {
-        namespace.open.remove(&InodeId(inode));
+    let id = InodeId(inode);
+    if !retained && namespace.open.remove(&id) == Some(Kind::File) && volume.mount.is_writable() {
+        return block_on(volume.mount.release_file(id))
+            .map_err(Status::from)
+            .into();
     }
     Status::Ok
 }
