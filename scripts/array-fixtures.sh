@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-namespace] | NEW_DIRECTORY fuse-write | NEW_DIRECTORY bench\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-namespace] | NEW_DIRECTORY fuse-write [fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4 ...] | NEW_DIRECTORY bench\n' "$0" >&2
     exit 1
 fi
 
@@ -30,7 +30,7 @@ fi
 tools=(btrfs mkfs.btrfs setfacl getfacl)
 fuse=
 bench=
-if [[ $# == 2 && ( $2 == fuse-write || $2 == bench ) ]]; then
+if [[ ${2:-} == fuse-* || ( $# == 2 && $2 == bench ) ]]; then
     fuse=$(realpath "${BTRFS_GUEST_FUSE:?Set BTRFS_GUEST_FUSE to the btrfs-fuse binary}")
     tools+=(fusermount3)
     drivers+=(fuse)
@@ -124,11 +124,15 @@ for profile in "$@"; do
             accel=kvm
             cache=,cache=none ;;
         snapshot|deleted|legacy) images=("$profile.img") ;;
-        raid0|raid1) images=("$profile"-{1,2}.img) ;;
-        raid1c3|raid5) images=("$profile"-{1,2,3}.img) ;;
-        raid10|raid1c4|raid6) images=("$profile"-{1,2,3,4}.img) ;;
+        raid0|raid1|fuse-raid1) images=("$profile"-{1,2}.img) ;;
+        raid1c3|raid5|fuse-raid0|fuse-raid1c3) images=("$profile"-{1,2,3}.img) ;;
+        raid10|raid1c4|raid6|fuse-raid10|fuse-raid1c4) images=("$profile"-{1,2,3,4}.img) ;;
         *) printf 'Unknown profile: %s\n' "$profile" >&2; exit 1 ;;
     esac
+    if [[ $profile == fuse-* && -z $fuse ]]; then
+        printf 'Run writable mounts separately from read profiles\n' >&2
+        exit 1
+    fi
     drives=()
     for image in "${images[@]}"; do
         (set -C; : > "$image")

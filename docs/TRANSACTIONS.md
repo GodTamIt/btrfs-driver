@@ -11,8 +11,8 @@ Native mounts are read-only unless explicitly opened for writing. A writable
 mount supports existing regular files: overwrite, append, zero extension,
 truncation and synchronization. WinFsp and FSKit require existing paths.
 
-- [FUSE](../crates/btrfs-fuse/README.md): `--write` accepts a regular image
-  or an explicit Linux block device. It supports file and directory creation,
+- [FUSE](../crates/btrfs-fuse/README.md): `--write` accepts images and explicit
+  Linux block devices. Repeat `--member` for all other members. It supports file and directory creation,
   hard links, symbolic links, rename with or without replacement, unlink,
   empty directory removal, Unix metadata, POSIX ACLs and `user.*` attribute
   changes. The mount rejects
@@ -29,13 +29,12 @@ truncation and synchronization. WinFsp and FSKit require existing paths.
   hardware-cache control or independent exclusive-lock query.
 
 The driver uses host mount access as the security boundary. Writable opens
-do not accept fixed Unix credentials, SID mappings, other subvolumes or
-additional members. Never grant access to a writable mount on the assumption
+do not accept fixed Unix credentials, SID mappings or other subvolumes. Never grant access to a writable mount on the assumption
 that the driver enforces the stored Unix credentials.
 
-`Mount::open_path` owns one lease across all generations. A host resource
+`Mount::open_path` and `Mount::open_paths` own one lease per member across all generations. A host resource
 implements [`WriteDevice`](../crates/btrfs-driver/src/device/exclusive.rs)
-and enters through `Mount::open_device`. Device transfer granularity must be a
+and enters through `Mount::open_device` or `Mount::open_devices`. Device transfer granularity must be a
 power of two no greater than 4 KiB. A mounted write returns after publication,
 flush and verification of the reopened generation. Append and constrained
 writes evaluate EOF under the same lock as the mutation. Each request is a
@@ -44,7 +43,7 @@ An uncertain publication, cancellation during commit or failed reopen
 fences the mount. Unmount and inspect a copy before proceeding.
 
 `Mount::available_data_bytes` reports logical free space in existing data
-chunks after subtracting all reserved superblock stripes. DUP data counts
+chunks after subtracting all reserved superblock stripes. Mirrored data counts
 once. The estimate changes when the mount installs a new generation. It is
 zero on read-only and fenced mounts. Space outside existing chunks is not
 available for allocation. Fragmentation, metadata space and transaction
@@ -52,8 +51,9 @@ limits can prevent a write even with enough free data bytes.
 
 ## Offline image edits
 
-Use `Transaction::open_image` on an unmounted, regular file. This API
-rejects device paths. The editor operates with the authority of the process
+Use `Transaction::open_image` on an unmounted, regular file or
+`Transaction::open_images` with every member image once, in any order.
+Both APIs reject device paths. The editor operates with the authority of the process
 that owns the image. `Volume` and `ReadDevice` alone never permit writes.
 
 `tx.set_label(label)` stages a filesystem label with the other edits. Use
@@ -200,7 +200,9 @@ applies the caller's umask only when there is no template.
   least two matching valid superblocks. A pending log prevents opening.
 - Use a clean top-level filesystem without snapshots, additional subvolumes,
   quotas or relocation in progress. Require skinny
-  metadata, an extent-based valid free space tree and SINGLE or DUP chunks.
+  metadata and an extent-based valid free space tree. Use existing SINGLE,
+  DUP, RAID0, RAID1, RAID1C3, RAID1C4 or RAID10 chunks. System, metadata and
+  data profiles can differ. Any parity chunk prevents writable open.
   The block group index can be separate or part of the extent tree.
   Mixed data/metadata groups require equal node and sector sizes. One
   reservation pool supplies file data and tree blocks, so both consume
@@ -231,9 +233,10 @@ applies the caller's umask only when there is no template.
 The editor validates both directions of the chunk/device map and compares the
 referenced extents with allocation and free-space indexes. It builds the entire
 commit plan before writing. New data and tree blocks go to free space except
-for first writes to private unwritten sectors of the same file. Both physical
-copies of DUP allocations are updated. A flush precedes the first superblock
-write. The primary and each mirror receive separate writes and flushes. A
+for first writes to private unwritten sectors of the same file. A write spanning
+stripes updates each fragment and all of its replicas. **Every member flushes
+before any superblock is published.** Each member's primary is written and
+flushed before the secondary copies. Each copy has its own durability barrier. A
 successful result returns the published generation. An empty commit returns
 the original generation without writing.
 
@@ -245,7 +248,9 @@ the original generation without writing.
 
 After an uncertain result, wait for the exclusive lock to be released, then
 inspect a copy read-only. The reader can recover a generation from a valid
-mirror. The writer refuses divergent mirrors. A returned flush depends on the
+mirror. The writer refuses divergent mirrors. Publication is not atomic across
+members: interruption can leave valid but different generations on different
+members, preventing ordinary assembly. Single-member repair cannot repair this. A returned flush depends on the
 host filesystem and storage honoring the durability request.
 
 ## Scrub and DUP data repair

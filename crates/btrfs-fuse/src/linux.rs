@@ -32,8 +32,9 @@ const MAX_XATTR: usize = 64 << 10;
 pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     let mountpoint = &args.mountpoint;
+    let members = std::iter::once(&args.image).chain(&args.member);
     let volume = if args.write {
-        runtime.block_on(Mount::open_path(&args.image))
+        runtime.block_on(Mount::open_paths(members))
     } else {
         let mut options = OpenOptions::new();
         if let Some(id) = args.subvolume_id {
@@ -42,7 +43,6 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
         if let Some(user) = args.act_as {
             options = options.act_as(user);
         }
-        let members = std::iter::once(&args.image).chain(&args.member);
         runtime
             .block_on(options.open_paths(members))
             .map(Mount::from)

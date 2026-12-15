@@ -3,7 +3,8 @@
 An experimental Btrfs driver for macOS, Windows and Linux. **Mounts default to
 read-only.** The driver reads subvolumes and snapshots from single devices
 and complete multi-device sets. [Writable mounts](docs/TRANSACTIONS.md#mounted-writes)
-can change files on supported single-device layouts. Linux FUSE and the Rust
+can change files on eligible single devices and complete non-parity sets.
+Linux FUSE and the Rust
 [transaction API](docs/TRANSACTIONS.md) also edit names, Unix metadata,
 POSIX ACLs and user attributes.
 
@@ -47,7 +48,7 @@ for concurrency, buffer ownership, and cancellation.
 ## Native mounts
 
 Use `--write` on FUSE or WinFsp and `-W` on FSKit to request writes explicitly.
-FUSE accepts an exclusive Linux block device or image. WinFsp accepts an
+FUSE accepts one or more exclusive Linux block devices or images. WinFsp accepts an
 image or a lockable single-partition Windows volume, not a whole physical
 disk for writing. FSKit uses one writable block resource.
 
@@ -68,15 +69,18 @@ do not establish that an operating system mounted the filesystem.
 
 | Profile                 | Read | Write | Recovery on a complete set                                                                                |
 | ----------------------- | ---- | ----- | --------------------------------------------------------------------------------------------------------- |
-| SINGLE                  | ✅    | 🟡    | No redundancy. One member for writes.                                                                     |
+| SINGLE                  | ✅    | 🟡    | No redundancy. Writes use the member named by the chunk.                                                                     |
 | DUP                     | ✅    | 🟡    | Retry another physical copy. Writes require agreement and update both copies.                             |
-| RAID0                   | ✅    | ⬜    | Stripe mapping without redundancy.                                                                        |
-| RAID1, RAID1C3, RAID1C4 | ✅    | ⬜    | Retry verified mirrors, including three- and four-copy layouts.                                           |
-| RAID10                  | ✅    | ⬜    | Retry a mirror within the striped pair.                                                                   |
+| RAID0                   | ✅    | 🟡    | Split reads and writes at stripe boundaries. No redundancy.                                                                        |
+| RAID1, RAID1C3, RAID1C4 | ✅    | 🟡    | Retry verified mirrors. Writes update all two, three or four copies.                                           |
+| RAID10                  | ✅    | 🟡    | Retry a mirror within the striped pair. Writes update both members of each pair.                                                                   |
 | RAID5                   | ✅    | ⬜    | Rotating P parity. Reconstruct the requested stripe after one failed or corrupt read.                     |
 | RAID6                   | ✅    | ⬜    | Rotating P/Q parity. Recover a requested stripe unit despite a second bad stripe, up to 255 data stripes. |
 
-**All members are required at open.** The driver checks each candidate against
+**All members are required at open.** Array writes use existing chunks via
+FUSE or the Rust API. [Write requirements](docs/TRANSACTIONS.md#eligibility-and-limits)
+apply to every profile. A partial publication can leave the set unusable.
+The driver checks each candidate against
 the original checksum or metadata constraints. RAID6 double recovery requires
 the requested range to fit one stripe unit; failed multi-sector data reads
 retry by sector. `Volume::recovered_reads()` counts verified mirror and parity
@@ -106,7 +110,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Retain unaffected data and unchanged filesystem and checksum leaves.                                         |
 | Mounted writes                 | 🟡     | File data on all adapters. FUSE also creates, links, renames and removes names. One commit per mutation; 8 MiB staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No subvolume operations.                    |
-| Space management               | 🟡     | Report and allocate logical free data space in existing SINGLE or DUP chunks. Require skinny metadata and extent-based free space.                       |
+| Space management               | 🟡     | Report and allocate logical free data space in existing non-parity chunks. Require skinny metadata and extent-based free space.                       |
 | Reflinks and deduplication     | 🟡     | Whole-file clones offline or via FUSE `copy_file_range`. Offline deduplication of matching whole extents. No sliced-extent edits.                                                            |
 | Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit mirror recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition. |
 | Tree log and replay            | ⬜     | A pending log prevents opening. No automatic repair or log replay.                                                                          |
@@ -158,6 +162,7 @@ just check-compat         # read target/compat on any host
 just test-mount           # opt-in; see native prerequisites above
 just fuzz target/fuzz     # opt-in; x86_64 NixOS, new output directory
 just test-block-write target/block-write  # opt-in; private Linux guest
+just test-array-write target/array-write  # opt-in; FUSE writes, Linux remounts and scrubs
 just bench-mount target/bench  # opt-in; compare release FUSE with Linux Btrfs in KVM
 ```
 

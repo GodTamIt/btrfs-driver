@@ -225,8 +225,8 @@ not supported.
 
 ## Offline transactions
 
-[`Transaction`](TRANSACTIONS.md) owns an exclusive file handle and an immutable
-base `Volume`. Regular-file readers hold shared locks. The editor requires
+[`Transaction`](TRANSACTIONS.md) owns one exclusive lease per member and an
+immutable base `Volume`. Regular-file readers hold shared locks. The editor requires
 replica agreement from the bootstrap chunk tree onward. Unlike a read-only
 mount, it cannot choose a preferred history when replicas differ.
 
@@ -267,13 +267,18 @@ become eligible for general reuse only in a subsequent generation.
 
 `Plan` owns all physical destinations and complete encoded bytes before any
 write starts. Regular data runs share immutable slices of the staged allocation,
-including both copies on DUP. Only the final run needs sector padding. FUSE
+including striped fragments and every mirrored copy. Only the final run needs sector padding. FUSE
 copies its borrowed request once before deferred dispatch. `Mount::write_owned`
 can move that buffer through staging and publication for a full replacement
 window. A partial edit merges into verified old bytes; inline encoding, padding
-growth or raw-device alignment can require another allocation. `CommitTarget` accepts positional writes and explicit durability
-barriers. One worker retains the locked file throughout publication, including
-when the caller cancels its future. Reopening creates a new cache and namespace.
+growth or raw-device alignment can require another allocation. `CommitTarget`
+accepts positional writes and durability barriers. `PublicationTarget` routes
+them by the same on-disk device numbers used for reads. The planner maps
+superblock exclusions from every physical stripe back into logical space.
+One worker retains all leases through publication, even after cancellation.
+Every member flushes before the first superblock write. Each copy retains its
+own device item and receives a separate barrier. Reopening creates a new cache
+and namespace.
 
 The offline editor holds one staged directory graph. It checks both directory
 indexes, ordinary inode references, parent reachability, link counts and sizes
@@ -283,8 +288,8 @@ the same graph and retires a file's data on last unlink.
 
 ## Writable mounts
 
-`Mount` accepts a read-only `Volume`, an exclusively opened path, or a host
-`WriteDevice`. The writable path maintains exactly one active transaction
+`Mount` accepts a read-only `Volume`, exclusive paths, or host `WriteDevice`
+resources. The writable path maintains exactly one active transaction
 under an asynchronous writer lock. A reader pins one generation until its
 final await. A writer serializes placement, data change, publication and reopen,
 but readers can still use the old generation during the device flushes. The

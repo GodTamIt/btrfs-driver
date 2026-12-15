@@ -548,10 +548,9 @@ impl Catalog {
     ) -> Result<Logical> {
         match reserved {
             Some(addr) => Ok(addr),
-            None => {
-                self.allocation
-                    .reserve(&store.storage, AllocationType::DATA, len, store.sector)
-            }
+            None => self
+                .allocation
+                .reserve(AllocationType::DATA, len, store.sector),
         }
     }
 

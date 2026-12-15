@@ -4,11 +4,12 @@ use btrfs_diskformat::{
     AllocationType, BackrefRevision, CompatRoFlags, DevExtent, Header, IncompatFlags, Item, Key,
     KeyPointer, KeyType, SuperBlock, constants::*,
 };
-use zerocopy::{FromBytes, TryFromBytes};
+use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
 use super::{Result, WriteError, allocation::Allocation, names::Names};
 use crate::{
     Error, ReadDevice, SuperblockLocation,
+    members::DeviceId,
     storage::Logical,
     tree::{Order, OriginalLeaf, Store, Tree},
 };
@@ -62,13 +63,11 @@ impl Catalog {
     ) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
         let required = CompatRoFlags::FREE_SPACE_TREE | CompatRoFlags::FREE_SPACE_TREE_VALID;
         let flags = CompatRoFlags::from_bits_retain(sb.compat_ro_flags.get());
-        if sb.num_devices.get() != 1
-            || sb.flags.get() != 1
+        if sb.flags.get() != 1
             || sb.compat_flags.get() != 0
             || (flags - CompatRoFlags::BLOCK_GROUP_TREE).bits() != required.bits()
             || sb.incompat_flags.get() & IncompatFlags::SKINNY_METADATA.bits() == 0
-            || sb.total_bytes.get() != device.len_bytes()
-            || sb.dev_item.total_bytes != sb.total_bytes
+            || sb.dev_item.total_bytes.get() != device.len_bytes()
             || sb.root_level > 1
             || sb.chunk_root_level != 0
             || sb.generation.get() == u64::MAX
@@ -86,6 +85,7 @@ impl Catalog {
             let copy = SuperBlock::try_read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
             if copy.bytenr.get() != location.byte_offset()
                 || copy.fsid != sb.fsid
+                || copy.dev_item.as_bytes() != sb.dev_item.as_bytes()
                 || { copy.csum_type } != { sb.csum_type }
                 || !crate::checksum::Checksum(sb.csum_type).metadata(&bytes)
             {
@@ -223,7 +223,7 @@ impl Catalog {
             None
         };
         let devices = take(DEV_TREE_OBJECTID)?;
-        verify_devices(store, sb, &header, devices)?;
+        verify_devices(store, &header, devices)?;
         if trees.contains_key(&BLOCK_GROUP_TREE_OBJECTID) {
             return Err(Error::Corrupt.into());
         }
@@ -273,40 +273,33 @@ impl Catalog {
 
 /// Cross-check the physical map in both directions. A consistent logical
 /// free-space tree alone cannot detect a displaced physical stripe.
-fn verify_devices(
-    store: &Store,
-    sb: &SuperBlock,
-    header: &Header,
-    mut records: Records,
-) -> Result<()> {
-    let mut allocated = 0_u64;
-    for (start, len, flags) in store.storage.groups() {
-        let class = AllocationType::from_bits_truncate(flags);
-        for physical in store.storage.replicas(start, len, &class)? {
-            let key = (sb.dev_item.devid.get(), KeyType::DevExtent as u8, physical);
+fn verify_devices(store: &Store, header: &Header, mut records: Records) -> Result<()> {
+    let mut allocated = BTreeMap::<DeviceId, u64>::new();
+    for (start, _, _) in store.storage.groups() {
+        let (stripes, span) = store.storage.stripes(start)?;
+        for stripe in stripes {
+            let key = (stripe.device.0, KeyType::DevExtent as u8, stripe.offset);
             let bytes = records.remove(&key).ok_or(Error::Corrupt)?;
             let extent = DevExtent::read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
             if extent.chunk_tree.get() != CHUNK_TREE_OBJECTID
                 || extent.chunk_objectid.get() != FIRST_CHUNK_TREE_OBJECTID
                 || extent.chunk_offset.get() != start.0
-                || extent.length.get() != len
+                || extent.length.get() != span
                 || extent.chunk_tree_uuid != header.chunk_tree_uuid
             {
                 return Err(Error::Corrupt.into());
             }
-            allocated = allocated.checked_add(len).ok_or(Error::Corrupt)?;
+            let used = allocated.entry(stripe.device).or_default();
+            *used = used.checked_add(span).ok_or(Error::Corrupt)?;
         }
     }
-    if allocated != sb.dev_item.bytes_used.get()
-        || records.keys().any(|&(id, kind, offset)| {
-            (id, kind, offset)
-                != (
-                    DEV_STATS_OBJECTID,
-                    KeyType::PersistentItem as u8,
-                    sb.dev_item.devid.get(),
-                )
-        })
-    {
+    for (id, device) in store.storage.members.items() {
+        if allocated.remove(&id).unwrap_or_default() != device.bytes_used.get() {
+            return Err(Error::Corrupt.into());
+        }
+        records.remove(&(DEV_STATS_OBJECTID, KeyType::PersistentItem as u8, id.0));
+    }
+    if !allocated.is_empty() || !records.is_empty() {
         return Err(Error::Corrupt.into());
     }
     Ok(())

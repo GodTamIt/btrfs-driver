@@ -24,7 +24,9 @@ use btrfs_diskformat::Time;
 use self::trees::Catalog;
 pub use self::{attributes::SetAttributes, scrub::ScrubReport};
 use crate::{
-    Error, InodeId, Kind, OpenOptions, Volume, device::ExclusiveDevice, members::Members,
+    Error, InodeId, Kind, OpenOptions, Volume,
+    device::ExclusiveDevice,
+    members::{DeviceId, Members},
     storage::ReadMode,
 };
 
@@ -86,11 +88,11 @@ pub(crate) struct HandleHistory {
     retired: BTreeSet<InodeId>,
 }
 
-/// An exclusive, copy-on-write transaction on a disposable regular image file.
+/// An exclusive, copy-on-write transaction on a complete set of disposable images.
 ///
-/// Use a clean, unmounted single-device image with no snapshots, additional
-/// subvolumes or sliced extents. The writer requires skinny metadata and an
-/// extent-based free space tree. It uses existing SINGLE or DUP chunks only.
+/// Use a clean, unmounted filesystem with no snapshots, additional subvolumes
+/// or sliced extents. The writer requires skinny metadata and an extent-based
+/// free space tree. It allocates only in existing non-parity groups.
 /// Staged contents are limited to 8 MiB in total. Space and tree capacity
 /// are checked again at commit. No device writes occur during staging.
 ///
@@ -112,7 +114,7 @@ pub(crate) struct HandleHistory {
 /// # }).unwrap();
 /// ```
 pub struct Transaction {
-    image: ExclusiveDevice,
+    devices: BTreeMap<DeviceId, ExclusiveDevice>,
     base: std::sync::Arc<Volume>,
     catalog: Catalog,
     edits: BTreeMap<u64, files::Edit>,
@@ -135,16 +137,31 @@ impl Transaction {
         OpenOptions::new().open_transaction(path).await
     }
 
+    /// Locks all member images in caller order. Supply every member exactly
+    /// once. Data, metadata and system groups can use different non-parity
+    /// profiles. All replicas must agree and every member must be writable.
+    ///
+    /// # Errors
+    /// See [`Self::open_image`]. Missing or conflicting members and parity
+    /// layouts fail before any write. No partial set is returned.
+    pub async fn open_images(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Result<Self> {
+        Self::begin(
+            OpenOptions::new(),
+            ExclusiveDevice::open_images(paths).await?,
+        )
+        .await
+    }
+
     /// Opens an eligible image after checking the requested mount policy.
     pub(crate) async fn open_with(options: OpenOptions, path: &Path) -> Result<Self> {
-        Self::begin(options, ExclusiveDevice::open(path).await?).await
+        Self::begin(options, vec![ExclusiveDevice::open(path).await?]).await
     }
 
     /// Validates a fresh generation without releasing the device lease.
-    pub(crate) async fn begin(options: OpenOptions, image: ExclusiveDevice) -> Result<Self> {
-        let (base, catalog) = Self::verified(options, &image).await?;
+    pub(crate) async fn begin(options: OpenOptions, images: Vec<ExclusiveDevice>) -> Result<Self> {
+        let (base, catalog, ids) = Self::verified(options, &images).await?;
         Ok(Self {
-            image,
+            devices: ids.into_iter().zip(images).collect(),
             base: std::sync::Arc::new(base),
             catalog,
             edits: BTreeMap::new(),
@@ -154,16 +171,41 @@ impl Transaction {
     /// Validate all roots and reference indexes from a stable device view.
     async fn verified(
         options: OpenOptions,
-        image: &(impl crate::ReadDevice + Clone + 'static),
-    ) -> Result<(Volume, Catalog)> {
-        let (members, sb) = Members::assemble(vec![Box::new(image.clone())]).await?;
-        let primary = Catalog::primary(image, &sb).await?;
+        images: &[impl crate::ReadDevice + Clone + 'static],
+    ) -> Result<(Volume, Catalog, Vec<DeviceId>)> {
+        use btrfs_diskformat::{SuperBlock, constants::CSUM_SIZE};
+        use zerocopy::TryFromBytes;
+
+        let devices = images
+            .iter()
+            .cloned()
+            .map(|d| Box::new(d) as Box<dyn crate::ReadDevice>)
+            .collect();
+        let (members, sb, ids) = Members::assemble_indexed(devices).await?;
+        let mut primary = Vec::new();
+        for (&id, image) in ids.iter().zip(images) {
+            let mut local = sb;
+            local.dev_item = *members.item(id)?;
+            let mut bytes = Catalog::primary(image, &local).await?;
+            if primary.is_empty() {
+                primary = bytes;
+            } else {
+                // No member may contribute a different backup history or
+                // feature state. Only its identity and digest may differ.
+                SuperBlock::try_mut_from_bytes(&mut bytes)
+                    .map_err(|_| Error::Corrupt)?
+                    .dev_item = sb.dev_item;
+                if bytes[CSUM_SIZE..] != primary[CSUM_SIZE..] {
+                    return Err(Error::Corrupt.into());
+                }
+            }
+        }
         let base = options
             .assemble(members, sb, ReadMode::RequireAgreement)
             .await?;
         let catalog = Catalog::load(primary, &sb, &base.data.store).await?;
         base.namespace.register(catalog.names.links())?;
-        Ok((base, catalog))
+        Ok((base, catalog, ids))
     }
 
     /// Only the mount may retain this reader through publication. It drains
@@ -574,8 +616,7 @@ impl Transaction {
         }
         let plan = self.catalog.plan(&self.base.data.store, self.edits)?;
         drop(self.base);
-        self.image
-            .commit(move |file| plan.publish(file))
+        ExclusiveDevice::publish(self.devices, move |target| plan.publish(target))
             .await
             .map_err(|_| WriteError::Indeterminate)?
     }

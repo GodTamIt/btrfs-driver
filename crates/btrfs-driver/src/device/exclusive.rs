@@ -1,11 +1,49 @@
 //! Exclusive leases shared by mounted generations and their publication jobs.
 
-use std::{io, path::Path, sync::Arc};
+use std::{collections::BTreeMap, io, path::Path, sync::Arc};
 
 use async_trait::async_trait;
 
-use super::{CommitTarget, FilePool, Image, ReadDevice};
-use crate::{Error, Result};
+use super::{CommitTarget, FilePool, Image, ReadDevice, Worker};
+use crate::{Error, Result, members::DeviceId, storage::Physical};
+
+/// A single publication worker retains the entire member set, including
+/// devices not referenced by any current data or metadata chunk.
+pub(crate) trait PublicationTarget {
+    /// Transfers all bytes to the selected member before returning.
+    fn write(&mut self, at: Physical, bytes: &[u8]) -> io::Result<()>;
+    /// Makes all prior writes to this member durable.
+    fn flush(&mut self, id: DeviceId) -> io::Result<()>;
+}
+
+struct Targets<'a> {
+    worker: &'a mut Worker,
+    devices: BTreeMap<DeviceId, ExclusiveDevice>,
+}
+
+impl Targets<'_> {
+    fn with(
+        &mut self,
+        id: DeviceId,
+        operation: impl FnOnce(&mut dyn CommitTarget) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let device = self.devices.get(&id).ok_or(io::ErrorKind::InvalidInput)?;
+        match &device.access {
+            Access::File(image) => operation(&mut self.worker.target(image)),
+            Access::Callback(device) => operation(&mut device.as_ref()),
+        }
+    }
+}
+
+impl PublicationTarget for Targets<'_> {
+    fn write(&mut self, at: Physical, bytes: &[u8]) -> io::Result<()> {
+        self.with(at.device, |target| target.put(at.offset, bytes))
+    }
+
+    fn flush(&mut self, id: DeviceId) -> io::Result<()> {
+        self.with(id, |target| target.flush_device())
+    }
+}
 
 /// An exclusively owned writable member. Keep all other readers and writers
 /// off the device until the last reference is dropped. The device must not
@@ -82,6 +120,19 @@ impl ReadDevice for ExclusiveDevice {
 impl ExclusiveDevice {
     /// Takes ownership of a host-managed exclusive resource.
     pub(crate) fn callback(device: impl WriteDevice + 'static) -> Result<Self> {
+        Self::resource(Arc::new(device), FilePool::new()?)
+    }
+
+    /// Checks every resource before opening the set for publication.
+    pub(crate) fn callbacks(devices: Vec<Box<dyn WriteDevice>>) -> Result<Vec<Self>> {
+        let pool = FilePool::new()?;
+        devices
+            .into_iter()
+            .map(|device| Self::resource(Arc::from(device), pool.clone()))
+            .collect()
+    }
+
+    fn resource(device: Arc<dyn WriteDevice>, pool: FilePool) -> Result<Self> {
         let sector = device.sector_bytes();
         if !sector.is_power_of_two()
             || sector > 4096
@@ -90,16 +141,34 @@ impl ExclusiveDevice {
             return Err(Error::Unsupported);
         }
         Ok(Self {
-            access: Access::Callback(Arc::new(device)),
-            pool: FilePool::new()?,
+            access: Access::Callback(device),
+            pool,
         })
     }
 
     /// Opens only the explicitly requested path. Never scans or dismounts a device.
     pub(crate) async fn mount(path: &Path) -> std::result::Result<Self, crate::MountError> {
+        Self::mount_with(path, FilePool::new()?).await
+    }
+
+    /// Acquires all leases without scanning or retaining a partial set on error.
+    pub(crate) async fn mount_paths(
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> std::result::Result<Vec<Self>, crate::MountError> {
+        let pool = FilePool::new()?;
+        let mut devices = Vec::new();
+        for path in paths {
+            devices.push(Self::mount_with(path.as_ref(), pool.clone()).await?);
+        }
+        Ok(devices)
+    }
+
+    async fn mount_with(
+        path: &Path,
+        pool: FilePool,
+    ) -> std::result::Result<Self, crate::MountError> {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
-            let pool = FilePool::new()?;
             let path = path.to_owned();
             let (file, geometry) = pool
                 .run(move |_| Ok(btrfs_block_device::open_for_update(&path)))
@@ -121,7 +190,7 @@ impl ExclusiveDevice {
             }))
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        Self::open(path).await.map_err(Into::into)
+        Self::open_image(path, pool).await.map_err(Into::into)
     }
 
     pub(super) fn file(image: Image) -> Self {
@@ -129,6 +198,17 @@ impl ExclusiveDevice {
             pool: image.pool.clone(),
             access: Access::File(image),
         }
+    }
+
+    /// Dispatches a complete plan as one non-cancellable job. No device is
+    /// unlocked between the first transfer and the last durability barrier.
+    pub(crate) async fn publish<T: Send + 'static>(
+        devices: BTreeMap<DeviceId, Self>,
+        job: impl FnOnce(&mut dyn PublicationTarget) -> T + Send + 'static,
+    ) -> Result<T> {
+        let pool = devices.values().next().ok_or(Error::NotFound)?.pool.clone();
+        pool.run(move |worker| Ok(job(&mut Targets { worker, devices })))
+            .await
     }
 
     /// Once started, a commit runs to completion even if its waiter disappears.

@@ -56,18 +56,22 @@ rmdir mnt
 
 ## Writable mounts
 
-`--write` **changes the supplied member in place**. Use only a disposable,
-clean, unmounted image or Linux block device that meets the driver's
+`--write` **changes every supplied member in place**. Use only disposable,
+clean, unmounted images or Linux block devices that meet the driver's
 [write requirements](../../docs/TRANSACTIONS.md). Keep a separate original.
 The driver requires exclusive access for the entire mount. Unix image locks
-are advisory. Do not combine `--write` with `--member`, `--act-as`, or a
-subvolume ID. A failed writable open does not fall back to a read-only mount.
+are advisory. Pass all other members with `--member`. Do not combine
+`--write` with `--act-as` or a subvolume ID. A failed writable open does not fall back to a read-only mount.
 
 ```sh
 mkdir mnt
 cp --reflink=auto test.img scratch.img
 target/debug/btrfs-fuse --write scratch.img mnt
 ```
+
+For a complete non-parity array, use a separate disposable copy of every
+member, for example `btrfs-fuse --write a.img mnt --member b.img`. An
+interrupted publication can leave the array spanning two generations.
 
 The mounting user can overwrite, append to, extend and truncate existing
 regular files, including with `O_TRUNC`. On `NO_HOLES` filesystems, extend

@@ -16,6 +16,16 @@ pub(crate) struct Members(BTreeMap<DeviceId, (DevItem, Box<dyn ReadDevice>)>);
 impl Members {
     /// Selects mirrors independently, then reconciles their common roots and geometry.
     pub(crate) async fn assemble(devices: Vec<Box<dyn ReadDevice>>) -> Result<(Self, SuperBlock)> {
+        let (members, sb, _) = Self::assemble_indexed(devices).await?;
+        Ok((members, sb))
+    }
+
+    /// Also returns the validated device numbers in caller order so writable
+    /// leases bind to the same addresses used by the reader.
+    pub(crate) async fn assemble_indexed(
+        devices: Vec<Box<dyn ReadDevice>>,
+    ) -> Result<(Self, SuperBlock, Vec<DeviceId>)> {
+        let mut order = Vec::with_capacity(devices.len());
         let count = devices.len() as u64;
         let mut members = BTreeMap::new();
         let mut uuids = HashSet::new();
@@ -49,6 +59,7 @@ impl Members {
                 return Err(Error::Corrupt);
             }
             let item = sb.dev_item;
+            order.push(DeviceId(item.devid.get()));
             total = total
                 .checked_add(item.total_bytes.get())
                 .ok_or(Error::Corrupt)?;
@@ -64,12 +75,17 @@ impl Members {
         if sb.total_bytes.get() != total {
             return Err(Error::Corrupt);
         }
-        Ok((Self(members), sb))
+        Ok((Self(members), sb, order))
     }
 
     /// Returns the number of independently identified members.
     pub(crate) fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// Iterates the device-specific superblock records by ascending device ID.
+    pub(crate) fn items(&self) -> impl Iterator<Item = (DeviceId, &DevItem)> {
+        self.0.iter().map(|(&id, (item, _))| (id, item))
     }
 
     /// Returns the validated device geometry for a physical stripe.

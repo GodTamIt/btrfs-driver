@@ -114,9 +114,16 @@ exercise the Linux block path without exposing host disks:
 ```sh
 scratch=$(mktemp -d /tmp/btrfs-block.XXXX)
 nix develop path:./nix -c just test-block-write "$scratch/guest"
+nix develop path:./nix -c just test-array-write "$scratch/arrays"
 ```
 
-Linux populates the virtual disk. The exclusive FUSE open must fail while it
+`test-array-write` creates complete RAID0, RAID1, RAID10, RAID1C3 and RAID1C4
+sets in separate guests. Linux seeds the data. FUSE writes with the members in
+a different order. After unmount, the guest makes each device read-only,
+checks the generations and data checksums, and uses Linux Btrfs to compare
+file contents and scrub every member.
+
+For `test-block-write`, Linux populates the virtual disk. The exclusive FUSE open must fail while it
 is mounted. After unmount, the guest writes through both names of a hard link,
 creates a sparse file, moves it and makes hard and symbolic links. It extends
 a Linux reservation and writes across two previously unwritten sectors. It writes

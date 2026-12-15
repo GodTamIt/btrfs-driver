@@ -54,7 +54,8 @@ impl ScrubReport {
         device: &(impl ReadDevice + Clone + 'static),
         mut recoverable: impl FnMut(u64, &[u8]) -> super::Result<()>,
     ) -> super::Result<Self> {
-        let (base, catalog) = Transaction::verified(OpenOptions::new(), device).await?;
+        let (base, catalog, _) =
+            Transaction::verified(OpenOptions::new(), std::slice::from_ref(device)).await?;
         let store = &base.data.store;
         let mut report = Self {
             generation: catalog.generation(),

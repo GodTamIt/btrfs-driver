@@ -84,7 +84,7 @@ impl XattrMode {
 /// A native adapter's view of an open filesystem.
 ///
 /// Convert a [`Volume`] with `Mount::from` for a read-only mount. Explicit
-/// writable opens take an exclusive lease on one device and support file
+/// writable opens take exclusive leases on all members and support file
 /// data, namespace and Unix metadata changes. They require the same compact layout as
 /// [`Transaction`]. Keep all other software off the device. Use disposable
 /// media only. Writable access is privileged and uses no translated identity.
@@ -121,7 +121,7 @@ pub struct Mount {
 }
 
 struct Writer {
-    device: ExclusiveDevice,
+    devices: Vec<ExclusiveDevice>,
     free_data: AtomicU64,
     transaction: Mutex<Option<Box<Transaction>>>,
 }
@@ -182,7 +182,19 @@ impl Mount {
     /// Rejects unavailable or busy devices and unsupported geometry, layouts
     /// and allocation indexes before submitting any write.
     pub async fn open_path(path: impl AsRef<Path>) -> std::result::Result<Self, MountError> {
-        Self::writable(ExclusiveDevice::mount(path.as_ref()).await?)
+        Self::open_paths([path]).await
+    }
+
+    /// Exclusively opens a complete member set in any order, without
+    /// scanning or taking any other mount offline. Keep every member
+    /// dedicated to this mount through the final publication barrier.
+    ///
+    /// # Errors
+    /// See [`Self::open_path`] and [`Transaction::open_images`].
+    pub async fn open_paths(
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> std::result::Result<Self, MountError> {
+        Self::writable(ExclusiveDevice::mount_paths(paths).await?)
             .await
             .map_err(MountError::Filesystem)
     }
@@ -215,15 +227,27 @@ impl Mount {
     pub async fn open_device(
         device: impl WriteDevice + 'static,
     ) -> std::result::Result<Self, WriteError> {
-        Self::writable(ExclusiveDevice::callback(device)?).await
+        Self::writable(vec![ExclusiveDevice::callback(device)?]).await
     }
 
-    async fn writable(device: ExclusiveDevice) -> std::result::Result<Self, WriteError> {
-        let tx = Transaction::begin(OpenOptions::new(), device.clone()).await?;
+    /// Takes exclusive ownership of every member of one writable filesystem.
+    /// The order need not match the on-disk device numbers.
+    ///
+    /// # Errors
+    /// See [`Self::open_device`]. Publication requires each device to satisfy
+    /// the [`WriteDevice`] contract independently, including on cancellation.
+    pub async fn open_devices(
+        devices: Vec<Box<dyn WriteDevice>>,
+    ) -> std::result::Result<Self, WriteError> {
+        Self::writable(ExclusiveDevice::callbacks(devices)?).await
+    }
+
+    async fn writable(devices: Vec<ExclusiveDevice>) -> std::result::Result<Self, WriteError> {
+        let tx = Transaction::begin(OpenOptions::new(), devices.clone()).await?;
         Ok(Self::new(
             tx.mounted_view(),
             Some(Writer {
-                device,
+                devices,
                 free_data: AtomicU64::new(tx.free_data()),
                 transaction: Mutex::new(Some(Box::new(tx))),
             }),
@@ -731,7 +755,7 @@ impl Mount {
         if result == Err(WriteError::Indeterminate) {
             return Err(WriteError::Indeterminate);
         }
-        let mut next = Transaction::begin(OpenOptions::new(), writer.device.clone())
+        let mut next = Transaction::begin(OpenOptions::new(), writer.devices.clone())
             .await
             .map_err(|_| WriteError::Indeterminate)?;
         if let Ok(number) = result

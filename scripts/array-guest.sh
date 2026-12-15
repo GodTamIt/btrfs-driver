@@ -25,7 +25,7 @@ set -- /dev/vd[a-d]
 [ "$#" = "$count" ] && [ -b /dev/vda ] || exit 1
 
 start_fuse() {
-    btrfs-fuse --write "$1" /mnt &
+    btrfs-fuse --write "$@" /mnt &
     server=$!
     until grep -q ' /mnt fuse' /proc/mounts; do kill -0 "$server"; sleep 0.1; done
 }
@@ -62,6 +62,49 @@ if [ "$profile" = bench ]; then
     printf 'VERIFIED %s\n' "$profile"
     exit 0
 fi
+case $profile in
+    fuse-raid*)
+        raid=${profile#fuse-}
+        mkfs.btrfs -K -m "$raid" -d "$raid" "$@"
+        btrfs device scan "$@"
+        mount -t btrfs -o nodiscard /dev/vda /mnt
+        awk 'BEGIN {for (i=0; i<65536; i++) printf "%015d\n", i}' > /expected
+        cp /expected /mnt/file
+        umount /mnt
+        case $count in
+            2) start_fuse /dev/vdb --member /dev/vda ;;
+            3) start_fuse /dev/vdc --member /dev/vda --member /dev/vdb ;;
+            4) start_fuse /dev/vdd --member /dev/vdc --member /dev/vda --member /dev/vdb ;;
+            *) exit 1 ;;
+        esac
+        cmp /expected /mnt/file
+        dd if=/expected of=/mnt/new bs=262144 conv=fsync
+        printf 'across stripe' | dd of=/mnt/file bs=1 seek=65531 conv=notrunc,fsync
+        printf 'across stripe' | dd of=/expected bs=1 seek=65531 conv=notrunc
+        cmp /expected /mnt/file
+        mv /mnt/file /mnt/edited
+        umount /mnt
+        wait "$server"
+        for device in "$@"; do
+            blockdev --setro "$device"
+            btrfs inspect-internal dump-super -a "$device" > /super
+            grep '^log_root[[:space:]]*0$' /super
+            awk '$1 == "generation" { print $2 }' /super >> /generations
+        done
+        [ "$(sort -u /generations | wc -l)" = 1 ]
+        btrfs device scan "$@"
+        btrfs check --readonly --check-data-csum /dev/vda
+        mount -t btrfs -o ro,noatime /dev/vda /mnt
+        cmp /expected /mnt/edited
+        awk 'BEGIN {for (i=0; i<65536; i++) printf "%015d\n", i}' > /original
+        cmp /original /mnt/new
+        # glibc loads the unwinder by name when scrub cancels its progress thread.
+        unwinder=$(find /nix/store -name libgcc_s.so.1 | head -n 1)
+        LD_PRELOAD="$unwinder" btrfs scrub start -B -r /mnt
+        umount /mnt
+        printf 'VERIFIED %s\n' "$profile"
+        exit 0 ;;
+esac
 if [ "$profile" = fuse-write ]; then
     [ "$count" = 1 ] && [ -c /dev/fuse ] || exit 1
     mkdir /busy

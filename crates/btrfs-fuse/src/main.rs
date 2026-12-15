@@ -21,8 +21,8 @@ struct Args {
     /// Check access as uid=N,gid=N[,groups=N:N] instead of permissive access.
     #[arg(long)]
     act_as: Option<btrfs_driver::Credentials>,
-    /// Exclusively open one member to edit files, names and user attributes.
-    #[arg(long, conflicts_with_all = ["act_as", "subvolume_id", "member"])]
+    /// Exclusively open all supplied members to edit files, names and attributes.
+    #[arg(long, conflicts_with_all = ["act_as", "subvolume_id"])]
     write: bool,
 }
 
@@ -51,16 +51,20 @@ mod tests {
     use super::Args;
 
     #[test]
-    fn write_requires_an_explicit_single_member_without_mount_policy() {
+    fn write_accepts_explicit_members_without_mount_policy() {
         let args = ["btrfs-fuse", "image", "mnt"];
         assert!(!Args::try_parse_from(args).unwrap().write);
         let write = args.into_iter().chain(["--write"]);
         assert!(Args::try_parse_from(write.clone()).unwrap().write);
-        for conflict in [
-            &["5"][..],
-            &["--act-as", "uid=1000,gid=100"],
-            &["--member", "image2"],
-        ] {
+        let multi = Args::try_parse_from(
+            write
+                .clone()
+                .chain(["--member", "image2", "--member", "image3"]),
+        )
+        .unwrap();
+        assert!(multi.write);
+        assert_eq!(multi.member.len(), 2);
+        for conflict in [&["5"][..], &["--act-as", "uid=1000,gid=100"]] {
             let result = Args::try_parse_from(write.clone().chain(conflict.iter().copied()));
             assert_eq!(result.err().unwrap().kind(), ErrorKind::ArgumentConflict);
         }

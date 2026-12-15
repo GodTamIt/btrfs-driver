@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -10,7 +11,7 @@ use btrfs_diskformat::{
 use zerocopy::FromBytes;
 
 use crate::{
-    Error, Result,
+    Error, Result, SuperblockLocation,
     members::{DeviceId, Members},
 };
 
@@ -18,10 +19,13 @@ use crate::{
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Logical(pub(crate) u64);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Physical {
-    device: DeviceId,
-    offset: u64,
+/// Physical byte address relative to the start of a particular member.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Physical {
+    /// Validated device number, never a position in the supplied list.
+    pub(crate) device: DeviceId,
+    /// Byte offset on that device.
+    pub(crate) offset: u64,
 }
 
 /// One row stores `data` consecutive stripe units. Mirrored layouts group
@@ -32,6 +36,7 @@ struct Layout {
     copies: usize,
     parity: usize,
     unit: u64,
+    profile: u64,
 }
 
 impl Layout {
@@ -66,7 +71,17 @@ impl Layout {
             copies,
             parity,
             unit,
+            profile: bits,
         })
+    }
+
+    /// Returns the first logical byte and contiguous prefix of a physical
+    /// interval in a non-parity layout, relative to the chunk start.
+    fn inverse(&self, column: usize, offset: u64, len: u64) -> (u64, u64) {
+        let row = offset / self.unit;
+        let within = offset % self.unit;
+        let unit = row * self.data as u64 + (column / self.copies) as u64;
+        (unit * self.unit + within, len.min(self.unit - within))
     }
 
     /// Translates a logical stripe number into its physical row and column.
@@ -210,7 +225,7 @@ impl ChunkMap {
 pub(crate) enum ReadMode {
     /// Retry other copies or reconstruct damaged stripes.
     Recover,
-    /// Require byte-identical replicas on one SINGLE/DUP member.
+    /// Require byte-identical copies, including every striped mirror.
     RequireAgreement,
 }
 
@@ -255,16 +270,97 @@ impl Storage {
         Ok(())
     }
 
-    /// Enumerates the exact block groups a single-member writer must account for.
+    /// Enumerates logical groups with the original allocation and profile bits.
     pub(crate) fn groups(&self) -> impl Iterator<Item = (Logical, u64, u64)> {
         self.chunks.ranges.iter().map(|(&start, mapping)| {
-            let profile = if mapping.layout.copies == 2 {
-                ReplicationPolicy::DUP.bits()
-            } else {
-                0
-            };
-            (start, mapping.end - start.0, mapping.allocation | profile)
+            (
+                start,
+                mapping.end - start.0,
+                mapping.allocation | mapping.layout.profile,
+            )
         })
+    }
+
+    /// Physical stripe origins and the byte length of each device extent.
+    pub(crate) fn stripes(&self, start: Logical) -> Result<(&[Physical], u64)> {
+        let mapping = self.chunks.ranges.get(&start).ok_or(Error::Corrupt)?;
+        if mapping.layout.parity != 0 {
+            return Err(Error::Unsupported);
+        }
+        Ok((
+            &mapping.stripes,
+            (mapping.end - start.0) / mapping.layout.data as u64,
+        ))
+    }
+
+    /// Maps physical superblock exclusions back to logical sectors. A mirror
+    /// on any member disqualifies the corresponding logical allocation.
+    pub(crate) fn exclusions(&self, start: Logical) -> Result<Vec<Range<u64>>> {
+        let map = self.chunks.ranges.get(&start).ok_or(Error::Corrupt)?;
+        let (stripes, span) = self.stripes(start)?;
+        let mut reserved = Vec::new();
+        for (column, stripe) in stripes.iter().enumerate() {
+            for sb in SuperblockLocation::candidates(u64::MAX) {
+                let mut from = sb.byte_offset().saturating_sub(stripe.offset);
+                let to = (sb.byte_offset() + 65536)
+                    .saturating_sub(stripe.offset)
+                    .min(span);
+                while from < to {
+                    let (at, len) = map.layout.inverse(column, from, to - from);
+                    reserved.push(start.0 + at..start.0 + at + len);
+                    from += len;
+                }
+            }
+        }
+        reserved.sort_unstable_by_key(|r| r.start);
+        Ok(reserved)
+    }
+
+    /// Visits every physical copy of a checked range in one chunk, splitting
+    /// at stripe boundaries. The range passed to `visit` indexes the payload.
+    pub(crate) fn destinations(
+        &self,
+        addr: Logical,
+        len: usize,
+        class: &AllocationType,
+        mut visit: impl FnMut(Physical, Range<usize>),
+    ) -> Result<()> {
+        let (&start, map) = self
+            .chunks
+            .ranges
+            .range(..=addr)
+            .next_back()
+            .ok_or(Error::Corrupt)?;
+        if !map.supports(class)
+            || addr
+                .0
+                .checked_add(len as u64)
+                .is_none_or(|end| end > map.end)
+        {
+            return Err(Error::Corrupt);
+        }
+        let layout = &map.layout;
+        if layout.parity != 0 {
+            return Err(Error::Unsupported);
+        }
+        let mut pos = 0;
+        while pos < len {
+            let at = addr.0 - start.0 + pos as u64;
+            let within = at % layout.unit;
+            let end = if layout.data == 1 {
+                len
+            } else {
+                len.min(pos + (layout.unit - within) as usize)
+            };
+            for copy in 0..layout.copies {
+                let (row, column) = layout.position(at / layout.unit, copy);
+                let mut physical = map.stripes[column];
+                physical.offset += row * layout.unit + within;
+                visit(physical, pos..end);
+            }
+            pos = end;
+        }
+        Ok(())
     }
 
     /// Translates a reservation to all physical replicas on the sole member.

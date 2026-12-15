@@ -12,15 +12,22 @@ use super::{
     now,
     trees::{Catalog, Leaf, Records, TreeImage},
 };
-use crate::{Error, SuperblockLocation, device::CommitTarget, storage::Logical, tree::Store};
+use crate::{
+    Error, SuperblockLocation,
+    device::{ExclusiveDevice, PublicationTarget},
+    members::DeviceId,
+    storage::{Logical, Physical},
+    tree::Store,
+};
 
 /// A complete set of checked physical writes. No allocation or tree mutation
 /// takes place after publication begins.
 #[derive(Default)]
 pub(super) struct Plan {
     generation: u64,
-    blocks: Vec<(Vec<u64>, Bytes)>,
-    superblocks: Vec<(u64, Vec<u8>)>,
+    members: Vec<DeviceId>,
+    blocks: Vec<(Physical, Bytes)>,
+    superblocks: Vec<(Physical, Vec<u8>)>,
 }
 
 impl Plan {
@@ -32,26 +39,30 @@ impl Plan {
         bytes: impl Into<Bytes>,
     ) -> Result<()> {
         let bytes = bytes.into();
-        let offsets = store.storage.replicas(addr, bytes.len() as u64, &class)?;
-        self.blocks.push((offsets, bytes));
+        store
+            .storage
+            .destinations(addr, bytes.len(), &class, |at, range| {
+                self.blocks.push((at, bytes.slice(range)));
+            })?;
         Ok(())
     }
 
     /// Flushes new blocks, then publishes each superblock independently.
-    pub(super) fn publish(&self, target: &mut dyn CommitTarget) -> Result<u64> {
-        for (offsets, bytes) in &self.blocks {
-            for &offset in offsets {
-                target.put(offset, bytes).map_err(|_| WriteError::Io)?;
-            }
+    pub(super) fn publish(&self, target: &mut dyn PublicationTarget) -> Result<u64> {
+        for (at, bytes) in &self.blocks {
+            target.write(*at, bytes).map_err(|_| WriteError::Io)?;
         }
-        target.flush_device().map_err(|_| WriteError::Io)?;
+        // The first published root can reference blocks on any member.
+        for &id in &self.members {
+            target.flush(id).map_err(|_| WriteError::Io)?;
+        }
         // Publish the primary first so Linux and the newest-mirror reader
         // agree after a successful primary flush. Never tear both copies in
         // the same durability interval.
-        for (offset, bytes) in &self.superblocks {
+        for (at, bytes) in &self.superblocks {
             target
-                .put(*offset, bytes)
-                .and_then(|_| target.flush_device())
+                .write(*at, bytes)
+                .and_then(|_| target.flush(at.device))
                 .map_err(|_| WriteError::Indeterminate)?;
         }
         Ok(self.generation)
@@ -97,12 +108,8 @@ impl Layout {
                         addresses.push(addr);
                         continue;
                     }
-                    let addr = allocation.reserve(
-                        &store.storage,
-                        AllocationType::METADATA,
-                        node as u64,
-                        node as u64,
-                    )?;
+                    let addr =
+                        allocation.reserve(AllocationType::METADATA, node as u64, node as u64)?;
                     allocation.metadata(addr, owner, generation, if i == 0 { level } else { 0 })?;
                     addresses.push(addr);
                 }
@@ -223,14 +230,22 @@ impl Catalog {
             &self.roots,
             self.label.as_deref(),
         )?;
-        for location in SuperblockLocation::candidates(sb.total_bytes.get()) {
-            let mut bytes = self.primary.clone();
-            let copy = SuperBlock::try_mut_from_bytes(&mut bytes).map_err(|_| Error::Corrupt)?;
-            copy.bytenr = location.byte_offset().into();
-            let (csum, body) = bytes.split_at_mut(CSUM_SIZE);
-            csum.copy_from_slice(&store.checksum.digest(body));
-            plan.superblocks.push((location.byte_offset(), bytes));
+        for (device, item) in store.storage.members.items() {
+            plan.members.push(device);
+            for location in SuperblockLocation::candidates(item.total_bytes.get()) {
+                let offset = location.byte_offset();
+                let mut bytes = self.primary.clone();
+                let copy =
+                    SuperBlock::try_mut_from_bytes(&mut bytes).map_err(|_| Error::Corrupt)?;
+                copy.bytenr = offset.into();
+                copy.dev_item = *item;
+                let (csum, body) = bytes.split_at_mut(CSUM_SIZE);
+                csum.copy_from_slice(&store.checksum.digest(body));
+                plan.superblocks.push((Physical { device, offset }, bytes));
+            }
         }
+        plan.superblocks
+            .sort_unstable_by_key(|(at, _)| (at.offset, at.device));
         Ok(plan)
     }
 }
@@ -382,7 +397,9 @@ impl super::Transaction {
                 })
                 .await?;
         }
+        let id = DeviceId(sb.dev_item.devid.get());
         let mut plan = Plan {
+            members: vec![id],
             generation: sb.generation.get(),
             ..Plan::default()
         };
@@ -394,13 +411,15 @@ impl super::Transaction {
             bytes[start..].copy_from_slice(&catalog.primary[start..]);
             let (sum, body) = bytes.split_at_mut(CSUM_SIZE);
             sum.copy_from_slice(&store.checksum.digest(body));
-            plan.superblocks.push((offset, bytes));
+            plan.superblocks
+                .push((Physical { device: id, offset }, bytes));
         }
         drop(volume);
-        device
-            .commit(move |target| plan.publish(target))
-            .await
-            .map_err(|_| WriteError::Indeterminate)?
+        ExclusiveDevice::publish(BTreeMap::from([(id, device)]), move |target| {
+            plan.publish(target)
+        })
+        .await
+        .map_err(|_| WriteError::Indeterminate)?
     }
 }
 
@@ -421,8 +440,9 @@ mod tests {
         durable: BTreeMap<u64, Vec<u8>>,
     }
 
-    impl CommitTarget for Cut {
-        fn put(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    impl PublicationTarget for Cut {
+        fn write(&mut self, at: Physical, bytes: &[u8]) -> io::Result<()> {
+            let offset = at.offset;
             if self.remaining == 0 {
                 let len = if self.tear { 128 } else { bytes.len() };
                 self.durable.insert(offset, bytes[..len].to_vec());
@@ -433,7 +453,7 @@ mod tests {
             Ok(())
         }
 
-        fn flush_device(&mut self) -> io::Result<()> {
+        fn flush(&mut self, _id: DeviceId) -> io::Result<()> {
             if self.remaining == 0 {
                 return Err(io::ErrorKind::Interrupted.into());
             }
@@ -500,12 +520,8 @@ mod tests {
         let new = tx.create_file(root, b"two", 0, 0, 0o644).await.unwrap();
         tx.write(new, 0, &[b't'; 5000]).await.unwrap();
         let plan = tx.catalog.plan(&tx.base.data.store, tx.edits).unwrap();
-        drop((tx.base, tx.image));
-        let writes = plan
-            .blocks
-            .iter()
-            .map(|(copies, _)| copies.len())
-            .sum::<usize>();
+        drop((tx.base, tx.devices));
+        let writes = plan.blocks.len();
         let calls = writes + 1 + 2 * plan.superblocks.len();
         for remaining in 0..=calls {
             for tear in [false, true] {

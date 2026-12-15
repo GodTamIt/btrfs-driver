@@ -9,7 +9,7 @@ use zerocopy::{IntoBytes, TryFromBytes};
 
 use super::{Result, WriteError, trees::Records};
 use crate::{
-    Error, SuperblockLocation,
+    Error,
     storage::{Logical, Storage},
 };
 
@@ -103,6 +103,7 @@ impl Allocation {
             if start.0 == 0 {
                 return Err(WriteError::Unsupported);
             }
+            let reserved = storage.exclusions(start)?;
             let mut cursor = start.0;
             let mut used = 0;
             let mut gaps = 0_u32;
@@ -134,8 +135,9 @@ impl Allocation {
                     || !size.is_multiple_of(sector)
                     || !address.is_multiple_of(sector)
                     || flags & class.bits() == 0
-                    || superblock_overlap(storage.replicas(Logical(address), size, &class)?, size)
-                        != 0
+                    || reserved
+                        .iter()
+                        .any(|r| r.start < address + size && address < r.end)
                 {
                     return Err(Error::Corrupt.into());
                 }
@@ -189,19 +191,7 @@ impl Allocation {
             if class.contains(AllocationType::SYSTEM) {
                 continue;
             }
-            // Remove the union of mirror exclusions from the logical pool.
-            // Otherwise a DUP gap can overstate space available to the host.
-            let mut reserved = Vec::new();
-            for physical in storage.replicas(start, len, &class)? {
-                for sb in SuperblockLocation::candidates(u64::MAX) {
-                    let from = sb.byte_offset().saturating_sub(physical);
-                    let to = (sb.byte_offset() + 65536).saturating_sub(physical).min(len);
-                    if from < to {
-                        reserved.push(start.0 + from..start.0 + to);
-                    }
-                }
-            }
-            reserved.sort_unstable_by_key(|r| r.start);
+            let reserved = storage.exclusions(start)?;
             for &(addr, kind, size) in free
                 .range((start.0, 0, 0)..(start.0 + len, 0, 0))
                 .map(|(key, _)| key)
@@ -241,7 +231,6 @@ impl Allocation {
     /// superblock stripe, including the second copy of a DUP chunk.
     pub(super) fn reserve(
         &mut self,
-        storage: &Storage,
         class: AllocationType,
         size: u64,
         align: u64,
@@ -250,55 +239,14 @@ impl Allocation {
             if *kind & class.bits() != class.bits() {
                 continue;
             }
-            let Some(mut addr) = gap.start.checked_next_multiple_of(align) else {
+            let Some(addr) = gap.start.checked_next_multiple_of(align) else {
                 continue;
             };
-            while addr <= gap.end && size <= gap.end - addr {
-                let skip = superblock_overlap(storage.replicas(Logical(addr), size, &class)?, size);
-                if skip == 0 {
-                    gap.start = addr + size;
-                    return Ok(Logical(addr));
-                }
-                addr = addr
-                    .checked_add(skip)
-                    .and_then(|n| n.checked_next_multiple_of(align))
-                    .ok_or(WriteError::NoSpace)?;
+            if addr <= gap.end && size <= gap.end - addr {
+                gap.start = addr + size;
+                return Ok(Logical(addr));
             }
         }
         Err(WriteError::NoSpace)
-    }
-}
-
-/// Distance to skip if any replica intersects a reserved superblock stripe.
-/// Publication must not overwrite an existing extent, even on a second copy.
-fn superblock_overlap(replicas: Vec<u64>, size: u64) -> u64 {
-    let mut skip = 0;
-    for physical in replicas {
-        for sb in SuperblockLocation::candidates(u64::MAX) {
-            let end = sb.byte_offset() + 65536;
-            if physical < end && physical + size > sb.byte_offset() {
-                skip = skip.max(end - physical);
-            }
-        }
-    }
-    skip
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_second_replica_must_clear_the_whole_superblock_stripe() {
-        let mirror = 64 << 20;
-        assert_eq!(
-            superblock_overlap(vec![1 << 20, mirror - 4096], 8192),
-            65536 + 4096
-        );
-        assert_eq!(superblock_overlap(vec![mirror + 4096], 4096), 65536 - 4096);
-        assert_eq!(
-            superblock_overlap(vec![mirror - 4096, mirror + 65536], 4096),
-            0
-        );
     }
 }

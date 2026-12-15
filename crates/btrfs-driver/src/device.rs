@@ -13,8 +13,8 @@ use bytes::Bytes;
 mod backend;
 
 mod exclusive;
-pub(crate) use exclusive::ExclusiveDevice;
 pub use exclusive::WriteDevice;
+pub(crate) use exclusive::{ExclusiveDevice, PublicationTarget};
 
 use self::backend::Worker;
 use crate::{Error, OpenOptions, Result, Volume, priority};
@@ -347,7 +347,22 @@ pub(crate) trait CommitTarget {
 impl ExclusiveDevice {
     /// Never create, truncate or follow an explicit device path for a transaction.
     pub(crate) async fn open(path: &Path) -> Result<Self> {
+        Self::open_image(path, FilePool::new()?).await
+    }
+
+    /// Acquires one lease per supplied image, using one bounded worker pool.
+    pub(crate) async fn open_images(
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> Result<Vec<Self>> {
         let pool = FilePool::new()?;
+        let mut images = Vec::new();
+        for path in paths {
+            images.push(Self::open_image(path.as_ref(), pool.clone()).await?);
+        }
+        Ok(images)
+    }
+
+    async fn open_image(path: &Path, pool: FilePool) -> Result<Self> {
         let path = path.to_owned();
         let (file, len) = pool
             .run(move |_| {
