@@ -280,6 +280,45 @@ impl Storage {
             .collect())
     }
 
+    /// Returns a device-owned range only when there is one physical source.
+    /// Stripes, mirrors and ranges crossing a chunk boundary use the regular
+    /// transfer path so recovery and replica agreement remain mandatory.
+    pub(crate) async fn read_single(
+        &self,
+        addr: Logical,
+        class: AllocationType,
+        len: usize,
+        verify: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<Option<bytes::Bytes>> {
+        let (&start, mapping) = self
+            .chunks
+            .ranges
+            .range(..=addr)
+            .next_back()
+            .ok_or(Error::Corrupt)?;
+        let [stripe] = mapping.stripes.as_slice() else {
+            return Ok(None);
+        };
+        if mapping.allocation != class.bits() {
+            return Err(Error::Corrupt);
+        }
+        if addr
+            .0
+            .checked_add(len as u64)
+            .is_none_or(|end| end > mapping.end)
+        {
+            return Ok(None);
+        }
+        let data = self
+            .members
+            .read_bytes(stripe.device, stripe.offset + (addr.0 - start.0), len)
+            .await?;
+        if !verify(&data) {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some(data))
+    }
+
     /// Reads one logical range and checks it as a unit. A failed direct read
     /// retries mirrors or reconstructs from parity. Reconstructed bytes must
     /// pass the same verification as a direct read.

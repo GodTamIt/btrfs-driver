@@ -4,7 +4,7 @@ use futures_lite::future::try_zip;
 use crate::{
     Error, Result,
     storage::Logical,
-    tree::{Store, Tree},
+    tree::{Payload, Store, Tree},
 };
 
 /// Logical data reads verified against the selected checksum tree.
@@ -16,15 +16,16 @@ pub(crate) struct Data {
 }
 
 impl Data {
+    const WINDOW: usize = 128 << 10;
+
     /// Reads at most two 128 KiB windows concurrently. Interior windows start
     /// on sector boundaries so adjacent reads never need the same sector.
     pub(crate) async fn read(&self, mut addr: Logical, mut out: &mut [u8]) -> Result<()> {
-        const WINDOW: usize = 128 << 10;
         addr.0.checked_add(out.len() as u64).ok_or(Error::Corrupt)?;
         while !out.is_empty() {
             let skip = (addr.0 % self.store.sector) as usize;
-            let (first, rest) = out.split_at_mut(out.len().min(WINDOW - skip));
-            let (second, tail) = rest.split_at_mut(rest.len().min(WINDOW));
+            let (first, rest) = out.split_at_mut(out.len().min(Self::WINDOW - skip));
+            let (second, tail) = rest.split_at_mut(rest.len().min(Self::WINDOW));
             let next = Logical(addr.0 + first.len() as u64);
             try_zip(self.window(addr, first), self.window(next, second)).await?;
             addr = Logical(next.0 + second.len() as u64);
@@ -42,6 +43,10 @@ impl Data {
         let skip = (addr.0 % self.store.sector) as usize;
         if skip == 0 && out.len().is_multiple_of(sector) {
             return self.read_aligned(addr, out).await;
+        }
+        if let Some(bytes) = self.read_single(addr, out.len()).await? {
+            out.copy_from_slice(&bytes);
+            return Ok(());
         }
         let mut bytes = vec![0; (skip + out.len()).next_multiple_of(sector)];
         self.read_aligned(Logical(addr.0 - skip as u64), &mut bytes)
@@ -80,38 +85,79 @@ impl Data {
             .await
     }
 
+    /// Pins a verified checksum run and locates its first requested digest.
+    async fn sums(&self, start: Logical) -> Result<(Payload<'_>, usize)> {
+        let key = (EXTENT_CSUM_OBJECTID, KeyType::ExtentCsum as u8, start.0);
+        let ((owner, kind, base), sums) = self
+            .checksums
+            .floor(&self.store, key)
+            .await?
+            .ok_or(Error::Corrupt)?;
+        if owner != key.0 || kind != key.1 {
+            return Err(Error::Corrupt);
+        }
+        self.check_run(base, sums.len()).await?;
+        let index =
+            usize::try_from((start.0 - base) / self.store.sector).map_err(|_| Error::Corrupt)?;
+        let width = self.store.checksum.width();
+        if index >= sums.len() / width {
+            return Err(Error::Corrupt);
+        }
+        Ok((sums, index * width))
+    }
+
+    fn verified(&self, bytes: &[u8], sums: &[u8]) -> bool {
+        let checksum = self.store.checksum;
+        let mut sums = sums.chunks_exact(checksum.width());
+        bytes
+            .chunks_exact(self.store.sector as usize)
+            .all(|sector| sums.next().is_some_and(|sum| checksum.matches(sector, sum)))
+    }
+
+    /// Returns the verified transfer buffer if the entire request fits one
+    /// physical read and checksum run. Otherwise the caller assembles it.
+    pub(crate) async fn read_single(
+        &self,
+        addr: Logical,
+        len: usize,
+    ) -> Result<Option<bytes::Bytes>> {
+        let sector = self.store.sector as usize;
+        let skip = (addr.0 % self.store.sector) as usize;
+        if len == 0 || len > Self::WINDOW - skip {
+            return Ok(None);
+        }
+        let start = Logical(addr.0 - skip as u64);
+        let padded = (skip + len).next_multiple_of(sector);
+        let (sums, index) = self.sums(start).await?;
+        let sums = &sums[index..];
+        if sums.len() / self.store.checksum.width() < padded / sector {
+            return Ok(None);
+        }
+        let data = self
+            .store
+            .storage
+            .read_single(start, AllocationType::DATA, padded, |bytes| {
+                self.verified(bytes, sums)
+            })
+            .await?;
+        Ok(data.map(|bytes| bytes.slice(skip..skip + len)))
+    }
+
     /// Coalesces adjacent sectors covered by the same checksum item.
     async fn read_aligned(&self, mut start: Logical, mut remaining: &mut [u8]) -> Result<()> {
         let sector = self.store.sector as usize;
         let checksum = self.store.checksum;
         let width = checksum.width();
         while !remaining.is_empty() {
-            let key = (EXTENT_CSUM_OBJECTID, KeyType::ExtentCsum as u8, start.0);
-            let ((owner, kind, base), sums) = self
-                .checksums
-                .floor(&self.store, key)
-                .await?
-                .ok_or(Error::Corrupt)?;
-            if owner != key.0 || kind != key.1 {
-                return Err(Error::Corrupt);
-            }
-            self.check_run(base, sums.len()).await?;
-            let index = usize::try_from((start.0 - base) / self.store.sector)
-                .map_err(|_| Error::Corrupt)?;
-            if index >= sums.len() / width {
-                return Err(Error::Corrupt);
-            }
-            let sums = &sums[index * width..];
+            let (sums, index) = self.sums(start).await?;
+            let sums = &sums[index..];
             let count = (sums.len() / width).min(remaining.len() / sector);
             let (run, tail) = remaining.split_at_mut(count * sector);
             let result = self
                 .store
                 .storage
                 .read(start, AllocationType::DATA, run, |buf| {
-                    buf.chunks_exact(sector)
-                        .zip(sums.chunks_exact(width))
-                        .all(|(bytes, sum)| checksum.matches(bytes, sum))
-                        .then_some(())
+                    self.verified(buf, sums).then_some(())
                 })
                 .await;
             if count > 1 && result.is_err() {

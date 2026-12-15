@@ -106,6 +106,10 @@ async fn nested_files_across_leaf_sector_and_eof_boundaries() {
     let mut buf = [0xff; 10000];
     assert_eq!(volume.read(file, 7, &mut buf).await, Ok(3));
     assert_eq!(&buf[..4], b"149\xff");
+    assert_eq!(
+        volume.read_bytes(file, 7, 10000).await.unwrap(),
+        &b"149"[..]
+    );
     let file = volume.lookup(sub, b"data").await.unwrap();
     assert_eq!(
         volume.metadata(file).await.unwrap().size,
@@ -115,6 +119,10 @@ async fn nested_files_across_leaf_sector_and_eof_boundaries() {
         let len = volume.read(file, offset, &mut buf).await.unwrap();
         let tail = bytes.get(offset as usize..).unwrap_or_default();
         assert_eq!(&buf[..len], &tail[..tail.len().min(buf.len())]);
+        assert_eq!(
+            volume.read_bytes(file, offset, buf.len()).await.unwrap(),
+            &buf[..len]
+        );
     }
     assert_eq!(volume.read(file, u64::MAX, &mut buf).await, Ok(0));
 }
@@ -180,6 +188,7 @@ async fn partial_reads_verify_the_entire_sector() {
     .unwrap();
     let file = volume.lookup(volume.root(), b"data").await.unwrap();
     assert_eq!(volume.read(file, 0, &mut [0]).await, Err(Error::Corrupt));
+    assert_eq!(volume.read_bytes(file, 0, 1).await, Err(Error::Corrupt));
 }
 
 #[tokio::test]
@@ -316,6 +325,10 @@ async fn a_batched_read_can_recover_different_sectors_from_each_copy() {
     let file = volume.lookup(volume.root(), b"data").await.unwrap();
     let mut actual = vec![0; bytes.len()];
     assert_eq!(volume.read(file, 0, &mut actual).await, Ok(bytes.len()));
+    assert_eq!(
+        volume.read_bytes(file, 0, bytes.len()).await.unwrap(),
+        &bytes[..]
+    );
     assert_eq!(actual, bytes);
 }
 

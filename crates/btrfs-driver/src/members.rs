@@ -103,4 +103,24 @@ impl Members {
             .read_exact_at(offset, buf)
             .await
     }
+
+    /// Checks the exact length before a device-owned buffer reaches a verifier.
+    pub(crate) async fn read_bytes(
+        &self,
+        id: DeviceId,
+        offset: u64,
+        len: usize,
+    ) -> Result<bytes::Bytes> {
+        let bytes = self
+            .0
+            .get(&id)
+            .ok_or(Error::Corrupt)?
+            .1
+            .read_bytes_at(offset, len)
+            .await?;
+        if bytes.len() != len {
+            return Err(Error::Io);
+        }
+        Ok(bytes)
+    }
 }

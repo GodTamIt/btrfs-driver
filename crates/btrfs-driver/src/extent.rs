@@ -134,6 +134,60 @@ impl Extents {
         self.allocated
     }
 
+    /// Transfers the single source buffer when it covers the clipped request.
+    /// Slices of a compressed extent refer to decoded, not physical, offsets.
+    pub(crate) async fn into_bytes(
+        mut self,
+        data: &Data,
+        offset: u64,
+        len: usize,
+    ) -> Result<bytes::Bytes> {
+        use bytes::Bytes;
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let end = offset.checked_add(len as u64).ok_or(Error::Corrupt)?;
+        if let [extent] = self.items.as_mut_slice()
+            && extent.start <= offset
+            && end <= extent.end
+        {
+            let skip = offset - extent.start;
+            match &mut extent.source {
+                Source::Disk(addr) => {
+                    if let Some(bytes) = data.read_single(Logical(addr.0 + skip), len).await? {
+                        return Ok(bytes);
+                    }
+                }
+                Source::Inline(bytes) => {
+                    return Ok(
+                        Bytes::from(std::mem::take(bytes)).slice(skip as usize..end as usize)
+                    );
+                }
+                Source::Compressed {
+                    addr,
+                    stored,
+                    encoding,
+                    slice,
+                } => {
+                    if let Some(input) = data.read_single(*addr, *stored).await? {
+                        let decoded = encoding.decode(&input, encoding.sector, &self.codecs)?;
+                        let start = slice.start + skip as usize;
+                        if slice.end > decoded.len() || start + len > slice.end {
+                            return Err(Error::Corrupt);
+                        }
+                        return Ok(Bytes::from(decoded).slice(start..start + len));
+                    }
+                }
+                Source::Prealloc | Source::Hole => (),
+            }
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| Error::Io)?;
+        out.resize(len, 0);
+        self.read(data, offset, &mut out).await?;
+        Ok(out.into())
+    }
+
     /// Fills a range already clipped to the file size. The caller supplies
     /// all items intersecting the range, including any starting before it.
     pub(crate) async fn read(&self, data: &Data, offset: u64, out: &mut [u8]) -> Result<()> {

@@ -64,6 +64,13 @@ impl ReadDevice for ExclusiveDevice {
         }
     }
 
+    async fn read_bytes_at(&self, offset: u64, len: usize) -> Result<bytes::Bytes> {
+        match &self.access {
+            Access::File(image) => image.read_bytes_at(offset, len).await,
+            Access::Callback(device) => device.read_bytes_at(offset, len).await,
+        }
+    }
+
     async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         match &self.access {
             Access::File(image) => image.read_exact_at(offset, buf).await,

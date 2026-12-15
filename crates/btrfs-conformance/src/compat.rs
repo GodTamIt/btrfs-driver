@@ -219,6 +219,13 @@ fn check_contents(view: &impl View) -> Result<()> {
 fn check_metadata(volume: &Volume) -> Result<()> {
     let id = lookup(volume, "plain/regular")?;
     let attr = block_on(volume.metadata(id))?;
+    let data = regular();
+    for offset in [100, COMPRESSED_EXTENT - 1, LAST_SECTOR, data.len()] {
+        let bytes = block_on(volume.read_bytes(id, offset as u64, 97))?;
+        if bytes[..] != data[offset..(offset + 97).min(data.len())] {
+            return Err(format!("incorrect owned read at {offset}").into());
+        }
+    }
     if id != lookup(volume, "plain/alias")? || attr.nlink != 2 {
         return Err("regular and alias must be two links to the same inode".into());
     }

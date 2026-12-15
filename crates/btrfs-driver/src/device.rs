@@ -2,6 +2,7 @@ use std::{fs::File, io, path::Path, sync::Arc, thread};
 
 use async_channel::bounded;
 use async_trait::async_trait;
+use bytes::Bytes;
 
 mod backend;
 
@@ -54,6 +55,21 @@ pub trait ReadDevice: Send + Sync {
     /// the range extends past the end of the device. On error or cancellation,
     /// the contents of `buf` are unspecified.
     async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()>;
+
+    /// Returns exactly `len` immutable bytes at a physical byte offset. The
+    /// result must remain stable without a device lease, even after a later
+    /// write to the same offset. A worker can transfer ownership of its buffer.
+    /// The default fills a new allocation through [`Self::read_exact_at`].
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] for an allocation or transfer failure.
+    async fn read_bytes_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).map_err(|_| Error::Io)?;
+        data.resize(len, 0);
+        self.read_exact_at(offset, &mut data).await?;
+        Ok(data.into())
+    }
 }
 
 #[async_trait]
@@ -226,15 +242,20 @@ impl ReadDevice for Image {
     }
 
     async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let len = buf.len();
+        let bytes = self.read_bytes_at(offset, buf.len()).await?;
+        buf.copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    async fn read_bytes_at(&self, offset: u64, len: usize) -> Result<Bytes> {
         if offset
             .checked_add(len as u64)
             .is_none_or(|end| end > self.len)
         {
             return Err(Error::Io);
         }
-        if buf.is_empty() {
-            return Ok(());
+        if len == 0 {
+            return Ok(Bytes::new());
         }
         let file = self.file.clone();
         let (sector, alignment) = (self.sector, self.alignment);
@@ -248,8 +269,7 @@ impl ReadDevice for Image {
                 })
             })
             .await?;
-        buf.copy_from_slice(&bytes[start..start + len]);
-        Ok(())
+        Ok(Bytes::from(bytes).slice(start..start + len))
     }
 }
 

@@ -414,6 +414,34 @@ impl Volume {
     /// }
     /// ```
     pub async fn read(&self, id: InodeId, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let (extents, len) = self.file_range(id, offset, buf.len()).await?;
+        extents.read(&self.data, offset, &mut buf[..len]).await?;
+        Ok(len)
+    }
+
+    /// Reads up to `len` bytes, clipped to EOF. The immutable result owns its
+    /// storage independently of the volume. A single verified transfer can
+    /// supply the returned slice without copying its payload. More complex
+    /// ranges are assembled in a new buffer.
+    ///
+    /// # Errors
+    /// See [`Self::read`]. Returns [`Error::Io`] if allocation fails.
+    ///
+    /// # Examples
+    /// ```
+    /// # use btrfs_driver::{Volume, InodeId, Error};
+    /// async fn prefix(volume: &Volume, id: InodeId) -> Result<bool, Error> {
+    ///     let bytes = volume.read_bytes(id, 0, 4).await?;
+    ///     Ok(&bytes[..] == b"test")
+    /// }
+    /// ```
+    pub async fn read_bytes(&self, id: InodeId, offset: u64, len: usize) -> Result<bytes::Bytes> {
+        let (extents, len) = self.file_range(id, offset, len).await?;
+        extents.into_bytes(&self.data, offset, len).await
+    }
+
+    /// Both destinations require the same access and extent-map validation.
+    async fn file_range(&self, id: InodeId, offset: u64, len: usize) -> Result<(Extents, usize)> {
         self.check_read(id).await?;
         let object = self.namespace.object(id)?;
         let store = &self.data.store;
@@ -423,9 +451,9 @@ impl Volume {
             Kind::Symlink | Kind::Special(_) => return Err(Error::Unsupported),
             Kind::File => {}
         }
-        let len = metadata.size.saturating_sub(offset).min(buf.len() as u64) as usize;
+        let len = metadata.size.saturating_sub(offset).min(len as u64) as usize;
         if len == 0 {
-            return Ok(0);
+            return Ok((Extents::default(), 0));
         }
         let key = |start| (object.number, KeyType::ExtentData as u8, start);
         let end = offset + len as u64;
@@ -455,7 +483,6 @@ impl Volume {
             }
             object.verified_extents.store(true, Ordering::Relaxed);
         }
-        extents.read(&self.data, offset, &mut buf[..len]).await?;
-        Ok(len)
+        Ok((extents, len))
     }
 }

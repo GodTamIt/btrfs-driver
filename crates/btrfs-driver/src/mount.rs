@@ -248,6 +248,7 @@ impl Mount {
         lookup(parent: InodeId, name: &[u8]) -> InodeId;
         entries(parent: InodeId) -> Vec<Entry>;
         read(id: InodeId, offset: u64, buf: &mut [u8]) -> usize;
+        read_bytes(id: InodeId, offset: u64, len: usize) -> bytes::Bytes;
         read_link(id: InodeId) -> Vec<u8>;
         get_xattr(id: InodeId, name: &[u8]) -> Option<Vec<u8>>;
         list_xattrs(id: InodeId) -> Vec<Vec<u8>>;

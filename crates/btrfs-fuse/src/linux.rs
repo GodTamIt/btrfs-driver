@@ -802,9 +802,8 @@ impl Filesystem for Image {
         let volume = self.volume.clone();
         self.runtime.spawn(priority::scope(priority, async move {
             let _slot = slot;
-            let mut buf = vec![0; size as usize];
-            match volume.read(id, offset, &mut buf).await {
-                Ok(n) => reply.data(&buf[..n]),
+            match volume.read_bytes(id, offset, size as usize).await {
+                Ok(bytes) => reply.data(&bytes),
                 Err(error) => reply.error(errno(error)),
             }
         }));

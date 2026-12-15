@@ -29,6 +29,15 @@ address translation, and checksum verification run synchronously. Directory
 lookup, enumeration, inode reads, link targets, and extended attributes can
 all require device I/O. Volume properties and the selected root are resident.
 
+`Volume::read_bytes` and `Mount::read_bytes` return an immutable owned range.
+For a single unstriped physical source and checksum run within a 128 KiB
+window, the file backend transfers its allocation through `ReadDevice::read_bytes_at`.
+The driver checks the returned length and verifies full sectors before slicing
+out the requested bytes. FUSE lends this buffer to the reply. Compressed data
+requires a decoded allocation. Scattered reads, mirrors and parity use the
+ordinary assembly and recovery path. Returned bytes outlive the generation
+and do not pin the device or borrow a mutable mapping.
+
 Dropping a read future ends access to its output buffer. A submitted device
 operation may still complete. The caller must discard the buffer contents on
 cancellation or error. A cancelled open does not publish a partial volume.
@@ -104,7 +113,8 @@ address, generation, level, and first-key constraints.
 tree owner, generation, level, and parent-supplied key bounds. A load verifies
 the checksum, header, key ordering, and record boundaries before publishing
 a node. Concurrent requests for the same key share a load. A failed load
-publishes no value. Cancelling the loader allows another waiter to retry.
+publishes no value. Exact and predecessor lookups pin the leaf's packed bytes
+rather than cloning item payloads. Eviction does not invalidate a live slice. Cancelling the loader allows another waiter to retry.
 
 `OpenOptions::cache_bytes` sets a target measured in on-disk node bytes
 (default 32 MiB, zero to bypass). Each cached block stores either the parsed
