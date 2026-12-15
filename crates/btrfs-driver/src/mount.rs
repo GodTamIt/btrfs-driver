@@ -1020,13 +1020,32 @@ impl Mount {
         flags: crate::FileFlags,
         owner: Option<u32>,
     ) -> std::result::Result<(), WriteError> {
+        self.update_file_flags(id, crate::FileFlags::all(), flags, owner)
+            .await
+    }
+
+    /// Changes only the flags in `mask` under the writer lock. Host APIs that
+    /// represent a subset of the flags need not read and replace the rest.
+    ///
+    /// # Errors
+    /// Rejects unknown mask bits and requested bits outside the mask. See
+    /// [`Self::set_file_flags`] for ownership and protection checks.
+    pub async fn update_file_flags(
+        &self,
+        id: InodeId,
+        mask: crate::FileFlags,
+        flags: crate::FileFlags,
+        owner: Option<u32>,
+    ) -> std::result::Result<(), WriteError> {
+        if !crate::FileFlags::all().contains(mask) || !mask.contains(flags) {
+            return Err(WriteError::InvalidInput);
+        }
         self.change(async |tx| {
-            if let Some(uid) = owner
-                && tx.metadata(id)?.uid != uid
-            {
+            let current = tx.metadata(id)?;
+            if owner.is_some_and(|uid| uid != current.uid) {
                 return Err(Error::PermissionDenied.into());
             }
-            tx.set_file_flags(id, flags)
+            tx.set_file_flags(id, current.flags.difference(mask) | flags)
         })
         .await
     }

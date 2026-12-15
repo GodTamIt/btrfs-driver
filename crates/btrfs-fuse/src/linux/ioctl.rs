@@ -32,18 +32,36 @@ fn encode(flags: FileFlags, extended: bool) -> u32 {
     bits
 }
 
-fn decode(mut bits: u32) -> Result<FileFlags, Errno> {
+fn decode(input: &[u8], extended: bool) -> Result<(FileFlags, FileFlags), Errno> {
+    if extended {
+        if input.len() != size_of::<fs::fsxattr>() {
+            return Err(Errno::EINVAL);
+        }
+        // No project IDs, extent hints or other host-specific fields.
+        if input[4..].iter().any(|&byte| byte != 0) {
+            return Err(Errno::EOPNOTSUPP);
+        }
+    } else if !matches!(input.len(), 4 | 8) {
+        return Err(Errno::EINVAL);
+    }
+    // Native int even where the ioctl number encodes a long.
+    let mut bits = u32::from_ne_bytes(*input.first_chunk().ok_or(Errno::EINVAL)?);
+    let mut mask = FileFlags::empty();
     let mut flags = FileFlags::empty();
-    for (bit, attr, _) in FLAGS {
-        if bits & attr != 0 {
+    for (bit, attr, xattr) in FLAGS {
+        let field = if extended { xattr } else { attr };
+        if field != 0 {
+            mask.insert(bit);
+        }
+        if bits & field != 0 {
             flags.insert(bit);
-            bits &= !attr;
+            bits &= !field;
         }
     }
     if bits != 0 {
         return Err(Errno::EOPNOTSUPP);
     }
-    Ok(flags)
+    Ok((mask, flags))
 }
 
 impl Image {
@@ -109,22 +127,43 @@ impl Image {
             let mut bytes = vec![0; size];
             bytes[..4].copy_from_slice(&encode(meta.flags, extended).to_ne_bytes());
             Ok(bytes)
-        } else if cmd == ioctl::FS_IOC_SETFLAGS || cmd == ioctl::FS_IOC32_SETFLAGS {
+        } else if [
+            ioctl::FS_IOC_SETFLAGS,
+            ioctl::FS_IOC32_SETFLAGS,
+            ioctl::FS_IOC_FSSETXATTR,
+        ]
+        .contains(&cmd)
+        {
             if !self.volume.is_writable() {
                 return Err(Errno::EROFS);
             }
-            // Native int even where the ioctl number encodes a long.
-            if !matches!(input.len(), 4 | 8) || output != 0 {
+            if output != 0 {
                 return Err(Errno::EINVAL);
             }
-            let word = input.first_chunk().ok_or(Errno::EINVAL)?;
-            let value = decode(u32::from_ne_bytes(*word))?;
+            let (mask, value) = decode(input, cmd == ioctl::FS_IOC_FSSETXATTR)?;
             let owner = self.property_owner(req).map_err(write_errno)?;
-            self.wait(req, self.volume.set_file_flags(id, value, owner))
+            self.wait(req, self.volume.update_file_flags(id, mask, value, owner))
                 .map_err(write_errno)?;
             Ok(Vec::new())
         } else {
             Err(Errno::ENOTTY)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_setter_cannot_clear_unrepresented_flags_or_accept_project_ids() {
+        let mut request = [0; size_of::<fs::fsxattr>()];
+        request[..4].copy_from_slice(&fs::FS_XFLAG_NOATIME.to_ne_bytes());
+        let (mask, value) = decode(&request, true).unwrap();
+        assert_eq!(value, FileFlags::NO_ATIME);
+        assert!(mask.contains(FileFlags::NO_DUMP));
+        assert!(!mask.intersects(FileFlags::DIR_SYNC | FileFlags::COMPRESS | FileFlags::NO_COW));
+        request[std::mem::offset_of!(fs::fsxattr, fsx_projid)] = 1;
+        assert_eq!(decode(&request, true), Err(Errno::EOPNOTSUPP));
     }
 }

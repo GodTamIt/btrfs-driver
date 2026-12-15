@@ -218,7 +218,9 @@ calling `commit`. Reopen the image after commit and obtain new handles.
 
 `Metadata::flags` reports user-visible Btrfs flags. Use `set_file_flags` on
 a transaction or writable mount to change `SYNC`, `DIR_SYNC`, `NO_DUMP`,
-`NO_ATIME` and `COMPRESS`. `DIR_SYNC` requires a directory. Mounts already
+`NO_ATIME` and `COMPRESS`. `DIR_SYNC` requires a directory.
+`Mount::update_file_flags` applies a mask under the writer lock so an
+adapter can preserve flags its host interface cannot represent. Mounts already
 commit each mutation synchronously and do not update access times on reads.
 An explicit transaction still becomes durable only at `commit`.
 
