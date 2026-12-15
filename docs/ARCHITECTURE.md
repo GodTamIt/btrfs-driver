@@ -79,8 +79,12 @@ buffer. Different workers can submit concurrently. An unavailable ring,
 resource pressure before submission, or a definitively unsupported operation
 selects ordinary positional I/O. An ambiguous write or flush failure is not
 replayed through a different backend.
-Windows and macOS use their native file operations. FSKit block callbacks and
-caller-provided devices do not require a file descriptor.
+Windows retains a shared lock on each read-only image. When possible it
+reopens that same file for overlapped reads so workers do not share a
+synchronous cursor. Each request holds its buffer and completion event until
+completion. Raw devices and exclusive Windows writers keep synchronous
+handles. macOS uses native positional file operations. FSKit block callbacks
+and caller-provided devices do not require a file descriptor.
 
 ## Opening a volume
 

@@ -11,11 +11,15 @@ mod host;
 #[cfg(target_os = "windows")]
 #[path = "windows.rs"]
 mod host;
+#[cfg(target_os = "windows")]
+mod reader;
 #[cfg(target_os = "linux")]
 mod ring;
 
 #[cfg(target_os = "linux")]
 pub use disjoint::check_disjoint;
+#[cfg(target_os = "windows")]
+pub use reader::SharedReader;
 #[cfg(target_os = "linux")]
 pub use ring::Ring;
 

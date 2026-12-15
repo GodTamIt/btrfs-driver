@@ -1,6 +1,8 @@
 //! Blocking transfers on worker-owned buffers and open file handles.
 
-use std::{fs::File, io};
+#[cfg(not(windows))]
+use std::fs::File;
+use std::io;
 
 use super::{CommitTarget, Image, Job};
 use crate::priority::Priority;
@@ -27,6 +29,25 @@ trait Positional {
     fn sync(&mut self, file: &File) -> io::Result<()>;
 }
 
+/// A second handle cannot read through an exclusive Windows byte-range lock.
+#[cfg(windows)]
+pub(super) enum File {
+    /// Publication and reads share the original synchronous handle.
+    Lease(std::fs::File),
+    /// A read-only member, including the shared lock for regular files.
+    Shared(btrfs_block_device::SharedReader),
+}
+
+#[cfg(windows)]
+impl File {
+    fn writable(&self) -> io::Result<&std::fs::File> {
+        match self {
+            Self::Lease(file) => Ok(file),
+            Self::Shared(_) => Err(io::ErrorKind::PermissionDenied.into()),
+        }
+    }
+}
+
 struct System;
 
 impl Positional for System {
@@ -42,8 +63,9 @@ impl Positional for System {
             std::os::unix::fs::FileExt::read_at(file, bytes, offset)
         }
         #[cfg(windows)]
-        {
-            std::os::windows::fs::FileExt::seek_read(file, bytes, offset)
+        match file {
+            File::Shared(reader) => reader.read_at(bytes, offset),
+            File::Lease(file) => std::os::windows::fs::FileExt::seek_read(file, bytes, offset),
         }
     }
 
@@ -60,11 +82,13 @@ impl Positional for System {
         }
         #[cfg(windows)]
         {
-            std::os::windows::fs::FileExt::seek_write(file, bytes, offset)
+            std::os::windows::fs::FileExt::seek_write(file.writable()?, bytes, offset)
         }
     }
 
     fn sync(&mut self, file: &File) -> io::Result<()> {
+        #[cfg(windows)]
+        let file = file.writable()?;
         file.sync_all()
     }
 }
@@ -136,7 +160,10 @@ impl Worker {
     pub(super) fn target<'a>(&'a mut self, image: &'a Image) -> FileIo<'a> {
         FileIo {
             worker: self,
+            #[cfg(not(windows))]
             file: &image.file.0,
+            #[cfg(windows)]
+            file: &image.file,
             sector: image.sector,
             alignment: image.alignment,
         }

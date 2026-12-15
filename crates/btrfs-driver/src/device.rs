@@ -1,5 +1,6 @@
+#[cfg(not(windows))]
+use std::fs::File;
 use std::{
-    fs::File,
     io,
     path::Path,
     sync::{Arc, Mutex, Weak},
@@ -16,6 +17,8 @@ mod exclusive;
 pub use exclusive::WriteDevice;
 pub(crate) use exclusive::{ExclusiveDevice, PublicationTarget};
 
+#[cfg(windows)]
+use self::backend::File::Lease;
 use self::backend::Worker;
 use crate::{Error, OpenOptions, Result, Volume, priority};
 
@@ -202,6 +205,7 @@ impl FilePool {
 
 /// The last queued or active user releases the advisory lock explicitly:
 /// the kernel can defer its final file reference past an io_uring completion.
+#[cfg(not(windows))]
 struct Lease(File);
 
 #[cfg(unix)]
@@ -214,7 +218,10 @@ impl Drop for Lease {
 /// One file or raw device, with byte ranges relative to its own start.
 #[derive(Clone)]
 struct Image {
+    #[cfg(not(windows))]
     file: Arc<Lease>,
+    #[cfg(windows)]
+    file: Arc<backend::File>,
     len: u64,
     sector: usize,
     alignment: usize,
@@ -225,6 +232,9 @@ impl Image {
     fn open(path: &Path, pool: FilePool) -> io::Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let (file, len, sector, alignment) = {
+            #[cfg(windows)]
+            let (file, geometry) = btrfs_block_device::SharedReader::open(path)?;
+            #[cfg(target_os = "linux")]
             let (file, geometry) = btrfs_block_device::open(path)?;
             (
                 file,
@@ -245,11 +255,15 @@ impl Image {
             }
             (file, metadata.len(), 1, 1)
         };
+        #[cfg(not(windows))]
         if sector == 1 {
             file.try_lock_shared().map_err(io::Error::from)?;
         }
         Ok(Self {
+            #[cfg(not(windows))]
             file: Arc::new(Lease(file)),
+            #[cfg(windows)]
+            file: Arc::new(backend::File::Shared(file)),
             len,
             sector,
             alignment,
@@ -326,7 +340,10 @@ impl ReadDevice for Image {
         let buffers = self.pool.buffers.clone();
         self.pool
             .run(move |worker| {
+                #[cfg(not(windows))]
                 let mut io = worker.file(&file.0);
+                #[cfg(windows)]
+                let mut io = worker.file(&file);
                 Self::read_aligned(&buffers, offset, len, sector, alignment, |at, bytes| {
                     io.read(at, bytes)
                 })
