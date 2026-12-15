@@ -243,8 +243,11 @@ or an exhausted iteration budget fails before writing.
 
 `Catalog` reconstructs live references and compares them with the extent,
 free-space, block group and device indexes. `Allocation` reserves only
-previously free ranges. An aborted reservation never reaches disk. Retired
-blocks become eligible for reuse only in a subsequent generation.
+previously free ranges. A private preallocated extent can receive its first
+write at the same file offset. The planner splits runs at reservation boundaries
+and never lends these sectors to a different file. Readers of the old generation
+still see zeros. An aborted reservation never reaches disk. Retired blocks
+become eligible for general reuse only in a subsequent generation.
 
 `Plan` owns all physical destinations and complete encoded bytes before any
 write starts. Regular data runs share immutable slices of the staged allocation,

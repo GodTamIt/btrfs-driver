@@ -69,6 +69,7 @@ if [ "$profile" = fuse-write ]; then
     mount -t btrfs -o nodiscard /dev/vda /busy
     printf 'original' > /busy/file
     ln /busy/file /busy/alias
+    fallocate -l 16384 /busy/reserved
     touch /busy/compressed
     chattr +c /busy/compressed
     for codec in zstd lzo; do
@@ -85,6 +86,8 @@ if [ "$profile" = fuse-write ]; then
     [ "$(cat /mnt/file)" = 'updated data' ]
     truncate -s 8193 /mnt/file
     printf X | dd of=/mnt/alias bs=1 seek=8192 conv=notrunc,fsync
+    fallocate -l 32768 /mnt/reserved
+    printf 'partial' | dd of=/mnt/reserved bs=1 seek=8190 conv=notrunc,fsync
     mkdir /mnt/work
     printf 'head' > /mnt/work/draft
     printf 'tail' | dd of=/mnt/work/draft bs=1 seek=16777216 conv=notrunc,fsync
@@ -108,6 +111,10 @@ if [ "$profile" = fuse-write ]; then
     cmp /pattern /mnt/compressed
     cmp /pattern /mnt/zstd
     cmp /pattern /mnt/lzo
+    truncate -s 32768 /expected
+    printf 'partial' | dd of=/expected bs=1 seek=8190 conv=notrunc
+    cmp /expected /mnt/reserved
+    [ "$(stat -c %b /mnt/reserved)" = 64 ]
     printf 'updated data' > /expected
     truncate -s 8192 /expected
     printf X >> /expected

@@ -132,6 +132,12 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         file.set_len(8)?;
         let sparse = root.join("sparse-write");
         let data = File::create_new(&sparse)?;
+        fallocate(&data, FallocateFlags::KEEP_SIZE, 1 << 30, 12288)?;
+        let reserved = data.metadata()?;
+        assert_eq!((reserved.len(), reserved.blocks()), (0, 24));
+        fallocate(&data, FallocateFlags::empty(), 1 << 30, 12288)?;
+        data.read_exact_at(&mut buf, 1 << 30)?;
+        assert_eq!(buf, [0; 5]);
         data.write_all_at(&[0xab; 12288], 1 << 30)?;
         fallocate(
             &data,

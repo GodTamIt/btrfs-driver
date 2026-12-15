@@ -225,7 +225,8 @@ impl Catalog {
         if trees.contains_key(&BLOCK_GROUP_TREE_OBJECTID) {
             return Err(Error::Corrupt.into());
         }
-        let checksums = Self::verify_data(&files, sums, &mut live, store)?;
+        let no_holes = sb.incompat_flags.get() & IncompatFlags::NO_HOLES.bits() != 0;
+        let checksums = Self::verify_data(&files, sums, &mut live, store, no_holes)?;
         let names = Names::load(&mut files, sb.generation.get())?;
         let attr_bytes = Self::verify_attributes(&files)?;
         let (groups, free, used) = live.account(&store.storage, node, store.sector)?;
@@ -260,7 +261,7 @@ impl Catalog {
             checksums,
             allocation: live,
             separate_groups,
-            no_holes: sb.incompat_flags.get() & IncompatFlags::NO_HOLES.bits() != 0,
+            no_holes,
             compression: IncompatFlags::from_bits_retain(sb.incompat_flags.get())
                 & (IncompatFlags::COMPRESS_ZSTD | IncompatFlags::COMPRESS_LZO),
         })

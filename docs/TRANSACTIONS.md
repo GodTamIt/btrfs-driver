@@ -94,6 +94,14 @@ omits fully cleared sectors and rewrites retained data at the edges. A punch
 past EOF has no effect. Without `NO_HOLES`, extension materializes the gap
 and hole punching is unsupported.
 
+Use `tx.preallocate(id, offset, len, keep_size)` on `NO_HOLES` filesystems
+to reserve unwritten sectors. FUSE accepts `fallocate` with no flags or
+`KEEP_SIZE`. A reservation can extend past EOF without changing the visible
+length. Unwritten ranges read as zeros and have no data checksums. A first
+write can use the file's private reserved sectors without allocating more
+data space. Metadata, staging and copy-on-write space for existing written
+bytes are still required. A shrinking truncate releases excess reservations.
+
 Call `tx.abort()` or drop the uncommitted transaction to discard all edits.
 A failed staging operation does not discard earlier successful operations.
 To require a whole batch to succeed, propagate each staging error before
@@ -154,16 +162,17 @@ is bounded to 8 MiB per transaction, separately from staged file data.
   writer checks directory sizes and parentage, link counts, hash buckets,
   directory indexes and ordinary inode references. Extended inode references
   and noncanonical index layouts are unsupported.
-- Protected inodes, set-ID files, default ACL inheritance, preallocated ranges
-  and shared or sliced data extents prevent the
-  corresponding edits or writable open. Access ACLs remain byte-for-byte intact.
+- Protected inodes, set-ID files, default ACL inheritance, preallocation
+  without `NO_HOLES`, and shared or sliced extents prevent the corresponding
+  edits or writable open. Access ACLs remain byte-for-byte intact.
 
 ## Publication and failures
 
 The editor validates both directions of the chunk/device map and compares the
 referenced extents with allocation and free-space indexes. It builds the entire
-commit plan before writing. New data and tree blocks go to free space, including
-both physical copies of DUP allocations. A flush precedes the first superblock
+commit plan before writing. New data and tree blocks go to free space except
+for first writes to private unwritten sectors of the same file. Both physical
+copies of DUP allocations are updated. A flush precedes the first superblock
 write. The primary and each mirror receive separate writes and flushes. A
 successful result returns the published generation. An empty commit returns
 the original generation without writing.
@@ -171,7 +180,7 @@ the original generation without writing.
 | Outcome | What the caller can rely on |
 | --- | --- |
 | Abort or planning failure | No bytes have changed. |
-| `WriteError::Io` | Free space can contain new bytes. The old roots still refer to the committed data. |
+| `WriteError::Io` | Free or unwritten sectors can contain new bytes. The old roots still refer to the committed data. |
 | `WriteError::Indeterminate` or a cancelled commit | The new generation may be visible. A submitted worker can still hold the lock. Do not retry blindly. |
 
 After an uncertain result, wait for the exclusive lock to be released, then

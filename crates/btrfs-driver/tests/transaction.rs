@@ -195,6 +195,53 @@ async fn stages_aliases_and_publishes_one_generation() {
 }
 
 #[tokio::test]
+async fn reservations_survive_reopen_partial_writes_and_eof_changes() {
+    let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"hello").unwrap();
+    tx.preallocate(file, 0, 4096, true).await.unwrap();
+    assert_eq!(tx.metadata(file).unwrap().allocated, 4096);
+    tx.preallocate(file, 4095, 24577, true).await.unwrap();
+    let meta = tx.metadata(file).unwrap();
+    assert_eq!((meta.size, meta.allocated), (5, 28672));
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"alias").unwrap();
+    assert_eq!(tx.metadata(file).unwrap().allocated, 28672);
+    tx.write(file, 2, b"L").await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"alias").unwrap();
+    tx.preallocate(file, 8192, 8192, false).await.unwrap();
+    tx.write(file, 8191, b"edge").await.unwrap();
+    tx.punch_hole(file, 12288, 4096).await.unwrap();
+    let meta = tx.metadata(file).unwrap();
+    assert_eq!((meta.size, meta.allocated), (16384, 24576));
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"hello").unwrap();
+    let mut expected = vec![0; 16384];
+    expected[..5].copy_from_slice(b"heLlo");
+    expected[8191..8195].copy_from_slice(b"edge");
+    assert!(tx.base().read_bytes(file, 0, 16384).await.unwrap()[..] == expected);
+    tx.set_len(file, 4096).await.unwrap();
+    tx.set_len(file, 28672).await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"hello").unwrap();
+    let meta = tx.metadata(file).unwrap();
+    assert_eq!((meta.size, meta.allocated), (28672, 4096));
+    assert_eq!(
+        tx.base().read_bytes(file, 8191, 4).await.unwrap()[..],
+        [0; 4]
+    );
+}
+
+#[tokio::test]
 async fn punching_a_complete_sector_rejects_divergent_data_copies() {
     use std::os::unix::fs::FileExt;
 

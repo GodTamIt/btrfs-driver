@@ -20,11 +20,14 @@ impl Catalog {
     pub(super) fn editable(&self, number: u64) -> Result<InodeItem> {
         let inode = self.inode(number)?;
         let flags = inode.flags.get();
-        let compression_hint = inode.mode.get() & 0o170000 == 0o100000
-            && (flags == InodeFlags::COMPRESS.bits() || flags == InodeFlags::NO_COMPRESS.bits());
-        if flags != 0 && !compression_hint
+        let hint = flags & !InodeFlags::PREALLOC.bits();
+        let supported = inode.mode.get() & 0o170000 == 0o100000
+            && (hint == 0
+                || hint == InodeFlags::COMPRESS.bits()
+                || hint == InodeFlags::NO_COMPRESS.bits());
+        if flags != 0 && !supported
             || inode.mode.get() & 0o6000 != 0
-            || self.edit_policy(number)?.is_some() && flags != InodeFlags::COMPRESS.bits()
+            || self.edit_policy(number)?.is_some() && hint != InodeFlags::COMPRESS.bits()
         {
             return Err(WriteError::Unsupported);
         }

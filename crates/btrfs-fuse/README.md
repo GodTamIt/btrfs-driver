@@ -69,7 +69,8 @@ target/debug/btrfs-fuse --write scratch.img mnt
 The mounting user can overwrite, append to, extend and truncate existing
 regular files, including with `O_TRUNC`. On `NO_HOLES` filesystems, extend
 sparsely and use `fallocate --punch-hole` to reclaim whole sectors without
-changing file length. Preallocation is unsupported. The mount does not enforce stored
+changing file length. Use `fallocate` with or without `--keep-size` to reserve
+unwritten sectors on these filesystems. The mount does not enforce stored
 Unix permissions. Set, replace and remove binary `user.*` attributes on
 eligible files and directories. Other attribute namespaces and permission
 changes are unsupported.

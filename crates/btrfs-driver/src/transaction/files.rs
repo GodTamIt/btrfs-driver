@@ -29,6 +29,35 @@ pub(super) struct Edit {
     pub(super) size: u64,
     pub(super) allocated: u64,
     pub(super) runs: BTreeMap<u64, Vec<u8>>,
+    /// Whole sectors reserved without storing data or checksums.
+    pub(super) unwritten: Vec<Range<u64>>,
+    force_regular: bool,
+}
+
+/// Preallocated sectors are private to one file and read as zeros through
+/// the old roots. They can accept their first write in place, but cannot
+/// enter the general free pool until a subsequent generation.
+#[derive(Default)]
+pub(super) struct Reservations(BTreeMap<u64, (Logical, u64)>);
+
+impl Reservations {
+    /// Splits at both ends of each original reservation. The optional address
+    /// covers only this file range, even when a write also spans a hole.
+    fn run(&self, offset: u64, remaining: u64) -> (u64, Option<Logical>) {
+        let len = remaining.min(RUN as u64);
+        if let Some((&start, &(addr, size))) = self.0.range(..=offset).next_back() {
+            let skip = offset - start;
+            if skip < size {
+                return (len.min(size - skip), Some(Logical(addr.0 + skip)));
+            }
+        }
+        let len = self
+            .0
+            .range(offset..)
+            .next()
+            .map_or(len, |(&start, _)| len.min(start - offset));
+        (len, None)
+    }
 }
 
 /// Keep a later small overwrite from having to stage a large file in full.
@@ -36,10 +65,69 @@ const RUN: usize = 128 << 10;
 
 impl Edit {
     pub(super) fn items(&self) -> usize {
-        self.runs
+        let data: usize = self
+            .runs
             .values()
             .map(|bytes| bytes.len().div_ceil(RUN))
-            .sum()
+            .sum();
+        self.unwritten.iter().fold(data, |count, range| {
+            let items = (range.end - range.start).div_ceil(RUN as u64);
+            count + items.min(65537) as usize
+        })
+    }
+
+    /// Data wins over reservations. Coalesce requested space and subtract
+    /// every written sector before charging the inode. Unwritten extents can
+    /// extend past EOF until a shrinking truncate removes them.
+    pub(super) fn reserve(
+        &mut self,
+        data: &[Range<u64>],
+        sector: u64,
+        shrink: bool,
+        punch: Option<Range<u64>>,
+    ) -> Result<()> {
+        if self.unwritten.is_empty() {
+            return Ok(());
+        }
+        // A short inline prefix does not reserve the rest of its sector.
+        self.force_regular = true;
+        let limit = if shrink {
+            self.size.next_multiple_of(sector)
+        } else {
+            1 << 63
+        };
+        let wanted = regions(std::mem::take(&mut self.unwritten), limit, sector, punch);
+        let mut written = data.iter().peekable();
+        for range in wanted {
+            let mut first = range.start;
+            while let Some(run) = written.peek() {
+                if run.start >= range.end {
+                    break;
+                }
+                if first < run.start {
+                    self.unwritten.push(first..run.start);
+                }
+                first = first.max(run.end.next_multiple_of(sector));
+                if first >= range.end {
+                    break;
+                }
+                written.next();
+            }
+            if first < range.end {
+                self.unwritten.push(first..range.end);
+            }
+        }
+        for range in &self.unwritten {
+            self.allocated = self
+                .allocated
+                .checked_add(range.end - range.start)
+                .ok_or(WriteError::NoSpace)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn inline(&self) -> bool {
+        self.size <= super::INLINE as u64 && !self.force_regular
     }
 
     /// Copies only staged bytes, clearing leading, interior and trailing holes.
@@ -150,7 +238,7 @@ impl super::Transaction {
         } else {
             InodeFlags::NO_COMPRESS
         };
-        inode.flags = hint.bits().into();
+        inode.flags = (inode.flags.get() & InodeFlags::PREALLOC.bits() | hint.bits()).into();
         self.catalog.save(number, inode);
         Ok(())
     }
@@ -196,6 +284,7 @@ impl Catalog {
         sums: Records,
         live: &mut Allocation,
         store: &Store,
+        no_holes: bool,
     ) -> Result<BTreeMap<u64, Vec<u8>>> {
         let width = store.checksum.width();
         let mut sectors = BTreeMap::new();
@@ -267,13 +356,19 @@ impl Catalog {
                         continue;
                     }
                     let len = item.disk_num_bytes.get();
-                    if item.extent_type != FileExtentType::Regular
-                        || item.offset.get() != 0
+                    if item.offset.get() != 0
                         || item.num_bytes.get() != item.ram_bytes.get()
+                        || item.extent_type == FileExtentType::Prealloc
+                            && (!no_holes || offset + item.num_bytes.get() > 1 << 63)
                     {
                         return Err(WriteError::Unsupported);
                     }
                     live.data(Logical(address), len, item.generation.get(), number, offset)?;
+                    if item.extent_type == FileExtentType::Prealloc {
+                        // Its physical bytes are unspecified. Any checksum for
+                        // them must remain unmatched and fail the final check.
+                        continue;
+                    }
                     for i in 0..len / store.sector {
                         if !remaining.remove(
                             &address
@@ -314,7 +409,9 @@ impl Catalog {
     ) -> Result<(Edit, Vec<Range<u64>>)> {
         let inode = self.inode(number)?;
         let mut data = Vec::new();
+        let mut unwritten = Vec::new();
         if let Some(prior) = previous {
+            unwritten.extend_from_slice(&prior.unwritten);
             range.start = range.start.min(prior.range.start);
             range.end = range.end.max(prior.range.end);
             for (&start, bytes) in &prior.runs {
@@ -351,7 +448,11 @@ impl Catalog {
             if charged {
                 retained = retained.checked_sub(len).ok_or(Error::Corrupt)?;
                 if !previous.is_some_and(|prior| prior.range.contains(&start)) {
-                    data.push(start..end);
+                    if header.extent_type == FileExtentType::Prealloc {
+                        unwritten.push(start..end);
+                    } else {
+                        data.push(start..end);
+                    }
                 }
             }
         }
@@ -364,7 +465,9 @@ impl Catalog {
                 range,
                 size,
                 allocated: retained,
+                force_regular: retained != 0 || previous.is_some_and(|prior| prior.force_regular),
                 runs: BTreeMap::new(),
+                unwritten,
             },
             data,
         ))
@@ -377,7 +480,8 @@ impl Catalog {
         number: u64,
         sector: u64,
         range: Range<u64>,
-    ) -> Result<()> {
+    ) -> Result<Reservations> {
+        let mut reservations = Reservations::default();
         let extent = |offset| (number, KeyType::ExtentData as u8, offset);
         let old: Vec<_> = self
             .files
@@ -401,13 +505,33 @@ impl Catalog {
                 .extents
                 .remove(&(addr, KeyType::ExtentItem as u8, len))
                 .ok_or(Error::Corrupt)?;
+            if item.extent_type == FileExtentType::Prealloc {
+                reservations.0.insert(key.2, (Logical(addr), len));
+                continue;
+            }
             for index in 0..len / sector {
                 self.checksums
                     .remove(&(addr + index * sector))
                     .ok_or(Error::Corrupt)?;
             }
         }
-        Ok(())
+        Ok(reservations)
+    }
+
+    /// Allocates only when the requested bytes are not already reserved.
+    fn data_address(
+        &mut self,
+        store: &Store,
+        reserved: Option<Logical>,
+        len: u64,
+    ) -> Result<Logical> {
+        match reserved {
+            Some(addr) => Ok(addr),
+            None => {
+                self.allocation
+                    .reserve(&store.storage, AllocationType::DATA, len, store.sector)
+            }
+        }
     }
 
     /// Replaces only the edited interval and preserves other checksums and references.
@@ -419,14 +543,41 @@ impl Catalog {
         edit: Edit,
         time: Time,
     ) -> Result<()> {
-        self.retire_data(number, store.sector, edit.range)?;
+        let inline = edit.inline();
+        let reservations = self.retire_data(number, store.sector, edit.range)?;
         let extent = |offset| (number, KeyType::ExtentData as u8, offset);
         let generation = self.generation() + 1;
         let mut inode = self.inode(number)?;
         touch(&mut inode, time, generation)?;
         inode.size = edit.size.into();
         inode.nbytes = edit.allocated.into();
-        let compress = inode.flags.get() == InodeFlags::COMPRESS.bits();
+        let compress = inode.flags.get() & InodeFlags::COMPRESS.bits() != 0;
+        if !edit.unwritten.is_empty() {
+            inode.flags = (inode.flags.get() | InodeFlags::PREALLOC.bits()).into();
+        }
+        for range in edit.unwritten {
+            let mut offset = range.start;
+            while offset < range.end {
+                let (len, reserved) = reservations.run(offset, range.end - offset);
+                let addr = self.data_address(store, reserved, len)?;
+                self.allocation
+                    .data(addr, len, generation, number, offset)?;
+                let item = FileExtentItem {
+                    generation: generation.into(),
+                    ram_bytes: len.into(),
+                    compression: CompressionType::None,
+                    encryption: 0,
+                    other_encoding: 0.into(),
+                    extent_type: FileExtentType::Prealloc,
+                    disk_bytenr: addr.0.into(),
+                    disk_num_bytes: len.into(),
+                    offset: 0.into(),
+                    num_bytes: len.into(),
+                };
+                self.files.insert(extent(offset), item.as_bytes().to_vec());
+                offset += len;
+            }
+        }
         let codec = match self.edit_policy(number)? {
             Some(codec) => codec,
             None if self.compression.contains(IncompatFlags::COMPRESS_ZSTD) => Codec::Zstd,
@@ -435,7 +586,7 @@ impl Catalog {
         };
         let mut encoder = None;
         for (start, mut bytes) in edit.runs {
-            if edit.size <= super::INLINE as u64 {
+            if inline {
                 if start != 0 || bytes.len() as u64 != edit.size {
                     return Err(Error::Corrupt.into());
                 }
@@ -461,8 +612,8 @@ impl Catalog {
             let mut bytes = Bytes::from(bytes);
             let mut offset = start;
             while !bytes.is_empty() {
-                let mut data = bytes.split_to(RUN.min(bytes.len()));
-                let decoded = data.len() as u64;
+                let (decoded, reserved) = reservations.run(offset, bytes.len() as u64);
+                let mut data = bytes.split_to(decoded as usize);
                 let mut compression = CompressionType::None;
                 let sector = store.sector as usize;
                 if compress
@@ -480,12 +631,7 @@ impl Catalog {
                     data = encoded.into();
                 }
                 let len = data.len() as u64;
-                let addr = self.allocation.reserve(
-                    &store.storage,
-                    AllocationType::DATA,
-                    len,
-                    store.sector,
-                )?;
+                let addr = self.data_address(store, reserved, len)?;
                 self.allocation
                     .data(addr, len, generation, number, offset)?;
                 for (i, sector) in data.chunks_exact(store.sector as usize).enumerate() {

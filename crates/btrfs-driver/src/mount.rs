@@ -376,6 +376,21 @@ impl Mount {
         self.change(async |tx| tx.set_len(id, len).await).await
     }
 
+    /// Reserves unwritten space for holes, preserving EOF when `keep_size` is true.
+    ///
+    /// # Errors
+    /// See [`Transaction::preallocate`] and [`Transaction::commit`].
+    pub async fn preallocate(
+        &self,
+        id: InodeId,
+        offset: u64,
+        len: u64,
+        keep_size: bool,
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.preallocate(id, offset, len, keep_size).await)
+            .await
+    }
+
     /// Commits a hole without changing the file length.
     ///
     /// # Errors
@@ -571,8 +586,8 @@ impl Mount {
         if !tx.is_dirty() {
             return Ok(value);
         }
-        // CoW writes use only previously free space. Keep the current generation
-        // readable while building, flushing and verifying its successor.
+        // New bytes go only to free or unwritten sectors. Readers can keep
+        // using the current generation during publication and verification.
         let mut tx = state.take().ok_or(WriteError::Indeterminate)?;
         let history = std::mem::take(tx.handle_history());
         let mut publication = Publication {

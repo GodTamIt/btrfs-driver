@@ -117,6 +117,7 @@ pub struct Transaction {
 enum Change<'a> {
     Write(Cow<'a, [u8]>),
     Resize,
+    Preallocate { keep_size: bool },
     Punch,
 }
 
@@ -293,6 +294,16 @@ impl Transaction {
         let size = match change {
             Change::Write(_) => at.end.max(meta.size),
             Change::Resize => at.end,
+            Change::Preallocate { keep_size } => {
+                if !self.catalog.no_holes {
+                    return Err(WriteError::Unsupported);
+                }
+                if keep_size {
+                    meta.size
+                } else {
+                    meta.size.max(at.end)
+                }
+            }
             Change::Punch => {
                 if !self.catalog.no_holes {
                     return Err(WriteError::Unsupported);
@@ -309,11 +320,9 @@ impl Transaction {
         }
         let sector = self.base.data.store.sector;
         let previous = self.edits.get(&number);
-        let end = if matches!(change, Change::Resize) {
-            meta.size.max(size)
-        } else {
-            at.end
-        };
+        let shrink = matches!(change, Change::Resize) && size < meta.size;
+        // A shrinking truncate also retires reservations beyond the old EOF.
+        let end = if shrink { i64::MAX as u64 } else { at.end };
         let (mut edit, mut data) = self.catalog.replacement(
             number,
             at.start.min(meta.size)..end,
@@ -321,6 +330,9 @@ impl Transaction {
             sector,
             previous,
         )?;
+        if matches!(change, Change::Preallocate { .. }) {
+            edit.unwritten.push(at.clone());
+        }
         let punch = matches!(change, Change::Punch).then_some(at.clone());
         if let Some(hole) = &punch {
             // Surviving edges are verified when staged. Verify the discarded
@@ -341,6 +353,9 @@ impl Transaction {
                 }
             }
         }
+        let overwrites_data = data
+            .iter()
+            .any(|run| run.start < at.end && run.end > at.start);
         let mut input = match change {
             Change::Write(bytes) => {
                 data.push(at.clone());
@@ -356,7 +371,9 @@ impl Transaction {
             .map(Vec::capacity)
             .sum();
         let mut available = LIMIT.saturating_sub(other);
-        for range in files::regions(data, size, sector, punch.clone()) {
+        let regions = files::regions(data, size, sector, punch.clone());
+        edit.reserve(&regions, sector, shrink, punch.clone())?;
+        for range in regions {
             let len = usize::try_from(range.end - range.start).map_err(|_| WriteError::NoSpace)?;
             if len > available {
                 return Err(WriteError::NoSpace);
@@ -364,7 +381,8 @@ impl Transaction {
             let expected = meta.size.saturating_sub(range.start).min(len as u64) as usize;
             let mut bytes = if range == at && input.is_some() && previous.is_none() {
                 // Even a complete overwrite must not mask a replica mismatch.
-                if expected != 0
+                if overwrites_data
+                    && expected != 0
                     && self.base.read_bytes(id, range.start, expected).await?.len() != expected
                 {
                     return Err(Error::Corrupt.into());
@@ -407,7 +425,7 @@ impl Transaction {
                 let to = hole.end.clamp(range.start, range.end) - range.start;
                 bytes[from as usize..to as usize].fill(0);
             }
-            let charge = if size <= INLINE as u64 {
+            let charge = if edit.inline() {
                 len as u64
             } else {
                 (len as u64).next_multiple_of(sector)
@@ -468,6 +486,28 @@ impl Transaction {
         self.stage(id, len..len, Change::Resize).await
     }
 
+    /// Reserves whole sectors for holes in a nonempty byte range. Existing
+    /// contents are preserved. Unless `keep_size` is true, EOF grows to cover
+    /// the range. Unwritten sectors read as zeros and have no data checksums.
+    ///
+    /// # Errors
+    /// Requires `NO_HOLES`. Rejects empty or overflowing ranges. Space is
+    /// checked at commit. A later copy-on-write edit may need additional space.
+    pub async fn preallocate(
+        &mut self,
+        id: InodeId,
+        offset: u64,
+        len: u64,
+        keep_size: bool,
+    ) -> Result<()> {
+        let end = offset
+            .checked_add(len)
+            .filter(|&end| end > offset && end <= i64::MAX as u64)
+            .ok_or(WriteError::InvalidInput)?;
+        self.stage(id, offset..end, Change::Preallocate { keep_size })
+            .await
+    }
+
     /// Clears the byte range without changing EOF. Fully covered sectors
     /// become holes. Partial sectors keep their other bytes. A range starting
     /// at or beyond EOF is a no-op.
@@ -497,7 +537,7 @@ impl Transaction {
     ///
     /// # Errors
     /// Planning failures change no bytes. A pre-publication I/O failure may
-    /// change free space but preserves the committed trees. If publication or
+    /// change free or unwritten sectors but preserves the committed trees. If publication or
     /// its flush fails, returns [`WriteError::Indeterminate`]. Reopen the image
     /// after this error or a cancelled commit; do not assume rollback.
     pub async fn commit(self) -> Result<u64> {

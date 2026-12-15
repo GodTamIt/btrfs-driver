@@ -864,10 +864,16 @@ impl Filesystem for Image {
         if !self.volume.is_writable() {
             return reply.error(Errno::EROFS);
         }
-        if mode != libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE {
-            return reply.error(Errno::EOPNOTSUPP);
-        }
-        let result = self.wait(req, self.volume.punch_hole(self.inode(ino), offset, length));
+        let id = self.inode(ino);
+        let result = match mode {
+            0 | libc::FALLOC_FL_KEEP_SIZE => {
+                self.wait(req, self.volume.preallocate(id, offset, length, mode != 0))
+            }
+            flags if flags == libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE => {
+                self.wait(req, self.volume.punch_hole(id, offset, length))
+            }
+            _ => return reply.error(Errno::EOPNOTSUPP),
+        };
         reply_empty(reply, result.map_err(write_errno));
     }
 

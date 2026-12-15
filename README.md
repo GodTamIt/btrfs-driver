@@ -93,7 +93,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Files and directories          | ✅      | Raw byte names, lookup, `.` and `..`, enumeration, stable inode handles, partial reads and EOF.                                             |
 | Inodes and timestamps          | ✅      | Read Unix UID, GID, mode, link count, allocation and timestamps with nanoseconds. Host precision varies.                                    |
 | Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |
-| Sparse files and preallocation | 🟡     | Read holes and unwritten extents as zeros. Sparse extension and hole punching on `NO_HOLES` images. No preallocation writes.                                    |
+| Sparse files and preallocation | ✅      | Read holes and unwritten sectors as zeros. Sparse extension, preallocation with or without `KEEP_SIZE`, and hole punching on `NO_HOLES`. |
 | Compression                    | ✅      | Read zlib, Zstandard and Btrfs-framed LZO. [Write whole regular extents](docs/TRANSACTIONS.md#compression) on compression-marked files. |
 | Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links offline and through FUSE.                    |
 | Extended attributes            | 🟡     | Read binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes). Set and remove offline and through FUSE.            |

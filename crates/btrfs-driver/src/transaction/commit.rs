@@ -449,6 +449,15 @@ mod tests {
         );
         let mut tx = Transaction::open_image(&path).await.unwrap();
         let root = tx.base.root();
+        let reserved = tx
+            .create_file(root, b"reserved", 0, 0, 0o600)
+            .await
+            .unwrap();
+        tx.preallocate(reserved, 0, 5000, false).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = Transaction::open_image(&path).await.unwrap();
+        let reserved = tx.lookup(root, b"reserved").unwrap();
+        tx.write(reserved, 0, &[b'r'; 5000]).await.unwrap();
         let old = tx.base.lookup(root, b"one").await.unwrap();
         tx.set_len(old, 5000).await.unwrap();
         tx.write(old, 0, &[b'o'; 5000]).await.unwrap();
@@ -483,8 +492,14 @@ mod tests {
                 let entries = volume.entries(root).await.unwrap();
                 if remaining <= writes || remaining == writes + 2 || remaining == writes + 1 && tear
                 {
-                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries.len(), 2);
                     assert_eq!(entries[0].name, b"one");
+                    // Even a complete transfer to a preallocated range must
+                    // remain invisible through the old roots.
+                    assert_eq!(
+                        volume.read_bytes(entries[1].id, 0, 5000).await.unwrap()[..],
+                        [0; 5000]
+                    );
                     let mut bytes = [0; 8192];
                     assert_eq!(
                         volume.read(entries[0].id, 0, &mut bytes).await.unwrap(),
@@ -492,7 +507,7 @@ mod tests {
                     );
                     assert_eq!(bytes, [7; 8192]);
                 } else {
-                    assert_eq!(entries.len(), 2);
+                    assert_eq!(entries.len(), 3);
                     for entry in entries {
                         let mut bytes = [0; 5000];
                         assert_eq!(

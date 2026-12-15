@@ -17,9 +17,21 @@ pub(super) use namespace::run as run_namespace;
 
 #[derive(Debug, PartialEq)]
 enum Edit {
-    Write { offset: u64, len: usize, seed: u64 },
+    Write {
+        offset: u64,
+        len: usize,
+        seed: u64,
+    },
     Truncate(u64),
-    Punch { offset: u64, len: u64 },
+    Punch {
+        offset: u64,
+        len: u64,
+    },
+    Reserve {
+        offset: u64,
+        len: u64,
+        keep_size: bool,
+    },
 }
 
 impl Edit {
@@ -41,6 +53,11 @@ impl Edit {
             1 => Self::Punch {
                 offset: boundary,
                 len: rng.pick(&[1, 4095, 4096, 8193, 65536]),
+            },
+            2 => Self::Reserve {
+                offset: boundary,
+                len: rng.pick(&[1, 4095, 4096, 8193, 65536]),
+                keep_size: rng.next().is_multiple_of(2),
             },
             _ => Self::Write {
                 offset: boundary,
@@ -67,6 +84,11 @@ impl Edit {
             }
             Self::Truncate(len) => tx.set_len(id, len).await?,
             Self::Punch { offset, len } => tx.punch_hole(id, offset, len).await?,
+            Self::Reserve {
+                offset,
+                len,
+                keep_size,
+            } => tx.preallocate(id, offset, len, keep_size).await?,
         }
         Ok(())
     }
@@ -77,6 +99,15 @@ impl Edit {
                 file.write_all_at(&Self::payload(len, seed), offset)?
             }
             Self::Truncate(len) => file.set_len(len)?,
+            Self::Reserve {
+                offset,
+                len,
+                keep_size,
+            } => {
+                let mut flags = FallocateFlags::empty();
+                flags.set(FallocateFlags::KEEP_SIZE, keep_size);
+                fallocate(file, flags, offset, len)?;
+            }
             Self::Punch { offset, len } => fallocate(
                 file,
                 FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
