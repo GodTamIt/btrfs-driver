@@ -5,7 +5,7 @@ read-only.** The driver reads subvolumes and snapshots from single devices
 and complete multi-device sets. [Writable mounts](docs/TRANSACTIONS.md#mounted-writes)
 can change files on supported single-device layouts. Linux FUSE and the Rust
 [transaction API](docs/TRANSACTIONS.md) also edit names, Unix metadata,
-access ACLs and user attributes.
+POSIX ACLs and user attributes.
 
 **Use only disposable images or virtual disks.** A writable mount changes its
 backing device in place. Never use valuable data, untrusted media, or a
@@ -98,7 +98,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Compression                    | ✅      | Read zlib, Zstandard and Btrfs-framed LZO. [Write whole regular extents](docs/TRANSACTIONS.md#compression) on compression-marked files. |
 | Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links offline and through FUSE.                    |
 | Extended attributes            | 🟡     | Read binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes). Set and remove offline and through FUSE.            |
-| Permissions and ACLs           | 🟡     | Edit access ACLs offline and through FUSE. No default ACL inheritance. Credential or SID enforcement is read-only.                        |
+| Permissions and ACLs           | 🟡     | Edit access and default ACLs offline and through FUSE. Inherit default ACLs at creation. Credential or SID enforcement is read-only.                        |
 | Subvolumes                     | 🟡     | Read default, explicit and nested roots. FSKit selects the default. No creation, deletion or default-root changes.                          |
 | Snapshots                      | 🟡     | Read existing read-only and writable snapshots, including deleted-source trees and nested stubs. No snapshot edits or rollback.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Retain unaffected data and unchanged filesystem and checksum leaves.                                         |

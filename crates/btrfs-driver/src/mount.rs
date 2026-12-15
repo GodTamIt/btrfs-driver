@@ -427,8 +427,29 @@ impl Mount {
         gid: u32,
         mode: u32,
     ) -> std::result::Result<InodeId, WriteError> {
-        self.change(async |tx| tx.create_file(parent, name, uid, gid, mode).await)
+        self.create_file_masked(parent, name, uid, gid, mode, 0)
             .await
+    }
+
+    /// Like [`Self::create_file`], applying `umask` only when the parent has
+    /// no default ACL. Pass the original mode before masking.
+    ///
+    /// # Errors
+    /// See [`Self::create_file`].
+    pub async fn create_file_masked(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        umask: u32,
+    ) -> std::result::Result<InodeId, WriteError> {
+        self.change(async |tx| {
+            let mode = tx.creation_mode(parent, mode, umask)?;
+            tx.create_file(parent, name, uid, gid, mode).await
+        })
+        .await
     }
 
     /// Creates and commits an empty directory with the low nine permission bits.
@@ -443,8 +464,29 @@ impl Mount {
         gid: u32,
         mode: u32,
     ) -> std::result::Result<InodeId, WriteError> {
-        self.change(async |tx| tx.create_dir(parent, name, uid, gid, mode))
+        self.create_dir_masked(parent, name, uid, gid, mode, 0)
             .await
+    }
+
+    /// Like [`Self::create_dir`], applying `umask` only when the parent has
+    /// no default ACL. A directory inherits the unmodified template too.
+    ///
+    /// # Errors
+    /// See [`Self::create_dir`].
+    pub async fn create_dir_masked(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        umask: u32,
+    ) -> std::result::Result<InodeId, WriteError> {
+        self.change(async |tx| {
+            let mode = tx.creation_mode(parent, mode, umask)?;
+            tx.create_dir(parent, name, uid, gid, mode)
+        })
+        .await
     }
 
     /// Stores a raw Unix symbolic link without resolving its target.
@@ -555,6 +597,23 @@ impl Mount {
         self.change(async |tx| {
             mode.check(tx.access_acl(id)?.is_some())?;
             tx.set_access_acl(id, value)
+        })
+        .await
+    }
+
+    /// Installs or removes a directory's default ACL under the writer lock.
+    ///
+    /// # Errors
+    /// See [`Transaction::set_default_acl`] and [`Self::set_xattr`].
+    pub async fn set_default_acl(
+        &self,
+        id: InodeId,
+        value: Option<&[u8]>,
+        mode: XattrMode,
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| {
+            mode.check(tx.default_acl(id)?.is_some())?;
+            tx.set_default_acl(id, value)
         })
         .await
     }

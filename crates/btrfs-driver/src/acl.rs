@@ -186,6 +186,11 @@ impl<'a> AccessAcl<'a> {
         self.owner << 6 | self.mask.unwrap_or(self.group) << 3 | self.other
     }
 
+    /// Without a mask the mode alone represents the entire access ACL.
+    pub(crate) fn extended(&self) -> bool {
+        self.mask.is_some()
+    }
+
     /// Changes the three mode classes without rewriting named permissions.
     pub(crate) fn chmod(&self, mode: u32) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(4 + self.entries.len() * 8);

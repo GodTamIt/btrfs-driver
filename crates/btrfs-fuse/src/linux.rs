@@ -244,12 +244,13 @@ impl Image {
             return Err(Errno::EOPNOTSUPP);
         }
         self.volume
-            .create_file(
+            .create_file_masked(
                 self.inode(parent),
                 name.as_bytes(),
                 owner.uid,
                 owner.gid,
-                permissions(mode, umask)?,
+                permissions(mode)?,
+                umask,
             )
             .await
             .map_err(write_errno)
@@ -333,6 +334,12 @@ impl Filesystem for Image {
             config
                 .set_max_write(MAX_TRANSFER)
                 .map_err(|_| std::io::Error::other("unsupported FUSE transfer size"))?;
+            // Only the driver knows whether the parent supplies a default ACL.
+            config
+                .add_capabilities(InitFlags::FUSE_DONT_MASK)
+                .map_err(|_| {
+                    std::io::Error::other("FUSE cannot forward unmasked creation modes")
+                })?;
             // Older kernels send a separate size change before open instead.
             let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
         }
@@ -549,12 +556,13 @@ impl Filesystem for Image {
         let result = self.namespace(req, async |_| {
             let id = self
                 .volume
-                .create_dir(
+                .create_dir_masked(
                     self.inode(parent),
                     name.as_bytes(),
                     owner.uid,
                     owner.gid,
-                    permissions(mode, umask)?,
+                    permissions(mode)?,
+                    umask,
                 )
                 .await
                 .map_err(write_errno)?;
@@ -668,8 +676,7 @@ impl Filesystem for Image {
         if !self.volume.is_writable() {
             return reply.error(Errno::EROFS);
         }
-        let access = name.as_bytes() == AclKind::Access.name();
-        if position != 0 || !access && !name.as_bytes().starts_with(b"user.") {
+        if position != 0 {
             return reply.error(Errno::EOPNOTSUPP);
         }
         let mode = match flags {
@@ -679,10 +686,14 @@ impl Filesystem for Image {
             _ => return reply.error(Errno::EINVAL),
         };
         let id = self.inode(ino);
-        let result = if access {
+        let result = if name.as_bytes() == AclKind::Access.name() {
             self.wait(req, self.volume.set_access_acl(id, Some(value), mode))
-        } else {
+        } else if name.as_bytes() == AclKind::Default.name() {
+            self.wait(req, self.volume.set_default_acl(id, Some(value), mode))
+        } else if name.as_bytes().starts_with(b"user.") {
             self.wait(req, self.volume.set_xattr(id, name.as_bytes(), value, mode))
+        } else {
+            return reply.error(Errno::EOPNOTSUPP);
         };
         reply_attribute_change(reply, result);
     }
@@ -696,6 +707,11 @@ impl Filesystem for Image {
             self.wait(
                 req,
                 self.volume.set_access_acl(id, None, XattrMode::Replace),
+            )
+        } else if name.as_bytes() == AclKind::Default.name() {
+            self.wait(
+                req,
+                self.volume.set_default_acl(id, None, XattrMode::Replace),
             )
         } else if name.as_bytes().starts_with(b"user.") {
             self.wait(req, self.volume.remove_xattr(id, name.as_bytes()))
@@ -939,11 +955,11 @@ impl Filesystem for Image {
     }
 }
 
-fn permissions(mode: u32, umask: u32) -> Result<u32, Errno> {
+fn permissions(mode: u32) -> Result<u32, Errno> {
     if mode & 0o7000 != 0 {
         return Err(Errno::EOPNOTSUPP);
     }
-    Ok(mode & !umask & 0o777)
+    Ok(mode & 0o777)
 }
 
 fn reply_empty(reply: ReplyEmpty, result: Result<(), Errno>) {

@@ -97,6 +97,15 @@ if [ "$profile" = fuse-write ]; then
     setfacl -m u:122:rw- /mnt/saved
     chmod 640 /mnt/saved
     rmdir /mnt/work
+    mkdir /mnt/inherit
+    setfacl -m d:u::rwx,d:g::---,d:o::---,d:m::rwx,d:u:123:rw- /mnt/inherit
+    (
+        umask 077
+        mkdir /mnt/inherit/sub
+        printf inherited > /mnt/inherit/sub/file
+        setfacl -k /mnt/inherit
+        printf masked > /mnt/inherit/regular
+    )
     ln -s saved /mnt/symlink
     yes 'compressible' | head -c 262144 > /pattern
     for file in compressed zstd lzo; do
@@ -134,6 +143,12 @@ if [ "$profile" = fuse-write ]; then
     getfacl -cnE /mnt/saved > /access
     grep '^user:122:rw-$' /access
     grep '^mask::r--$' /access
+    [ "$(stat -c %a /mnt/inherit/sub/file)" = 660 ]
+    [ "$(stat -c %a /mnt/inherit/regular)" = 600 ]
+    getfacl -cnE /mnt/inherit/sub > /access
+    grep '^default:user:123:rw-$' /access
+    getfacl -cnE /mnt/inherit/sub/file > /access
+    grep '^user:123:rw-$' /access
     [ "$(stat -c %b /mnt/saved)" = 16 ]
     [ ! -e /mnt/work ]
     umount /mnt

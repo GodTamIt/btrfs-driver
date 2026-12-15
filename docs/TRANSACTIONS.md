@@ -14,7 +14,7 @@ truncation and synchronization. WinFsp and FSKit require existing paths.
 - [FUSE](../crates/btrfs-fuse/README.md): `--write` accepts a regular image
   or an explicit Linux block device. It supports file and directory creation,
   hard links, symbolic links, rename with or without replacement, unlink,
-  empty directory removal, Unix metadata, access ACLs and `user.*` attribute
+  empty directory removal, Unix metadata, POSIX ACLs and `user.*` attribute
   changes. The mount rejects
   removal or replacement of the last name of an open file or directory.
   Attribute and rename conditions are checked under the writer lock.
@@ -152,6 +152,13 @@ or `None` to remove it. The mode reflects the owner, mask (or owning group
 when there is no mask) and other entries. `chmod` changes these classes but
 preserves named entries. Writable mounts do **not** enforce these rules.
 
+Use `tx.set_default_acl(dir, Some(bytes))` to set a directory's inheritance
+template. New files and directories inherit the template filtered by the
+requested mode. New directories also inherit the unfiltered template for
+their own children. Symlinks, hard links and renames do not inherit ACLs.
+Removing the template with `None` leaves existing children unchanged. FUSE
+applies the caller's umask only when there is no template.
+
 ## Eligibility and limits
 
 - Supply a device or image exactly the size of the formatted member, with at
@@ -176,7 +183,7 @@ preserves named entries. Writable mounts do **not** enforce these rules.
   writer checks directory sizes and parentage, link counts, hash buckets,
   directory indexes and ordinary inode references. Extended inode references
   and noncanonical index layouts are unsupported.
-- Protected inodes, set-ID files, default ACL inheritance, preallocation
+- Protected inodes, set-ID files, invalid default ACLs, preallocation
   without `NO_HOLES`, and shared or sliced extents prevent the corresponding
   edits or writable open. Access ACLs change only on explicit ACL or mode edits.
 

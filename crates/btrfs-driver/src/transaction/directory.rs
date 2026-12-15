@@ -223,14 +223,16 @@ impl Transaction {
         if uid == u32::MAX || gid == u32::MAX {
             return Err(WriteError::InvalidInput);
         }
+        let parent_id = parent;
         let parent = self.number(parent)?;
         let index = self.catalog.names.vacant(parent, name)?;
         let number = self.catalog.names.fresh()?;
+        let (mode, inherited) = self.inherit(parent_id, number, mode)?;
         let added =
             self.catalog
                 .names
                 .check_insert(parent, number, name, &[], self.item_capacity())?;
-        self.check_items(added + 1 + usize::from(target.is_some()))?;
+        self.check_items(added + 1 + usize::from(target.is_some()) + inherited.len())?;
         let catalog = &mut self.catalog;
         let generation = catalog.generation() + 1;
         let time = now()?;
@@ -260,6 +262,9 @@ impl Transaction {
                 (number, KeyType::ExtentData as u8, 0),
                 [header.as_bytes(), target].concat(),
             );
+        }
+        for bucket in inherited {
+            bucket.apply(catalog);
         }
         catalog.save(parent, directory);
         catalog.save(number, inode);

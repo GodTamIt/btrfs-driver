@@ -73,9 +73,11 @@ changing file length. Use `fallocate` with or without `--keep-size` to reserve
 unwritten sectors on these filesystems. The mount does not enforce stored
 Unix permissions. Set, replace and remove binary `user.*` attributes on
 eligible files and directories. Change ownership, ordinary permission bits,
-access time and modification time. Set and remove Linux POSIX access ACLs;
-`chmod` updates the mask on an extended ACL. Default ACLs, security labels
-and set-ID bits cannot be changed.
+access time and modification time. Set and remove Linux POSIX access and
+default ACLs. `chmod` updates the mask on an extended ACL. Writable mounts
+require `FUSE_DONT_MASK` so new files and directories inherit a default ACL
+instead of applying the process umask twice. Security labels and set-ID bits
+cannot be changed.
 
 Create files, directories, hard links to regular files and Unix symbolic
 links. Rename within or between directories, replace compatible entries,

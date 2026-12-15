@@ -45,14 +45,15 @@ fn disk_time(stamp: Timestamp) -> Result<Time> {
 }
 
 /// Prepared before any other part of a compound mutation becomes visible.
-struct Bucket {
+pub(super) struct Bucket {
     key: Order,
     bytes: Vec<u8>,
     total: usize,
 }
 
 impl Bucket {
-    fn apply(self, catalog: &mut Catalog) {
+    /// Applies one prepared bucket without further validation or I/O.
+    pub(super) fn apply(self, catalog: &mut Catalog) {
         if self.bytes.is_empty() {
             catalog.files.remove(&self.key);
         } else {
@@ -114,6 +115,11 @@ impl Catalog {
                         }
                         _ => return Err(WriteError::Unsupported),
                     });
+                } else if record.name == AclKind::Default.name() {
+                    if self.inode(number)?.mode.get() & 0o170000 != 0o040000 {
+                        return Err(Error::Corrupt.into());
+                    }
+                    AccessAcl::parse(record.value)?;
                 } else if !record.name.starts_with(b"user.")
                     && record.name != AclKind::Access.name()
                 {
@@ -211,6 +217,78 @@ impl Transaction {
             })
             .transpose()?;
         self.attribute(id, AclKind::Access.name(), value, mode)
+    }
+
+    /// Returns the staged inheritance template. A default ACL never controls
+    /// access to the directory itself.
+    ///
+    /// # Errors
+    /// Rejects stale handles and malformed attribute records.
+    pub fn default_acl(&self, id: InodeId) -> Result<Option<&[u8]>> {
+        self.value(id, AclKind::Default.name())
+    }
+
+    /// Installs or removes a directory's Linux POSIX default ACL. Existing
+    /// children and the directory's access ACL remain unchanged.
+    ///
+    /// # Errors
+    /// Rejects non-directories and invalid ACLs. See [`Self::set_access_acl`].
+    pub fn set_default_acl(&mut self, id: InodeId, value: Option<&[u8]>) -> Result<()> {
+        if self.metadata(id)?.kind != Kind::Directory {
+            return Err(Error::NotDirectory.into());
+        }
+        if let Some(bytes) = value {
+            AccessAcl::parse(bytes).map_err(|_| WriteError::InvalidInput)?;
+        }
+        self.attribute(id, AclKind::Default.name(), value, None)
+    }
+
+    /// A default ACL replaces the process umask, but cannot grant permissions
+    /// absent from the requested mode.
+    pub(crate) fn creation_mode(&self, parent: InodeId, mode: u32, umask: u32) -> Result<u32> {
+        if mode > 0o777 {
+            return Err(WriteError::InvalidInput);
+        }
+        Ok(if self.default_acl(parent)?.is_some() {
+            mode
+        } else {
+            mode & !umask
+        })
+    }
+
+    /// Builds a child's ACLs before inserting the inode or any of its links.
+    pub(super) fn inherit(
+        &self,
+        parent: InodeId,
+        number: u64,
+        mode: u32,
+    ) -> Result<(u32, Vec<Bucket>)> {
+        let mut buckets = Vec::new();
+        let kind = mode & 0o170000;
+        if kind == 0o120000 {
+            return Ok((mode, buckets));
+        }
+        let Some(bytes) = self.default_acl(parent)? else {
+            return Ok((mode, buckets));
+        };
+        let acl = AccessAcl::parse(bytes)?;
+        let mode = kind | (mode & acl.mode());
+        if acl.extended() {
+            buckets.push(self.bucket(number, AclKind::Access.name(), Some(&acl.chmod(mode)))?);
+        }
+        if kind == 0o040000 {
+            let mut default = self.bucket(number, AclKind::Default.name(), Some(bytes))?;
+            if let Some(access) = buckets.first() {
+                // Both buckets are new. Charge their combined size before
+                // either becomes visible to a subsequent staged operation.
+                default.total += access.bytes.len();
+                if default.total > self.catalog.attr_limit {
+                    return Err(WriteError::NoSpace);
+                }
+            }
+            buckets.push(default);
+        }
+        Ok((mode, buckets))
     }
 
     /// Returns a staged `user.*` value. `None` distinguishes absence from an
