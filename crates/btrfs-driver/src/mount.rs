@@ -765,6 +765,21 @@ impl Mount {
         self.change(async |tx| tx.remove_dir(parent, name)).await
     }
 
+    /// Exchanges two existing names in one commit, without unlinking either target.
+    ///
+    /// # Errors
+    /// See [`Transaction::exchange`] and [`Transaction::commit`].
+    pub async fn exchange(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        other_parent: InodeId,
+        other_name: &[u8],
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.exchange(parent, name, other_parent, other_name))
+            .await
+    }
+
     /// Moves a name in one commit. If `replace` is false, the destination
     /// must be absent. A replaced file retained by [`Self::retain_file`]
     /// remains accessible through its old handle until final release.

@@ -41,6 +41,41 @@ fn fresh(dir: &Path) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+async fn exchange_checks_both_ancestor_paths_and_moves_root_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let tree = tx.create_subvolume(root, b"tree", 1, 2, 0o700).unwrap();
+    let folder = tx.create_dir(root, b"folder", 1, 2, 0o750).unwrap();
+    let child = tx.create_dir(folder, b"child", 1, 2, 0o755).unwrap();
+    let file = tx
+        .create_file(child, b"long-name", 1, 2, 0o600)
+        .await
+        .unwrap();
+    tx.hard_link(file, root, b"alias").unwrap();
+    assert_eq!(
+        tx.exchange(root, b"folder", child, b"long-name"),
+        Err(WriteError::InvalidInput)
+    );
+    assert_eq!(
+        tx.exchange(child, b"long-name", root, b"folder"),
+        Err(WriteError::InvalidInput)
+    );
+    tx.exchange(root, b"tree", child, b"long-name").unwrap();
+    assert_eq!(tx.subvolume_id(child, b"long-name"), Ok(tree));
+    assert_eq!(tx.lookup(root, b"tree"), Ok(file));
+    tx.create_dir(root, b"later", 1, 2, 0o755).unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    let id = tx.base().lookup(child, b"long-name").await.unwrap();
+    assert_eq!(tx.base().lookup(id, b"..").await, Ok(child));
+    assert_eq!(tx.lookup(root, b"alias"), tx.lookup(root, b"tree"));
+    assert_eq!(tx.metadata(file).unwrap().nlink, 2);
+}
+
+#[tokio::test]
 async fn mounted_default_changes_and_moves_never_retarget_live_handles() {
     let dir = tempfile::tempdir().unwrap();
     let image = fresh(dir.path());

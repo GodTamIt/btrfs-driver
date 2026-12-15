@@ -386,6 +386,38 @@ impl Names {
         Ok(new_items)
     }
 
+    /// An exchange keeps both names and directory indexes in place. Only
+    /// inode backreference buckets can grow, shrink, appear or disappear.
+    pub(super) fn check_exchange(
+        &self,
+        left: (u64, &[u8], Link),
+        right: (u64, &[u8], Link),
+        capacity: usize,
+    ) -> Result<usize> {
+        let mut changes = BTreeMap::<Order, isize>::new();
+        for ((from, name, link), (to, new, _)) in [(left, right), (right, left)] {
+            if link.root_offset.is_none() {
+                let key = |parent| (link.number, KeyType::InodeRef as u8, parent);
+                *changes.entry(key(from)).or_default() -=
+                    (size_of::<InodeRef>() + name.len()) as isize;
+                *changes.entry(key(to)).or_default() +=
+                    (size_of::<InodeRef>() + new.len()) as isize;
+            }
+        }
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for (key, change) in changes {
+            let old = self.buckets.get(&key).copied().unwrap_or_default();
+            let new = old.checked_add_signed(change).ok_or(Error::Corrupt)?;
+            if new > capacity {
+                return Err(WriteError::NoSpace);
+            }
+            added += usize::from(old == 0);
+            removed += usize::from(new == 0);
+        }
+        Ok(added.saturating_sub(removed))
+    }
+
     /// Nested root links have a hash record and index, but no inode backref
     /// in the containing tree. The root tree carries the two references.
     pub(super) fn check_root(&self, parent: u64, name: &[u8], capacity: usize) -> Result<usize> {
@@ -422,7 +454,7 @@ impl Names {
             self.directories.entry(link.number).or_default().parent = parent;
         }
         if let Some(dir) = self.directories.get_mut(&parent) {
-            dir.last = link.index;
+            dir.last = dir.last.max(link.index);
             dir.entries.insert(name.to_vec(), link);
             self.count += 1;
         }

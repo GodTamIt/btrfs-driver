@@ -624,13 +624,20 @@ impl Filesystem for Image {
         reply: ReplyEmpty,
     ) {
         let result = self.namespace(req, async |handles| {
-            if !RenameFlags::RENAME_NOREPLACE.contains(flags) {
-                return Err(Errno::EINVAL);
-            }
             let parent = self.inode(parent);
             let new_parent = self.inode(new_parent);
             let name = name.as_bytes();
             let new_name = new_name.as_bytes();
+            if flags == RenameFlags::RENAME_EXCHANGE {
+                return self
+                    .volume
+                    .exchange(parent, name, new_parent, new_name)
+                    .await
+                    .map_err(write_errno);
+            }
+            if !RenameFlags::RENAME_NOREPLACE.contains(flags) {
+                return Err(Errno::EINVAL);
+            }
             let replace = flags.is_empty();
             if replace {
                 match self.volume.lookup(new_parent, new_name).await {

@@ -79,6 +79,22 @@ impl Catalog {
             .ok_or(Error::NotFound.into())
     }
 
+    fn check_move(&self, link: Link, mut to: u64) -> Result<()> {
+        if link.root_offset.is_none() && link.kind == Kind::Directory {
+            loop {
+                if to == link.number {
+                    return Err(WriteError::InvalidInput);
+                }
+                let parent = self.names.directory(to)?.parent;
+                if parent == to {
+                    break;
+                }
+                to = parent;
+            }
+        }
+        Ok(())
+    }
+
     fn decrement(&self, entry: Link, time: Time) -> Result<InodeItem> {
         if entry.kind == Kind::Directory && !self.names.directory(entry.number)?.entries.is_empty()
         {
@@ -426,6 +442,79 @@ impl Transaction {
         Ok(())
     }
 
+    /// Atomically exchanges the targets of two existing names. The targets
+    /// can have different kinds, including nonempty directories. The handles,
+    /// open references and link counts of both objects stay unchanged.
+    ///
+    /// # Errors
+    /// Rejects invalid or missing names, moves into descendants, snapshot
+    /// stubs, protected objects and oversized packed references.
+    pub fn exchange(
+        &mut self,
+        parent: InodeId,
+        name: &[u8],
+        other_parent: InodeId,
+        other_name: &[u8],
+    ) -> Result<()> {
+        let a = self.number(parent)?;
+        let b = self.number(other_parent)?;
+        let first = self.catalog.find(a, name)?;
+        let second = self.catalog.find(b, other_name)?;
+        if first.stub || second.stub {
+            return Err(WriteError::Unsupported);
+        }
+        if self.catalog.names.target(first) == self.catalog.names.target(second) {
+            return Ok(());
+        }
+        self.catalog.check_move(first, b)?;
+        self.catalog.check_move(second, a)?;
+        self.check_items(self.catalog.names.check_exchange(
+            (a, name, first),
+            (b, other_name, second),
+            self.item_capacity(),
+        )?)?;
+        let time = now()?;
+        let generation = self.catalog.generation() + 1;
+        let dir = self.catalog.parent_update(a, 0, 0, time)?;
+        let other = (a != b)
+            .then(|| self.catalog.parent_update(b, 0, 0, time))
+            .transpose()?;
+        let changed = |link: Link| {
+            link.root_offset
+                .is_none()
+                .then(|| self.catalog.changed(link.number, time))
+                .transpose()
+        };
+        let left = changed(first)?;
+        let right = changed(second)?;
+        self.catalog.save(a, dir);
+        if let Some(dir) = other {
+            self.catalog.save(b, dir);
+        }
+        self.catalog.names.detach(a, name);
+        self.catalog.names.detach(b, other_name);
+        for (to, target, index, link, inode) in [
+            (a, name, first.index, second, right),
+            (b, other_name, second.index, first, left),
+        ] {
+            if let Some(item) = inode {
+                self.catalog.save(link.number, item);
+            } else {
+                self.catalog.link_root(to, target, link.number, index);
+            }
+            self.catalog.names.insert(
+                to,
+                target,
+                Link {
+                    generation,
+                    index,
+                    ..link
+                },
+            );
+        }
+        Ok(())
+    }
+
     /// Moves one name, replacing a compatible destination atomically. Two
     /// names for the same inode are a no-op. Neither endpoint follows links.
     ///
@@ -466,19 +555,7 @@ impl Transaction {
                 .into());
             }
         }
-        if !root && source.kind == Kind::Directory {
-            let mut cursor = to;
-            loop {
-                if cursor == source.number {
-                    return Err(WriteError::InvalidInput);
-                }
-                let parent = self.catalog.names.directory(cursor)?.parent;
-                if parent == cursor {
-                    break;
-                }
-                cursor = parent;
-            }
-        }
+        self.catalog.check_move(source, to)?;
         let index = destination.next_index()?;
         let mut removed = vec![(from, source.number, old_name)];
         if let Some(entry) = replaced {

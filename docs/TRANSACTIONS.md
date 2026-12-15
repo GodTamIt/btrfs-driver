@@ -17,7 +17,7 @@ and remove files and directories, with different host constraints.
 
 - [FUSE](../crates/btrfs-fuse/README.md): `--write` accepts images and explicit
   Linux block devices. Repeat `--member` for all other members. It supports file and directory creation,
-  hard links, symbolic links, rename with or without replacement, unlink,
+  hard links, symbolic links, rename with or without replacement, exchange, unlink,
   empty directory removal, Unix metadata, POSIX ACLs and `user.*` attribute
   changes. Open regular files survive unlink and rename replacement. The
   mount rejects removal or replacement of an open directory.
@@ -115,7 +115,9 @@ async fn branch(image: &std::path::Path) -> Result<u64, WriteError> {
 ```
 
 Use `create_subvolume(parent, name, uid, gid, mode)` for an empty tree.
-`rename` updates both root references without renumbering the tree. It
+`exchange` swaps two existing entries without dropping either object. It can
+swap a file with a nonempty directory, but neither directory can become its
+own ancestor. `rename` updates both root references without renumbering the tree. It
 cannot replace another root or move a snapshot stub. `delete_subvolume`
 removes the named tree and **all its files**. It rejects the default root
 and trees containing live subvolumes. `set_subvolume_read_only` changes

@@ -210,6 +210,24 @@ fn write_files_and_names_then_reopen() -> Result<()> {
 
         let dir = root.join("work");
         fs::create_dir(&dir)?;
+        let moved = root.join("exchanged");
+        let slot = dir.join("slot");
+        fs::create_dir(&slot)?;
+        fs::write(slot.join("child"), b"inside")?;
+        let held = File::create_new(&moved)?;
+        held.write_all_at(b"outside", 0)?;
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &moved,
+            rustix::fs::CWD,
+            &slot,
+            rustix::fs::RenameFlags::EXCHANGE,
+        )?;
+        assert_eq!(held.metadata()?.ino(), slot.metadata()?.ino());
+        assert_eq!(fs::read(&slot)?, b"outside");
+        assert_eq!(fs::read(moved.join("child"))?, b"inside");
+        fs::remove_file(&slot)?;
+        drop(held);
         let temp = dir.join(OsStr::from_bytes(b"draft-\xff"));
         let mut draft = File::create_new(&temp)?;
         draft.write_all(b"draft")?;
@@ -296,6 +314,7 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         assert_eq!(fs::read_link(root.join("alias"))?, Path::new("saved"));
         assert_eq!(fs::read(root.join("alias"))?, b"draft done");
         assert!(!root.join("work").try_exists()?);
+        assert_eq!(fs::read(root.join("exchanged/child"))?, b"inside");
         let data = File::open(root.join("sparse-write"))?;
         let clone = File::open(root.join("clone"))?;
         let mut prefix = [0; 5];
