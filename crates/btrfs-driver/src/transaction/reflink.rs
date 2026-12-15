@@ -1,6 +1,8 @@
 //! Direct data references across filesystem trees. Only written extents can
 //! be shared: a preallocation must remain private for first writes in place.
 
+pub(super) mod keyed;
+
 use std::ops::Range;
 
 use btrfs_diskformat::{
@@ -20,7 +22,7 @@ use super::{
 use crate::{Error, InodeId, storage::Logical};
 
 const REFERENCE: usize = 1 + size_of::<ExtentDataRef>();
-const MAX_DIRECT: usize = 16;
+const MAX_DIRECT: usize = 4096;
 
 /// Multiple file items cut from the same mapping share one backreference.
 /// A clone can move a later slice to byte zero; the base is modulo 2^64.
@@ -36,6 +38,45 @@ fn rank(file: FileId, offset: u64) -> u64 {
     low.update(&file.inode.to_le_bytes());
     low.update(&offset.to_le_bytes());
     (u64::from(high) << 31) ^ u64::from(!low.finalize())
+}
+
+fn hash(entry: &ExtentDataRef) -> u64 {
+    rank(
+        FileId {
+            tree: entry.root.get(),
+            inode: entry.objectid.get(),
+        },
+        entry.offset.get(),
+    )
+}
+
+/// Locate a mapping in the sorted list built from verified file extents.
+/// Do not rescan all existing mappings on each insertion into a busy extent.
+fn locate(bytes: &[u8], file: FileId, offset: u64) -> Result<(usize, Option<ExtentDataRef>)> {
+    let (entries, tail) = bytes.as_chunks::<REFERENCE>();
+    if entries.is_empty() || !tail.is_empty() {
+        return Err(Error::Corrupt.into());
+    }
+    let target = rank(file, offset);
+    let (mut left, mut right) = (0, entries.len());
+    while left < right {
+        let middle = (left + right) / 2;
+        let entry = reference(&entries[middle])?;
+        match hash(&entry).cmp(&target) {
+            std::cmp::Ordering::Greater => left = middle + 1,
+            std::cmp::Ordering::Less => right = middle,
+            std::cmp::Ordering::Equal => {
+                if entry.root.get() != file.tree
+                    || entry.objectid.get() != file.inode
+                    || entry.offset.get() != offset
+                {
+                    return Err(WriteError::Unsupported);
+                }
+                return Ok((size_of::<ExtentItem>() + middle * REFERENCE, Some(entry)));
+            }
+        }
+    }
+    Ok((size_of::<ExtentItem>() + left * REFERENCE, None))
 }
 
 fn references(bytes: &[u8], count: u64) -> Result<&[[u8; REFERENCE]]> {
@@ -100,44 +141,17 @@ impl Allocation {
         let existing = self.extents.get_mut(&key).ok_or(Error::Corrupt)?;
         let (mut header, refs) =
             ExtentItem::read_from_prefix(existing).map_err(|_| Error::Corrupt)?;
-        let entries = references(refs, header.refs.get())?;
-        let value = rank(file, offset);
-        let mut index = size_of::<ExtentItem>();
-        let mut matching = None;
-        for bytes in entries {
-            let mut entry = reference(bytes)?;
-            let hash = rank(
-                FileId {
-                    tree: entry.root.get(),
-                    inode: entry.objectid.get(),
-                },
-                entry.offset.get(),
-            );
-            if hash == value {
-                if entry.root.get() != file.tree
-                    || entry.objectid.get() != file.inode
-                    || entry.offset.get() != offset
-                {
-                    return Err(WriteError::Unsupported);
-                }
-                entry.count = entry
-                    .count
-                    .get()
-                    .checked_add(1)
-                    .ok_or(WriteError::NoSpace)?
-                    .into();
-                matching = Some(entry);
-                break;
-            }
-            if hash < value {
-                break;
-            }
-            index += REFERENCE;
-        }
-        if let Some(entry) = matching {
+        let (index, matching) = locate(refs, file, offset)?;
+        if let Some(mut entry) = matching {
+            entry.count = entry
+                .count
+                .get()
+                .checked_add(1)
+                .ok_or(WriteError::NoSpace)?
+                .into();
             existing[index + 1..index + REFERENCE].copy_from_slice(entry.as_bytes());
         } else {
-            if entries.len() >= MAX_DIRECT {
+            if refs.len() >= MAX_DIRECT * REFERENCE {
                 return Err(WriteError::Unsupported);
             }
             let entry = ExtentDataRef {
@@ -169,18 +183,8 @@ impl Allocation {
         let key = (addr.0, KeyType::ExtentItem as u8, len);
         let item = self.extents.get_mut(&key).ok_or(Error::Corrupt)?;
         let (mut header, refs) = ExtentItem::read_from_prefix(item).map_err(|_| Error::Corrupt)?;
-        let mut found = None;
-        for (index, bytes) in references(refs, header.refs.get())?.iter().enumerate() {
-            let entry = reference(bytes)?;
-            if entry.root.get() == file.tree
-                && entry.objectid.get() == file.inode
-                && entry.offset.get() == offset
-            {
-                found = Some((size_of::<ExtentItem>() + index * REFERENCE, entry));
-                break;
-            }
-        }
-        let (start, mut entry) = found.ok_or(Error::Corrupt)?;
+        let (start, matching) = locate(refs, file, offset)?;
+        let mut entry = matching.ok_or(Error::Corrupt)?;
         if header.refs.get() == 1 {
             self.extents.remove(&key);
             return Ok(true);
@@ -289,7 +293,7 @@ impl Remap {
     }
 
     /// Stage reference changes privately. Releasing overwritten mappings first
-    /// leaves room to replace a reference even at the inline reference limit.
+    /// leaves room to replace a reference even at the mapping limit.
     fn apply(self, tx: &mut Transaction, preserve_mtime: bool) -> Result<()> {
         let catalog = &tx.catalog;
         let mut inode = catalog.changed(self.dst, now()?)?;

@@ -333,6 +333,7 @@ impl Catalog {
         if quotas.is_none() && sb.incompat_flags.get() & IncompatFlags::SIMPLE_QUOTA.bits() != 0 {
             return Err(WriteError::Unsupported);
         }
+        super::reflink::keyed::normalize(&mut extents)?;
         let rewrite = uses.verify(&filesystems, &live, &mut extents)?;
         if rewrite.contains(&selected) {
             original.insert(selected, Vec::new());

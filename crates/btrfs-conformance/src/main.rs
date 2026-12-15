@@ -15,6 +15,25 @@ fn main() -> Result<()> {
         return btrfs_conformance::check_members(&args.collect::<Vec<_>>());
     }
     #[cfg(target_os = "linux")]
+    if action == "guest-reflinks" && args.len() == 0 {
+        if !std::fs::read_to_string("/proc/cmdline")?
+            .trim_end()
+            .ends_with(" -- fuse-mixed 1")
+        {
+            return Err("expected the private mixed-group guest".into());
+        }
+        let dir = Path::new("/busy/reflinks");
+        std::fs::create_dir(dir)?;
+        let mut source = std::fs::File::create_new(dir.join("source"))?;
+        std::io::Write::write_all(&mut source, &[0x41; 8192])?;
+        source.sync_all()?;
+        for index in 0..200 {
+            let dest = std::fs::File::create_new(dir.join(index.to_string()))?;
+            rustix::fs::ioctl_ficlone(&dest, &source)?;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
     if action == "guest-receive" && args.len() == 0 {
         if !std::fs::read_to_string("/proc/cmdline")?
             .trim_end()

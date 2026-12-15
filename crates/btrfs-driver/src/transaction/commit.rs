@@ -158,6 +158,7 @@ impl Layout {
             } else {
                 allocation.extents.extend(groups);
             }
+            super::reflink::keyed::encode(&mut allocation.extents, node)?;
             trees.insert(
                 EXTENT_TREE_OBJECTID,
                 TreeImage::pack(format.encode(allocation.extents, node)?, node)?,

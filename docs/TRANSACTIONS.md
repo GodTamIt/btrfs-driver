@@ -135,7 +135,8 @@ trees into private metadata blocks. It checks the physical leaf and data
 references first, including parent-address references left by a deleted
 source. This may require extra metadata space even for a small edit. An
 unchanged read-only sibling retains its contents, UUID and change time.
-Shared internal nodes and keyed backreferences remain unsupported.
+Root references to shared leaves and parent-address references to data may
+be inline or keyed. Shared internal nodes remain unsupported.
 
 These management operations are Rust APIs,
 not Linux Btrfs ioctls on the FUSE mount.
@@ -240,9 +241,11 @@ attributes. A subsequent write through either inode is private. Removing
 one reference leaves the others and their checksums in place.
 
 Use a source without unwritten extents. Both files must be eligible for
-writes. Written extents may be sliced and have up to 16 distinct inline
-direct references across trees. Multiple slices of one mapping contribute
-to a shared reference count. Keyed backreferences and hash collisions are
+writes. Written extents may be sliced and have up to 4,096 distinct direct
+references across trees, subject to the aggregate tree limits. Multiple
+slices of one mapping contribute to a shared reference count. References
+that exceed the inline budget use separate extent-tree items. Their keys
+must match the hash of the root, inode and mapping offset. Collisions are
 unsupported. Partial writes, punches and truncation preserve
 unaffected sectors of uncompressed mappings without copying them. The whole
 allocation stays charged to the filesystem until the last slice is removed.

@@ -41,6 +41,50 @@ fn fresh(dir: &Path) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+async fn keyed_data_references_survive_snapshot_deletion_and_collapse_to_one_owner() {
+    use btrfs_driver::QgroupId;
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.set_quotas_enabled(true).unwrap();
+    let root = tx.base().root();
+    let source = tx.create_file(root, b"source", 1, 2, 0o600).await.unwrap();
+    tx.write(source, 0, &[0x61; 16384]).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    for index in 0..320 {
+        let file = tx
+            .create_file(root, index.to_string().as_bytes(), 1, 2, 0o600)
+            .await
+            .unwrap();
+        tx.clone_file(source, file).unwrap();
+    }
+    let snapshot = tx.snapshot(5, root, b"backup", true).unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let quotas = tx.base().quotas().await.unwrap().unwrap();
+    for id in [5, snapshot] {
+        let group = &quotas.groups[&QgroupId::new(0, id).unwrap()];
+        assert_eq!(group.referenced - group.exclusive, 16384);
+    }
+    tx.delete_subvolume(root, b"backup").unwrap();
+    for index in 0..320 {
+        tx.unlink(root, index.to_string().as_bytes()).unwrap();
+    }
+    tx.commit().await.unwrap();
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    let quotas = tx.base().quotas().await.unwrap().unwrap();
+    let group = &quotas.groups[&QgroupId::new(0, 5).unwrap()];
+    assert_eq!(group.referenced, group.exclusive);
+    assert_eq!(
+        tx.base().read_bytes(source, 0, 16384).await.unwrap()[..],
+        [0x61; 16384]
+    );
+}
+
+#[tokio::test]
 async fn quota_queries_distinguish_an_absent_tree_from_format_time_accounting() {
     let dir = tempfile::tempdir().unwrap();
     let image = fresh(dir.path());

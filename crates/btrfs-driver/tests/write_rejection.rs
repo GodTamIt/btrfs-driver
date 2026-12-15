@@ -451,6 +451,46 @@ async fn divergent_root_leaf_copies() {
 }
 
 #[tokio::test]
+async fn a_keyed_backreference_must_be_indexed_by_its_own_mapping_hash() {
+    let image = Image::new().await;
+    let mut tx = Transaction::open_image(image.file.path()).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"source", 1, 2, 0o600).await.unwrap();
+    tx.write(file, 0, &[0x73; 8192]).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(image.file.path()).await.unwrap();
+    for index in 0..64 {
+        let clone = tx
+            .create_file(root, index.to_string().as_bytes(), 1, 2, 0o600)
+            .await
+            .unwrap();
+        tx.clone_file(file, clone).unwrap();
+    }
+    tx.commit().await.unwrap();
+    let image = Image::load(image.file).await;
+    image
+        .reject(&image.tree_leaves(EXTENT_TREE_OBJECTID), |leaf| {
+            // Keep every reference, count and key ordering intact. Only a reader
+            // checking the hash can detect that the mapping is now unreachable.
+            let (header, body) = Header::try_mut_from_prefix(leaf).unwrap();
+            assert_eq!(header.level, 0);
+            let count = header.num_items.get() as usize;
+            let items = <[Item]>::mut_from_bytes(&mut body[..count * size_of::<Item>()]).unwrap();
+            let pair = items
+                .windows(2)
+                .position(|pair| {
+                    pair[0].key.key_type == KeyType::ExtentDataRef as u8
+                        && pair[1].key.key_type == KeyType::ExtentDataRef as u8
+                        && pair[0].key.offset.get() + 1 < pair[1].key.offset.get()
+                })
+                .unwrap();
+            let key = &mut items[pair].key;
+            key.offset = (key.offset.get() + 1).into();
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn an_unset_device_extent_uuid_does_not_authorize_a_conflicting_identity() {
     use btrfs_diskformat::{DevExtent, constants::DEV_TREE_OBJECTID};
     let image = Image::new().await;

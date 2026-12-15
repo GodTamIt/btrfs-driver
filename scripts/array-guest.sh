@@ -351,6 +351,7 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     printf 'original' > /busy/file
     ln /busy/file /busy/alias
     if [ "$profile" = fuse-mixed ]; then
+        btrfs-conformance guest-reflinks
         mkdir /busy/aliases
         for i in $(seq 1 32); do ln /busy/file "/busy/aliases/$(printf '%0180d' "$i")"; done
     fi
@@ -388,6 +389,10 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
         btrfs inspect-internal dump-tree -t free-space /dev/vda > /space
         grep 'FREE_SPACE_BITMAP' /space
     fi
+    if [ "$profile" = fuse-mixed ]; then
+        btrfs inspect-internal dump-tree -t extent /dev/vda > /backrefs
+        grep -m1 ' EXTENT_DATA_REF ' /backrefs
+    fi
     btrfs inspect-internal dump-tree -t chunk /dev/vda > /oldchunks
     start_fuse /dev/vda
     if [ "$profile" = fuse-write ]; then
@@ -407,6 +412,8 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     [ "$(cat /mnt/file)" = 'updated data' ]
     if [ "$profile" = fuse-mixed ]; then
         [ "$(cat "/mnt/aliases/$(printf '%0180d' 32)")" = 'updated data' ]
+        rm /mnt/reflinks/0
+        printf 'private' > /mnt/reflinks/199
         rm "/mnt/aliases/$(printf '%0180d' 30)"
         ln /mnt/file "/mnt/aliases/$(printf '%0180d' 33)"
     fi
@@ -446,6 +453,13 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     btrfs check --readonly --check-data-csum /dev/vda
     mount -t btrfs -o "$options,noatime" /dev/vda /mnt
     cmp /grown /mnt/grown
+    if [ "$profile" = fuse-mixed ]; then
+        cmp /mnt/reflinks/source /mnt/reflinks/198
+        [ "$(cat /mnt/reflinks/199)" = private ]
+        [ ! -e /mnt/reflinks/0 ]
+        rm /mnt/reflinks/198
+        printf 'Linux' > /mnt/reflinks/1
+    fi
     printf 'Linux' >> /mnt/grown
     printf 'Linux' >> /grown
     umount /mnt
