@@ -97,13 +97,14 @@ struct Layout {
 impl Layout {
     /// Allocating an extent-tree leaf adds its own backreference and can
     /// split a free-space item. Start each attempt from the same free pool.
-    /// A cycle or exhausted budget fails before publication.
+    /// Return `None` only for a metadata reservation failure. Extra space
+    /// cannot fix a cycle, an oversized item or a missing SYSTEM reservation.
     fn solve(
-        base: Allocation,
+        base: &Allocation,
         store: &Store,
         generation: u64,
         trees: &mut BTreeMap<u64, Vec<Leaf>>,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         let node = store.node_size as usize;
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..16 {
@@ -131,14 +132,17 @@ impl Layout {
                                 pointer.generation.get(),
                             )
                         } else {
-                            (
-                                allocation.reserve(
-                                    AllocationType::from_bits_retain(class),
-                                    node as u64,
-                                    node as u64,
-                                )?,
-                                generation,
-                            )
+                            let addr = match allocation.reserve(
+                                AllocationType::from_bits_retain(class),
+                                node as u64,
+                                node as u64,
+                            ) {
+                                Err(WriteError::NoSpace) if owner != CHUNK_TREE_OBJECTID => {
+                                    return Ok(None);
+                                }
+                                result => result?,
+                            };
+                            (addr, generation)
                         };
                         allocation.metadata(addr, owner, written, level as u8)?;
                         addresses.push(addr);
@@ -159,7 +163,7 @@ impl Layout {
             );
             trees.insert(FREE_SPACE_TREE_OBJECTID, TreeImage::pack(free, node)?);
             if trees.values().map(Vec::len).eq(shape) {
-                return Ok(Self { reservations, used });
+                return Ok(Some(Self { reservations, used }));
             }
         }
         Err(WriteError::NoSpace)
@@ -201,8 +205,6 @@ impl Catalog {
         for (number, data) in edits {
             self.replace(store, &mut plan, number, data, time)?;
         }
-        let expanded = self.physical.expanded.take();
-        let store = expanded.as_deref().unwrap_or(store);
         let sb = SuperBlock::try_read_from_bytes(&self.primary).map_err(|_| Error::Corrupt)?;
         let node = sb.nodesize.get() as usize;
         // A checksum run must leave room to split the item at both ends.
@@ -228,19 +230,6 @@ impl Catalog {
         if self.separate_groups {
             trees.insert(BLOCK_GROUP_TREE_OBJECTID, Vec::new());
         }
-        if expanded.is_some() {
-            for key in self.physical.blocks {
-                self.allocation.extents.remove(&key).ok_or(Error::Corrupt)?;
-            }
-            trees.insert(
-                CHUNK_TREE_OBJECTID,
-                TreeImage::pack(self.physical.chunks, node)?,
-            );
-            trees.insert(
-                DEV_TREE_OBJECTID,
-                TreeImage::pack(self.physical.devices, node)?,
-            );
-        }
         if self.subvolumes.uuid_dirty {
             for key in self.subvolumes.uuid_blocks {
                 self.allocation.extents.remove(&key).ok_or(Error::Corrupt)?;
@@ -258,9 +247,38 @@ impl Catalog {
                 trees.insert(owner, TreeImage::pack(branch.files, node)?);
             }
         }
-        let parity_space = std::mem::take(&mut self.allocation.parity_space);
-        let Layout { reservations, used } =
-            Layout::solve(self.allocation, store, generation, &mut trees)?;
+        let layout = if self.physical.expanded.is_some() {
+            None
+        } else {
+            Layout::solve(&self.allocation, store, generation, &mut trees)?
+        };
+        if layout.is_none() && self.physical.expanded.is_none() {
+            self.physical.grow(
+                store,
+                &self.primary,
+                &mut self.allocation,
+                AllocationType::METADATA,
+            )?;
+        }
+        let store = self.physical.expanded.as_deref().unwrap_or(store);
+        let Layout { reservations, used } = if let Some(layout) = layout {
+            layout
+        } else {
+            for key in self.physical.blocks {
+                self.allocation.extents.remove(&key).ok_or(Error::Corrupt)?;
+            }
+            trees.insert(
+                CHUNK_TREE_OBJECTID,
+                TreeImage::pack(self.physical.chunks, node)?,
+            );
+            trees.insert(
+                DEV_TREE_OBJECTID,
+                TreeImage::pack(self.physical.devices, node)?,
+            );
+            Layout::solve(&self.allocation, store, generation, &mut trees)?
+                .ok_or(WriteError::NoSpace)?
+        };
+        let parity_space = self.allocation.parity_space;
         for (owner, blocks) in &reservations {
             if super::subvolumes::filesystem(*owner) {
                 fs_blocks += blocks.len();
@@ -646,12 +664,9 @@ impl super::Transaction {
         ))
         .await?;
         if grew {
-            prior.physical.append(&old_volume.data.store, &old)?;
-            if prior.physical.chunks != catalog.physical.chunks
-                || prior.physical.devices != catalog.physical.devices
-            {
-                return Err(Error::Corrupt.into());
-            }
+            prior
+                .physical
+                .verify_append(&old_volume.data.store, &old, &catalog.physical)?;
         }
         drop(prior);
         drop(old_volume);

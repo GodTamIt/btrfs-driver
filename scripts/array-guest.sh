@@ -208,10 +208,14 @@ if [ "$profile" = fuse-subvolume ]; then
     printf 'VERIFIED %s\n' "$profile"
     exit 0
 fi
-if [ "$profile" = fuse-write ]; then
+if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ]; then
     [ "$count" = 1 ] && [ -c /dev/fuse ] || exit 1
     mkdir /busy
-    mkfs.btrfs -K -d single -m dup /dev/vda
+    if [ "$profile" = fuse-mixed ]; then
+        mkfs.btrfs -K -M -s 4096 -n 4096 -d single -m single /dev/vda
+    else
+        mkfs.btrfs -K -d single -m dup /dev/vda
+    fi
     mount -t btrfs -o nodiscard /dev/vda /busy
     printf 'original' > /busy/file
     ln /busy/file /busy/alias

@@ -688,7 +688,12 @@ impl Catalog {
                 .reserve(AllocationType::DATA, len, store.sector)
             {
                 Err(WriteError::NoSpace) => {
-                    self.grow_data(store)?;
+                    self.physical.grow(
+                        store,
+                        &self.primary,
+                        &mut self.allocation,
+                        AllocationType::DATA,
+                    )?;
                     self.allocation
                         .reserve(AllocationType::DATA, len, store.sector)
                 }

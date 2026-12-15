@@ -686,6 +686,83 @@ async fn sparse_runs_survive_partial_punch_truncate_and_reextension() {
 }
 
 #[tokio::test]
+#[ignore = "holds more than 32 MiB of live filesystem metadata"]
+async fn metadata_only_growth_can_publish_and_recover_a_larger_tree() {
+    use std::os::unix::fs::FileExt;
+
+    use btrfs_diskformat::SuperBlock;
+    use btrfs_driver::{Mount, SuperblockLocation};
+    use zerocopy::TryFromBytes;
+    let (_dir, image) = fixture(&["-s", "4096", "-n", "65536", "-d", "single"]);
+    let disk = File::options().read(true).write(true).open(&image).unwrap();
+    let mirror = SuperblockLocation::candidates(disk.metadata().unwrap().len())
+        .nth(1)
+        .unwrap()
+        .byte_offset();
+    let mut before = [0; SuperblockLocation::BYTE_LEN];
+    let mut grew = false;
+    for batch in 0..3 {
+        disk.read_exact_at(&mut before, mirror).unwrap();
+        let mut tx = Transaction::open_image(&image).await.unwrap();
+        let root = tx.base().root();
+        for n in 0..180 {
+            let file = tx
+                .create_file(
+                    root,
+                    format!("metadata-{batch}-{n}").as_bytes(),
+                    1,
+                    2,
+                    0o600,
+                )
+                .await
+                .unwrap();
+            tx.set_xattr(file, b"user.large", &vec![n as u8; 34000])
+                .unwrap();
+        }
+        let generation = tx.commit().await.unwrap();
+        let mut after = [0; SuperblockLocation::BYTE_LEN];
+        disk.read_exact_at(&mut after, mirror).unwrap();
+        let current = SuperBlock::try_read_from_bytes(&after).unwrap();
+        if current.chunk_root_generation.get() == generation {
+            grew = true;
+            disk.write_all_at(&before, mirror).unwrap();
+            assert_eq!(Mount::repair_mirrors(&image).await.unwrap(), generation);
+        }
+    }
+    assert!(grew);
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    for batch in 0..3 {
+        let file = tx
+            .lookup(tx.base().root(), format!("metadata-{batch}-179").as_bytes())
+            .unwrap();
+        assert_eq!(
+            tx.get_xattr(file, b"user.large").unwrap().unwrap(),
+            vec![179; 34000]
+        );
+    }
+}
+
+#[tokio::test]
+async fn mixed_growth_preserves_space_for_the_allocation_indexes() {
+    use btrfs_driver::Mount;
+    for profile in ["single", "dup"] {
+        let (_dir, image) = fixture(&[
+            "-M", "-s", "4096", "-n", "4096", "-O", "no-holes", "-m", profile, "-d", profile,
+        ]);
+        let mount = Mount::open_path(&image).await.unwrap();
+        let file = mount.lookup(mount.root(), b"hello").await.unwrap();
+        let free = mount.available_data_bytes();
+        mount.preallocate(file, 1 << 20, free, false).await.unwrap();
+        assert!(mount.available_data_bytes() > 1 << 20);
+        drop(mount);
+        check(&image);
+        let tx = Transaction::open_image(&image).await.unwrap();
+        assert_eq!(tx.metadata(file).unwrap().size, (1 << 20) + free);
+    }
+}
+
+#[tokio::test]
 async fn data_growth_publishes_the_new_mapping_and_recovers_an_interrupted_mirror() {
     use std::os::unix::fs::FileExt;
 

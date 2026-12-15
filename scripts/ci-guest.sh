@@ -30,7 +30,7 @@ fixtures "$BTRFS_ARRAYS"
 cargo test --locked -p btrfs-driver --test arrays --test write_rejection -- --ignored 2>&1 | tee "$output/arrays.log"
 
 BTRFS_GUEST_FUSE="${CARGO_TARGET_DIR:-target}/debug/btrfs-fuse" fixtures "$output/block-write" \
-    fuse-write fuse-subvolume fuse-raid0 fuse-raid1 fuse-raid10 fuse-raid1c3 fuse-raid1c4 fuse-raid5 fuse-raid6
+    fuse-write fuse-mixed fuse-subvolume fuse-raid0 fuse-raid1 fuse-raid10 fuse-raid1c3 fuse-raid1c4 fuse-raid5 fuse-raid6
 
 export BTRFS_FUZZ_STEPS=64
 BTRFS_FUZZ_SEED=0 fixtures "$output/zstd-0" fuzz-zstd

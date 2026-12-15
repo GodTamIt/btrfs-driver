@@ -322,17 +322,19 @@ applies the caller's umask only when there is no template.
   without `NO_HOLES` and shared or sliced reservations prevent the corresponding
   edits or writable open. Access ACLs change only on explicit ACL or mode edits.
 
-## Data chunk growth
+## Chunk growth
 
-When a data run cannot fit in an existing group, the writer can append one
-new data chunk in the same transaction. This requires separate data and
-metadata groups and a uniform data profile. The new chunk uses the stripe
-order, width and redundancy of the highest-addressed data group. Each stripe
+When a data or metadata reservation cannot fit in an existing group, the
+writer can append one new chunk in the same transaction. This requires a
+uniform profile for the requested allocation class. Mixed groups can grow
+for either class. The new chunk uses the stripe order, width and redundancy
+of the highest-addressed group of that class. Each stripe
 uses a whole number of MiB after the last allocated extent on its member.
 The target is at most 32 MiB of logical space, or 1 MiB per data column for
 wider arrays. The smallest participating tail limits growth. This does not resize
 the filesystem, reuse gaps between chunks or change the system chunk array.
-Space for the replacement chunk and device trees must already be available.
+The new chunk tree must fit in the existing system groups. If the data
+and metadata classes both need separate new groups, the transaction fails.
 
 The planner verifies the expanded map and the device extent index before
 placing data. Each reader keeps the old map until publication. A failure to

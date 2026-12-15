@@ -78,7 +78,7 @@ do not establish that an operating system mounted the filesystem.
 | RAID6                   | ✅    | 🟡    | Recover despite a second bad stripe. Write P/Q only in complete free rows, up to 255 data stripes. |
 
 **All members are required at open.** FUSE and the Rust API can append a
-data chunk with the existing profile and stripe placement. [Write requirements](docs/TRANSACTIONS.md#eligibility-and-limits)
+chunk with the existing profile and stripe placement. [Write requirements](docs/TRANSACTIONS.md#eligibility-and-limits)
 apply to every profile. [Interrupted publication](docs/TRANSACTIONS.md#interrupted-publication)
 can leave the set unusable.
 The driver checks each candidate against
@@ -110,7 +110,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Grow and shrink multilevel trees. Retain unchanged filesystem and checksum leaves.                                         |
 | Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. One commit per mutation; 8 MiB data staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No cross-root moves.                    |
-| Space management               | 🟡     | Report free space and [append data chunks](docs/TRANSACTIONS.md#data-chunk-growth) on single devices and complete arrays. No profile conversion.                       |
+| Space management               | 🟡     | Report free space. [Grow data, metadata and mixed groups](docs/TRANSACTIONS.md#chunk-growth) on single devices and complete arrays.                       |
 | Reflinks and deduplication     | 🟡     | Clone aligned ranges via Rust or FUSE `copy_file_range`. Verify and deduplicate ranges via Rust. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |
 | Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition across all members. |
 | Tree log and replay            | ⬜     | A pending log prevents opening. No automatic repair or log replay.                                                                          |

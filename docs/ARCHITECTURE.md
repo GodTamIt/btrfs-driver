@@ -285,7 +285,7 @@ and never lends these sectors to a different file. Readers of the old generation
 still see zeros. An aborted reservation never reaches disk. Retired blocks
 become eligible for general reuse only in a subsequent generation.
 
-A failed data reservation can trigger [chunk growth](TRANSACTIONS.md#data-chunk-growth).
+A failed data or metadata reservation can trigger [chunk growth](TRANSACTIONS.md#chunk-growth).
 The planner attaches new device usage counters and a chunk map to the
 same exclusive leases, without
 changing the committed reader. It places the new chunk tree only in SYSTEM

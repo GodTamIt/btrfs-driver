@@ -1,17 +1,17 @@
-//! Append a data block group to unused member tails. Growth is
+//! Append a data, metadata or mixed block group to unused member tails. Growth is
 //! planned only after an actual contiguous allocation fails, so a compressed
 //! write or a first write to reserved sectors need not grow the filesystem.
 
 use std::collections::BTreeMap;
 
 use btrfs_diskformat::{
-    AllocationType, ChunkDynamic, DevExtent, DevItem, IncompatFlags, KeyType, SuperBlock,
-    constants::*,
+    AllocationType, Chunk, ChunkDynamic, DevExtent, DevItem, KeyType, SuperBlock, constants::*,
 };
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
 use super::{
     Result, WriteError,
+    allocation::Allocation,
     trees::{Catalog, Records, key, verify_devices},
 };
 use crate::{
@@ -32,16 +32,19 @@ pub(super) struct Index {
 impl Index {
     /// Reproduce the same append during interrupted publication recovery.
     /// Any failure discards the entire planning view before device submission.
-    pub(super) fn append(&mut self, store: &Store, sb: &SuperBlock) -> Result<(Logical, u64)> {
+    fn append(
+        &mut self,
+        store: &Store,
+        sb: &SuperBlock,
+        class: AllocationType,
+    ) -> Result<(Logical, u64)> {
         const MIB: u64 = 1 << 20;
-        if self.expanded.is_some()
-            || sb.incompat_flags.get() & IncompatFlags::MIXED_GROUPS.bits() != 0
-        {
+        if self.expanded.is_some() {
             return Err(WriteError::NoSpace);
         }
         let mut logical = 0;
         let mut tails = BTreeMap::<DeviceId, u64>::new();
-        let mut data = None;
+        let mut source = None;
         for (start, len, flags) in store.storage.groups() {
             logical = logical.max(start.0 + len);
             let (stripes, span) = store.storage.stripes(start)?;
@@ -49,14 +52,14 @@ impl Index {
                 let end = tails.entry(stripe.device).or_insert(MIB);
                 *end = (*end).max(stripe.offset + span);
             }
-            if flags & AllocationType::DATA.bits() != 0 {
-                if data.is_some_and(|(_, previous, _)| previous != flags) {
+            if flags & class.bits() != 0 {
+                if source.is_some_and(|(_, previous, _)| previous != flags) {
                     return Err(WriteError::Unsupported);
                 }
-                data = Some((start, flags, len / span));
+                source = Some((start, flags, len / span));
             }
         }
-        let (template, _, width) = data.ok_or(WriteError::NoSpace)?;
+        let (template, _, width) = source.ok_or(WriteError::NoSpace)?;
         let align = |n: u64| n.checked_next_multiple_of(MIB).ok_or(WriteError::NoSpace);
         let start = align(logical)?;
         // Preserve column order and redundancy. DUP consumes two disjoint
@@ -143,6 +146,43 @@ impl Index {
         self.expanded = Some(Box::new(next));
         Ok((Logical(start), len))
     }
+
+    /// The newest mapping identifies the group class, not the permitted
+    /// placement. Recompute all addresses and usage from the old generation.
+    pub(super) fn verify_append(
+        &mut self,
+        store: &Store,
+        sb: &SuperBlock,
+        new: &Index,
+    ) -> Result<()> {
+        let (_, bytes) = new.chunks.last_key_value().ok_or(Error::Corrupt)?;
+        let (chunk, _) = Chunk::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+        let class = if chunk.chunk_type.get() & AllocationType::DATA.bits() != 0 {
+            AllocationType::DATA
+        } else {
+            AllocationType::METADATA
+        };
+        self.append(store, sb, class)?;
+        if self.chunks != new.chunks || self.devices != new.devices {
+            return Err(Error::Corrupt.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn grow(
+        &mut self,
+        store: &Store,
+        primary: &[u8],
+        allocation: &mut Allocation,
+        class: AllocationType,
+    ) -> Result<()> {
+        let sb = SuperBlock::try_read_from_bytes(primary).map_err(|_| Error::Corrupt)?;
+        let (start, len) = self.append(store, &sb, class)?;
+        let next = self.expanded.as_deref().ok_or(Error::Corrupt)?;
+        // Preserve the reservation cursors of earlier writes in this plan.
+        let free = Records::from([((start.0, KeyType::FreeSpaceExtent as u8, len), Vec::new())]);
+        allocation.initialize(&next.storage, &free)
+    }
 }
 
 impl Catalog {
@@ -150,16 +190,6 @@ impl Catalog {
     /// publication plan can address the prospective stripes.
     pub(super) fn placement<'a>(&'a self, original: &'a Store) -> &'a Store {
         self.physical.expanded.as_deref().unwrap_or(original)
-    }
-
-    pub(super) fn grow_data(&mut self, store: &Store) -> Result<()> {
-        let sb = SuperBlock::try_read_from_bytes(&self.primary).map_err(|_| Error::Corrupt)?;
-        let (start, len) = self.physical.append(store, &sb)?;
-        let next = self.physical.expanded.as_deref().ok_or(Error::Corrupt)?;
-        // The existing reservation cursors already account for earlier
-        // writes in this transaction. Admit only the new logical interval.
-        let free = Records::from([((start.0, KeyType::FreeSpaceExtent as u8, len), Vec::new())]);
-        self.allocation.initialize(&next.storage, &free)
     }
 }
 
