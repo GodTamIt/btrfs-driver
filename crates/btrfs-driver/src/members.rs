@@ -39,6 +39,7 @@ impl Members {
             }
             let common: &SuperBlock = selected.get_or_insert(sb);
             if sb.fsid != common.fsid
+                || superblock::metadata_uuid(&sb) != superblock::metadata_uuid(common)
                 || sb.generation != common.generation
                 || sb.root != common.root
                 || sb.root_level != common.root_level
@@ -79,7 +80,7 @@ impl Members {
         let mut uuids = HashSet::new();
         let mut total = 0_u64;
         for (item, device) in records {
-            if item.fsid != sb.fsid {
+            if item.fsid != superblock::metadata_uuid(sb) {
                 return Err(Error::Corrupt);
             }
             total = total

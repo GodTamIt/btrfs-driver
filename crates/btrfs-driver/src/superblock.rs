@@ -67,6 +67,16 @@ impl SuperblockLocation {
     }
 }
 
+/// Identity in tree headers and device records. A lightweight UUID change
+/// replaces only the public FSID and leaves these records untouched.
+pub(crate) fn metadata_uuid(sb: &SuperBlock) -> [u8; 16] {
+    if sb.incompat_flags.get() & IncompatFlags::METADATA_UUID.bits() != 0 {
+        sb.metadata_uuid
+    } else {
+        sb.fsid
+    }
+}
+
 /// Selects the newest valid superblock and checks its features and geometry.
 /// Returns an error if copies of the same generation disagree.
 pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
@@ -97,7 +107,10 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
             continue;
         }
         if let Some(previous) = best {
-            if previous.fsid != copy.fsid || previous.dev_item.uuid != copy.dev_item.uuid {
+            if previous.fsid != copy.fsid
+                || metadata_uuid(&previous) != metadata_uuid(&copy)
+                || previous.dev_item.uuid != copy.dev_item.uuid
+            {
                 return Err(Error::Corrupt);
             }
             if previous.generation == copy.generation && body != bytes[BODY..] {
@@ -120,6 +133,7 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
         | IncompatFlags::EXTENDED_IREF
         | IncompatFlags::SKINNY_METADATA
         | IncompatFlags::NO_HOLES
+        | IncompatFlags::METADATA_UUID
         | IncompatFlags::SIMPLE_QUOTA
         | IncompatFlags::RAID1C34
         | IncompatFlags::RAID56;
@@ -134,7 +148,9 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
         || node < sector
         || node > 65536
         || node != sector && sb.incompat_flags.get() & IncompatFlags::MIXED_GROUPS.bits() != 0
-        || sb.dev_item.fsid != sb.fsid
+        || sb.fsid == [0; 16]
+        || sb.dev_item.fsid == [0; 16]
+        || sb.dev_item.fsid != metadata_uuid(&sb)
         || sb.dev_item.total_bytes.get() > device.len_bytes()
         || sb.dev_item.devid.get() == 0
         || sb.dev_item.total_bytes.get() == 0

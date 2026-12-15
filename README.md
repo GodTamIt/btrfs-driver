@@ -94,7 +94,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 
 | Feature                        | Status | Scope                                                                                                                                       |
 | ------------------------------ | :----: | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Superblocks and members        | ✅      | Select a verified generation across explicitly supplied members. No automatic device discovery.                                             |
+| Superblocks and members        | ✅      | Verify a common generation and both filesystem and metadata UUIDs. No automatic device discovery.                                             |
 | B-trees and cache              | ✅      | Exact, predecessor and range lookup. Verify ownership, key bounds, generation and checksums. Coalesce cache misses.                         |
 | Checksums                      | ✅      | CRC32C, xxHash64, SHA-256 and BLAKE2b-256 for data, metadata and superblocks. No unchecked data reads.                                      |
 | Files and directories          | ✅      | Raw byte names, lookup, `.` and `..`, enumeration, stable inode handles, partial reads and EOF.                                             |

@@ -67,6 +67,40 @@ fn shared_allocations(image: &Path, references: u64) -> usize {
 }
 
 #[tokio::test]
+async fn lightweight_uuid_changes_preserve_tree_identity_across_publication_and_recovery() {
+    use std::os::unix::fs::FileExt;
+
+    use btrfs_driver::{Mount, SuperblockLocation};
+
+    let (_dir, image) = fixture(&[]);
+    let original = Volume::open_image(&image).await.unwrap().uuid();
+    run(Command::new("btrfstune").arg("-m").arg(&image));
+    let disk = File::options().read(true).write(true).open(&image).unwrap();
+    let mirror = SuperblockLocation::candidates(disk.metadata().unwrap().len())
+        .nth(1)
+        .unwrap()
+        .byte_offset();
+    let mut before = [0; SuperblockLocation::BYTE_LEN];
+    disk.read_exact_at(&mut before, mirror).unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let public = tx.base().uuid();
+    assert_ne!(public, original);
+    let file = tx.lookup(tx.base().root(), b"large").unwrap();
+    tx.write(file, 8191, b"new").await.unwrap();
+    let generation = tx.commit().await.unwrap();
+    disk.write_all_at(&before, mirror).unwrap();
+    assert_eq!(Mount::repair_mirrors(&image).await.unwrap(), generation);
+    let volume = Volume::open_image(&image).await.unwrap();
+    assert_eq!(volume.uuid(), public);
+    let file = volume.lookup(volume.root(), b"large").await.unwrap();
+    assert_eq!(
+        &volume.read_bytes(file, 8190, 5).await.unwrap()[..],
+        b"\x07new\x07"
+    );
+    check(&image);
+}
+
+#[tokio::test]
 async fn special_nodes_and_symlink_aliases_preserve_identity_without_opening_streams() {
     use btrfs_driver::{Kind, Special};
     let (_dir, image) = fixture(&[]);

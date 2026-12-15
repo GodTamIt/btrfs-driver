@@ -51,6 +51,47 @@ fn mirrors(paths: &[PathBuf]) -> Vec<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn recovery_requires_the_public_uuid_even_when_metadata_identity_matches() {
+    use btrfs_diskformat::{IncompatFlags, SuperBlock, constants::CSUM_SIZE};
+    use crc::{CRC_32_ISCSI, Crc};
+    use zerocopy::TryFromBytes;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = format(dir.path(), "raid1", 2);
+    let set_uuid = |path: &Path, uuid| {
+        let disk = File::options().read(true).write(true).open(path).unwrap();
+        for at in SuperblockLocation::candidates(disk.metadata().unwrap().len()) {
+            let mut bytes = [0; SuperblockLocation::BYTE_LEN];
+            disk.read_exact_at(&mut bytes, at.byte_offset()).unwrap();
+            let sb = SuperBlock::try_mut_from_bytes(&mut bytes).unwrap();
+            sb.metadata_uuid = sb.dev_item.fsid;
+            sb.incompat_flags =
+                (sb.incompat_flags.get() | IncompatFlags::METADATA_UUID.bits()).into();
+            sb.fsid = uuid;
+            let sum = Crc::<u32>::new(&CRC_32_ISCSI).checksum(&bytes[CSUM_SIZE..]);
+            bytes[..4].copy_from_slice(&sum.to_le_bytes());
+            disk.write_all_at(&bytes, at.byte_offset()).unwrap();
+        }
+    };
+    for path in &paths {
+        set_uuid(path, [0x37; 16]);
+    }
+    let mut tx = Transaction::open_images(&paths).await.unwrap();
+    assert_eq!(tx.base().uuid(), [0x37; 16]);
+    tx.set_label("changed").unwrap();
+    tx.commit().await.unwrap();
+    assert!(Volume::scrub_paths(&paths).await.unwrap().is_clean());
+    set_uuid(&paths[1], [0x38; 16]);
+    let before = mirrors(&paths);
+    assert!(matches!(
+        OpenOptions::new().open_paths(&paths).await,
+        Err(Error::Corrupt)
+    ));
+    assert!(Mount::repair_paths(&paths).await.is_err());
+    assert_eq!(mirrors(&paths), before);
+}
+
+#[tokio::test]
 async fn striped_and_mirrored_publication_preserves_every_device_identity() {
     for (profile, count) in [
         ("raid0", 3),

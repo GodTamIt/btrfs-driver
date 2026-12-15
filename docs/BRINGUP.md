@@ -12,6 +12,9 @@ Opening a volume does not replay a log, perform repairs, or modify any member.
 - Supply each member once, in any order. Filesystem UUID, generation, roots,
   capacity, geometry, and bootstrap mappings must agree. Device IDs and UUIDs
   must be distinct. Missing members prevent opening even on a mirrored array.
+- With `METADATA_UUID`, tree headers and device records must match the
+  separate metadata UUID on every member. `Volume::uuid` still returns the
+  public filesystem UUID. Writes preserve both identities.
 - System, metadata, and data chunks can use different profiles. Supported
   profiles are SINGLE, DUP, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, RAID5,
   and RAID6. Mixed data/metadata chunks require `MIXED_GROUPS` and equal

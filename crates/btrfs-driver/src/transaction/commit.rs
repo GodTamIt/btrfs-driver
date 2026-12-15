@@ -510,7 +510,11 @@ impl History {
         let start = std::mem::offset_of!(SuperBlock, flags);
         let device = std::mem::offset_of!(SuperBlock, dev_item);
         let end = device + size_of::<btrfs_diskformat::DevItem>();
-        left[start..device] == right[start..device] && left[end..] == right[end..]
+        // The public FSID precedes bytenr and can differ from dev_item.fsid.
+        let fsid = std::mem::offset_of!(SuperBlock, fsid)..std::mem::offset_of!(SuperBlock, bytenr);
+        left[fsid.clone()] == right[fsid]
+            && left[start..device] == right[start..device]
+            && left[end..] == right[end..]
     }
 
     fn record(&mut self, bytes: Vec<u8>) -> Result<()> {

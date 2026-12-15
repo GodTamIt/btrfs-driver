@@ -211,7 +211,7 @@ pub(crate) struct Store {
     pub(crate) checksum: Checksum,
     /// Bytes per data sector.
     pub(crate) sector: u64,
-    fsid: [u8; 16],
+    metadata_uuid: [u8; 16],
     roots: Tree,
     /// Size of each complete leaf or internal node, in bytes.
     pub(crate) node_size: u32,
@@ -236,7 +236,7 @@ impl Store {
             writable_uuid: (mode == ReadMode::RequireAgreement).then(OnceLock::new),
             checksum: Checksum(sb.csum_type),
             sector: sb.sectorsize.get().into(),
-            fsid: sb.fsid,
+            metadata_uuid: crate::superblock::metadata_uuid(sb),
             roots: Tree::roots(sb),
             node_size,
             loads: crate::priority::Loads::new(),
@@ -354,7 +354,7 @@ impl Store {
             codecs: self.codecs.clone(),
             checksum: self.checksum,
             sector: self.sector,
-            fsid: self.fsid,
+            metadata_uuid: self.metadata_uuid,
             roots: self.roots.clone(),
             node_size: self.node_size,
             cache: None,
@@ -376,7 +376,7 @@ impl Store {
             .as_ref()
             .and_then(OnceLock::get)
             .ok_or(Error::Corrupt)?;
-        Ok((self.fsid, *chunks))
+        Ok((self.metadata_uuid, *chunks))
     }
 
     /// Confirms a surviving snapshot's ownership when its source no longer
@@ -488,7 +488,7 @@ impl Store {
                 }
             }
             expected
-                .decode(buf, self.fsid, referenced)
+                .decode(buf, self.metadata_uuid, referenced)
                 .ok()
                 .map(Arc::new)
         };
