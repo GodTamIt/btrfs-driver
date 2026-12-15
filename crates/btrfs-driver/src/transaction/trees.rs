@@ -338,6 +338,7 @@ impl Catalog {
         let checksums = Self::verify_data(
             &filesystems,
             sums,
+            &extents,
             &mut live,
             store,
             no_holes,

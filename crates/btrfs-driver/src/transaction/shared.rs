@@ -178,9 +178,6 @@ impl Blocks {
                 if extent.disk_bytenr.get() == 0 {
                     continue;
                 }
-                if extent.extent_type != FileExtentType::Regular {
-                    return Err(WriteError::Unsupported);
-                }
                 let allocation = (
                     extent.disk_bytenr.get(),
                     KeyType::ExtentItem as u8,

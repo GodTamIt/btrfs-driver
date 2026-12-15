@@ -340,26 +340,61 @@ async fn uuid_selection_never_follows_a_replacement_or_falls_back_to_the_default
 }
 
 #[tokio::test]
-async fn a_late_unwritten_extent_does_not_leave_partial_snapshot_references() {
+async fn writes_into_shared_reservations_leave_snapshot_bytes_and_holes_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let image = fresh(dir.path());
     let mut tx = Transaction::open_image(&image).await.unwrap();
     let root = tx.base().root();
     let file = tx.create_file(root, b"mixed", 1, 2, 0o600).await.unwrap();
     tx.write(file, 0, &[7; 8192]).await.unwrap();
-    tx.preallocate(file, 8192, 4096, false).await.unwrap();
+    tx.preallocate(file, 8192, 65536, false).await.unwrap();
     tx.commit().await.unwrap();
     let mut tx = Transaction::open_image(&image).await.unwrap();
-    assert_eq!(
-        tx.snapshot(5, root, b"copy", true),
-        Err(WriteError::Unsupported)
-    );
-    tx.create_subvolume(root, b"copy", 1, 2, 0o755).unwrap();
+    let copy = tx.snapshot(5, root, b"copy", true).unwrap();
+    let file = tx.lookup(root, b"mixed").unwrap();
+    tx.write(file, 16382, b"private").await.unwrap();
     tx.commit().await.unwrap();
     check(&image);
     let volume = Volume::open_image(&image).await.unwrap();
-    let empty = volume.lookup(root, b"copy").await.unwrap();
-    assert!(volume.entries(empty).await.unwrap().is_empty());
+    let file = volume.lookup(root, b"mixed").await.unwrap();
+    assert_eq!(
+        &volume.read_bytes(file, 16381, 9).await.unwrap()[..],
+        b"\0private\0"
+    );
+    let frozen = OpenOptions::new()
+        .subvolume(copy)
+        .open_image(&image)
+        .await
+        .unwrap();
+    let original = frozen.lookup(root, b"mixed").await.unwrap();
+    assert_eq!(frozen.metadata(original).await.unwrap().allocated, 73728);
+    assert_eq!(
+        frozen.read_bytes(original, 8192, 65536).await.unwrap()[..],
+        vec![0; 65536]
+    );
+    assert_eq!(
+        frozen
+            .seek(original, 8192, btrfs_driver::SeekKind::Data)
+            .await
+            .unwrap(),
+        None
+    );
+    drop(frozen);
+    drop(volume);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.delete_subvolume(root, b"copy").unwrap();
+    let file = tx.lookup(root, b"mixed").unwrap();
+    tx.write(file, 32768, b"next").await.unwrap();
+    tx.punch_hole(file, 40960, 8192).await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let volume = Volume::open_image(&image).await.unwrap();
+    let file = volume.lookup(root, b"mixed").await.unwrap();
+    assert_eq!(
+        &volume.read_bytes(file, 32767, 6).await.unwrap()[..],
+        b"\0next\0"
+    );
+    assert_eq!(volume.metadata(file).await.unwrap().allocated, 65536);
 }
 
 #[tokio::test]

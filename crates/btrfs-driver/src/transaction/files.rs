@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, ops::Range};
 
 use btrfs_diskformat::{
-    AllocationType, CompressionType, FileExtentItem, FileExtentItemHeader, FileExtentType,
-    IncompatFlags, InodeFlags, InodeItem, KeyType, Time,
+    AllocationType, CompressionType, ExtentItem, FileExtentItem, FileExtentItemHeader,
+    FileExtentType, IncompatFlags, InodeFlags, InodeItem, KeyType, Time,
     constants::{FIRST_FREE_OBJECTID, LAST_FREE_OBJECTID, ORPHAN_OBJECTID},
 };
 use bytes::Bytes;
@@ -34,8 +34,8 @@ pub(super) struct Edit {
     pub(super) modified: Option<Time>,
 }
 
-/// Preallocated sectors are private to one file and read as zeros through
-/// the old roots. They can accept their first write in place, but cannot
+/// Only complete, retired unwritten allocations enter this map. They read
+/// as zeros through every old root and can accept a first write, but cannot
 /// enter the general free pool until a subsequent generation.
 #[derive(Default)]
 pub(super) struct Reservations(BTreeMap<u64, (Logical, u64)>);
@@ -321,12 +321,13 @@ impl Catalog {
         Ok((extents, len))
     }
 
-    /// Proves every stored sector has exactly one checksum, independently
-    /// of its reference count. A whole compressed extent owns its stored
-    /// sectors but charges the decoded length to the inode.
+    /// Proves every written mapping has complete checksum coverage and no
+    /// digest lies outside a live allocation. Compressed slices require the
+    /// entire stored frame, not just the mapped portion.
     pub(super) fn verify_data(
         filesystems: &BTreeMap<u64, Records>,
         sums: Records,
+        disk: &Records,
         live: &mut Allocation,
         store: &Store,
         no_holes: bool,
@@ -334,7 +335,7 @@ impl Catalog {
     ) -> Result<Checksums> {
         let sectors = Checksums::load(sums, store.checksum, store.sector)?;
         let mut remaining = sectors.clone();
-        let mut written = BTreeMap::new();
+        let mut allocations = BTreeMap::new();
         for (&tree, files) in filesystems {
             if !no_holes {
                 super::holes::verify(files, store.sector)?;
@@ -420,51 +421,53 @@ impl Catalog {
                             continue;
                         }
                         let len = item.disk_num_bytes.get();
-                        if item.extent_type == FileExtentType::Prealloc
-                            && (offset + item.num_bytes.get() > 1 << 63
-                                || item.offset.get() != 0
-                                || item.num_bytes.get() != item.ram_bytes.get())
-                        {
+                        let written = item.extent_type == FileExtentType::Regular;
+                        if !written && offset + item.num_bytes.get() > 1 << 63 {
                             return Err(WriteError::Unsupported);
                         }
                         let addr = Logical(address);
                         let base = super::reflink::base(offset, &item);
-                        if item.extent_type == FileExtentType::Regular {
-                            let layout = (
-                                len,
-                                item.generation.get(),
-                                item.ram_bytes.get(),
-                                item.compression,
-                            );
-                            if let Some(prior) = written.insert(addr, layout) {
-                                if prior != layout {
-                                    return Err(Error::Corrupt.into());
-                                }
-                                live.share(
-                                    addr,
-                                    len,
-                                    FileId {
-                                        tree,
-                                        inode: number,
-                                    },
-                                    base,
-                                )?;
-                                continue;
-                            }
-                            remaining.remove(addr, len)?;
+                        let file = FileId {
+                            tree,
+                            inode: number,
+                        };
+                        if item.compression == CompressionType::None {
+                            sectors.check_mapping(
+                                Logical(address + item.offset.get()),
+                                item.num_bytes.get(),
+                                written,
+                            )?;
                         }
-                        // A preallocation never enters the shareable map. Even
-                        // one overlapping reference would make first writes unsafe.
-                        live.data(
-                            addr,
-                            len,
-                            item.generation.get(),
-                            FileId {
-                                tree,
-                                inode: number,
-                            },
-                            base,
-                        )?;
+                        // A first write can update a file item's generation
+                        // without changing the allocation's creation time.
+                        let layout = (len, item.ram_bytes.get(), item.compression);
+                        let created = if let Some(&(prior, created)) = allocations.get(&addr) {
+                            if prior != layout {
+                                return Err(Error::Corrupt.into());
+                            }
+                            live.share(addr, len, file, base)?;
+                            created
+                        } else {
+                            let key = (address, KeyType::ExtentItem as u8, len);
+                            let (extent, _) =
+                                ExtentItem::read_from_prefix(disk.get(&key).ok_or(Error::Corrupt)?)
+                                    .map_err(|_| Error::Corrupt)?;
+                            let created = extent.generation.get();
+                            if item.compression != CompressionType::None {
+                                sectors.check_mapping(addr, len, true)?;
+                            }
+                            allocations.insert(addr, (layout, created));
+                            remaining.retire(addr, len)?;
+                            live.data(addr, len, created, file, base)?;
+                            created
+                        };
+                        if created > item.generation.get()
+                            || created == 0 && item.generation.get() != 0
+                            || item.compression != CompressionType::None
+                                && created != item.generation.get()
+                        {
+                            return Err(Error::Corrupt.into());
+                        }
                     }
                     Ok(
                         KeyType::DirIndex
@@ -527,8 +530,8 @@ impl Catalog {
         Ok(smaller(&run, count).then_some(run))
     }
 
-    /// Keep sector-aligned edges of written data in place. Reservations and
-    /// compressed streams still move as units, as do explicit hole records.
+    /// Keep sector-aligned edges in place. Private whole reservations can
+    /// be retired and reused, while shared or sliced reservations require COW.
     pub(super) fn replacement(
         &self,
         number: u64,
@@ -559,24 +562,46 @@ impl Catalog {
             .ok_or(WriteError::NoSpace)?;
         let mut retained = inode.nbytes.get();
         let key = |offset| (number, KeyType::ExtentData as u8, offset);
-        for (&(_, _, start), bytes) in self.files.range(key(0)..key(range.end)) {
+        let first = self
+            .files
+            .range(key(0)..key(range.start))
+            .next_back()
+            .map_or(range.start, |(key, _)| key.2);
+        for (&(_, _, start), bytes) in self.files.range(key(first)..key(range.end)) {
             let (header, _) =
                 FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
-            let (len, charged) = if header.extent_type == FileExtentType::Inline {
-                (header.ram_bytes.get(), true)
+            let (len, charged, whole) = if header.extent_type == FileExtentType::Inline {
+                (header.ram_bytes.get(), true, true)
             } else {
                 let extent =
                     FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
-                (extent.num_bytes.get(), extent.disk_bytenr.get() != 0)
+                let addr = extent.disk_bytenr.get();
+                let len = extent.num_bytes.get();
+                let private = if header.extent_type == FileExtentType::Prealloc
+                    && extent.disk_num_bytes.get() == len
+                {
+                    let record = self
+                        .allocation
+                        .extents
+                        .get(&(addr, KeyType::ExtentItem as u8, len))
+                        .ok_or(Error::Corrupt)?;
+                    let (header, _) =
+                        ExtentItem::read_from_prefix(record).map_err(|_| Error::Corrupt)?;
+                    header.refs.get() == 1
+                } else {
+                    false
+                };
+                (
+                    len,
+                    addr != 0,
+                    private || addr == 0 || header.compression != CompressionType::None,
+                )
             };
             let end = start.checked_add(len).ok_or(Error::Corrupt)?;
             if end <= range.start || range.is_empty() {
                 continue;
             }
-            if !charged
-                || header.extent_type != FileExtentType::Regular
-                || header.compression != CompressionType::None
-            {
+            if whole {
                 range.start = range.start.min(start);
                 range.end = range.end.max(end);
             }
@@ -677,7 +702,7 @@ impl Catalog {
         item: FileExtentItem,
         end: u64,
     ) -> Result<()> {
-        if item.extent_type != FileExtentType::Regular || item.disk_bytenr.get() == 0 {
+        if item.extent_type == FileExtentType::Inline || item.disk_bytenr.get() == 0 {
             return Err(Error::Corrupt.into());
         }
         let left = key.2 < range.start;
@@ -730,15 +755,16 @@ impl Catalog {
             .allocation
             .release(addr, len, file, super::reflink::base(offset, &item))?
         {
-            if item.extent_type != FileExtentType::Regular {
-                return Err(Error::Corrupt.into());
-            }
             return Ok(None);
         }
-        if item.extent_type == FileExtentType::Prealloc {
+        if item.extent_type == FileExtentType::Prealloc
+            && item.num_bytes.get() == len
+            && item.offset.get() == 0
+        {
+            self.checksums.check_mapping(addr, len, false)?;
             return Ok(Some((addr, len)));
         }
-        self.checksums.remove(addr, len)?;
+        self.checksums.retire(addr, len)?;
         Ok(None)
     }
 

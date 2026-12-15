@@ -107,8 +107,7 @@ pub(crate) struct HandleHistory {
 
 /// An exclusive, copy-on-write transaction on a complete set of disposable images.
 ///
-/// Use a clean, unmounted filesystem without shared internal nodes or
-/// shared or sliced preallocation. The selected root must be writable. Other
+/// Use a clean, unmounted filesystem. The selected root must be writable. Other
 /// subvolumes are validated but not selected for edits. The writer requires
 /// a valid free space tree or a disabled space cache. Each commit may add
 /// one data, metadata or mixed chunk, preserving profile and stripe order.

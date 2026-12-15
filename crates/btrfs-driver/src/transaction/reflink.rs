@@ -1,5 +1,5 @@
-//! Direct data references across filesystem trees. Only written extents can
-//! be shared: a preallocation must remain private for first writes in place.
+//! Direct data references across filesystem trees, including unwritten
+//! reservations. First writes must not modify a surviving reference.
 
 pub(super) mod keyed;
 
@@ -366,7 +366,7 @@ impl Remap {
         if !retired.is_empty() {
             let mut checksums = catalog.checksums.clone();
             for &(addr, _, len) in &retired {
-                checksums.remove(Logical(addr), len)?;
+                checksums.retire(Logical(addr), len)?;
             }
             catalog.checksums = checksums;
             for old in retired {

@@ -124,10 +124,10 @@ and trees containing live subvolumes. `set_subvolume_read_only` changes
 another tree's flag, never that of the selected tree or the top level.
 
 Snapshots copy metadata, including inline data, and add direct references
-to written extents. A later overwrite leaves the original bytes available
-to other roots. Nested roots become empty stubs. Commit pending file data
-and removals before snapshotting the selected tree. The source cannot
-contain unwritten reservations. New trees have a separate 8 MiB staging
+to written extents and unwritten reservations. A later overwrite leaves
+the original bytes and holes available to other roots. Nested roots become
+empty stubs. Commit pending file data and removals before snapshotting the
+selected tree. New trees have a separate 8 MiB staging
 budget for serialized items and require fewer than 256 existing roots.
 
 When Linux snapshots share internal nodes or leaves, the first mutation
@@ -135,7 +135,8 @@ repacks the affected trees into private metadata blocks. Before writing,
 the driver checks the incoming edges of each block against its physical
 parents. A shared parent contributes only one edge to a child, even when
 several trees reach the parent. Quota accounting still considers all those
-trees. The driver also verifies references left by a deleted source. This may require extra metadata space even for a small edit. An
+trees. The driver also verifies references left by a deleted source.
+This may require extra metadata space even for a small edit. An
 unchanged read-only sibling retains its contents, UUID and change time.
 Both root and parent-address references may be inline or keyed.
 
@@ -194,7 +195,11 @@ sectors. To clear existing data as well, use `tx.zero_range` with the same
 arguments. The latter verifies discarded sectors and keeps partial-sector
 neighbors. FUSE accepts `fallocate` with no flags or `ZERO_RANGE`, either
 with or without `KEEP_SIZE`. A reservation can extend past EOF without changing the visible
-length. Unwritten ranges read as zeros and have no data checksums. Outside parity groups, a first write can use the file's private reserved
+length. Unwritten ranges read as zeros and have no data checksums. A
+partially written reservation can contain both written and unwritten slices.
+The driver checks coverage for each slice, retains the allocation until its
+last reference disappears and uses copy-on-write for shared or sliced
+reservations. Outside parity groups, a first write can use the file's private reserved
 sectors without allocating more data space. Metadata, staging and copy-on-write space for existing written
 bytes are still required. A shrinking truncate releases excess reservations. New reservations are
 unsupported when any data group uses parity: an in-place first write could
@@ -420,8 +425,7 @@ applies the caller's umask only when there is no template.
   directory indexes and ordinary and extended inode references. On filesystems
   with `extref`, new hard links use a parent-seeded hash bucket when the
   ordinary reference item fills. Noncanonical index layouts are unsupported.
-- Protected inodes, set-ID files, invalid default ACLs and shared or sliced
-  reservations prevent the corresponding
+- Protected inodes, set-ID files and invalid default ACLs prevent the corresponding
   edits or writable open. Access ACLs change only on explicit ACL or mode edits.
 
 ## Chunk growth

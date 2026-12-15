@@ -57,9 +57,50 @@ impl Checksums {
         self.runs.is_empty()
     }
 
-    /// Removes exactly one stored allocation, preserving slices on either
-    /// side. A gap or double retirement aborts the entire private plan.
-    pub(super) fn remove(&mut self, mut addr: Logical, len: u64) -> Result<()> {
+    /// Written mappings need continuous coverage. An unwritten mapping must
+    /// have none, even if another file names the same physical allocation.
+    pub(super) fn check_mapping(&self, addr: Logical, len: u64, written: bool) -> Result<()> {
+        let mut end = addr.0.checked_add(len).ok_or(Error::Corrupt)?;
+        for (&start, run) in self.runs.range(..Logical(end)).rev() {
+            let limit = start.0 + (run.len() / self.algorithm.width()) as u64 * self.sector;
+            if limit <= addr.0 {
+                break;
+            }
+            if !written || limit < end {
+                return Err(Error::Corrupt.into());
+            }
+            if start <= addr {
+                return Ok(());
+            }
+            end = start.0;
+        }
+        if written {
+            return Err(Error::Corrupt.into());
+        }
+        Ok(())
+    }
+
+    /// Drop all digests in an allocation after its final reference. Linux
+    /// can convert part of a reservation without splitting the allocation,
+    /// leaving gaps between the checksummed runs.
+    pub(super) fn retire(&mut self, addr: Logical, len: u64) -> Result<()> {
+        let mut end = addr.0.checked_add(len).ok_or(Error::Corrupt)?;
+        while end > addr.0
+            && let Some((&start, run)) = self.runs.range(..Logical(end)).next_back()
+        {
+            let limit = start.0 + (run.len() / self.algorithm.width()) as u64 * self.sector;
+            if limit <= addr.0 {
+                break;
+            }
+            let first = start.max(addr);
+            self.remove(first, limit.min(end) - first.0)?;
+            end = first.0;
+        }
+        Ok(())
+    }
+
+    /// Removes one continuous range, preserving slices on either side.
+    fn remove(&mut self, mut addr: Logical, len: u64) -> Result<()> {
         if !addr.0.is_multiple_of(self.sector) || !len.is_multiple_of(self.sector) {
             return Err(Error::Corrupt.into());
         }
@@ -188,6 +229,20 @@ mod tests {
             })
             .collect();
         assert_eq!(runs, [(1, vec![1, 2]), (7, vec![7, 8, 9]), (10, vec![10])]);
+    }
+
+    #[test]
+    fn mixed_reservation_requires_checksums_only_for_written_ranges() {
+        let mut sums = load(&[(1, &[1, 2]), (3, &[3, 4]), (7, &[7, 8, 9])]).unwrap();
+        let at = |n| Logical(n * SECTOR);
+        sums.check_mapping(at(2), 3 * SECTOR, true).unwrap();
+        sums.check_mapping(at(5), 2 * SECTOR, false).unwrap();
+        assert!(sums.check_mapping(at(4), 4 * SECTOR, true).is_err());
+        assert!(sums.check_mapping(at(5), 3 * SECTOR, false).is_err());
+        sums.retire(at(2), 7 * SECTOR).unwrap();
+        sums.check_mapping(at(2), 7 * SECTOR, false).unwrap();
+        sums.check_mapping(at(1), SECTOR, true).unwrap();
+        sums.check_mapping(at(9), SECTOR, true).unwrap();
     }
 
     #[test]

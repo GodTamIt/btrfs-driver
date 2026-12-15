@@ -254,6 +254,10 @@ if [ "$profile" = fuse-subvolume ]; then
         printf '%01200d' "$i" > "/mnt/source/files/$i"
     done
     cp /original /mnt/source/other
+    fallocate -l 65536 /mnt/source/reservation
+    sync
+    printf 'first' | dd of=/mnt/source/reservation seek=8190 bs=1 conv=notrunc,fsync
+    cp /mnt/source/reservation /reserved
     btrfs subvolume snapshot -r /mnt/source /mnt/protected
     btrfs subvolume snapshot /mnt/source /mnt/branch
     # Force a COW of the leaf holding the source's file extent item.
@@ -269,6 +273,8 @@ if [ "$profile" = fuse-subvolume ]; then
     start_fuse /dev/vda
     cmp /original /mnt/data
     printf 'private' > /mnt/files/309
+    cmp /reserved /mnt/reservation
+    printf 'branch' | dd of=/mnt/reservation seek=32767 bs=1 conv=notrunc,fsync
     printf 'edited' | dd of=/mnt/data bs=1 seek=4094 conv=notrunc,fsync
     printf branch > /mnt/name
     umount /mnt
@@ -304,6 +310,10 @@ if [ "$profile" = fuse-subvolume ]; then
     [ "$(cat /mnt/branch/files/309)" = private ]
     [ "$(cat /mnt/protected/files/309)" = "$(printf '%01200d' 309)" ]
     cmp /mnt/source/files/309 /mnt/protected/files/309
+    cmp /reserved /mnt/source/reservation
+    cmp /reserved /mnt/protected/reservation
+    printf 'branch' | dd of=/reserved seek=32767 bs=1 conv=notrunc
+    cmp /reserved /mnt/branch/reservation
     cmp /original /mnt/branch/other
     cmp /original /mnt/source/other
     [ "$(cat /mnt/deep/170)" = changed ]

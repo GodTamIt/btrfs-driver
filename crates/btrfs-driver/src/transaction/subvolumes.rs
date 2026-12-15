@@ -221,7 +221,7 @@ impl Transaction {
     /// ```
     ///
     /// # Errors
-    /// Rejects pending data edits or removals on the source, preallocations,
+    /// Rejects pending data edits or removals on the source,
     /// unsupported backreferences and exhausted snapshot metadata space.
     pub fn snapshot(
         &mut self,
@@ -297,10 +297,8 @@ impl Transaction {
             }
             let (header, _) =
                 FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
-            match header.extent_type {
-                FileExtentType::Inline => continue,
-                FileExtentType::Prealloc => return Err(WriteError::Unsupported),
-                FileExtentType::Regular => (),
+            if header.extent_type == FileExtentType::Inline {
+                continue;
             }
             let extent = FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
             if extent.disk_bytenr.get() != 0 {
