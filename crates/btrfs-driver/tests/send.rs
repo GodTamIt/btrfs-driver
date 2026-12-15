@@ -256,6 +256,108 @@ async fn receiver_never_follows_paths_or_inherits_destination_permissions() {
 }
 
 #[tokio::test]
+async fn incremental_receive_binds_the_parent_identity_and_clones_its_original_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = image(dir.path(), "incremental.img");
+    let mut full = start();
+    command(&mut full, 3, &[(15, b"file"), (3, &257u64.to_le_bytes())]);
+    command(
+        &mut full,
+        15,
+        &[
+            (15, b"file"),
+            (18, &0u64.to_le_bytes()),
+            (19, &[0x75; 8192]),
+        ],
+    );
+    command(&mut full, 21, &[]);
+    let tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let base = tx.receive(root, &mut full.as_slice()).await.unwrap();
+    let delta = |parent: u8, transid: u64| {
+        let mut out = b"btrfs-stream\0\x01\0\0\0".to_vec();
+        command(
+            &mut out,
+            2,
+            &[
+                (15, b"delta"),
+                (1, &[44; 16]),
+                (2, &40u64.to_le_bytes()),
+                (20, &[parent; 16]),
+                (21, &transid.to_le_bytes()),
+            ],
+        );
+        command(&mut out, 11, &[(15, b"file")]);
+        command(
+            &mut out,
+            3,
+            &[(15, b"replacement"), (3, &258u64.to_le_bytes())],
+        );
+        command(
+            &mut out,
+            16,
+            &[
+                (15, b"replacement"),
+                (18, &0u64.to_le_bytes()),
+                (20, &[37; 16]),
+                (21, &0u64.to_le_bytes()),
+                (22, b"file"),
+                (23, &4096u64.to_le_bytes()),
+                (24, &4096u64.to_le_bytes()),
+            ],
+        );
+        command(&mut out, 21, &[]);
+        out
+    };
+    for wrong in [delta(36, 0), delta(37, 1)] {
+        let tx = Transaction::open_image(&path).await.unwrap();
+        assert!(matches!(
+            tx.receive(root, &mut wrong.as_slice()).await,
+            Err(ReceiveError::MissingParent)
+        ));
+    }
+    let tx = Transaction::open_image(&path).await.unwrap();
+    let branch = tx
+        .receive(root, &mut delta(37, 0).as_slice())
+        .await
+        .unwrap();
+    let parent = OpenOptions::new()
+        .subvolume(base)
+        .open_image(&path)
+        .await
+        .unwrap();
+    let original = parent.lookup(root, b"file").await.unwrap();
+    assert_eq!(parent.metadata(original).await.unwrap().size, 8192);
+    let child = OpenOptions::new()
+        .subvolume(branch)
+        .open_image(&path)
+        .await
+        .unwrap();
+    assert_eq!(
+        child.snapshot_source(root).unwrap(),
+        Some(parent.subvolume_uuid())
+    );
+    assert_eq!(
+        child.lookup(root, b"file").await,
+        Err(btrfs_driver::Error::NotFound)
+    );
+    let copied = child.lookup(root, b"replacement").await.unwrap();
+    assert_eq!(
+        child.read_bytes(copied, 0, 4096).await.unwrap()[..],
+        [0x75; 4096]
+    );
+    assert!(
+        Command::new("btrfs")
+            .args(["check", "--readonly", "--check-data-csum"])
+            .arg(path)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[tokio::test]
 async fn coalesced_writes_count_payload_not_spare_vector_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let path = image(dir.path(), "receive.img");

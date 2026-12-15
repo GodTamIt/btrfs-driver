@@ -290,7 +290,19 @@ impl Catalog {
         offset: u64,
         count: usize,
     ) -> Result<(Extents, usize)> {
-        let meta = Metadata::decode(self.files.get(&inode_key(number)).ok_or(Error::Corrupt)?)?;
+        Self::file_range_in(&self.files, data, number, offset, count)
+    }
+
+    /// A receive clone can name the immutable parent rather than the copy
+    /// whose namespace and extents have already changed in this transaction.
+    pub(super) fn file_range_in(
+        files: &Records,
+        data: &Data,
+        number: u64,
+        offset: u64,
+        count: usize,
+    ) -> Result<(Extents, usize)> {
+        let meta = Metadata::decode(files.get(&inode_key(number)).ok_or(Error::Corrupt)?)?;
         if meta.kind != Kind::File {
             return Err(WriteError::Unsupported);
         }
@@ -300,7 +312,7 @@ impl Catalog {
         }
         let extent = |at| (number, KeyType::ExtentData as u8, at);
         let mut extents = Extents::for_range(offset..offset + len as u64, &data.store.codecs);
-        for (&(_, _, start), item) in self.files.range(extent(0)..=extent(u64::MAX)) {
+        for (&(_, _, start), item) in files.range(extent(0)..=extent(u64::MAX)) {
             extents.push(start, meta.size, item, data.store.sector)?;
         }
         Ok((extents, len))

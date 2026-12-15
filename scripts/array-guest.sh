@@ -59,6 +59,16 @@ if [ "$profile" = send ]; then
     frozen=$(btrfs inspect-internal rootid /mnt/backup)
     btrfs subvolume show /mnt/backup > /source-info
     btrfs send --proto 1 -f /tmp/linux.stream /mnt/backup
+    printf 'delta' | dd of=/mnt/source/alias bs=1 seek=532479 conv=notrunc,fsync
+    mv /mnt/source/dir/file /mnt/source/dir/new
+    rm /mnt/source/link /mnt/source/fifo
+    ln -s dir/new /mnt/source/link
+    setfattr -x user.binary /mnt/source/alias
+    setfattr -n user.next -v 'delta' /mnt/source/alias
+    cp /mnt/source/alias /changed
+    btrfs subvolume snapshot -r /mnt/source /mnt/delta
+    btrfs send --proto 1 -p /mnt/backup -f /tmp/delta.stream /mnt/delta
+    btrfs receive --dump -f /tmp/delta.stream
     umount /mnt
     blockdev --setro /dev/vda
     btrfs-conformance send-stream /dev/vda "$frozen" backup > /tmp/stream
@@ -94,6 +104,15 @@ if [ "$profile" = send ]; then
         printf '\377\000\177' > /binary
         getfattr --only-values -n user.binary /mnt/backup/dir/file > /received-binary
         cmp /binary /received-binary
+        if [ "$disk" = /dev/vdc ]; then
+            cmp /changed /mnt/delta/alias
+            cmp /changed /mnt/delta/link
+            [ "$(stat -c %i /mnt/delta/alias)" = "$(stat -c %i /mnt/delta/dir/new)" ]
+            [ ! -e /mnt/delta/fifo ] && [ ! -e /mnt/delta/dir/file ] || exit 1
+            [ "$(getfattr --only-values -n user.next /mnt/delta/alias)" = delta ]
+            if getfattr -n user.binary /mnt/delta/alias; then exit 1; fi
+            btrfs property get /mnt/delta ro | grep -q '^ro=true$'
+        fi
         umount /mnt
     done
     printf 'VERIFIED %s\n' "$profile"

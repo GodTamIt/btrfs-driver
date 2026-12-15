@@ -23,12 +23,14 @@ fn main() -> Result<()> {
             return Err("expected the private replication guest".into());
         }
         return futures_lite::future::block_on(async {
-            let tx = btrfs_driver::Transaction::open_image("/tmp/work.img").await?;
-            let root = tx.base().root();
-            let source = std::io::BufReader::new(std::fs::File::open("/tmp/linux.stream")?);
-            let mut input = futures_lite::io::AssertAsync::new(source);
-            let id = tx.receive(root, &mut input).await?;
-            println!("Received tree {id}");
+            for path in ["/tmp/linux.stream", "/tmp/delta.stream"] {
+                let tx = btrfs_driver::Transaction::open_image("/tmp/work.img").await?;
+                let root = tx.base().root();
+                let source = std::io::BufReader::new(std::fs::File::open(path)?);
+                let mut input = futures_lite::io::AssertAsync::new(source);
+                let id = tx.receive(root, &mut input).await?;
+                println!("Received tree {id}");
+            }
             Ok(())
         });
     }

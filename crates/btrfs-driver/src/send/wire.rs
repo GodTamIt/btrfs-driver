@@ -21,6 +21,7 @@ pub(crate) const HEADER: usize = 10;
 #[repr(u16)]
 pub(crate) enum Command {
     Subvolume = 1,
+    Snapshot = 2,
     File = 3,
     Directory = 4,
     Node = 5,

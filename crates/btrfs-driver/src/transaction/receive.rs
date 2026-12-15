@@ -24,6 +24,9 @@ pub enum ReceiveError {
     InvalidStream,
     /// The version, command, attribute namespace or external clone is unsupported.
     Unsupported,
+    /// The incremental parent is not a received read-only tree with the exact
+    /// requested source UUID and transaction ID.
+    MissingParent,
     /// The stream exceeds a resource bound.
     TooLarge,
     /// Staging or publication failed. See [`WriteError::Indeterminate`].
@@ -45,6 +48,7 @@ impl fmt::Display for ReceiveError {
         match self {
             Self::Input(e) => write!(f, "receive input: {e}"),
             Self::InvalidStream => f.write_str("invalid Btrfs send stream"),
+            Self::MissingParent => f.write_str("no matching read-only received parent"),
             Self::Unsupported => f.write_str("unsupported Btrfs stream operation"),
             Self::TooLarge => f.write_str("receive stream limit exceeded"),
             Self::Write(e) => write!(f, "receive: {e}"),
@@ -153,10 +157,25 @@ impl<R: AsyncRead + Unpin + ?Sized> Reader<'_, R> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct Identity {
     uuid: [u8; 16],
     transid: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Sources {
+    incoming: Identity,
+    parent: Option<(u64, Identity)>,
+}
+
+impl Identity {
+    fn clone_source(fields: &mut Fields<'_>) -> Result<Self> {
+        Ok(Self {
+            uuid: fields.fixed(A::CloneUuid)?,
+            transid: fields.number(A::CloneTransid)?,
+        })
+    }
 }
 
 /// Coalesce consecutive WRITE commands without restaging the growing prefix
@@ -204,13 +223,15 @@ impl Transaction {
     /// Consumes a clean transaction and imports one complete version 1 stream
     /// as a new read-only subvolume below `parent`. Returns its local tree ID.
     /// The destination must not exist. The input must end just after `END`.
-    /// No command follows symlinks or resolves paths outside the new tree.
+    /// A snapshot stream must identify an existing read-only received parent
+    /// by UUID and source transaction ID. Clone reads may refer to that
+    /// immutable parent. No path follows symlinks or leaves its tree.
     ///
     /// Only receive trusted streams. A sender can supply ownership, device
     /// numbers and symlink targets. No host paths are created or opened.
     ///
     /// # Errors
-    /// Rejects malformed records, incremental streams, unsupported attributes
+    /// Rejects malformed records, unmatched parents, unsupported attributes
     /// and edits exceeding transaction capacity. Input is bounded to 64 MiB
     /// and 262,144 commands. Failure before commit leaves the image unchanged.
     /// Cancellation during publication has the same semantics as [`Self::commit`].
@@ -246,9 +267,15 @@ impl Transaction {
             budget: 64 << 20,
         };
         let (cmd, mut fields) = reader.read().await?;
-        if cmd != C::Subvolume {
-            return Err(InvalidStream);
-        }
+        let source = match cmd {
+            C::Subvolume => None,
+            C::Snapshot => {
+                let identity = Identity::clone_source(&mut fields)?;
+                let tree = self.received_parent(identity)?;
+                Some((tree, identity))
+            }
+            _ => return Err(InvalidStream),
+        };
         let identity = Identity {
             uuid: fields.fixed(A::Uuid)?,
             transid: fields.number(A::Transid)?,
@@ -267,7 +294,15 @@ impl Transaction {
             return Err(WriteError::Exists.into());
         }
         self.receiving = true;
-        let id = self.create_subvolume(parent, name, 0, 0, 0o700)?;
+        let id = if let Some((tree, _)) = source {
+            self.snapshot(tree, parent, name, false)?
+        } else {
+            self.create_subvolume(parent, name, 0, 0, 0o700)?
+        };
+        let sources = Sources {
+            incoming: identity,
+            parent: source,
+        };
         self.select_incoming(id)?;
         let mut pending = Pending::default();
         for index in 1..super::trees::MAX_ITEMS {
@@ -300,11 +335,28 @@ impl Transaction {
                     )
                     .await?;
             } else {
-                self.apply_stream(cmd, path, &mut fields, identity).await?;
+                self.apply_stream(cmd, path, &mut fields, sources).await?;
             }
             fields.finish()?;
         }
         Err(TooLarge)
+    }
+
+    fn received_parent(&self, identity: Identity) -> Result<u64> {
+        let volumes = &self.catalog.subvolumes;
+        let record = volumes
+            .uuids
+            .get(&received_key(identity.uuid))
+            .ok_or(ReceiveError::MissingParent)?;
+        let tree = u64::from_le_bytes(record.as_slice().try_into().map_err(|_| InvalidStream)?);
+        let item = volumes.item(&self.catalog.roots, tree)?;
+        if item.received_uuid != identity.uuid
+            || item.stransid.get() != identity.transid
+            || item.flags.get() != 1
+        {
+            return Err(ReceiveError::MissingParent);
+        }
+        Ok(tree)
     }
 
     /// The old selected tree already has its blocks retired in the plan.
@@ -322,8 +374,8 @@ impl Transaction {
         std::mem::swap(&mut catalog.files, &mut branch.files);
         catalog.subvolumes.others.insert(old, branch);
         catalog.original.insert(id, Vec::new());
-        catalog.attr_bytes = 0;
-        catalog.attr_limit = super::LIMIT;
+        catalog.attr_bytes = super::Catalog::verify_attributes(&catalog.files)?;
+        catalog.attr_limit = catalog.attr_bytes + super::LIMIT;
         let generation = catalog.generation() + 1;
         let parent = catalog
             .roots
@@ -383,12 +435,52 @@ impl Transaction {
         Ok(self.lookup(dir, name)?)
     }
 
+    async fn parent_clone(
+        &self,
+        tree: u64,
+        path: &[u8],
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<()> {
+        if path.len() > 4095 {
+            return Err(TooLarge);
+        }
+        let branch = self
+            .catalog
+            .subvolumes
+            .others
+            .get(&tree)
+            .ok_or(ReceiveError::MissingParent)?;
+        let mut number = btrfs_diskformat::constants::FIRST_FREE_OBJECTID;
+        for name in path.split(|&b| b == b'/') {
+            validate(name).map_err(|_| InvalidStream)?;
+            number = branch
+                .names
+                .directory(number)?
+                .entries
+                .get(name)
+                .and_then(|link| link.local())
+                .ok_or(InvalidStream)?;
+        }
+        let data = &self.base.data;
+        let (extents, actual) =
+            super::Catalog::file_range_in(&branch.files, data, number, offset, out.len())?;
+        if actual != out.len() {
+            return Err(InvalidStream);
+        }
+        extents
+            .read(data, offset, out)
+            .await
+            .map_err(WriteError::from)?;
+        Ok(())
+    }
+
     async fn apply_stream(
         &mut self,
         cmd: C,
         path: &[u8],
         fields: &mut Fields<'_>,
-        identity: Identity,
+        sources: Sources,
     ) -> Result<()> {
         match cmd {
             C::File | C::Directory | C::Node | C::Fifo | C::Socket | C::Symlink => {
@@ -494,30 +586,33 @@ impl Transaction {
                 self.set_attributes(id, attrs).await?;
             }
             C::Clone => {
-                if fields.fixed::<16>(A::CloneUuid)? != identity.uuid
-                    || fields.number(A::CloneTransid)? != identity.transid
-                {
-                    return Err(Unsupported);
-                }
-                let src = self.stream_lookup(fields.bytes(A::ClonePath)?)?;
+                let identity = Identity::clone_source(fields)?;
+                let source_path = fields.bytes(A::ClonePath)?;
                 let dst = self.stream_lookup(path)?;
                 let from = fields.number(A::CloneOffset)?;
                 let to = fields.number(A::Offset)?;
                 let len = fields.number(A::CloneLength)?;
-                if len == 0
-                    || len > super::LIMIT as u64
-                    || len > self.metadata(src)?.size.saturating_sub(from)
-                {
+                if len == 0 || len > super::LIMIT as u64 {
                     return Err(Unsupported);
                 }
                 let mut bytes = vec![0; len as usize];
-                if self.read(src, from, &mut bytes).await? != bytes.len() {
-                    return Err(InvalidStream);
+                if identity == sources.incoming {
+                    let src = self.stream_lookup(source_path)?;
+                    if self.read(src, from, &mut bytes).await? != bytes.len() {
+                        return Err(InvalidStream);
+                    }
+                } else if let Some((tree, source)) = sources.parent
+                    && source == identity
+                {
+                    self.parent_clone(tree, source_path, from, &mut bytes)
+                        .await?;
+                } else {
+                    return Err(Unsupported);
                 }
                 self.write_input(dst, to, Cow::Owned(bytes)).await?;
                 futures_lite::future::yield_now().await;
             }
-            C::Subvolume | C::End | C::Write => return Err(InvalidStream),
+            C::Subvolume | C::Snapshot | C::End | C::Write => return Err(InvalidStream),
         }
         Ok(())
     }

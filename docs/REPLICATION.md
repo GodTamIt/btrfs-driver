@@ -44,8 +44,8 @@ data. The receiver can create symlinks and special files and set ownership.
 ## Atomic receive
 
 `Transaction::receive` consumes a clean offline transaction and a
-`futures_io` reader containing a single standalone v1 stream. The first
-command names a new subvolume under the supplied directory. No path in the
+`futures_io` reader containing a single full or incremental v1 stream. The
+first command names a new subvolume under the supplied directory. No path in the
 stream resolves outside that tree or follows a symlink. Stream commands
 can create symlinks and special inode metadata. Use only trusted streams
 and keep the target offline until the operation returns.
@@ -75,8 +75,12 @@ rules](TRANSACTIONS.md#publication-and-failures) apply.
 - Only one received root per source UUID is supported. A writable snapshot
   of the received tree can be edited without removing the original's
   read-only flag. Re-sending the received root preserves the source identity.
-- Same-stream clones are materialized from staged contents. External clone
-  sources, incremental streams, encoded writes, set-ID modes, security
+- A snapshot command requires a received, read-only parent matching both
+  the source UUID and the source transaction ID. The receiver snapshots that
+  tree privately and applies all changes to the new branch. The original
+  remains unchanged. A clone can name staged contents or the immutable parent,
+  even if its path was removed from the new branch. Clone data is materialized.
+- Other external clone sources, encoded writes, set-ID modes, security
   attributes and quotas carried by the sender are not supported. An explicit
   compression property requires a regular file and a codec enabled on the
   receiving filesystem. The destination's own quotas still apply.
@@ -89,7 +93,8 @@ file, hard and symbolic links, binary attributes, ACLs and special files in a
 read-only snapshot. The driver emits a stream from the unmounted virtual
 disk. `btrfs receive` applies it to a second disposable filesystem mounted
 `nodev`. In the opposite direction, Linux emits a stream with `btrfs send
---proto 1`. Rust imports it into a new image on a third virtual disk.
+--proto 1` and an incremental update with `-p`. Rust imports both into a
+new image on a third virtual disk.
 The guest checks both destinations with `btrfs check --readonly
 --check-data-csum`, remounts them read-only and compares identities, contents,
 link counts, permissions, attributes and special inode types.

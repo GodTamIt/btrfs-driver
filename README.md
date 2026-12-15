@@ -117,7 +117,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Special files and inode flags  | 🟡     | Create inert FIFOs, sockets and device nodes via Rust. Read device numbers and set file compression hints. No device activation or unchecked reads.                               |
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
 | Quotas                         | 🟡     | [Enable and enforce full or simple quotas](docs/TRANSACTIONS.md#quota-groups). Manage parent groups and limits. No repair of inconsistent counters. |
-| Replication                    | 🟡     | [Standalone v1 send and atomic receive](docs/REPLICATION.md) tested in both directions with Linux. No incremental or encoded streams.                                                                                      |
+| Replication                    | 🟡     | [Standalone v1 send and full or incremental receive](docs/REPLICATION.md) tested against Linux. No encoded writes.                                                                                      |
 | Maintenance                    | 🟡     | Array scrub, offline repair and label changes, [bounded file defrag](docs/TRANSACTIONS.md#file-defragmentation). No balance, relocation or resize. |
 | Additional storage formats     | 🟡     | Mixed data/metadata groups with equal node and sector sizes. No zoned allocation, seed/sprout, extent tree v2, RAID stripe tree or discard.                         |
 
