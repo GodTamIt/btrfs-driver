@@ -609,18 +609,45 @@ impl Store {
     }
 }
 
+/// An unchanged child and its position in the original path. The root is
+/// never a candidate: each published tree gets a new root generation.
+#[derive(Clone)]
+pub(crate) struct Child {
+    /// Verified separator, address and generation in the parent node.
+    pub(crate) pointer: KeyPointer,
+    parent: Option<Arc<Child>>,
+    index: usize,
+    siblings: usize,
+}
+
+impl Child {
+    /// Return the original node only for its complete sequence of children.
+    /// Matching keys alone would miss a new address or generation.
+    pub(crate) fn parent<'a>(group: &[Option<&'a Self>]) -> Option<&'a Self> {
+        let first = group.first()?.as_ref()?;
+        let parent = first.parent.as_deref()?;
+        (first.siblings == group.len()
+            && group.iter().enumerate().all(|(i, child)| {
+                child.is_some_and(|c| {
+                    c.index == i && c.parent.as_deref().is_some_and(|p| std::ptr::eq(p, parent))
+                })
+            }))
+        .then_some(parent)
+    }
+}
+
 /// A verified leaf held by one editor. Reuse requires equality of every
 /// key and payload, not just a matching key interval or block digest.
 pub(crate) struct OriginalLeaf {
-    /// Pointer in the verified level-one parent.
-    pub(crate) pointer: KeyPointer,
+    /// Position of the leaf in its original tree.
+    pub(crate) child: Child,
     block: Arc<Block>,
 }
 
 impl OriginalLeaf {
     /// The inclusive lower bound for this leaf in the original tree.
     pub(crate) fn first(&self) -> Order {
-        order(self.pointer.key)
+        order(self.child.pointer.key)
     }
 
     /// Compares a complete proposed replacement, including item order.
@@ -783,8 +810,8 @@ impl Tree {
     ) -> Result<Inventory> {
         let mut blocks = Vec::new();
         let mut leaves = Vec::new();
-        let mut pending = vec![(self.0.clone(), None)];
-        while let Some((expected, pointer)) = pending.pop() {
+        let mut pending = vec![(self.0.clone(), None, None)];
+        while let Some((expected, parent, child)) = pending.pop() {
             if blocks.len() >= limit {
                 return Err(Error::Unsupported);
             }
@@ -804,7 +831,7 @@ impl Tree {
                 generation: expected.generation,
                 level: expected.level,
                 owner,
-                parent: pointer.map(|(parent, _)| parent),
+                parent,
                 bounds,
             });
             match &*block {
@@ -812,16 +839,23 @@ impl Tree {
                     if blocks.len() + pending.len() + pointers.len() > limit {
                         return Err(Error::Unsupported);
                     }
+                    let path = child.map(Arc::new);
                     for (i, &pointer) in pointers.iter().enumerate().rev() {
-                        pending.push((expected.child(pointers, i), Some((expected.addr, pointer))));
+                        let edge = retain.then(|| Child {
+                            pointer,
+                            parent: path.clone(),
+                            index: i,
+                            siblings: pointers.len(),
+                        });
+                        pending.push((expected.child(pointers, i), Some(expected.addr), edge));
                     }
                 }
                 Block::Leaf { items, body, .. } => {
                     for item in items {
                         visit(order(item.key), &body[payload_range(item)])?;
                     }
-                    if retain && let Some((_, pointer)) = pointer {
-                        leaves.push(OriginalLeaf { pointer, block });
+                    if let Some(child) = child {
+                        leaves.push(OriginalLeaf { child, block });
                     }
                 }
             }

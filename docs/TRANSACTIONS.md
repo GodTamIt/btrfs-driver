@@ -432,7 +432,9 @@ applies the caller's umask only when there is no template.
   reservation pool supplies file data and tree blocks, so both consume
   reported free data space.
 - The editor walks all levels of each tree and builds balanced pointer
-  levels above changed and retained leaves. Each tree must fit 1,024 blocks.
+  levels above changed and retained leaves. Unchanged groups of children
+  keep their internal node, address and generation. A split or merge can
+  change sibling groups beyond the edited path. Each tree must fit 1,024 blocks.
   Allocation and free-space indexes must fit after including their own
   reservations. A layout that cannot stabilize fails before writing.
   All filesystem trees together must fit 1,024 blocks. The editor admits

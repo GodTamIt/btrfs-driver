@@ -106,7 +106,7 @@ impl MetadataFormat {
             let mut keys = Vec::with_capacity(leaves.len());
             for leaf in leaves {
                 let key = match leaf {
-                    Leaf::Retained(pointer) => pointer.key,
+                    Leaf::Retained(child) => child.pointer.key,
                     Leaf::New(bytes) => {
                         let (header, body) =
                             Header::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;

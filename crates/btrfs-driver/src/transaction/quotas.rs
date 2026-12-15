@@ -315,12 +315,17 @@ impl Accounting {
         counters.account(live, node as u64, None, self.simple.as_ref())?;
         for (&owner, leaves) in trees {
             if filesystem(owner) {
-                let mut blocks: usize = TreeImage::levels(leaves.len(), node)?.iter().sum();
+                let levels = TreeImage::levels(leaves.len(), node)?;
+                let mut blocks: usize = levels.iter().sum();
                 if let Some(owners) = &self.simple {
                     let exempt = leaves.iter().filter(|leaf| {
-                        matches!(leaf, Leaf::Retained(pointer) if pointer.generation.get() < owners.since)
+                        matches!(leaf, Leaf::Retained(child) if child.pointer.generation.get() < owners.since)
                     });
                     blocks -= exempt.count();
+                    blocks -= TreeImage::parents(leaves, &levels)
+                        .values()
+                        .filter(|p| p.generation.get() < owners.since)
+                        .count();
                 }
                 counters.add(owner, (blocks * node) as u64)?;
             }

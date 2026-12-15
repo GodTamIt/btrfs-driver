@@ -16,7 +16,7 @@ use crate::{
     Error, ReadDevice, SuperblockLocation,
     members::DeviceId,
     storage::Logical,
-    tree::{Inventory, Order, OriginalLeaf, Store, Tree, TreeBlock},
+    tree::{Child, Inventory, Order, OriginalLeaf, Store, Tree, TreeBlock},
 };
 
 /// Bound the complete verified walk as well as the planned replacement.
@@ -527,7 +527,7 @@ pub(super) fn key((id, kind, offset): Order) -> Key {
 
 /// A retained child keeps its existing generation and direct owner reference.
 pub(super) enum Leaf {
-    Retained(KeyPointer),
+    Retained(Child),
     New(Vec<u8>),
 }
 
@@ -564,7 +564,7 @@ impl TreeImage {
                 if !dirty.is_empty() {
                     leaves.extend(Self::pack(std::mem::take(&mut dirty), node)?);
                 }
-                leaves.push(Leaf::Retained(leaf.pointer));
+                leaves.push(Leaf::Retained(leaf.child.clone()));
             } else {
                 dirty.extend(records);
             }
@@ -636,7 +636,45 @@ impl TreeImage {
         }
     }
 
-    /// Build balanced pointer levels bottom-up. Retained leaves keep their
+    /// Find complete unchanged subtrees in the encoder's balanced groups.
+    /// Index by level and ordinal within that level, omitting the new root.
+    pub(super) fn parents(
+        leaves: &[Leaf],
+        levels: &[usize],
+    ) -> BTreeMap<(usize, usize), KeyPointer> {
+        let mut retained = BTreeMap::new();
+        if levels.len() <= 2 {
+            return retained;
+        }
+        let mut children: Vec<_> = leaves
+            .iter()
+            .map(|leaf| match leaf {
+                Leaf::Retained(child) => Some(child),
+                Leaf::New(_) => None,
+            })
+            .collect();
+        for (level, &count) in levels
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take_while(|&(_, &count)| count > 1)
+        {
+            let mut start = 0;
+            for index in 0..count {
+                let width = (children.len() - start).div_ceil(count - index);
+                let parent = Child::parent(&children[start..start + width]);
+                if let Some(child) = parent {
+                    retained.insert((level, index), child.pointer);
+                }
+                children[index] = parent;
+                start += width;
+            }
+            children.truncate(count);
+        }
+        retained
+    }
+
+    /// Build balanced pointer levels bottom-up. Retained subtrees keep their
     /// original generation and never enter the physical write plan.
     pub(super) fn encode(
         owner: u64,
@@ -654,6 +692,7 @@ impl TreeImage {
         let mut blocks = Vec::new();
         let mut children = Vec::<KeyPointer>::new();
         let mut addresses = addresses.iter().copied();
+        let parents = Self::parents(&leaves, &levels);
         let mut leaves = leaves.into_iter();
         for (level, &count) in levels.iter().enumerate() {
             let mut next = Vec::with_capacity(count);
@@ -662,7 +701,8 @@ impl TreeImage {
                 let addr = addresses.next().ok_or(Error::Corrupt)?;
                 let mut block = if level == 0 {
                     match leaves.next().ok_or(Error::Corrupt)? {
-                        Leaf::Retained(pointer) => {
+                        Leaf::Retained(child) => {
+                            let pointer = child.pointer;
                             if count == 1 || pointer.block_pointer.get() != addr.0 {
                                 return Err(Error::Corrupt.into());
                             }
@@ -675,6 +715,13 @@ impl TreeImage {
                     let width = remaining.len().div_ceil(count - index);
                     let (group, rest) = remaining.split_at(width);
                     remaining = rest;
+                    if let Some(&pointer) = parents.get(&(level, index)) {
+                        if pointer.block_pointer.get() != addr.0 {
+                            return Err(Error::Corrupt.into());
+                        }
+                        next.push(pointer);
+                        continue;
+                    }
                     let mut bytes = vec![0; node];
                     let (header, body) =
                         Header::try_mut_from_prefix(&mut bytes).map_err(|_| Error::Corrupt)?;

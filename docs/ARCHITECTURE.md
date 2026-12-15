@@ -254,9 +254,10 @@ expand it to whole file items. Inside each interval,
 staged runs override the original data and intervening gaps read as zeros.
 Unrelated data, checksums and allocation
 references stay in place. Filesystem, checksum, quota and allocation trees
-retain verified leaves whose complete key and payload sequences are unchanged. Parent pointers retain their original
-generations for those children. The new root and changed leaves are written
-elsewhere.
+retain verified leaves whose complete key and payload sequences are unchanged. An internal node stays in place if the balanced groups preserve its complete
+sequence of children in order, recursively up to but excluding the root.
+The incoming pointers keep their original generations. The new root and
+changed paths are written elsewhere.
 
 For shared data, the writer reconstructs each direct backreference from the
 file extent records. It verifies each keyed reference's hash separately and

@@ -1722,9 +1722,9 @@ async fn filesystem_tree_grows_past_one_pointer_block_and_collapses_after_deleti
     check(&image);
     let (deep, leaves) = shape();
     assert!(deep && leaves >= 300);
-    let allocations = || {
+    let blocks = |owner: &str, prefix: &str, marker: &str| {
         let tree = Command::new("btrfs")
-            .args(["inspect-internal", "dump-tree", "-t", "extent"])
+            .args(["inspect-internal", "dump-tree", "-t", owner])
             .arg(&image)
             .output()
             .unwrap();
@@ -1732,8 +1732,9 @@ async fn filesystem_tree_grows_past_one_pointer_block_and_collapses_after_deleti
         String::from_utf8(tree.stdout)
             .unwrap()
             .lines()
+            .filter(|line| line.contains(marker))
             .filter_map(|line| {
-                line.strip_prefix("leaf ")?
+                line.strip_prefix(prefix)?
                     .split_whitespace()
                     .next()?
                     .parse::<u64>()
@@ -1741,6 +1742,17 @@ async fn filesystem_tree_grows_past_one_pointer_block_and_collapses_after_deleti
             })
             .collect::<std::collections::BTreeSet<_>>()
     };
+    let allocations = || blocks("extent", "leaf ", " items ");
+    let parents = || blocks("5", "node ", " level 1 ");
+    let before = parents();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(root, b"deep-143").unwrap();
+    tx.set_xattr(file, b"user.payload", &[0xaa; 2200]).unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let after = parents();
+    assert!(!before.is_disjoint(&after));
+    assert_ne!(before, after);
     let original = allocations();
     let mut tx = btrfs_driver::OpenOptions::new()
         .cache_bytes(0)
@@ -1751,7 +1763,7 @@ async fn filesystem_tree_grows_past_one_pointer_block_and_collapses_after_deleti
         let file = tx.lookup(root, format!("deep-{n}").as_bytes()).unwrap();
         assert_eq!(
             tx.get_xattr(file, b"user.payload").unwrap().unwrap(),
-            [n as u8; 2200]
+            [if n == 143 { 0xaa } else { n as u8 }; 2200]
         );
         tx.write(file, 0, b"edited").await.unwrap();
     }

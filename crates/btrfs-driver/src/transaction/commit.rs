@@ -123,7 +123,7 @@ impl Layout {
                     .iter()
                     .enumerate()
                     .filter_map(|(i, leaf)| match leaf {
-                        Leaf::Retained(p) => Some((i, p.block_pointer.get())),
+                        Leaf::Retained(child) => Some((i, child.pointer.block_pointer.get())),
                         Leaf::New(_) => None,
                     })
                     .collect::<Vec<_>>();
@@ -151,12 +151,15 @@ impl Layout {
                     AllocationType::METADATA.bits()
                 };
                 let levels = TreeImage::levels(leaves.len(), node)?;
+                let parents = TreeImage::parents(leaves, &levels);
                 let mut addresses = Vec::with_capacity(levels.iter().sum());
                 for (level, &count) in levels.iter().enumerate() {
                     for i in 0..count {
-                        let (addr, written) = if level == 0
-                            && let Some(Leaf::Retained(pointer)) = leaves.get(i)
-                        {
+                        let retained = match (level, leaves.get(i)) {
+                            (0, Some(Leaf::Retained(child))) => Some(&child.pointer),
+                            _ => parents.get(&(level, i)),
+                        };
+                        let (addr, written) = if let Some(pointer) = retained {
                             (
                                 Logical(pointer.block_pointer.get()),
                                 pointer.generation.get(),
