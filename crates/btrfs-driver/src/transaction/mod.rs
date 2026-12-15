@@ -18,6 +18,7 @@ use std::{
 
 use btrfs_diskformat::Time;
 
+pub use self::attributes::SetAttributes;
 use self::trees::Catalog;
 use crate::{
     Error, InodeId, Kind, OpenOptions, Volume, device::ExclusiveDevice, members::Members,

@@ -1,8 +1,8 @@
-//! Binary user attributes. A packed bucket can also contain unrelated security metadata.
+//! Inode attributes and ACLs. A packed bucket can also contain unrelated security metadata.
 
 use std::collections::BTreeSet;
 
-use btrfs_diskformat::{DirItem, IncompatFlags, KeyType};
+use btrfs_diskformat::{DirItem, IncompatFlags, KeyType, Time};
 use zerocopy::IntoBytes;
 
 use super::{
@@ -10,10 +10,57 @@ use super::{
     trees::{Catalog, Records, key},
 };
 use crate::{
-    AclKind, Codec, Error, InodeId, Kind,
+    AclKind, Codec, Error, InodeId, Kind, Timestamp,
+    acl::AccessAcl,
     namespace::{Record, name_hash},
     tree::Order,
 };
+
+/// One atomic Unix metadata update. Omitted fields retain their values,
+/// except that changing size updates modification time by default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SetAttributes {
+    /// Permission and sticky bits, without file type or set-ID bits.
+    pub mode: Option<u32>,
+    /// Numeric owner, excluding the reserved value `u32::MAX`.
+    pub uid: Option<u32>,
+    /// Numeric group, excluding the reserved value `u32::MAX`.
+    pub gid: Option<u32>,
+    /// New length in bytes for regular files.
+    pub size: Option<u64>,
+    /// Access time in Unix seconds and nanoseconds.
+    pub accessed: Option<Timestamp>,
+    /// Modification time, including when supplied together with a size.
+    pub modified: Option<Timestamp>,
+}
+
+fn disk_time(stamp: Timestamp) -> Result<Time> {
+    if stamp.nanos >= 1_000_000_000 {
+        return Err(WriteError::InvalidInput);
+    }
+    Ok(Time {
+        timestamp: stamp.seconds.into(),
+        nanoseconds: stamp.nanos.into(),
+    })
+}
+
+/// Prepared before any other part of a compound mutation becomes visible.
+struct Bucket {
+    key: Order,
+    bytes: Vec<u8>,
+    total: usize,
+}
+
+impl Bucket {
+    fn apply(self, catalog: &mut Catalog) {
+        if self.bytes.is_empty() {
+            catalog.files.remove(&self.key);
+        } else {
+            catalog.files.insert(self.key, self.bytes);
+        }
+        catalog.attr_bytes = self.total;
+    }
+}
 
 fn attr(number: u64, hash: u64) -> Order {
     (number, KeyType::XattrItem as u8, hash)
@@ -79,6 +126,93 @@ impl Catalog {
 }
 
 impl Transaction {
+    /// Stages ownership, mode, length and timestamps together. A mode change
+    /// updates the access ACL's owner, group class and other permissions while
+    /// preserving named entries. No change is staged on error or cancellation.
+    ///
+    /// # Errors
+    /// Rejects protected inodes, invalid IDs, times or modes and symlink mode
+    /// changes. Length changes have the restrictions of [`Self::set_len`].
+    pub async fn set_attributes(&mut self, id: InodeId, attrs: SetAttributes) -> Result<()> {
+        let number = self.number(id)?;
+        if attrs == SetAttributes::default() {
+            return Ok(());
+        }
+        if attrs.uid == Some(u32::MAX)
+            || attrs.gid == Some(u32::MAX)
+            || attrs.mode.is_some_and(|mode| mode > 0o1777)
+        {
+            return Err(WriteError::InvalidInput);
+        }
+        let mut inode = self.catalog.changed(number, now()?)?;
+        let mut acl = None;
+        if let Some(mode) = attrs.mode {
+            if self.metadata(id)?.kind == Kind::Symlink {
+                return Err(WriteError::Unsupported);
+            }
+            let name = AclKind::Access.name();
+            if let Some(bytes) = self.value(id, name)? {
+                let access = AccessAcl::parse(bytes)?;
+                if access.mode() != inode.mode.get() & 0o777 {
+                    return Err(Error::Corrupt.into());
+                }
+                acl = Some(self.bucket(number, name, Some(&access.chmod(mode)))?);
+            }
+            inode.mode = (inode.mode.get() & !0o7777 | mode).into();
+        }
+        if let Some(uid) = attrs.uid {
+            inode.uid = uid.into();
+        }
+        if let Some(gid) = attrs.gid {
+            inode.gid = gid.into();
+        }
+        if let Some(stamp) = attrs.accessed {
+            inode.atime = disk_time(stamp)?;
+        }
+        let modified = attrs.modified.map(disk_time).transpose()?;
+        if let Some(stamp) = modified {
+            inode.mtime = stamp;
+        }
+        if let Some(size) = attrs.size {
+            self.set_len(id, size).await?;
+        }
+        if modified.is_some()
+            && let Some(edit) = self.edits.get_mut(&number)
+        {
+            edit.modified = modified;
+        }
+        if let Some(bucket) = acl {
+            bucket.apply(&mut self.catalog);
+        }
+        self.catalog.save(number, inode);
+        Ok(())
+    }
+
+    /// Returns the staged Linux access ACL, or `None` for mode-only permissions.
+    ///
+    /// # Errors
+    /// Rejects stale handles or malformed packed records.
+    pub fn access_acl(&self, id: InodeId) -> Result<Option<&[u8]>> {
+        self.value(id, AclKind::Access.name())
+    }
+
+    /// Stores a Linux POSIX access ACL and updates the three permission
+    /// classes. Removing it with `None` leaves the current mode in effect.
+    ///
+    /// # Errors
+    /// Rejects invalid ACLs, protected inodes and symlinks. Removing a missing
+    /// ACL returns a base [`Error::NotFound`].
+    pub fn set_access_acl(&mut self, id: InodeId, value: Option<&[u8]>) -> Result<()> {
+        let mode = value
+            .map(|bytes| {
+                AccessAcl::parse(bytes)
+                    .map(|acl| acl.mode())
+                    .map_err(|_| WriteError::InvalidInput)
+            })
+            .transpose()?;
+        self.attribute(id, AclKind::Access.name(), value, mode)
+    }
+
     /// Returns a staged `user.*` value. `None` distinguishes absence from an
     /// empty byte string. No attribute name or value is interpreted as text.
     ///
@@ -86,6 +220,10 @@ impl Transaction {
     /// Rejects stale handles, invalid names and malformed records.
     pub fn get_xattr(&self, id: InodeId, name: &[u8]) -> Result<Option<Vec<u8>>> {
         user(name)?;
+        Ok(self.value(id, name)?.map(<[u8]>::to_vec))
+    }
+
+    fn value(&self, id: InodeId, name: &[u8]) -> Result<Option<&[u8]>> {
         let hash = name_hash(name);
         let Some(bytes) = self.catalog.files.get(&attr(self.number(id)?, hash)) else {
             return Ok(None);
@@ -94,7 +232,7 @@ impl Transaction {
         while !rest.is_empty() {
             let record = Record::attribute(&mut rest, hash)?;
             if record.name == name {
-                return Ok(Some(record.value.to_vec()));
+                return Ok(Some(record.value));
             }
         }
         Ok(None)
@@ -107,7 +245,8 @@ impl Transaction {
     /// Rejects symlinks, protected objects, stale handles, invalid names,
     /// other namespaces and oversized attributes.
     pub fn set_xattr(&mut self, id: InodeId, name: &[u8], value: &[u8]) -> Result<()> {
-        self.attribute(id, name, Some(value))
+        user(name)?;
+        self.attribute(id, name, Some(value), None)
     }
 
     /// Removes exactly one `user.*` attribute without disturbing colliding names.
@@ -115,16 +254,31 @@ impl Transaction {
     /// # Errors
     /// Returns a base not-found error for a missing attribute. See [`Self::set_xattr`].
     pub fn remove_xattr(&mut self, id: InodeId, name: &[u8]) -> Result<()> {
-        self.attribute(id, name, None)
+        user(name)?;
+        self.attribute(id, name, None, None)
     }
 
-    fn attribute(&mut self, id: InodeId, name: &[u8], value: Option<&[u8]>) -> Result<()> {
-        user(name)?;
+    fn attribute(
+        &mut self,
+        id: InodeId,
+        name: &[u8],
+        value: Option<&[u8]>,
+        mode: Option<u32>,
+    ) -> Result<()> {
         if self.metadata(id)?.kind == Kind::Symlink {
             return Err(WriteError::Unsupported);
         }
         let number = self.number(id)?;
-        let inode = self.catalog.changed(number, now()?)?;
+        let mut inode = self.catalog.changed(number, now()?)?;
+        if let Some(mode) = mode {
+            inode.mode = (inode.mode.get() & !0o777 | mode).into();
+        }
+        self.bucket(number, name, value)?.apply(&mut self.catalog);
+        self.catalog.save(number, inode);
+        Ok(())
+    }
+
+    fn bucket(&self, number: u64, name: &[u8], value: Option<&[u8]>) -> Result<Bucket> {
         let hash = name_hash(name);
         let bucket = attr(number, hash);
         let old = self
@@ -164,13 +318,10 @@ impl Transaction {
         if total > self.catalog.attr_limit || bytes.len() > self.item_capacity() {
             return Err(WriteError::NoSpace);
         }
-        if bytes.is_empty() {
-            self.catalog.files.remove(&bucket);
-        } else {
-            self.catalog.files.insert(bucket, bytes);
-        }
-        self.catalog.attr_bytes = total;
-        self.catalog.save(number, inode);
-        Ok(())
+        Ok(Bucket {
+            key: bucket,
+            bytes,
+            total,
+        })
     }
 }

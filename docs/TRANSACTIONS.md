@@ -14,7 +14,8 @@ truncation and synchronization. WinFsp and FSKit require existing paths.
 - [FUSE](../crates/btrfs-fuse/README.md): `--write` accepts a regular image
   or an explicit Linux block device. It supports file and directory creation,
   hard links, symbolic links, rename with or without replacement, unlink,
-  empty directory removal and `user.*` attribute changes. The mount rejects
+  empty directory removal, Unix metadata, access ACLs and `user.*` attribute
+  changes. The mount rejects
   removal or replacement of the last name of an open file or directory.
   Attribute and rename conditions are checked under the writer lock.
   The driver requests an exclusive kernel
@@ -138,6 +139,19 @@ Colliding hashes share a packed item. Each item, including all the names in
 a collision or hard-link bucket, must fit one leaf. Attribute payload growth
 is bounded to 8 MiB per transaction, separately from staged file data.
 
+## Unix metadata
+
+Use `tx.set_attributes(id, attrs)` to stage the fields supplied in
+`SetAttributes` as one change. A failed length change leaves the mode,
+ACL, UID, GID and timestamps unchanged. An explicit modification time takes
+precedence over a simultaneous length change. A subsequent write updates it
+again. Creation time and file type cannot be changed.
+
+Use `tx.set_access_acl(id, Some(bytes))` to install a Linux POSIX access ACL
+or `None` to remove it. The mode reflects the owner, mask (or owning group
+when there is no mask) and other entries. `chmod` changes these classes but
+preserves named entries. Writable mounts do **not** enforce these rules.
+
 ## Eligibility and limits
 
 - Supply a device or image exactly the size of the formatted member, with at
@@ -164,7 +178,7 @@ is bounded to 8 MiB per transaction, separately from staged file data.
   and noncanonical index layouts are unsupported.
 - Protected inodes, set-ID files, default ACL inheritance, preallocation
   without `NO_HOLES`, and shared or sliced extents prevent the corresponding
-  edits or writable open. Access ACLs remain byte-for-byte intact.
+  edits or writable open. Access ACLs change only on explicit ACL or mode edits.
 
 ## Publication and failures
 

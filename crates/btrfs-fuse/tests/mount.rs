@@ -198,14 +198,43 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         symlink("saved", &alias)?;
         assert_eq!(fs::read(&alias)?, b"draft done");
         assert_eq!(fs::read(&path)?, b"new data");
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        assert_eq!(reader.metadata()?.mode() & 0o777, 0o600);
         assert!(
-            file.set_permissions(fs::Permissions::from_mode(0o600))
+            file.set_permissions(fs::Permissions::from_mode(0o4600))
                 .is_err()
         );
+        let modified = std::time::UNIX_EPOCH + Duration::new(1_600_000_000, 123_456_789);
+        file.set_modified(modified)?;
+        assert_eq!(reader.metadata()?.modified()?, modified);
+        assert!(
+            Command::new("setfacl")
+                .args(["-m", "u:100123:rw-"])
+                .arg(&saved)
+                .status()?
+                .success()
+        );
+        draft.set_permissions(fs::Permissions::from_mode(0o640))?;
+        assert_eq!(draft.metadata()?.mode() & 0o777, 0o640);
         Ok(())
     })?;
     with_mount(&image, None, |root| {
         assert_eq!(fs::read(root.join("hello.txt"))?, b"new data");
+        let meta = root.join("hello.txt").metadata()?;
+        assert_eq!(
+            (meta.mode() & 0o777, meta.mtime(), meta.mtime_nsec()),
+            (0o600, 1_600_000_000, 123_456_789)
+        );
+        let acl = Command::new("getfacl")
+            .args(["-cnE"])
+            .arg(root.join("saved"))
+            .output()?;
+        assert!(acl.status.success());
+        let acl = String::from_utf8_lossy(&acl.stdout);
+        assert!(
+            acl.contains("user:100123:rw-") && acl.contains("mask::r--"),
+            "{acl}"
+        );
         assert_eq!(fs::read_link(root.join("alias"))?, Path::new("saved"));
         assert_eq!(fs::read(root.join("alias"))?, b"draft done");
         assert!(!root.join("work").try_exists()?);

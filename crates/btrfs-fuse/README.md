@@ -72,8 +72,10 @@ sparsely and use `fallocate --punch-hole` to reclaim whole sectors without
 changing file length. Use `fallocate` with or without `--keep-size` to reserve
 unwritten sectors on these filesystems. The mount does not enforce stored
 Unix permissions. Set, replace and remove binary `user.*` attributes on
-eligible files and directories. Other attribute namespaces and permission
-changes are unsupported.
+eligible files and directories. Change ownership, ordinary permission bits,
+access time and modification time. Set and remove Linux POSIX access ACLs;
+`chmod` updates the mask on an extended ACL. Default ACLs, security labels
+and set-ID bits cannot be changed.
 
 Create files, directories, hard links to regular files and Unix symbolic
 links. Rename within or between directories, replace compatible entries,
@@ -91,7 +93,7 @@ image before retrying; a failed publication can already be visible.
 ## Mount tests
 
 The tests require `mkfs.btrfs` and `btrfs` from `btrfs-progs` and `setfacl`
-from `acl`, plus `setfattr` and `getfattr` from `attr`. They exercise both [shared images](../../docs/VALIDATION.md),
+and `getfacl` from `acl`, plus `setfattr` and `getfattr` from `attr`. They exercise both [shared images](../../docs/VALIDATION.md),
 concurrent reads at different offsets, non-UTF-8 names and link targets, and
 Linux error codes. The write test modifies a private copy of `populated.img`,
 remounts it read-only and runs `btrfs check --readonly --check-data-csum`.

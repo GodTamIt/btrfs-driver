@@ -7,7 +7,7 @@ use std::{
     process::Command,
 };
 
-use btrfs_driver::{Error, Transaction, Volume, WriteError};
+use btrfs_driver::{Credentials, Error, SetAttributes, Timestamp, Transaction, Volume, WriteError};
 use tempfile::{TempDir, tempdir};
 
 fn run(cmd: &mut Command) {
@@ -46,6 +46,70 @@ fn check(image: &Path) {
     run(Command::new("btrfs")
         .args(["check", "--readonly", "--check-data-csum"])
         .arg(image));
+}
+
+#[tokio::test]
+async fn compound_metadata_updates_preserve_acl_entries_and_explicit_mtime() {
+    let (_dir, image) = fixture(&[]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"hello").unwrap();
+    let mut acl = 2_u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (1_u16, 6_u16, u32::MAX),
+        (2, 7, 321),
+        (4, 7, u32::MAX),
+        (16, 7, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    tx.set_access_acl(file, Some(&acl)).unwrap();
+    let before = tx.metadata(file).unwrap();
+    assert_eq!(before.mode & 0o777, 0o670);
+    assert_eq!(
+        tx.set_access_acl(file, Some(&acl[..28])),
+        Err(WriteError::InvalidInput)
+    );
+    let modified = Timestamp {
+        seconds: -1,
+        nanos: 875_000_000,
+    };
+    let mut attrs = SetAttributes {
+        mode: Some(0o640),
+        uid: Some(101),
+        gid: Some(102),
+        size: Some(u64::MAX),
+        modified: Some(modified),
+        ..Default::default()
+    };
+    assert_eq!(
+        tx.set_attributes(file, attrs).await,
+        Err(WriteError::NoSpace)
+    );
+    assert_eq!(tx.metadata(file).unwrap(), before);
+    assert_eq!(tx.access_acl(file).unwrap(), Some(&acl[..]));
+    attrs.size = Some(2);
+    tx.set_attributes(file, attrs).await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let volume = Volume::open_image(image).await.unwrap();
+    let id = volume.lookup(volume.root(), b"alias").await.unwrap();
+    let meta = volume.metadata(id).await.unwrap();
+    assert_eq!(
+        (
+            meta.uid,
+            meta.gid,
+            meta.size,
+            meta.mode & 0o777,
+            meta.modified
+        ),
+        (101, 102, 2, 0o640, modified)
+    );
+    let user: Credentials = "uid=321,gid=456".parse().unwrap();
+    let rights = volume.permissions(id, &user).await.unwrap();
+    assert!(rights.read && !rights.write && !rights.execute);
 }
 
 #[tokio::test]

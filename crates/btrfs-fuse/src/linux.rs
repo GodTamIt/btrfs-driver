@@ -8,8 +8,8 @@ use std::{
 };
 
 use btrfs_driver::{
-    AclKind, Entry, Error, InodeId, Kind, Metadata, Mount, OpenOptions, Timestamp, WriteError,
-    WritePosition, XattrMode,
+    AclKind, Entry, Error, InodeId, Kind, Metadata, Mount, OpenOptions, SetAttributes, Timestamp,
+    WriteError, WritePosition, XattrMode,
     priority::{self, Priority},
 };
 use fuser::{
@@ -395,15 +395,7 @@ impl Filesystem for Image {
         if !self.volume.is_writable() {
             return reply.error(Errno::EROFS);
         }
-        let Some(len) = size else {
-            return reply.error(Errno::EOPNOTSUPP);
-        };
-        if mode.is_some()
-            || uid.is_some()
-            || gid.is_some()
-            || atime.is_some()
-            || mtime.is_some()
-            || ctime.is_some()
+        if ctime.is_some()
             || crtime.is_some()
             || chgtime.is_some()
             || bkuptime.is_some()
@@ -414,7 +406,19 @@ impl Filesystem for Image {
         }
         let id = self.inode(ino);
         let result = self.wait(req, async {
-            self.volume.set_len(id, len).await.map_err(write_errno)?;
+            let now = SystemTime::now();
+            let attrs = SetAttributes {
+                mode: mode.map(|mode| mode & !libc::S_IFMT),
+                uid,
+                gid,
+                size,
+                accessed: atime.map(|time| timestamp(time, now)).transpose()?,
+                modified: mtime.map(|time| timestamp(time, now)).transpose()?,
+            };
+            self.volume
+                .set_attributes(id, attrs)
+                .await
+                .map_err(write_errno)?;
             self.attributes(id).await
         });
         match result {
@@ -664,7 +668,8 @@ impl Filesystem for Image {
         if !self.volume.is_writable() {
             return reply.error(Errno::EROFS);
         }
-        if position != 0 || !name.as_bytes().starts_with(b"user.") {
+        let access = name.as_bytes() == AclKind::Access.name();
+        if position != 0 || !access && !name.as_bytes().starts_with(b"user.") {
             return reply.error(Errno::EOPNOTSUPP);
         }
         let mode = match flags {
@@ -673,21 +678,31 @@ impl Filesystem for Image {
             libc::XATTR_REPLACE => XattrMode::Replace,
             _ => return reply.error(Errno::EINVAL),
         };
-        let set = self
-            .volume
-            .set_xattr(self.inode(ino), name.as_bytes(), value, mode);
-        reply_attribute_change(reply, self.wait(req, set));
+        let id = self.inode(ino);
+        let result = if access {
+            self.wait(req, self.volume.set_access_acl(id, Some(value), mode))
+        } else {
+            self.wait(req, self.volume.set_xattr(id, name.as_bytes(), value, mode))
+        };
+        reply_attribute_change(reply, result);
     }
 
     fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         if !self.volume.is_writable() {
             return reply.error(Errno::EROFS);
         }
-        if !name.as_bytes().starts_with(b"user.") {
+        let id = self.inode(ino);
+        let result = if name.as_bytes() == AclKind::Access.name() {
+            self.wait(
+                req,
+                self.volume.set_access_acl(id, None, XattrMode::Replace),
+            )
+        } else if name.as_bytes().starts_with(b"user.") {
+            self.wait(req, self.volume.remove_xattr(id, name.as_bytes()))
+        } else {
             return reply.error(Errno::EOPNOTSUPP);
-        }
-        let remove = self.volume.remove_xattr(self.inode(ino), name.as_bytes());
-        reply_attribute_change(reply, self.wait(req, remove));
+        };
+        reply_attribute_change(reply, result);
     }
 
     fn getxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
@@ -1009,6 +1024,24 @@ fn file_type(kind: Kind) -> FileType {
         Kind::File | Kind::Special(_) => FileType::RegularFile,
         Kind::Symlink => FileType::Symlink,
     }
+}
+
+fn timestamp(time: TimeOrNow, now: SystemTime) -> Result<Timestamp, Errno> {
+    let time = match time {
+        TimeOrNow::Now => now,
+        TimeOrNow::SpecificTime(value) => value,
+    };
+    let total = match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    Ok(Timestamp {
+        seconds: total
+            .div_euclid(1_000_000_000)
+            .try_into()
+            .map_err(|_| Errno::EOVERFLOW)?,
+        nanos: total.rem_euclid(1_000_000_000) as u32,
+    })
 }
 
 fn system_time(time: Timestamp) -> Result<SystemTime, Errno> {

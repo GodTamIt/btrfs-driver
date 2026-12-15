@@ -4,7 +4,8 @@ An experimental Btrfs driver for macOS, Windows and Linux. **Mounts default to
 read-only.** The driver reads subvolumes and snapshots from single devices
 and complete multi-device sets. [Writable mounts](docs/TRANSACTIONS.md#mounted-writes)
 can change files on supported single-device layouts. Linux FUSE and the Rust
-[transaction API](docs/TRANSACTIONS.md) also edit names and user attributes.
+[transaction API](docs/TRANSACTIONS.md) also edit names, Unix metadata,
+access ACLs and user attributes.
 
 **Use only disposable images or virtual disks.** A writable mount changes its
 backing device in place. Never use valuable data, untrusted media, or a
@@ -91,13 +92,13 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | B-trees and cache              | ✅      | Exact, predecessor and range lookup. Verify ownership, key bounds, generation and checksums. Coalesce cache misses.                         |
 | Checksums                      | ✅      | CRC32C, xxHash64, SHA-256 and BLAKE2b-256 for data, metadata and superblocks. No unchecked data reads.                                      |
 | Files and directories          | ✅      | Raw byte names, lookup, `.` and `..`, enumeration, stable inode handles, partial reads and EOF.                                             |
-| Inodes and timestamps          | ✅      | Read Unix UID, GID, mode, link count, allocation and timestamps with nanoseconds. Host precision varies.                                    |
+| Inodes and timestamps          | ✅      | Read inode attributes with nanosecond timestamps. Edit owner, mode, atime and mtime offline and through FUSE. Host precision varies.                                    |
 | Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |
 | Sparse files and preallocation | ✅      | Read holes and unwritten sectors as zeros. Sparse extension, preallocation with or without `KEEP_SIZE`, and hole punching on `NO_HOLES`. |
 | Compression                    | ✅      | Read zlib, Zstandard and Btrfs-framed LZO. [Write whole regular extents](docs/TRANSACTIONS.md#compression) on compression-marked files. |
 | Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links offline and through FUSE.                    |
 | Extended attributes            | 🟡     | Read binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes). Set and remove offline and through FUSE.            |
-| Permissions and ACLs           | 🟡     | Preserve Unix metadata. Read-only mounts support fixed credentials or explicit Windows SID mappings. No ACL editing.                        |
+| Permissions and ACLs           | 🟡     | Edit access ACLs offline and through FUSE. No default ACL inheritance. Credential or SID enforcement is read-only.                        |
 | Subvolumes                     | 🟡     | Read default, explicit and nested roots. FSKit selects the default. No creation, deletion or default-root changes.                          |
 | Snapshots                      | 🟡     | Read existing read-only and writable snapshots, including deleted-source trees and nested stubs. No snapshot edits or rollback.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Retain unaffected data and unchanged filesystem and checksum leaves.                                         |

@@ -98,10 +98,52 @@ impl Permissions {
             };
             return Ok(Self::bits(mode >> shift));
         };
+        let acl = AccessAcl::parse(bytes)?;
+        if acl.mode() != mode & 0o777 {
+            return Err(Error::Corrupt);
+        }
+        if user.uid == meta.uid {
+            return Ok(Self::bits(acl.owner));
+        }
+        let mut groups = member(meta.gid).then_some(acl.group);
+        for record in acl.entries {
+            let (tag, bits, id) = AccessAcl::entry(record);
+            match tag {
+                2 if id == user.uid => return Ok(Self::bits(bits & acl.mask.unwrap_or(7))),
+                8 if member(id) => *groups.get_or_insert(0) |= bits,
+                _ => (),
+            }
+        }
+        Ok(Self::bits(match groups {
+            Some(bits) => bits & acl.mask.unwrap_or(7),
+            None => acl.other,
+        }))
+    }
+}
+
+/// Validated Linux ACL entries shared by credential checks and mode changes.
+pub(crate) struct AccessAcl<'a> {
+    entries: &'a [[u8; 8]],
+    owner: u32,
+    group: u32,
+    mask: Option<u32>,
+    other: u32,
+}
+
+impl<'a> AccessAcl<'a> {
+    fn entry(record: &[u8; 8]) -> (u16, u32, u32) {
+        let tag = u16::from_le_bytes([record[0], record[1]]);
+        let bits = u32::from(u16::from_le_bytes([record[2], record[3]]));
+        let id = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
+        (tag, bits, id)
+    }
+
+    /// Checks ordering, identifiers, permission bits and the required mask.
+    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self> {
         let records = bytes
             .strip_prefix(&2_u32.to_le_bytes())
             .ok_or(Error::Corrupt)?;
-        let (records, tail) = records.as_chunks::<8>();
+        let (entries, tail) = records.as_chunks::<8>();
         if !tail.is_empty() {
             return Err(Error::Corrupt);
         }
@@ -109,58 +151,60 @@ impl Permissions {
         let mut group = None;
         let mut other = None;
         let mut mask = None;
-        let mut named = None;
-        let mut matches = None;
         let mut extended = false;
         let mut previous = (0, 0);
-        for record in records {
-            let tag = u16::from_le_bytes([record[0], record[1]]);
-            let bits = u32::from(u16::from_le_bytes([record[2], record[3]]));
-            let id = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
+        for record in entries {
+            let (tag, bits, id) = Self::entry(record);
             let qualified = matches!(tag, 2 | 8);
             if bits > 7 || (tag, id) <= previous || qualified == (id == u32::MAX) {
                 return Err(Error::Corrupt);
             }
             previous = (tag, id);
-            extended |= qualified;
             match tag {
                 1 => owner = Some(bits),
-                2 => {
-                    if id == user.uid {
-                        named = Some(bits);
-                    }
-                }
+                2 | 8 => extended = true,
                 4 => group = Some(bits),
-                8 => {
-                    if member(id) {
-                        *matches.get_or_insert(0) |= bits;
-                    }
-                }
                 16 => mask = Some(bits),
                 32 => other = Some(bits),
                 _ => return Err(Error::Corrupt),
             }
         }
-        let owner = owner.ok_or(Error::Corrupt)?;
-        let group = group.ok_or(Error::Corrupt)?;
-        let other = other.ok_or(Error::Corrupt)?;
-        if extended && mask.is_none()
-            || (owner << 6 | mask.unwrap_or(group) << 3 | other) != mode & 0o777
-        {
+        if extended && mask.is_none() {
             return Err(Error::Corrupt);
         }
-        if member(meta.gid) {
-            *matches.get_or_insert(0) |= group;
+        Ok(Self {
+            entries,
+            owner: owner.ok_or(Error::Corrupt)?,
+            group: group.ok_or(Error::Corrupt)?,
+            mask,
+            other: other.ok_or(Error::Corrupt)?,
+        })
+    }
+
+    /// The owning group class reflects the mask, not the group entry, on extended ACLs.
+    pub(crate) fn mode(&self) -> u32 {
+        self.owner << 6 | self.mask.unwrap_or(self.group) << 3 | self.other
+    }
+
+    /// Changes the three mode classes without rewriting named permissions.
+    pub(crate) fn chmod(&self, mode: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(4 + self.entries.len() * 8);
+        bytes.extend_from_slice(&2_u32.to_le_bytes());
+        for entry in self.entries {
+            let mut entry = *entry;
+            let shift = match Self::entry(&entry).0 {
+                1 => Some(6),
+                4 if self.mask.is_none() => Some(3),
+                16 => Some(3),
+                32 => Some(0),
+                _ => None,
+            };
+            if let Some(shift) = shift {
+                entry[2] = ((mode >> shift) & 7) as u8;
+            }
+            bytes.extend_from_slice(&entry);
         }
-        // A matching entry that grants no rights still takes precedence over
-        // other. The mask limits both named users and the whole group class.
-        Ok(Self::bits(if user.uid == meta.uid {
-            owner
-        } else if let Some(bits) = named.or(matches) {
-            bits & mask.unwrap_or(7)
-        } else {
-            other
-        }))
+        bytes
     }
 }
 

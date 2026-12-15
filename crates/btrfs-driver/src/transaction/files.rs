@@ -32,6 +32,8 @@ pub(super) struct Edit {
     /// Whole sectors reserved without storing data or checksums.
     pub(super) unwritten: Vec<Range<u64>>,
     force_regular: bool,
+    /// Explicit mtime supplied with or after the most recent data change.
+    pub(super) modified: Option<Time>,
 }
 
 /// Preallocated sectors are private to one file and read as zeros through
@@ -465,6 +467,7 @@ impl Catalog {
                 range,
                 size,
                 allocated: retained,
+                modified: None,
                 force_regular: retained != 0 || previous.is_some_and(|prior| prior.force_regular),
                 runs: BTreeMap::new(),
                 unwritten,
@@ -549,6 +552,9 @@ impl Catalog {
         let generation = self.generation() + 1;
         let mut inode = self.inode(number)?;
         touch(&mut inode, time, generation)?;
+        if let Some(mtime) = edit.modified {
+            inode.mtime = mtime;
+        }
         inode.size = edit.size.into();
         inode.nbytes = edit.allocated.into();
         let compress = inode.flags.get() & InodeFlags::COMPRESS.bits() != 0;

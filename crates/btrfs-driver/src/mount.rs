@@ -13,7 +13,7 @@ use async_lock::{Mutex, RwLock};
 
 use crate::{
     AclKind, Credentials, Entry, Error, InodeId, Kind, Metadata, OpenOptions, Permissions, Result,
-    Transaction, Volume, WriteDevice, WriteError, device::ExclusiveDevice,
+    SetAttributes, Transaction, Volume, WriteDevice, WriteError, device::ExclusiveDevice,
 };
 
 /// Failure to acquire a native device lease or validate its filesystem.
@@ -60,7 +60,7 @@ pub enum WritePosition {
     Within(u64),
 }
 
-/// A condition checked atomically with a mounted user attribute update.
+/// A condition checked atomically with a mounted attribute update.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum XattrMode {
     /// Store the value whether or not a previous value exists.
@@ -71,11 +71,21 @@ pub enum XattrMode {
     Replace,
 }
 
+impl XattrMode {
+    fn check(self, exists: bool) -> std::result::Result<(), WriteError> {
+        match (self, exists) {
+            (Self::Create, true) => Err(WriteError::Exists),
+            (Self::Replace, false) => Err(Error::NotFound.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// A native adapter's view of an open filesystem.
 ///
 /// Convert a [`Volume`] with `Mount::from` for a read-only mount. Explicit
 /// writable opens take an exclusive lease on one device and support file
-/// data, name and user attribute changes. They require the same compact layout as
+/// data, namespace and Unix metadata changes. They require the same compact layout as
 /// [`Transaction`]. Keep all other software off the device. Use disposable
 /// media only. Writable access is privileged and uses no translated identity.
 ///
@@ -518,6 +528,37 @@ impl Mount {
         .await
     }
 
+    /// Changes the supplied Unix attributes together in one publication.
+    ///
+    /// # Errors
+    /// See [`Transaction::set_attributes`] and [`Transaction::commit`].
+    pub async fn set_attributes(
+        &self,
+        id: InodeId,
+        attrs: SetAttributes,
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.set_attributes(id, attrs).await)
+            .await
+    }
+
+    /// Stores a Linux access ACL or removes it with `None`. The existence
+    /// condition is checked under the writer lock.
+    ///
+    /// # Errors
+    /// See [`Transaction::set_access_acl`] and [`Self::set_xattr`].
+    pub async fn set_access_acl(
+        &self,
+        id: InodeId,
+        value: Option<&[u8]>,
+        mode: XattrMode,
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| {
+            mode.check(tx.access_acl(id)?.is_some())?;
+            tx.set_access_acl(id, value)
+        })
+        .await
+    }
+
     /// Commits a binary `user.*` value under the specified existence condition.
     ///
     /// # Errors
@@ -532,14 +573,8 @@ impl Mount {
         mode: XattrMode,
     ) -> std::result::Result<(), WriteError> {
         self.change(async |tx| {
-            match mode {
-                XattrMode::Create if tx.get_xattr(id, name)?.is_some() => {
-                    return Err(WriteError::Exists);
-                }
-                XattrMode::Replace if tx.get_xattr(id, name)?.is_none() => {
-                    return Err(Error::NotFound.into());
-                }
-                _ => (),
+            if mode != XattrMode::Set {
+                mode.check(tx.get_xattr(id, name)?.is_some())?;
             }
             tx.set_xattr(id, name, value)
         })

@@ -93,6 +93,9 @@ if [ "$profile" = fuse-write ]; then
     printf 'tail' | dd of=/mnt/work/draft bs=1 seek=16777216 conv=notrunc,fsync
     ln /mnt/work/draft /mnt/copy
     mv /mnt/work/draft /mnt/saved
+    chown 120:121 /mnt/saved
+    setfacl -m u:122:rw- /mnt/saved
+    chmod 640 /mnt/saved
     rmdir /mnt/work
     ln -s saved /mnt/symlink
     yes 'compressible' | head -c 262144 > /pattern
@@ -127,6 +130,10 @@ if [ "$profile" = fuse-write ]; then
     cmp /expected /mnt/copy
     cmp /expected /mnt/symlink
     [ "$(stat -c %h /mnt/saved)" = 2 ]
+    [ "$(stat -c %u:%g:%a /mnt/saved)" = 120:121:640 ]
+    getfacl -cnE /mnt/saved > /access
+    grep '^user:122:rw-$' /access
+    grep '^mask::r--$' /access
     [ "$(stat -c %b /mnt/saved)" = 16 ]
     [ ! -e /mnt/work ]
     umount /mnt

@@ -123,7 +123,7 @@ a Linux reservation and writes across two previously unwritten sectors. It write
 compressible data to files marked for zlib, Zstandard and LZO. After unmount
 it sets the device read-only, runs a full checksum check and checks the three
 extent encodings. A native Linux Btrfs remount verifies file contents, link
-count and sparse allocation.
+count, sparse allocation, ownership, mode and the ACL mask.
 
 ### Windows
 

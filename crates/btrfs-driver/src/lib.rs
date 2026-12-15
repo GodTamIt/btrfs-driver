@@ -49,7 +49,7 @@ pub use device::{ReadDevice, WriteDevice};
 pub use mount::{Mount, MountError, WritePosition, XattrMode};
 pub use namespace::{Entry, InodeId, Kind, Metadata, Special, Timestamp};
 pub use superblock::SuperblockLocation;
-pub use transaction::{Transaction, WriteError};
+pub use transaction::{SetAttributes, Transaction, WriteError};
 pub use volume::{OpenOptions, Volume};
 
 /// An error returned by a device or filesystem operation.
