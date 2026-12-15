@@ -218,6 +218,33 @@ async fn snapshot_privatization_rejects_misdirected_leaf_and_data_references() {
 }
 
 #[tokio::test]
+async fn invalid_or_unadvertised_free_space_trees_are_not_cacheless() {
+    for hide in [false, true] {
+        let image = Image::new().await;
+        let file = image.file.as_file();
+        for location in SuperblockLocation::candidates(CAPACITY) {
+            let at = location.byte_offset();
+            let mut bytes = read(file, at, size_of::<SuperBlock>());
+            let sb = SuperBlock::try_mut_from_bytes(&mut bytes).unwrap();
+            sb.compat_ro_flags = if hide {
+                0
+            } else {
+                CompatRoFlags::FREE_SPACE_TREE.bits()
+            }
+            .into();
+            sb.cache_generation = 0.into();
+            let sum = Crc::<u32>::new(&CRC_32_ISCSI).checksum(&bytes[CSUM_SIZE..]);
+            bytes[..4].copy_from_slice(&sum.to_le_bytes());
+            file.write_all_at(&bytes, at).unwrap();
+        }
+        assert!(matches!(
+            Transaction::open_image(image.file.path()).await,
+            Err(WriteError::Base(Error::Corrupt) | WriteError::Unsupported)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn every_system_group_must_be_reachable_before_reading_the_chunk_tree() {
     let image = Image::new().await;
     let file = image.file.as_file();

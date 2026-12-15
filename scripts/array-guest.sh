@@ -208,15 +208,19 @@ if [ "$profile" = fuse-subvolume ]; then
     printf 'VERIFIED %s\n' "$profile"
     exit 0
 fi
-if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ]; then
+if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = fuse-nocache ]; then
     [ "$count" = 1 ] && [ -c /dev/fuse ] || exit 1
     mkdir /busy
+    options=nodiscard
     if [ "$profile" = fuse-mixed ]; then
         mkfs.btrfs -K -M -s 4096 -n 4096 -d single -m single /dev/vda
+    elif [ "$profile" = fuse-nocache ]; then
+        mkfs.btrfs -K -O ^free-space-tree,^block-group-tree -d single -m dup /dev/vda
+        options=nodiscard,nospace_cache
     else
         mkfs.btrfs -K -d single -m dup /dev/vda
     fi
-    mount -t btrfs -o nodiscard /dev/vda /busy
+    mount -t btrfs -o "$options" /dev/vda /busy
     printf 'original' > /busy/file
     ln /busy/file /busy/alias
     fallocate -l 16384 /busy/reserved
@@ -292,7 +296,7 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ]; then
     btrfs inspect-internal dump-tree -t chunk /dev/vda > /newchunks
     [ "$(grep -c ' CHUNK_ITEM ' /newchunks)" -gt "$(grep -c ' CHUNK_ITEM ' /oldchunks)" ]
     btrfs check --readonly --check-data-csum /dev/vda
-    mount -t btrfs -o nodiscard,noatime /dev/vda /mnt
+    mount -t btrfs -o "$options,noatime" /dev/vda /mnt
     cmp /grown /mnt/grown
     printf 'Linux' >> /mnt/grown
     printf 'Linux' >> /grown

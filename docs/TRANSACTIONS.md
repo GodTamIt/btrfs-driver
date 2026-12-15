@@ -294,8 +294,10 @@ applies the caller's umask only when there is no template.
 - Use clean filesystem trees without quotas, shared internal nodes,
   received roots or relocation in progress. Both legacy and skinny metadata
   extents are supported, including retained legacy records after an upgrade.
-  Require a valid free space tree. Each block group may use extents or
-  bitmaps. The driver reconstructs the free intervals from live allocations
+  Use a valid free space tree or a filesystem with the space cache disabled.
+  With no cache, the verified extent and block group indexes determine the
+  gaps. The writer rejects v1 cache records and invalid v2 trees rather than
+  ignoring them. Each group in a free space tree may use extents or bitmaps. The driver reconstructs the free intervals from live allocations
   and checks all bitmap bits before admitting edits. It publishes the smaller
   representation for each group. Use SINGLE,
   DUP, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, RAID5 or RAID6 chunks. System,

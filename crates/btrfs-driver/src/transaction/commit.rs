@@ -162,8 +162,10 @@ impl Layout {
                 EXTENT_TREE_OBJECTID,
                 TreeImage::pack(format.encode(allocation.extents, node)?, node)?,
             );
-            let space = super::space::encode(free, store.sector, None)?;
-            trees.insert(FREE_SPACE_TREE_OBJECTID, TreeImage::pack(space, node)?);
+            if let Some(leaves) = trees.get_mut(&FREE_SPACE_TREE_OBJECTID) {
+                let space = super::space::encode(free, store.sector, None)?;
+                *leaves = TreeImage::pack(space, node)?;
+            }
             if trees.values().map(Vec::len).eq(shape) {
                 format.finish(trees, &reservations, node)?;
                 return Ok(Some(Self { reservations, used }));
@@ -223,7 +225,6 @@ impl Catalog {
                 CSUM_TREE_OBJECTID,
                 TreeImage::changed(sums, node, &self.original[&CSUM_TREE_OBJECTID])?,
             ),
-            (FREE_SPACE_TREE_OBJECTID, Vec::new()),
             (EXTENT_TREE_OBJECTID, Vec::new()),
             (
                 ROOT_TREE_OBJECTID,
@@ -232,6 +233,12 @@ impl Catalog {
         ]);
         if self.separate_groups {
             trees.insert(BLOCK_GROUP_TREE_OBJECTID, Vec::new());
+        }
+        if self
+            .roots
+            .contains_key(&(FREE_SPACE_TREE_OBJECTID, KeyType::RootItem as u8, 0))
+        {
+            trees.insert(FREE_SPACE_TREE_OBJECTID, Vec::new());
         }
         if self.subvolumes.uuid_dirty {
             for key in self.subvolumes.uuid_blocks {

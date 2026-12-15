@@ -79,9 +79,12 @@ impl Catalog {
     ) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
         let required = CompatRoFlags::FREE_SPACE_TREE | CompatRoFlags::FREE_SPACE_TREE_VALID;
         let flags = CompatRoFlags::from_bits_retain(sb.compat_ro_flags.get());
+        // A disabled space cache has neither a v2 tree nor a live v1
+        // generation. Never interpret an invalid v2 tree as a cacheless image.
+        let uncached = flags.is_empty() && matches!(sb.cache_generation.get(), 0 | u64::MAX);
         if sb.flags.get() != 1
             || sb.compat_flags.get() != 0
-            || (flags - CompatRoFlags::BLOCK_GROUP_TREE).bits() != required.bits()
+            || !uncached && (flags - CompatRoFlags::BLOCK_GROUP_TREE).bits() != required.bits()
             || sb.dev_item.total_bytes.get() != device.len_bytes()
             || sb.generation.get() == u64::MAX
         {
@@ -284,7 +287,11 @@ impl Catalog {
         let metadata_format =
             super::metadata::MetadataFormat::normalize(&live.extents, &mut extents, node, skinny)?;
         let sums = take(CSUM_TREE_OBJECTID)?;
-        let space = take(FREE_SPACE_TREE_OBJECTID)?;
+        let space = if sb.compat_ro_flags.get() & CompatRoFlags::FREE_SPACE_TREE.bits() != 0 {
+            Some(take(FREE_SPACE_TREE_OBJECTID)?)
+        } else {
+            None
+        };
         let group_records = if separate_groups {
             Some(take(BLOCK_GROUP_TREE_OBJECTID)?)
         } else {
@@ -298,7 +305,9 @@ impl Catalog {
             blocks: physical_blocks,
             expanded: None,
         };
-        if trees.contains_key(&BLOCK_GROUP_TREE_OBJECTID) {
+        if trees.contains_key(&BLOCK_GROUP_TREE_OBJECTID)
+            || trees.contains_key(&FREE_SPACE_TREE_OBJECTID)
+        {
             return Err(Error::Corrupt.into());
         }
         let no_holes = sb.incompat_flags.get() & IncompatFlags::NO_HOLES.bits() != 0;
@@ -367,7 +376,9 @@ impl Catalog {
             return Err(Error::Corrupt.into());
         }
         live.initialize(&store.storage, &free)?;
-        if super::space::encode(free, store.sector, Some(&space))? != space {
+        if let Some(space) = space
+            && super::space::encode(free, store.sector, Some(&space))? != space
+        {
             return Err(Error::Corrupt.into());
         }
         let mut parity_metadata = crate::storage::ParityRows::default();
