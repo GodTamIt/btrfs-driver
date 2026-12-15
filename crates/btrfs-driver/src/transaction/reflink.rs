@@ -209,7 +209,7 @@ impl Allocation {
 /// A validated range replacement. No file data needs copying, including when
 /// the two files have different extent boundaries or compression formats.
 struct Remap {
-    src: u64,
+    src: FileId,
     dst: u64,
     source: Range<u64>,
     target: Range<u64>,
@@ -221,17 +221,26 @@ impl Catalog {
     /// that starts before it. Implicit holes have no reference to transfer.
     fn mappings(
         &self,
-        number: u64,
+        file: FileId,
         range: &Range<u64>,
         mut visit: impl FnMut(u64, FileExtentItem, Range<u64>) -> Result<()>,
     ) -> Result<()> {
-        let key = |offset| (number, KeyType::ExtentData as u8, offset);
-        let first = self
-            .files
+        let files = if file.tree == self.names.owner {
+            &self.files
+        } else {
+            &self
+                .subvolumes
+                .others
+                .get(&file.tree)
+                .ok_or(Error::Corrupt)?
+                .files
+        };
+        let key = |offset| (file.inode, KeyType::ExtentData as u8, offset);
+        let first = files
             .range(key(0)..key(range.start))
             .next_back()
             .map_or(range.start, |(k, _)| k.2);
-        for (&(_, _, start), bytes) in self.files.range(key(first)..key(range.end)) {
+        for (&(_, _, start), bytes) in files.range(key(first)..key(range.end)) {
             let (header, _) =
                 FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
             if header.extent_type == FileExtentType::Inline {
@@ -282,7 +291,7 @@ impl Remap {
             Ok::<_, WriteError>(spans)
         };
         let left = mappings(self.src, &self.source)?;
-        let right = mappings(self.dst, &self.target)?;
+        let right = mappings(catalog.names.file(self.dst), &self.target)?;
         let same = left == right;
         let ranges = left
             .into_iter()
@@ -304,7 +313,7 @@ impl Remap {
         let mut files = Records::new();
         let mut remove = Vec::new();
         let mut retired = Vec::new();
-        catalog.mappings(self.dst, &self.target, |start, item, cut| {
+        catalog.mappings(file, &self.target, |start, item, cut| {
             remove.push(key(start));
             if item.disk_bytenr.get() == 0 {
                 return Ok(());
@@ -396,23 +405,47 @@ impl Transaction {
         len: u64,
     ) -> Result<Remap> {
         let from = self.writable_file(source)?;
-        let to = self.writable_file(destination)?;
         let src = self.number(source)?;
+        if self.edits.contains_key(&src) {
+            return Err(WriteError::Unsupported);
+        }
+        self.remap_from(
+            self.catalog.names.file(src),
+            from.size,
+            source_offset,
+            destination,
+            destination_offset,
+            len,
+        )
+    }
+
+    fn remap_from(
+        &self,
+        src: FileId,
+        source_size: u64,
+        source_offset: u64,
+        destination: InodeId,
+        destination_offset: u64,
+        len: u64,
+    ) -> Result<Remap> {
+        let to = self.writable_file(destination)?;
         let dst = self.number(destination)?;
         let end = destination_offset
             .checked_add(len)
             .filter(|&n| n <= i64::MAX as u64)
             .ok_or(WriteError::InvalidInput)?;
-        if src == dst || len == 0 || len > from.size.saturating_sub(source_offset) {
+        if src == self.catalog.names.file(dst)
+            || len == 0
+            || len > source_size.saturating_sub(source_offset)
+        {
             return Err(WriteError::InvalidInput);
         }
         let sector = self.base.data.store.sector;
         // Don't expose padding from either file as ordinary file contents.
-        if self.edits.contains_key(&src)
-            || self.edits.contains_key(&dst)
+        if self.edits.contains_key(&dst)
             || !source_offset.is_multiple_of(sector)
             || !destination_offset.is_multiple_of(sector)
-            || !len.is_multiple_of(sector) && (source_offset + len != from.size || end < to.size)
+            || !len.is_multiple_of(sector) && (source_offset + len != source_size || end < to.size)
             || destination_offset > to.size && !to.size.is_multiple_of(sector)
         {
             return Err(WriteError::Unsupported);
@@ -424,6 +457,24 @@ impl Transaction {
             target: destination_offset..end.next_multiple_of(sector),
             size: to.size.max(end),
         })
+    }
+
+    /// Share a verified range of the immutable receive parent. Equal inode
+    /// numbers across the two trees do not denote the same file.
+    pub(super) fn clone_parent_range(
+        &mut self,
+        source: FileId,
+        source_size: u64,
+        from: u64,
+        destination: InodeId,
+        to: u64,
+        len: u64,
+    ) -> Result<()> {
+        if source.tree == self.catalog.names.owner {
+            return Err(WriteError::InvalidInput);
+        }
+        self.remap_from(source, source_size, from, destination, to, len)?
+            .apply(self, false)
     }
 
     /// Replaces a range in a distinct regular file with shared source data.
@@ -477,7 +528,7 @@ impl Transaction {
         if plan.size != self.metadata(destination)?.size {
             return Err(WriteError::InvalidInput);
         }
-        let (src, dst) = (plan.src, plan.dst);
+        let (src, dst) = (plan.src.inode, plan.dst);
         let count = usize::try_from(len).map_err(|_| WriteError::Unsupported)?;
         let data = &self.base.data;
         let (coverage, same) = plan.coverage(&self.catalog, len, data.store.sector)?;

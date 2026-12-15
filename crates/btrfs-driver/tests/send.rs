@@ -659,6 +659,28 @@ async fn incremental_receive_binds_the_parent_identity_and_clones_its_original_p
             Err(ReceiveError::MissingParent)
         ));
     }
+    // Sharing instead of materializing the clone must still verify the
+    // requested parent sector before the new root can be published.
+    use std::os::unix::fs::FileExt;
+    let disk = File::options().read(true).write(true).open(&path).unwrap();
+    let mut pair = [0; 8192];
+    let at = (0..disk.metadata().unwrap().len() - 8192)
+        .step_by(4096)
+        .find(|&at| {
+            disk.read_exact_at(&mut pair, at).unwrap();
+            pair == [0x75; 8192]
+        })
+        .unwrap()
+        + 4096;
+    disk.write_all_at(&[0], at).unwrap();
+    let tx = Transaction::open_image(&path).await.unwrap();
+    assert!(matches!(
+        tx.receive(root, &mut delta(37, 0).as_slice()).await,
+        Err(ReceiveError::Write(WriteError::Base(
+            btrfs_driver::Error::Corrupt
+        )))
+    ));
+    disk.write_all_at(&[0x75], at).unwrap();
     let tx = Transaction::open_image(&path).await.unwrap();
     let branch = tx
         .receive(root, &mut delta(37, 0).as_slice())
@@ -688,6 +710,17 @@ async fn incremental_receive_binds_the_parent_identity_and_clones_its_original_p
     assert_eq!(
         child.read_bytes(copied, 0, 4096).await.unwrap()[..],
         [0x75; 4096]
+    );
+    let tree = Command::new("btrfs")
+        .args(["inspect-internal", "dump-tree", "-t", "extent"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(tree.status.success());
+    assert!(
+        String::from_utf8_lossy(&tree.stdout)
+            .lines()
+            .any(|line| line.contains("refs 2 gen") && line.contains("flags DATA"))
     );
     assert!(
         Command::new("btrfs")

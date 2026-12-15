@@ -495,11 +495,13 @@ impl Transaction {
     }
 
     async fn parent_clone(
-        &self,
+        &mut self,
         tree: u64,
         path: &[u8],
         offset: u64,
-        out: &mut [u8],
+        dst: InodeId,
+        to: u64,
+        len: usize,
     ) -> Result<()> {
         if path.len() > 4095 {
             return Err(TooLarge);
@@ -522,15 +524,46 @@ impl Transaction {
                 .ok_or(InvalidStream)?;
         }
         let data = &self.base.data;
-        let (extents, actual) =
-            super::Catalog::file_range_in(&branch.files, data, number, offset, out.len())?;
-        if actual != out.len() {
+        let (extents, actual, source_size) =
+            super::Catalog::file_range_in(&branch.files, data, number, offset, len)?;
+        if actual != len {
             return Err(InvalidStream);
         }
-        extents
-            .read(data, offset, out)
-            .await
-            .map_err(WriteError::from)?;
+        let source = branch.names.file(number);
+        // Remaps are private until END. A failed verification below aborts
+        // the entire receive, so no unverified mapping can be published.
+        match self.clone_parent_range(source, source_size, offset, dst, to, len as u64) {
+            Ok(()) => (),
+            Err(WriteError::Unsupported) => {
+                // Inline prefixes, unaligned ranges and staged destinations
+                // need a byte copy instead of a shared extent reference.
+                let bytes = extents
+                    .into_bytes(&self.base.data, offset, len)
+                    .await
+                    .map_err(WriteError::from)?;
+                return Ok(self.write_input(dst, to, Cow::Owned(bytes.into())).await?);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let data = &self.base.data;
+        if len <= 128 << 10 {
+            extents
+                .into_bytes(data, offset, len)
+                .await
+                .map_err(WriteError::from)?;
+            return Ok(());
+        }
+        let mut buffer = vec![0; 128 << 10];
+        let mut checked = 0;
+        while checked < len {
+            let n = buffer.len().min(len - checked);
+            extents
+                .read(data, offset + checked as u64, &mut buffer[..n])
+                .await
+                .map_err(WriteError::from)?;
+            checked += n;
+            futures_lite::future::yield_now().await;
+        }
         Ok(())
     }
 
@@ -694,21 +727,21 @@ impl Transaction {
                 if len == 0 || len > super::LIMIT as u64 {
                     return Err(Unsupported);
                 }
-                let mut bytes = vec![0; len as usize];
                 if identity == sources.incoming {
                     let src = self.stream_lookup(source_path)?;
+                    let mut bytes = vec![0; len as usize];
                     if self.read(src, from, &mut bytes).await? != bytes.len() {
                         return Err(InvalidStream);
                     }
+                    self.write_input(dst, to, Cow::Owned(bytes)).await?;
                 } else if let Some((tree, source)) = sources.parent
                     && source == identity
                 {
-                    self.parent_clone(tree, source_path, from, &mut bytes)
+                    self.parent_clone(tree, source_path, from, dst, to, len as usize)
                         .await?;
                 } else {
                     return Err(Unsupported);
                 }
-                self.write_input(dst, to, Cow::Owned(bytes)).await?;
                 futures_lite::future::yield_now().await;
             }
             C::Subvolume | C::Snapshot | C::End | C::Write | C::EncodedWrite => {

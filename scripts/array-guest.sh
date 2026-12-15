@@ -56,6 +56,7 @@ if [ "$profile" = send ]; then
     cp /mnt/source/alias /expected
     cp /data /mnt/source/common
     cp /data /mnt/source/unchanged
+    cp /data /mnt/source/ancestor
     fallocate -l 16384 /mnt/source/reserved
     truncate -s 65536 /mnt/source/reserved
     mkdir -p /mnt/source/old/child
@@ -66,6 +67,8 @@ if [ "$profile" = send ]; then
     frozen=$(btrfs inspect-internal rootid /mnt/backup)
     btrfs subvolume show /mnt/backup > /source-info
     btrfs send --proto 1 -f /tmp/linux.stream /mnt/backup
+    btrfs-conformance guest-reflinks
+    rm /mnt/source/ancestor
     printf 'delta' | dd of=/mnt/source/alias bs=1 seek=532479 conv=notrunc,fsync
     mv /mnt/source/dir/file /mnt/source/dir/new
     printf 'plain' > /mnt/source/dir/plain
@@ -86,6 +89,7 @@ if [ "$profile" = send ]; then
     btrfs send --proto 2 --compressed-data -p /mnt/backup -f /tmp/delta.stream /mnt/delta
     btrfs receive --dump -f /tmp/delta.stream > /delta-dump
     grep '^encoded_write .*delta/encoded' /delta-dump
+    grep '^clone .*delta/reused .*ancestor' /delta-dump
     umount /mnt
     blockdev --setro /dev/vda
     btrfs-conformance send-stream /dev/vda "$frozen" backup > /tmp/stream
@@ -132,6 +136,9 @@ if [ "$profile" = send ]; then
         cmp /binary /received-binary
         cmp /data /mnt/backup/common
         cmp /data /mnt/delta/unchanged
+        cmp /data /mnt/backup/ancestor
+        cmp /data /mnt/delta/reused
+        [ ! -e /mnt/delta/ancestor ]
         if [ "$disk" = /dev/vdb ]; then
             [ "$(stat -c %s:%b /mnt/delta/reserved)" = 65536:32 ]
         fi

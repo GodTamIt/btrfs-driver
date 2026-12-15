@@ -293,32 +293,34 @@ impl Catalog {
         offset: u64,
         count: usize,
     ) -> Result<(Extents, usize)> {
-        Self::file_range_in(&self.files, data, number, offset, count)
+        let (extents, actual, _) = Self::file_range_in(&self.files, data, number, offset, count)?;
+        Ok((extents, actual))
     }
 
     /// A receive clone can name the immutable parent rather than the copy
     /// whose namespace and extents have already changed in this transaction.
+    /// Return both the clipped byte count and source EOF for remap checks.
     pub(super) fn file_range_in(
         files: &Records,
         data: &Data,
         number: u64,
         offset: u64,
         count: usize,
-    ) -> Result<(Extents, usize)> {
+    ) -> Result<(Extents, usize, u64)> {
         let meta = Metadata::decode(files.get(&inode_key(number)).ok_or(Error::Corrupt)?)?;
         if meta.kind != Kind::File {
             return Err(WriteError::Unsupported);
         }
         let len = meta.size.saturating_sub(offset).min(count as u64) as usize;
         if len == 0 {
-            return Ok((Extents::default(), 0));
+            return Ok((Extents::default(), 0, meta.size));
         }
         let extent = |at| (number, KeyType::ExtentData as u8, at);
         let mut extents = Extents::for_range(offset..offset + len as u64, &data.store.codecs);
         for (&(_, _, start), item) in files.range(extent(0)..=extent(u64::MAX)) {
             extents.push(start, meta.size, item, data.store.sector)?;
         }
-        Ok((extents, len))
+        Ok((extents, len, meta.size))
     }
 
     /// Proves every written mapping has complete checksum coverage and no

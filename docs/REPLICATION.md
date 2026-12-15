@@ -118,7 +118,11 @@ rules](TRANSACTIONS.md#publication-and-failures) apply.
   the source UUID and the source transaction ID. The receiver snapshots that
   tree privately and applies all changes to the new branch. The original
   remains unchanged. A clone can name staged contents or the immutable parent,
-  even if its path was removed from the new branch. Clone data is materialized.
+  even if its path was removed from the new branch. Eligible aligned parent
+  ranges share their extents and checksums. The driver verifies the parent
+  bytes before publication. Same-stream clones, inline data, unaligned
+  ranges and targets with staged data edits use a byte copy. Each clone
+  command is limited to 8 MiB.
 - Version 2 accepts terminal data fields, creation times, allocation, zero
   and punch operations, and unencrypted encoded writes. The receiver checks
   decoded bounds and re-encodes the requested slice according to destination

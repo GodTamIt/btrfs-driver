@@ -16,11 +16,15 @@ fn main() -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     if action == "guest-reflinks" && args.len() == 0 {
-        if !std::fs::read_to_string("/proc/cmdline")?
-            .trim_end()
-            .ends_with(" -- fuse-mixed 1")
-        {
-            return Err("expected the private mixed-group guest".into());
+        let cmdline = std::fs::read_to_string("/proc/cmdline")?;
+        if cmdline.trim_end().ends_with(" -- send 3") {
+            let source = std::fs::File::open("/mnt/backup/ancestor")?;
+            let dest = std::fs::File::create_new("/mnt/source/reused")?;
+            rustix::fs::ioctl_ficlone(&dest, &source)?;
+            return Ok(());
+        }
+        if !cmdline.trim_end().ends_with(" -- fuse-mixed 1") {
+            return Err("expected the private mixed-group or replication guest".into());
         }
         let dir = Path::new("/busy/reflinks");
         std::fs::create_dir(dir)?;
