@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 use btrfs_diskformat::{DevItem, Key, SuperBlock, constants::DEV_ITEMS_OBJECTID};
 use zerocopy::FromBytes;
@@ -11,7 +14,7 @@ pub(crate) struct DeviceId(pub(crate) u64);
 
 /// A complete set of devices at one committed generation. Neither a matching
 /// filesystem UUID nor a valid superblock alone is sufficient to join the set.
-pub(crate) struct Members(BTreeMap<DeviceId, (DevItem, Box<dyn ReadDevice>)>);
+pub(crate) struct Members(BTreeMap<DeviceId, (DevItem, Arc<dyn ReadDevice>)>);
 
 impl Members {
     /// Selects mirrors independently, then reconciles their common roots and geometry.
@@ -84,7 +87,7 @@ impl Members {
                 .ok_or(Error::Corrupt)?;
             if !uuids.insert(item.uuid)
                 || members
-                    .insert(DeviceId(item.devid.get()), (item, device))
+                    .insert(DeviceId(item.devid.get()), (item, Arc::from(device)))
                     .is_some()
             {
                 return Err(Error::Corrupt);
@@ -94,6 +97,21 @@ impl Members {
             return Err(Error::Corrupt);
         }
         Ok(Self(members))
+    }
+
+    /// A private planning view over the same exclusive device. No reader of
+    /// the committed generation observes the increased allocation counter.
+    pub(crate) fn expanded(&self, usage: u64) -> Result<Self> {
+        if self.len() != 1 {
+            return Err(Error::Unsupported);
+        }
+        let (&id, (original, device)) = self.0.first_key_value().ok_or(Error::Corrupt)?;
+        let mut item = *original;
+        if usage <= item.bytes_used.get() || usage > item.total_bytes.get() {
+            return Err(Error::Corrupt);
+        }
+        item.bytes_used = usage.into();
+        Ok(Self(BTreeMap::from([(id, (item, device.clone()))])))
     }
 
     /// Returns the number of independently identified members.

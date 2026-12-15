@@ -197,9 +197,6 @@ impl Allocation {
     pub(super) fn initialize(&mut self, storage: &Storage, free: &Records) -> Result<()> {
         for (start, len, flags) in storage.groups() {
             let class = AllocationType::from_bits_truncate(flags);
-            if class.contains(AllocationType::SYSTEM) {
-                continue;
-            }
             let reserved = storage.exclusions(start)?;
             let row = storage.parity_row(start)?;
             let mut admit = |mut gap: Range<u64>| {

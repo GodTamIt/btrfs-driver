@@ -285,6 +285,14 @@ and never lends these sectors to a different file. Readers of the old generation
 still see zeros. An aborted reservation never reaches disk. Retired blocks
 become eligible for general reuse only in a subsequent generation.
 
+On a one-member filesystem, a failed data reservation can trigger
+[chunk growth](TRANSACTIONS.md#data-chunk-growth). The planner attaches a
+new device usage counter and chunk map to the same exclusive lease, without
+changing the committed reader. It places the new chunk tree only in SYSTEM
+space covered by the bootstrap array. Recovery reconstructs the expected
+append from the previous physical indexes and requires exact agreement with
+the new device and chunk records.
+
 `StripeWrites` groups RAID5/6 payload slices by logical row. It checks each
 full row against the original free intervals before encoding. No two slices
 may overlap. Unused data sectors receive zeros, the P stripe receives their

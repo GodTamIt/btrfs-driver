@@ -267,6 +267,47 @@ impl Store {
         Ok(store)
     }
 
+    /// Builds an isolated publication map from prospective chunk records.
+    /// The live reader keeps its original mappings and allocation counters.
+    pub(crate) fn expanded<'a>(
+        &self,
+        sb: &SuperBlock,
+        usage: u64,
+        records: impl Iterator<Item = (Key, &'a [u8])>,
+    ) -> Result<Self> {
+        self.writable_identity()?;
+        let members = self.storage.members.expanded(usage)?;
+        let mut chunks = ChunkMap::default();
+        let mut devices = 0;
+        for (key, bytes) in records {
+            if key.key_type == KeyType::DevItem as u8 {
+                members.validate(key, bytes)?;
+                devices += 1;
+            } else if key.key_type != KeyType::ChunkItem as u8
+                || !chunks.insert(sb, &members, key, bytes)?.is_empty()
+            {
+                return Err(Error::Unsupported);
+            }
+        }
+        if devices != members.len() {
+            return Err(Error::Corrupt);
+        }
+        let mut storage = Storage::new(members, sb, ReadMode::RequireAgreement)?;
+        storage.install(chunks)?;
+        Ok(Self {
+            storage,
+            codecs: self.codecs.clone(),
+            checksum: self.checksum,
+            sector: self.sector,
+            fsid: self.fsid,
+            roots: self.roots.clone(),
+            node_size: self.node_size,
+            cache: None,
+            loads: crate::priority::Loads::new(),
+            writable_uuid: self.writable_uuid.clone(),
+        })
+    }
+
     /// Filesystem and chunk-tree UUIDs verified on every block of a writable
     /// generation. A recovery reader must never supply a publication identity.
     pub(crate) fn writable_identity(&self) -> Result<([u8; 16], [u8; 16])> {

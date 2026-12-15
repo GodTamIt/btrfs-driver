@@ -36,6 +36,7 @@ pub(super) struct Catalog {
     pub(super) label: Option<String>,
     generation: u64,
     pub(super) roots: Records,
+    pub(super) physical: super::growth::Index,
     pub(super) subvolumes: Subvolumes,
     pub(super) files: Records,
     pub(super) original: BTreeMap<u64, Vec<OriginalLeaf>>,
@@ -95,9 +96,19 @@ impl Catalog {
                 .read_exact_at(location.byte_offset(), &mut bytes)
                 .await?;
             let copy = SuperBlock::try_read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
+            let mut member = copy.dev_item;
+            if copy.generation.get().checked_add(1) == Some(sb.generation.get())
+                && sb.num_devices.get() == 1
+                && sb.chunk_root_generation == sb.generation
+                && copy.chunk_root != sb.chunk_root
+                && member.bytes_used < sb.dev_item.bytes_used
+            {
+                // Recovery reconstructs and compares the exact growth plan.
+                member.bytes_used = sb.dev_item.bytes_used;
+            }
             if copy.bytenr.get() != location.byte_offset()
                 || copy.fsid != sb.fsid
-                || copy.dev_item.as_bytes() != sb.dev_item.as_bytes()
+                || member.as_bytes() != sb.dev_item.as_bytes()
                 || { copy.csum_type } != { sb.csum_type }
                 || !crate::checksum::Checksum(sb.csum_type).metadata(&bytes)
             {
@@ -152,11 +163,11 @@ impl Catalog {
             live.metadata(addr, ROOT_TREE_OBJECTID, generation, level)?;
             retired.push((addr.0, KeyType::MetadataItem as u8, u64::from(level)));
         }
-        let chunks = Tree::chunks(sb)
-            .inventory(store, MAX_BLOCKS, false, |_, _| Ok(()))
-            .await?;
-        for (addr, generation, level) in chunks.blocks {
+        let (chunks, inventory) = items(&Tree::chunks(sb), store, false).await?;
+        let mut physical_blocks = Vec::new();
+        for (addr, generation, level) in inventory.blocks {
             live.metadata(addr, CHUNK_TREE_OBJECTID, generation, level)?;
+            physical_blocks.push((addr.0, KeyType::MetadataItem as u8, u64::from(level)));
         }
         let mut trees = BTreeMap::new();
         let mut original = BTreeMap::new();
@@ -245,6 +256,8 @@ impl Catalog {
                 }
                 if mutable {
                     retired.push(key);
+                } else if owner == DEV_TREE_OBJECTID {
+                    physical_blocks.push(key);
                 } else if filesystem(owner) || owner == UUID_TREE_OBJECTID {
                     pinned.entry(owner).or_default().push(key);
                 }
@@ -276,7 +289,13 @@ impl Catalog {
             None
         };
         let devices = take(DEV_TREE_OBJECTID)?;
-        verify_devices(store, devices)?;
+        verify_devices(store, &devices)?;
+        let physical = super::growth::Index {
+            chunks,
+            devices,
+            blocks: physical_blocks,
+            expanded: None,
+        };
         if trees.contains_key(&BLOCK_GROUP_TREE_OBJECTID) {
             return Err(Error::Corrupt.into());
         }
@@ -364,6 +383,7 @@ impl Catalog {
             label: None,
             generation: sb.generation.get(),
             roots,
+            physical,
             subvolumes,
             files,
             original,
@@ -384,15 +404,17 @@ impl Catalog {
 
 /// Cross-check the physical map in both directions. A consistent logical
 /// free-space tree alone cannot detect a displaced physical stripe.
-fn verify_devices(store: &Store, mut records: Records) -> Result<()> {
+pub(super) fn verify_devices(store: &Store, records: &Records) -> Result<()> {
+    let mut seen = 0;
     let (_, chunk_tree_uuid) = store.writable_identity()?;
     let mut allocated = BTreeMap::<DeviceId, u64>::new();
     for (start, _, _) in store.storage.groups() {
         let (stripes, span) = store.storage.stripes(start)?;
         for stripe in stripes {
             let key = (stripe.device.0, KeyType::DevExtent as u8, stripe.offset);
-            let bytes = records.remove(&key).ok_or(Error::Corrupt)?;
-            let extent = DevExtent::read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
+            let bytes = records.get(&key).ok_or(Error::Corrupt)?;
+            seen += 1;
+            let extent = DevExtent::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
             if extent.chunk_tree.get() != CHUNK_TREE_OBJECTID
                 || extent.chunk_objectid.get() != FIRST_CHUNK_TREE_OBJECTID
                 || extent.chunk_offset.get() != start.0
@@ -409,9 +431,13 @@ fn verify_devices(store: &Store, mut records: Records) -> Result<()> {
         if allocated.remove(&id).unwrap_or_default() != device.bytes_used.get() {
             return Err(Error::Corrupt.into());
         }
-        records.remove(&(DEV_STATS_OBJECTID, KeyType::PersistentItem as u8, id.0));
+        seen += usize::from(records.contains_key(&(
+            DEV_STATS_OBJECTID,
+            KeyType::PersistentItem as u8,
+            id.0,
+        )));
     }
-    if !allocated.is_empty() || !records.is_empty() {
+    if !allocated.is_empty() || seen != records.len() {
         return Err(Error::Corrupt.into());
     }
     Ok(())

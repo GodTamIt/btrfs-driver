@@ -211,6 +211,7 @@ if [ "$profile" = fuse-write ]; then
     done
     if btrfs-fuse --write /dev/vda /mnt; then exit 1; fi
     umount /busy
+    btrfs inspect-internal dump-tree -t chunk /dev/vda > /oldchunks
     start_fuse /dev/vda
     cmp /slices /mnt/sliced
     printf 'Rust' | dd of=/mnt/sliced bs=1 seek=53248 conv=notrunc,fsync
@@ -246,8 +247,18 @@ if [ "$profile" = fuse-write ]; then
     for file in compressed zstd lzo; do
         dd if=/pattern of="/mnt/$file" bs=131072 conv=fsync
     done
+    yes 'grow beyond the initial data group' | head -c 10485760 > /grown
+    dd if=/grown of=/mnt/grown bs=1048576 conv=fsync
     umount /mnt
     wait "$server"
+    btrfs inspect-internal dump-tree -t chunk /dev/vda > /newchunks
+    [ "$(grep -c ' CHUNK_ITEM ' /newchunks)" -gt "$(grep -c ' CHUNK_ITEM ' /oldchunks)" ]
+    btrfs check --readonly --check-data-csum /dev/vda
+    mount -t btrfs -o nodiscard,noatime /dev/vda /mnt
+    cmp /grown /mnt/grown
+    printf 'Linux' >> /mnt/grown
+    printf 'Linux' >> /grown
+    umount /mnt
     blockdev --setro /dev/vda
     btrfs check --readonly --check-data-csum /dev/vda
     btrfs inspect-internal dump-tree -t fs /dev/vda > /tree
@@ -256,6 +267,7 @@ if [ "$profile" = fuse-write ]; then
     grep 'extent compression 2 (lzo)' /tree
     mount -t btrfs -o ro,noatime /dev/vda /mnt
     cmp /slices /mnt/sliced
+    cmp /grown /mnt/grown
     cmp /pattern /mnt/compressed
     cmp /pattern /mnt/zstd
     cmp /pattern /mnt/lzo

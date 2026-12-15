@@ -686,8 +686,75 @@ async fn sparse_runs_survive_partial_punch_truncate_and_reextension() {
 }
 
 #[tokio::test]
+async fn data_growth_publishes_the_new_mapping_and_recovers_an_interrupted_mirror() {
+    use std::os::unix::fs::FileExt;
+
+    use btrfs_driver::{Mount, SuperblockLocation, WritePosition};
+    for profile in ["single", "dup"] {
+        let (_dir, image) = fixture(&["-s", "4096", "-d", profile, "-O", "no-holes"]);
+        let disk = File::options().read(true).write(true).open(&image).unwrap();
+        let mirror = SuperblockLocation::candidates(disk.metadata().unwrap().len())
+            .nth(1)
+            .unwrap()
+            .byte_offset();
+        let mut before = [0; SuperblockLocation::BYTE_LEN];
+        let mount = Mount::open_path(&image).await.unwrap();
+        let file = mount.lookup(mount.root(), b"hello").await.unwrap();
+        let other = mount.lookup(mount.root(), b"large").await.unwrap();
+        let original = 4 << 20;
+        mount
+            .preallocate(
+                other,
+                1 << 20,
+                mount.available_data_bytes() - original,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(mount.available_data_bytes(), original);
+        disk.read_exact_at(&mut before, mirror).unwrap();
+        let data: Vec<u8> = (0..8 << 20).map(|i| (i % 251) as u8).collect();
+        mount
+            .write(file, WritePosition::Offset(0), &data)
+            .await
+            .unwrap();
+        assert!(mount.available_data_bytes() > original);
+        assert_eq!(
+            mount.read_bytes(file, original - 2, 4).await.unwrap()[..],
+            data[original as usize - 2..original as usize + 2]
+        );
+        drop(mount);
+        check(&image);
+        let mut after = [0; SuperblockLocation::BYTE_LEN];
+        disk.read_exact_at(&mut after, mirror).unwrap();
+        disk.write_all_at(&before, mirror).unwrap();
+        assert!(Mount::open_path(&image).await.is_err());
+        Mount::repair_mirrors(&image).await.unwrap();
+        let mut restored = [0; SuperblockLocation::BYTE_LEN];
+        disk.read_exact_at(&mut restored, mirror).unwrap();
+        assert_eq!(after, restored);
+        let mut tx = Transaction::open_image(&image).await.unwrap();
+        assert!(tx.base().read_bytes(file, 0, data.len()).await.unwrap()[..] == data);
+        if profile == "dup" {
+            continue;
+        }
+        tx.preallocate(file, 8 << 20, 34 << 20, false)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        check(&image);
+        let tx = Transaction::open_image(&image).await.unwrap();
+        assert_eq!(tx.metadata(file).unwrap().allocated, 42 << 20);
+        assert_eq!(
+            tx.base().read_bytes(file, (42 << 20) - 2, 2).await.unwrap()[..],
+            [0; 2]
+        );
+    }
+}
+
+#[tokio::test]
 async fn abort_and_failed_planning_leave_the_image_identical() {
-    let (_dir, image) = fixture(&[]);
+    let (_dir, image) = fixture(&["-O", "no-holes"]);
     let hash = || {
         Command::new("sha256sum")
             .arg(&image)
@@ -709,6 +776,9 @@ async fn abort_and_failed_planning_leave_the_image_identical() {
     let mut tx = Transaction::open_image(&image).await.unwrap();
     let file = tx.base().lookup(root, b"hello").await.unwrap();
     tx.write(file, 0, &vec![1; 8 << 20]).await.unwrap();
+    tx.preallocate(file, 8 << 20, 256 << 20, false)
+        .await
+        .unwrap();
     assert_eq!(tx.commit().await, Err(WriteError::NoSpace));
     assert_eq!(before, hash());
 }

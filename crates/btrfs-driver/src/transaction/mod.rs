@@ -6,6 +6,7 @@ mod checksums;
 mod commit;
 mod directory;
 mod files;
+mod growth;
 mod names;
 mod reflink;
 mod scrub;
@@ -100,8 +101,9 @@ pub(crate) struct HandleHistory {
 /// Use a clean, unmounted filesystem without shared internal nodes or
 /// shared or sliced preallocation. The selected root must be writable. Other
 /// subvolumes are validated but not selected for edits. The writer requires
-/// skinny metadata and an extent-based free space tree. Allocations use existing groups and require complete
-/// free rows in parity groups.
+/// skinny metadata and an extent-based free space tree. One-member filesystems
+/// with separate data and metadata groups can append a SINGLE or DUP data
+/// chunk. Array allocations require existing groups and full free parity rows.
 /// Staged contents are limited to 8 MiB in total. Space and tree capacity
 /// are checked again at commit. No device writes occur during staging.
 ///

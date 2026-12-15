@@ -293,7 +293,7 @@ applies the caller's umask only when there is no template.
   least two matching valid superblocks. A pending log prevents opening.
 - Use clean filesystem trees without quotas, shared internal nodes,
   received roots or relocation in progress. Require skinny
-  metadata and an extent-based valid free space tree. Use existing SINGLE,
+  metadata and an extent-based valid free space tree. Use SINGLE,
   DUP, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, RAID5 or RAID6 chunks. System,
   metadata and data profiles can differ.
   The block group index can be separate or part of the extent tree.
@@ -321,6 +321,22 @@ applies the caller's umask only when there is no template.
 - Protected inodes, set-ID files, invalid default ACLs, preallocation
   without `NO_HOLES` and shared or sliced reservations prevent the corresponding
   edits or writable open. Access ACLs change only on explicit ACL or mode edits.
+
+## Data chunk growth
+
+When a data run cannot fit in an existing group, the writer can append one
+new data chunk in the same transaction. This requires one member, separate
+data and metadata groups and a uniform SINGLE or DUP data profile. The new
+chunk uses up to 32 MiB of logical space in whole MiB units, with one or two
+physical stripes after the last allocated device extent. This does not resize
+the filesystem, reuse gaps between chunks or change the system chunk array.
+Space for the replacement chunk and device trees must already be available.
+
+The planner verifies the expanded map and the device extent index before
+placing data. Each reader keeps the old map until publication. A failure to
+fit all writes, including reservations, aborts planning before any transfer.
+The free-space report includes the new group only after commit. Unallocated
+device space is not a promise that growth will succeed.
 
 ## Parity writes
 

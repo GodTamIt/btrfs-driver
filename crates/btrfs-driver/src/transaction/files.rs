@@ -683,9 +683,17 @@ impl Catalog {
     ) -> Result<Logical> {
         match reserved {
             Some(addr) => Ok(addr),
-            None => self
+            None => match self
                 .allocation
-                .reserve(AllocationType::DATA, len, store.sector),
+                .reserve(AllocationType::DATA, len, store.sector)
+            {
+                Err(WriteError::NoSpace) => {
+                    self.grow_data(store)?;
+                    self.allocation
+                        .reserve(AllocationType::DATA, len, store.sector)
+                }
+                result => result,
+            },
         }
     }
 
@@ -718,7 +726,7 @@ impl Catalog {
             while offset < range.end {
                 let (len, reserved) = reservations.run(offset, range.end - offset);
                 let addr = self.data_address(store, reserved, len)?;
-                if reserved.is_none() && store.storage.parity_row(addr)?.is_some() {
+                if reserved.is_none() && self.placement(store).storage.parity_row(addr)?.is_some() {
                     return Err(WriteError::Unsupported);
                 }
                 self.allocation
@@ -802,7 +810,7 @@ impl Catalog {
                 self.allocation
                     .data(addr, len, generation, self.names.file(number), offset)?;
                 self.checksums.add(addr, &data)?;
-                plan.add(store, addr, AllocationType::DATA, data)?;
+                plan.add(self.placement(store), addr, AllocationType::DATA, data)?;
                 let item = FileExtentItem {
                     generation: generation.into(),
                     ram_bytes: decoded.into(),

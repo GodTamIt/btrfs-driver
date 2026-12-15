@@ -114,6 +114,11 @@ impl Layout {
             let mut allocation = base.clone();
             let mut reservations = BTreeMap::new();
             for (&owner, leaves) in trees.iter() {
+                let class = if owner == CHUNK_TREE_OBJECTID {
+                    AllocationType::SYSTEM.bits()
+                } else {
+                    AllocationType::METADATA.bits()
+                };
                 let levels = TreeImage::levels(leaves.len(), node)?;
                 let mut addresses = Vec::with_capacity(levels.iter().sum());
                 for (level, &count) in levels.iter().enumerate() {
@@ -128,7 +133,7 @@ impl Layout {
                         } else {
                             (
                                 allocation.reserve(
-                                    AllocationType::METADATA,
+                                    AllocationType::from_bits_retain(class),
                                     node as u64,
                                     node as u64,
                                 )?,
@@ -196,6 +201,8 @@ impl Catalog {
         for (number, data) in edits {
             self.replace(store, &mut plan, number, data, time)?;
         }
+        let expanded = self.physical.expanded.take();
+        let store = expanded.as_deref().unwrap_or(store);
         let sb = SuperBlock::try_read_from_bytes(&self.primary).map_err(|_| Error::Corrupt)?;
         let node = sb.nodesize.get() as usize;
         // A checksum run must leave room to split the item at both ends.
@@ -220,6 +227,19 @@ impl Catalog {
         ]);
         if self.separate_groups {
             trees.insert(BLOCK_GROUP_TREE_OBJECTID, Vec::new());
+        }
+        if expanded.is_some() {
+            for key in self.physical.blocks {
+                self.allocation.extents.remove(&key).ok_or(Error::Corrupt)?;
+            }
+            trees.insert(
+                CHUNK_TREE_OBJECTID,
+                TreeImage::pack(self.physical.chunks, node)?,
+            );
+            trees.insert(
+                DEV_TREE_OBJECTID,
+                TreeImage::pack(self.physical.devices, node)?,
+            );
         }
         if self.subvolumes.uuid_dirty {
             for key in self.subvolumes.uuid_blocks {
@@ -252,6 +272,22 @@ impl Catalog {
         trees.remove(&ROOT_TREE_OBJECTID);
         for (owner, leaves) in trees {
             let tree = TreeImage::encode(owner, &reservations[&owner], leaves, generation, store)?;
+            if owner == CHUNK_TREE_OBJECTID {
+                let member = store
+                    .storage
+                    .members
+                    .item(DeviceId(sb.dev_item.devid.get()))?;
+                super::growth::publish(
+                    &mut self.primary,
+                    tree.root,
+                    tree.level,
+                    member.bytes_used.get(),
+                )?;
+                for (addr, bytes) in tree.blocks {
+                    plan.add(store, addr, AllocationType::SYSTEM, bytes)?;
+                }
+                continue;
+            }
             let key = self.subvolumes.keys.get(&owner).copied().unwrap_or((
                 owner,
                 KeyType::RootItem as u8,
@@ -531,6 +567,20 @@ impl super::Transaction {
         };
         let old = SuperBlock::try_read_from_bytes(&previous).map_err(|_| Error::Corrupt)?;
         let mut predicted = previous.clone();
+        let grew = old.chunk_root != sb.chunk_root;
+        if grew {
+            if sb.num_devices.get() != 1
+                || sb.dev_item.bytes_used.get() <= old.dev_item.bytes_used.get()
+            {
+                return Err(Error::Corrupt.into());
+            }
+            super::growth::publish(
+                &mut predicted,
+                Logical(sb.chunk_root.get()),
+                sb.chunk_root_level,
+                sb.dev_item.bytes_used.get(),
+            )?;
+        }
         advance(
             &mut predicted,
             Logical(sb.root.get()),
@@ -550,7 +600,11 @@ impl super::Transaction {
             .iter()
             .map(|(&id, device)| {
                 Ok((
-                    *store.storage.members.item(id)?,
+                    if grew {
+                        old.dev_item
+                    } else {
+                        *store.storage.members.item(id)?
+                    },
                     Box::new(device.clone()) as Box<dyn ReadDevice>,
                 ))
             })
@@ -559,13 +613,23 @@ impl super::Transaction {
         let old_volume =
             Box::pin(OpenOptions::new().assemble(old_members, old, ReadMode::RequireAgreement))
                 .await?;
-        Box::pin(Catalog::load(
+        let mut prior = Box::pin(Catalog::load(
             previous,
             &old,
             &old_volume.data.store,
             FS_TREE_OBJECTID,
         ))
         .await?;
+        if grew {
+            let (_, _, usage) = prior.physical.append(&old_volume.data.store, &old)?;
+            if usage != sb.dev_item.bytes_used.get()
+                || prior.physical.chunks != catalog.physical.chunks
+                || prior.physical.devices != catalog.physical.devices
+            {
+                return Err(Error::Corrupt.into());
+            }
+        }
+        drop(prior);
         drop(old_volume);
         super::ScrubReport::verify(&volume, &mut catalog).await?;
         let mut plan = Plan {
@@ -679,7 +743,11 @@ mod tests {
         tx.write(old, 0, &[b'o'; 5000]).await.unwrap();
         let new = tx.create_file(root, b"two", 0, 0, 0o644).await.unwrap();
         tx.write(new, 0, &[b't'; 5000]).await.unwrap();
+        // Include the system and device tree updates in every power-cut case.
+        tx.preallocate(new, 1 << 20, 10 << 20, true).await.unwrap();
         let plan = tx.catalog.plan(&tx.base.data.store, tx.edits).unwrap();
+        let published = SuperBlock::try_read_from_bytes(&plan.superblocks[0].1).unwrap();
+        assert_eq!(published.chunk_root_generation.get(), plan.generation);
         drop((tx.base, tx.devices));
         let writes = plan.blocks.len();
         let calls = writes + 1 + 2 * plan.superblocks.len();

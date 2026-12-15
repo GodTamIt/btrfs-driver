@@ -273,6 +273,15 @@ impl Storage {
         {
             return Err(Error::Corrupt);
         }
+        // A writer may move the chunk tree to any free SYSTEM block. Every
+        // such mapping must work before the new chunk tree can be read.
+        if self.mode == ReadMode::RequireAgreement
+            && chunks.ranges.iter().any(|(start, mapping)| {
+                mapping.supports(&AllocationType::SYSTEM) && !self.chunks.ranges.contains_key(start)
+            })
+        {
+            return Err(Error::Unsupported);
+        }
         chunks.physical.clear();
         self.chunks = chunks;
         Ok(())

@@ -4,9 +4,13 @@
 use std::{fs::File, os::unix::fs::FileExt, process::Command};
 
 use btrfs_diskformat::{
-    AllocationType, ChunkDynamic, ExtentInlineRefHeader, ExtentInlineRefType, ExtentItem, Header,
-    InodeItem, Item, Key, KeyType, RootItem, SharedDataRef, SuperBlock,
-    constants::{CSUM_SIZE, EXTENT_TREE_OBJECTID, FS_TREE_OBJECTID, PRIMARY_SUPERBLOCK_ADDR},
+    AllocationType, BlockGroupItem, ChunkDynamic, CompatRoFlags, ExtentInlineRefHeader,
+    ExtentInlineRefType, ExtentItem, Header, InodeItem, Item, Key, KeyType, RootItem,
+    SharedDataRef, SuperBlock,
+    constants::{
+        BLOCK_GROUP_TREE_OBJECTID, CSUM_SIZE, EXTENT_TREE_OBJECTID, FS_TREE_OBJECTID,
+        PRIMARY_SUPERBLOCK_ADDR,
+    },
 };
 use btrfs_driver::{Error, SuperblockLocation, Transaction, WriteError};
 use crc::{CRC_32_ISCSI, Crc};
@@ -103,7 +107,7 @@ impl Image {
         }
     }
 
-    fn filesystem_leaves(&self) -> [u64; 2] {
+    fn tree_leaves(&self, owner: u64) -> [u64; 2] {
         let file = self.file.as_file();
         let bytes = read(file, PRIMARY_SUPERBLOCK_ADDR, size_of::<SuperBlock>());
         let sb = SuperBlock::try_read_from_bytes(&bytes).unwrap();
@@ -112,14 +116,14 @@ impl Image {
         let root = copies(sb.root.get(), key, metadata);
         let mut roots = read(file, root[0], NODE);
         let (_, bytes) = item(&mut roots, |key, _| {
-            key.objectid.get() == FS_TREE_OBJECTID && key.key_type == KeyType::RootItem as u8
+            key.objectid.get() == owner && key.key_type == KeyType::RootItem as u8
         });
         let fs = RootItem::read_from_bytes(bytes).unwrap();
         copies(fs.bytenr.get(), key, metadata)
     }
 
     /// Change only the selected copies, leaving each independently checksummed.
-    async fn reject(&self, offsets: &[u64], change: impl FnOnce(&mut [u8])) {
+    fn change(&self, offsets: &[u64], change: impl FnOnce(&mut [u8])) {
         let file = self.file.as_file();
         let mut leaf = read(file, offsets[0], NODE);
         change(&mut leaf);
@@ -128,7 +132,11 @@ impl Image {
         for &offset in offsets {
             file.write_all_at(&leaf, offset).unwrap();
         }
+    }
 
+    async fn reject(&self, offsets: &[u64], change: impl FnOnce(&mut [u8])) {
+        self.change(offsets, change);
+        let file = self.file.as_file();
         let capacity = file.metadata().unwrap().len();
         let leaves = self
             .chunks
@@ -210,6 +218,43 @@ async fn snapshot_privatization_rejects_misdirected_leaf_and_data_references() {
 }
 
 #[tokio::test]
+async fn every_system_group_must_be_reachable_before_reading_the_chunk_tree() {
+    let image = Image::new().await;
+    let file = image.file.as_file();
+    let primary = read(file, PRIMARY_SUPERBLOCK_ADDR, size_of::<SuperBlock>());
+    let sb = SuperBlock::try_read_from_bytes(&primary).unwrap();
+    let groups = if sb.compat_ro_flags.get() & CompatRoFlags::BLOCK_GROUP_TREE.bits() != 0 {
+        BLOCK_GROUP_TREE_OBJECTID
+    } else {
+        EXTENT_TREE_OBJECTID
+    };
+    let mut logical = 0;
+    image.change(&image.chunks, |leaf| {
+        let (key, data) = chunk(leaf, AllocationType::DATA);
+        logical = key.offset.get();
+        data.chunk_type = AllocationType::SYSTEM.bits().into();
+    });
+    image.change(&image.tree_leaves(groups), |leaf| {
+        let (_, bytes) = item(leaf, |key, _| {
+            key.objectid.get() == logical && key.key_type == KeyType::BlockGroupItem as u8
+        });
+        let group = BlockGroupItem::mut_from_bytes(bytes).unwrap();
+        assert_eq!(group.used.get(), 0);
+        group.flags = AllocationType::SYSTEM.bits().into();
+    });
+    // The old chunk root is still reachable. The extra group is free but
+    // could not bootstrap a replacement chunk root after publication.
+    btrfs_driver::Volume::open_image(image.file.path())
+        .await
+        .unwrap();
+    assert!(matches!(
+        Transaction::open_image(image.file.path()).await,
+        Err(WriteError::Base(Error::Unsupported))
+    ));
+    assert_eq!(read(file, PRIMARY_SUPERBLOCK_ADDR, primary.len()), primary);
+}
+
+#[tokio::test]
 async fn leaf_level_drop_progress_and_future_snapshot_sources_prevent_writes() {
     for dropping in [true, false] {
         let image = Image::new().await;
@@ -242,7 +287,7 @@ async fn an_orphan_marker_is_not_authority_to_reap_a_linked_inode() {
     mount.unlink(root, b"held").await.unwrap();
     drop(mount);
     image
-        .reject(&image.filesystem_leaves(), |leaf| {
+        .reject(&image.tree_leaves(FS_TREE_OBJECTID), |leaf| {
             let (marker, _) = item(leaf, |key, _| key.key_type == KeyType::OrphanItem as u8);
             let (_, bytes) = item(leaf, |key, _| {
                 key.key_type == KeyType::InodeItem as u8 && key.objectid == marker.offset
@@ -263,7 +308,7 @@ async fn writable_eof_must_cover_all_but_final_sector_padding() {
             .unwrap();
         tx.write(id, 0, &[7; 16384]).await.unwrap();
         tx.commit().await.unwrap();
-        let leaves = image.filesystem_leaves();
+        let leaves = image.tree_leaves(FS_TREE_OBJECTID);
         image
             .reject(&leaves, |leaf| {
                 let (_, bytes) = item(leaf, |key, bytes| {
