@@ -641,7 +641,15 @@ impl Transaction {
                 let size = fields.number(A::Size)?;
                 let mode = u32::from_le_bytes(fields.fixed(A::FallocateMode)?);
                 match mode {
-                    0 | 1 => self.preallocate(id, offset, size, mode == 1).await?,
+                    0 | 1 => {
+                        // Rounding out a reservation can allocate sectors that
+                        // a later incremental punch cannot release.
+                        let sector = self.base.data.store.sector;
+                        if !offset.is_multiple_of(sector) || !size.is_multiple_of(sector) {
+                            return Err(Unsupported);
+                        }
+                        self.preallocate(id, offset, size, mode == 1).await?;
+                    }
                     3 => self.punch_hole(id, offset, size).await?,
                     0x10 | 0x11 => self.zero_range(id, offset, size, mode == 0x11).await?,
                     _ => return Err(Unsupported),

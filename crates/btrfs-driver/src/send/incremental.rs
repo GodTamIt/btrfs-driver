@@ -81,6 +81,9 @@ pub(super) async fn prepare<W: AsyncWrite + Unpin + ?Sized>(
                         && matches!(meta.kind, Kind::Directory | Kind::File)
                         && !retained.contains_key(&id)
                         && used.insert(old)
+                        // A prior v2 receive may have recreated reservations
+                        // even past EOF. A v1 stream cannot punch them out.
+                        && (stream.v2 || meta.kind != Kind::File || parent.reservations(old,&previous).await?.is_empty())
                     {
                         retained.insert(
                             id,

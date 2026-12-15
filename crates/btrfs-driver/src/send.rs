@@ -114,7 +114,8 @@ impl Volume {
     /// Writes a version 1 snapshot stream relative to a different read-only
     /// tree on the same filesystem. The receiver must already have the exact
     /// parent. Files with unchanged data coverage send only differing windows.
-    /// Changes to sparse layout or hard links can require complete file data.
+    /// Parent reservations or changes to sparse layout or hard links can
+    /// require complete file data.
     ///
     /// # Errors
     /// Rejects a different filesystem or identical source UUIDs. Both views

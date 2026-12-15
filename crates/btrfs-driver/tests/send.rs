@@ -288,6 +288,97 @@ async fn v2_replicates_changes_to_reservations_beyond_an_empty_files_eof() {
 }
 
 #[tokio::test]
+async fn a_v1_delta_cannot_leave_a_hidden_v2_reservation_for_the_next_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = image(dir.path(), "source.img");
+    let destination = image(dir.path(), "destination.img");
+    let mut tx = Transaction::open_image(&source).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"empty", 1, 2, 0o600).await.unwrap();
+    tx.hard_link(file, root, b"alias").unwrap();
+    tx.preallocate(file, 1 << 20, 8192, true).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&source).await.unwrap();
+    let first = tx.snapshot(5, root, b"first", true).unwrap();
+    tx.punch_hole(file, 1 << 20, 8192).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&source).await.unwrap();
+    let second = tx.snapshot(5, root, b"second", true).unwrap();
+    let third = tx.snapshot(5, root, b"third", true).unwrap();
+    tx.commit().await.unwrap();
+    let mut previous = None;
+    for (index, tree) in [first, second, third].into_iter().enumerate() {
+        let view = OpenOptions::new()
+            .subvolume(tree)
+            .open_image(&source)
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        let name = index.to_string();
+        if index == 1 {
+            view.send_incremental(name.as_bytes(), previous.as_ref().unwrap(), &mut bytes)
+                .await
+                .unwrap();
+        } else {
+            view.send_v2(name.as_bytes(), previous.as_ref(), &mut bytes)
+                .await
+                .unwrap();
+        }
+        previous = Some(view);
+        let tx = Transaction::open_image(&destination).await.unwrap();
+        let copy = tx.receive(root, &mut bytes.as_slice()).await.unwrap();
+        let result = OpenOptions::new()
+            .subvolume(copy)
+            .open_image(&destination)
+            .await
+            .unwrap();
+        let file = result.lookup(root, b"empty").await.unwrap();
+        assert_eq!(file, result.lookup(root, b"alias").await.unwrap());
+        assert_eq!(
+            result.metadata(file).await.unwrap().allocated,
+            if index == 0 { 8192 } else { 0 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn receive_rejects_reservations_that_would_round_out_to_unrequested_sectors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large-sector.img");
+    File::create_new(&path).unwrap().set_len(256 << 20).unwrap();
+    assert!(
+        Command::new("mkfs.btrfs")
+            .args(["-q", "-m", "dup", "-n", "65536", "-s", "65536"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut bytes = start();
+    bytes[13] = 2;
+    command(&mut bytes, 3, &[(15, b"file"), (3, &257u64.to_le_bytes())]);
+    command(
+        &mut bytes,
+        23,
+        &[
+            (15, b"file"),
+            (18, &65536u64.to_le_bytes()),
+            (4, &4096u64.to_le_bytes()),
+            (25, &1u32.to_le_bytes()),
+        ],
+    );
+    command(&mut bytes, 21, &[]);
+    let tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    assert!(matches!(
+        tx.receive(root, &mut bytes.as_slice()).await,
+        Err(ReceiveError::Unsupported)
+    ));
+    let tx = Transaction::open_image(&path).await.unwrap();
+    assert!(tx.entries(root).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn v2_never_exports_the_backing_frame_of_a_partial_reflink() {
     let dir = tempfile::tempdir().unwrap();
     let path = image(dir.path(), "sliced.img");

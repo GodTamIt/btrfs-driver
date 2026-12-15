@@ -58,7 +58,10 @@ ranges entirely beyond EOF. The sender coalesces adjacent ranges and tracks
 at most 262,144 disjoint reservations per file. An incremental stream
 punches changed old reservations before writing new data and restores the
 new reservations after the final truncate. This works even if the full
-parent arrived as a version 1 stream without reservations.
+parent arrived as a version 1 stream without reservations. Conversely, a
+v1 incremental send recreates files whose parent had reservations because
+v1 cannot remove them from an existing inode. This may require resending
+file data.
 
 ## Incremental send
 
@@ -120,7 +123,9 @@ rules](TRANSACTIONS.md#publication-and-failures) apply.
   and punch operations, and unencrypted encoded writes. The receiver checks
   decoded bounds and re-encodes the requested slice according to destination
   policy. It does not depend on identical source and destination sector sizes
-  for LZO segment decoding.
+  for LZO segment decoding. A reservation must start and end on destination
+  sector boundaries. Otherwise receive fails before publication rather than
+  committing extra sectors that an incremental punch could leave behind.
 - Version 2 `FILEATTR` carries user-visible Btrfs inode flags for regular
   files and directories. The receiver accepts sync, directory sync, no-dump,
   no-atime and compression. Immutable, append-only, no-COW and unknown bits
