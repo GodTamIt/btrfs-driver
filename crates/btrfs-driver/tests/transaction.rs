@@ -751,6 +751,32 @@ async fn range_clones_split_reservations_without_exposing_bytes_past_eof() {
 }
 
 #[tokio::test]
+async fn a_punch_entirely_beyond_eof_only_releases_complete_reserved_sectors() {
+    let (_dir, image) = fixture(&["-s", "4096"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx
+        .create_file(tx.base().root(), b"hidden", 1, 2, 0o600)
+        .await
+        .unwrap();
+    let offset = 1 << 30;
+    tx.preallocate(file, offset, 32768, true).await.unwrap();
+    tx.punch_hole(file, offset + 1, 16382).await.unwrap();
+    assert_eq!(tx.metadata(file).unwrap().allocated, 24576);
+    let generation = tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"hidden").unwrap();
+    tx.punch_hole(file, offset + 4096, 8192).await.unwrap();
+    assert_eq!(tx.commit().await.unwrap(), generation);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"hidden").unwrap();
+    tx.punch_hole(file, offset + 16384, 16384).await.unwrap();
+    assert_eq!(tx.metadata(file).unwrap().size, 0);
+    assert_eq!(tx.metadata(file).unwrap().allocated, 8192);
+    tx.commit().await.unwrap();
+    check(&image);
+}
+
+#[tokio::test]
 async fn punching_through_partial_eof_releases_the_final_reserved_sector() {
     let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

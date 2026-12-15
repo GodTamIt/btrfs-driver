@@ -56,6 +56,8 @@ if [ "$profile" = send ]; then
     cp /mnt/source/alias /expected
     cp /data /mnt/source/common
     cp /data /mnt/source/unchanged
+    fallocate -l 16384 /mnt/source/reserved
+    truncate -s 65536 /mnt/source/reserved
     mkdir -p /mnt/source/old/child
     printf 'old' > /mnt/source/old/child/content
     btrfs subvolume create /mnt/source/nested
@@ -91,6 +93,7 @@ if [ "$profile" = send ]; then
     btrfs-conformance send-stream-v2 /dev/vda "$delta" delta "$frozen" > /tmp/rust-delta
     btrfs receive --dump -f /tmp/rust-delta > /rust-dump
     grep '^encoded_write .*delta/encoded' /rust-dump
+    grep '^fallocate .*delta/reserved .*mode=1 offset=0 len=16384' /rust-dump
     [ "$(stat -c %s /tmp/rust-delta)" -lt "$(stat -c %s /tmp/stream)" ]
     mount -t btrfs -o nodiscard,nodev,noatime /dev/vdb /mnt
     btrfs receive -f /tmp/stream /mnt
@@ -129,6 +132,9 @@ if [ "$profile" = send ]; then
         cmp /binary /received-binary
         cmp /data /mnt/backup/common
         cmp /data /mnt/delta/unchanged
+        if [ "$disk" = /dev/vdb ]; then
+            [ "$(stat -c %s:%b /mnt/delta/reserved)" = 65536:32 ]
+        fi
         cmp /partial /mnt/delta/common
         cmp /encoded /mnt/delta/encoded
         [ "$(cat /mnt/delta/old)" = replaced ]

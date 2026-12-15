@@ -186,7 +186,8 @@ Sparse extension leaves whole intervening sectors
 unallocated. Use `tx.punch_hole(id, offset, len)` or FUSE `fallocate` with
 `PUNCH_HOLE | KEEP_SIZE` to clear bytes without changing EOF. The writer
 omits fully cleared sectors and rewrites retained data at the edges. A punch
-past EOF has no effect. Without `NO_HOLES`, a zero-address extent item
+past EOF releases fully covered `KEEP_SIZE` reservations without extending
+the file. Without `NO_HOLES`, a zero-address extent item
 represents each gap without consuming data space. The driver checks coverage
 before editing and fills missing intervals when packing the changed trees.
 

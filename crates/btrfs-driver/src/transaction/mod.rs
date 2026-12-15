@@ -412,6 +412,7 @@ impl Transaction {
         let meta = self.writable_file(id)?;
         // A punch can cover reserved sectors past the final visible byte.
         let requested_end = at.end.min(1 << 63);
+        let sector = self.base.data.store.sector;
         let size = match change {
             Change::Write(_) => at.end.max(meta.size),
             Change::Resize => at.end,
@@ -427,9 +428,18 @@ impl Transaction {
                 }
             }
             Change::Punch => {
-                at.end = at.end.min(meta.size);
-                if at.is_empty() {
+                if at.start >= requested_end {
                     return Ok(());
+                }
+                if at.start >= meta.size {
+                    // Only complete reserved sectors can change past EOF.
+                    at.start = at.start.next_multiple_of(sector);
+                    at.end = requested_end - requested_end % sector;
+                    if at.is_empty() {
+                        return Ok(());
+                    }
+                } else {
+                    at.end = at.end.min(meta.size);
                 }
                 meta.size
             }
@@ -437,16 +447,17 @@ impl Transaction {
         if size > i64::MAX as u64 {
             return Err(WriteError::NoSpace);
         }
-        let sector = self.base.data.store.sector;
         let previous = self.edits.get(&number);
         let shrink = matches!(change, Change::Resize) && size < meta.size;
         // A shrinking truncate also retires reservations beyond the old EOF.
         let end = if shrink {
             i64::MAX as u64
+        } else if matches!(change, Change::Punch) && at.start >= size {
+            at.end
         } else {
             requested_end
         };
-        // KEEP_SIZE never exposes the padding at the old EOF. Rewriting that
+        // Neither KEEP_SIZE nor a punch exposes the padding at EOF. Rewriting that
         // sector for a distant reservation would pin its old allocation and
         // needlessly consume an extra sector in a new one.
         let start = if matches!(
@@ -454,7 +465,7 @@ impl Transaction {
             Change::Preallocate {
                 keep_size: true,
                 ..
-            }
+            } | Change::Punch
         ) {
             at.start
         } else {
@@ -463,13 +474,37 @@ impl Transaction {
         let (mut edit, mut data) =
             self.catalog
                 .replacement(number, start..end, size, sector, previous)?;
-        if matches!(change, Change::Preallocate { .. }) {
+        if let Change::Preallocate { zero, .. } = change {
+            // A receive can repeat KEEP_SIZE on a snapshot's inherited
+            // reservations. Do not privatize these already reserved sectors.
+            if !zero && size == meta.size && !edit.unwritten.is_empty() {
+                edit.unwritten.sort_unstable_by_key(|range| range.start);
+                let mut covered = at.start;
+                for range in &edit.unwritten {
+                    if range.start > covered {
+                        break;
+                    }
+                    covered = covered.max(range.end);
+                    if covered >= at.end {
+                        return Ok(());
+                    }
+                }
+            }
             edit.unwritten.push(at.clone());
         }
         if matches!(change, Change::Defragment) {
             edit.modified = Some(self.catalog.inode(number)?.mtime);
         }
         let punched = matches!(change, Change::Punch);
+        if punched
+            && at.start >= size
+            && !edit
+                .unwritten
+                .iter()
+                .any(|range| range.start < at.end && at.start < range.end)
+        {
+            return Ok(());
+        }
         let clear = (punched || matches!(change, Change::Preallocate { zero: true, .. }))
             .then_some(at.clone());
         if let Some(hole) = &clear {
@@ -682,7 +717,7 @@ impl Transaction {
 
     /// Clears the byte range without changing EOF. Fully covered sectors
     /// become holes. Partial sectors keep their other bytes. A range starting
-    /// at or beyond EOF is a no-op.
+    /// at or beyond EOF releases only whole unwritten sectors.
     ///
     /// # Errors
     /// Rejects an empty or overflowing range. See [`Self::write`] for file

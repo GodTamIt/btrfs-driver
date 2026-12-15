@@ -150,6 +150,25 @@ impl<'a, W: AsyncWrite + Unpin + ?Sized> Stream<'a, W> {
         Ok(())
     }
 
+    /// Both reservation and punch commands preserve the current file size.
+    pub(super) async fn fallocate(
+        &mut self,
+        path: &[u8],
+        mode: u32,
+        range: std::ops::Range<u64>,
+    ) -> Result<()> {
+        self.command(
+            Command::Fallocate,
+            &[
+                (Attr::Path, path),
+                (Attr::FallocateMode, &mode.to_le_bytes()),
+                (Attr::Offset, &range.start.to_le_bytes()),
+                (Attr::Size, &(range.end - range.start).to_le_bytes()),
+            ],
+        )
+        .await
+    }
+
     pub(super) async fn finish(mut self) -> Result<()> {
         self.command(Command::End, &[]).await?;
         self.sink.flush().await?;

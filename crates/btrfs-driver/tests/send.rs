@@ -220,6 +220,62 @@ fn start() -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn v2_replicates_changes_to_reservations_beyond_an_empty_files_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = image(dir.path(), "source.img");
+    let destination = image(dir.path(), "dest.img");
+    let mut tx = Transaction::open_image(&source).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"empty", 1, 2, 0o600).await.unwrap();
+    let at = 1 << 30;
+    tx.preallocate(file, at, 65536, true).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&source).await.unwrap();
+    let first = tx.snapshot(5, root, b"first", true).unwrap();
+    tx.punch_hole(file, at + 4096, 12288).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&source).await.unwrap();
+    let second = tx.snapshot(5, root, b"second", true).unwrap();
+    tx.commit().await.unwrap();
+    let base = OpenOptions::new()
+        .subvolume(first)
+        .open_image(&source)
+        .await
+        .unwrap();
+    let updated = OpenOptions::new()
+        .subvolume(second)
+        .open_image(&source)
+        .await
+        .unwrap();
+    for (volume, parent, name, allocated) in [
+        (&base, None, b"first".as_slice(), 65536),
+        (&updated, Some(&base), b"second", 53248),
+    ] {
+        let mut bytes = Vec::new();
+        volume.send_v2(name, parent, &mut bytes).await.unwrap();
+        let tx = Transaction::open_image(&destination).await.unwrap();
+        let tree = tx.receive(root, &mut bytes.as_slice()).await.unwrap();
+        let received = OpenOptions::new()
+            .subvolume(tree)
+            .open_image(&destination)
+            .await
+            .unwrap();
+        let id = received.lookup(root, b"empty").await.unwrap();
+        let meta = received.metadata(id).await.unwrap();
+        assert_eq!((meta.size, meta.allocated), (0, allocated));
+    }
+    assert!(
+        Command::new("btrfs")
+            .args(["check", "--readonly", "--check-data-csum"])
+            .arg(destination)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[tokio::test]
 async fn v2_never_exports_the_backing_frame_of_a_partial_reflink() {
     let dir = tempfile::tempdir().unwrap();
     let path = image(dir.path(), "sliced.img");

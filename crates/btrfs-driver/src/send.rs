@@ -3,7 +3,7 @@
 mod incremental;
 pub(crate) mod wire;
 
-use std::{collections::BTreeMap, fmt, io};
+use std::{collections::BTreeMap, fmt, io, ops::Range};
 
 use btrfs_diskformat::KeyType;
 use futures_lite::io::AsyncWrite;
@@ -132,6 +132,7 @@ impl Volume {
     /// Whole compressed frames with verified zero padding use encoded writes
     /// when no parent comparison is needed. Slices and changed windows are
     /// sent as decoded bytes. Creation times accompany the other timestamps.
+    /// Unwritten allocations, including those past EOF, use `FALLOCATE`.
     ///
     /// # Errors
     /// See [`Self::send`] and [`Self::send_incremental`]. A receiver must
@@ -302,7 +303,7 @@ impl Volume {
                             .command(C::Link, &[(A::Path, &path), (A::Link, existing)])
                             .await?;
                     }
-                    self.send_file(&mut stream, id, meta.size, &path, previous)
+                    self.send_file(&mut stream, id, &meta, &path, previous)
                         .await?;
                 }
                 Kind::Symlink => {
@@ -343,14 +344,78 @@ impl Volume {
         stream.finish().await
     }
 
+    /// A data/hole seek cannot distinguish a reservation from an ordinary
+    /// gap or discover space reserved beyond the last visible byte.
+    async fn reservations(&self, id: InodeId, meta: &Metadata) -> Result<Vec<Range<u64>>> {
+        let object = self.namespace.object(id)?;
+        let store = &self.data.store;
+        let key = |at| (object.number, KeyType::ExtentData as u8, at);
+        let mut map = crate::extent::Extents::for_range(0..0, &store.codecs);
+        let mut ranges = Vec::<Range<u64>>::new();
+        object
+            .tree()
+            .range(store, key(0)..=key(u64::MAX), |key, bytes| {
+                let start = key.offset.get();
+                let before = map.allocated();
+                if map.record(start, meta.size, bytes, store.sector)?.is_none()
+                    && map.allocated() > before
+                {
+                    let end = start + (map.allocated() - before);
+                    if end > i64::MAX as u64 {
+                        return Err(Error::Unsupported);
+                    }
+                    if let Some(last) = ranges.last_mut()
+                        && last.end == start
+                    {
+                        last.end = end;
+                    } else {
+                        if ranges.len() >= 1 << 18 {
+                            return Err(Error::Unsupported);
+                        }
+                        ranges.push(start..end);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        if map.allocated() != meta.allocated {
+            return Err(Error::Corrupt.into());
+        }
+        object
+            .verified_extents
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(ranges)
+    }
+
     async fn send_file<W: AsyncWrite + Unpin + ?Sized>(
         &self,
         stream: &mut Stream<'_, W>,
         id: InodeId,
-        size: u64,
+        meta: &Metadata,
         path: &[u8],
         mut previous: Option<(&Volume, InodeId)>,
     ) -> Result<()> {
+        let size = meta.size;
+        let reservations = if stream.v2 {
+            let ranges = self.reservations(id, meta).await?;
+            if let Some((parent, old)) = previous {
+                let prior = parent
+                    .reservations(old, &parent.metadata(old).await?)
+                    .await?;
+                for range in prior {
+                    if ranges
+                        .binary_search_by_key(&range.start, |r| r.start)
+                        .is_ok_and(|index| ranges[index] == range)
+                    {
+                        continue;
+                    }
+                    stream.fallocate(path, 3, range).await?;
+                }
+            }
+            ranges
+        } else {
+            Vec::new()
+        };
         if let Some((parent, old)) = previous
             && !incremental::same_coverage(self, id, parent, old).await?
         {
@@ -449,6 +514,11 @@ impl Volume {
                     &[(A::Path, path), (A::Size, &size.to_le_bytes())],
                 )
                 .await?;
+        }
+        // A v1 parent may have arrived as holes. Restore all reservations
+        // after the final truncate, which can discard space beyond EOF.
+        for range in reservations {
+            stream.fallocate(path, 1, range).await?;
         }
         Ok(())
     }

@@ -53,6 +53,13 @@ parent data and extents with nonzero padding. A v2 command is limited to
 192 KiB. The stream includes creation times, though not every receiver can
 restore them.
 
+Version 2 also sends unwritten reservations with `FALLOCATE`, including
+ranges entirely beyond EOF. The sender coalesces adjacent ranges and tracks
+at most 262,144 disjoint reservations per file. An incremental stream
+punches changed old reservations before writing new data and restores the
+new reservations after the final truncate. This works even if the full
+parent arrived as a version 1 stream without reservations.
+
 ## Incremental send
 
 Use `snapshot.send_incremental(b"delta", &parent, out).await` to describe a
