@@ -451,6 +451,23 @@ async fn divergent_root_leaf_copies() {
 }
 
 #[tokio::test]
+async fn an_unset_device_extent_uuid_does_not_authorize_a_conflicting_identity() {
+    use btrfs_diskformat::{DevExtent, constants::DEV_TREE_OBJECTID};
+    let image = Image::new().await;
+    let copies = image.tree_leaves(DEV_TREE_OBJECTID);
+    let set = |leaf: &mut [u8], uuid| {
+        let (_, bytes) = item(leaf, |key, _| key.key_type == KeyType::DevExtent as u8);
+        DevExtent::mut_from_bytes(bytes).unwrap().chunk_tree_uuid = uuid;
+    };
+    image.change(&copies, |leaf| set(leaf, [0; 16]));
+    Transaction::open_image(image.file.path())
+        .await
+        .unwrap()
+        .abort();
+    image.reject(&copies, |leaf| set(leaf, [0x57; 16])).await;
+}
+
+#[tokio::test]
 async fn data_stripe_disagrees_with_device_extent() {
     let image = Image::new().await;
     image

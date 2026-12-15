@@ -456,7 +456,9 @@ pub(super) fn verify_devices(store: &Store, records: &Records) -> Result<()> {
                 || extent.chunk_objectid.get() != FIRST_CHUNK_TREE_OBJECTID
                 || extent.chunk_offset.get() != start.0
                 || extent.length.get() != span
-                || extent.chunk_tree_uuid != chunk_tree_uuid
+                // Linux can leave this field unset on newly allocated chunks.
+                // The stripe UUID and both directions of the map still agree.
+                || extent.chunk_tree_uuid != [0;16] && extent.chunk_tree_uuid != chunk_tree_uuid
             {
                 return Err(Error::Corrupt.into());
             }
