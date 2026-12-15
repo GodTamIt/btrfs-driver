@@ -228,7 +228,12 @@ previously free ranges. An aborted reservation never reaches disk. Retired
 blocks become eligible for reuse only in a subsequent generation.
 
 `Plan` owns all physical destinations and complete encoded bytes before any
-write starts. `CommitTarget` accepts positional writes and explicit durability
+write starts. Regular data runs share immutable slices of the staged allocation,
+including both copies on DUP. Only the final run needs sector padding. FUSE
+copies its borrowed request once before deferred dispatch. `Mount::write_owned`
+can move that buffer through staging and publication for a full replacement
+window. A partial edit merges into verified old bytes; inline encoding, padding
+growth or raw-device alignment can require another allocation. `CommitTarget` accepts positional writes and explicit durability
 barriers. One worker retains the locked file throughout publication, including
 when the caller cancels its future. Reopening creates a new cache and namespace.
 

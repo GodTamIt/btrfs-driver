@@ -845,7 +845,7 @@ impl Filesystem for Image {
         let bytes = data.to_vec();
         self.runtime.spawn(priority::scope(priority, async move {
             let _slot = slot;
-            match volume.write(id, position, &bytes).await {
+            match volume.write_owned(id, position, bytes).await {
                 Ok(n) => reply.written(n as u32),
                 Err(error) => reply.error(write_errno(error)),
             }

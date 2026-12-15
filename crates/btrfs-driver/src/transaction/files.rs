@@ -8,6 +8,7 @@ use btrfs_diskformat::{
     InodeItem, KeyType, Time,
     constants::{EXTENT_CSUM_OBJECTID, FIRST_FREE_OBJECTID, LAST_FREE_OBJECTID},
 };
+use bytes::Bytes;
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
 use super::{
@@ -330,11 +331,19 @@ impl Catalog {
             self.files
                 .insert(extent(0), [header.as_bytes(), &edit.bytes].concat());
         } else {
-            for (index, part) in edit.bytes.chunks(RUN).enumerate() {
-                let offset = start + (index * RUN) as u64;
-                let mut data = part.to_vec();
-                let len = (data.len() as u64).next_multiple_of(store.sector);
-                data.resize(len as usize, 0);
+            // Only the final run needs padding. Keep all runs and replicas
+            // backed by the staged allocation until the worker finishes.
+            let mut bytes = edit.bytes;
+            let padded = bytes.len().next_multiple_of(store.sector as usize);
+            bytes
+                .try_reserve_exact(padded - bytes.len())
+                .map_err(|_| WriteError::NoSpace)?;
+            bytes.resize(padded, 0);
+            let mut bytes = Bytes::from(bytes);
+            let mut offset = start;
+            while !bytes.is_empty() {
+                let data = bytes.split_to(RUN.min(bytes.len()));
+                let len = data.len() as u64;
                 let addr = self.allocation.reserve(
                     &store.storage,
                     AllocationType::DATA,
@@ -363,6 +372,7 @@ impl Catalog {
                     num_bytes: len.into(),
                 };
                 self.files.insert(extent(offset), item.as_bytes().to_vec());
+                offset += len;
             }
         }
         self.files

@@ -68,6 +68,46 @@ async fn concurrent_appends_use_the_committed_eof_and_keep_existing_handles() {
 }
 
 #[tokio::test]
+async fn owned_writes_preserve_partial_runs_and_clip_at_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let mount = Mount::open_path(&path).await.unwrap();
+    let file = mount.lookup(mount.root(), b"log").await.unwrap();
+    let mut expected: Vec<_> = (0..(384 << 10) + 37).map(|i| (i % 251) as u8).collect();
+    assert_eq!(
+        mount
+            .write_owned(file, WritePosition::Offset(0), expected.clone())
+            .await,
+        Ok(expected.len())
+    );
+    let start = (128 << 10) - 1;
+    let end = (256 << 10) + 1;
+    expected[start..end].fill(0x85);
+    mount
+        .write_owned(
+            file,
+            WritePosition::Offset(start as u64),
+            vec![0x85; end - start],
+        )
+        .await
+        .unwrap();
+    let last = expected.len() - 37;
+    expected[last..].fill(0xff);
+    assert_eq!(
+        mount
+            .write_owned(file, WritePosition::Within(last as u64), vec![0xff; 4096])
+            .await,
+        Ok(37)
+    );
+    drop(mount);
+    let volume = Volume::open_image(path).await.unwrap();
+    let id = volume.lookup(volume.root(), b"other").await.unwrap();
+    let mut bytes = vec![0; expected.len() + 1];
+    assert_eq!(volume.read(id, 0, &mut bytes).await, Ok(expected.len()));
+    assert!(bytes[..expected.len()] == expected);
+}
+
+#[tokio::test]
 async fn names_follow_commits_but_retired_handles_never_follow_replacements() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());

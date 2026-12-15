@@ -9,6 +9,7 @@ mod names;
 mod trees;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::Path,
@@ -285,8 +286,9 @@ impl Transaction {
         id: InodeId,
         start: u64,
         end: u64,
-        truncate: bool,
-    ) -> Result<&mut files::Edit> {
+        input: Option<Cow<'_, [u8]>>,
+    ) -> Result<()> {
+        let truncate = input.is_none();
         let number = self.number(id)?;
         let meta = self.writable_file(id)?;
         let size = if truncate { end } else { end.max(meta.size) };
@@ -313,15 +315,15 @@ impl Transaction {
         if len > LIMIT.saturating_sub(other) {
             return Err(WriteError::NoSpace);
         }
-        edit.bytes
-            .try_reserve_exact(len)
-            .map_err(|_| WriteError::NoSpace)?;
-        edit.bytes.resize(len, 0);
-        self.check_items(
-            edit.items()
-                .saturating_sub(previous.map_or(0, files::Edit::items)),
-        )?;
         let expected = meta.size.saturating_sub(edit.range.start).min(len as u64) as usize;
+        let reuse = matches!(&input, Some(Cow::Owned(data)) if data.len() == len && data.capacity() <= LIMIT - other);
+        // Verify the old bytes even for a complete overwrite: a writable
+        // generation must not silently choose between divergent replicas.
+        let reserve = if reuse { expected } else { len };
+        edit.bytes
+            .try_reserve_exact(reserve)
+            .map_err(|_| WriteError::NoSpace)?;
+        edit.bytes.resize(reserve, 0);
         if expected != 0
             && self
                 .read(id, edit.range.start, &mut edit.bytes[..expected])
@@ -330,8 +332,20 @@ impl Transaction {
         {
             return Err(Error::Corrupt.into());
         }
+        if let Some(input) = input {
+            if reuse {
+                edit.bytes = input.into_owned();
+            } else {
+                let from = (start - edit.range.start) as usize;
+                edit.bytes[from..from + input.len()].copy_from_slice(&input);
+            }
+        }
+        self.check_items(
+            edit.items()
+                .saturating_sub(previous.map_or(0, files::Edit::items)),
+        )?;
         self.edits.insert(number, edit);
-        self.edits.get_mut(&number).ok_or(Error::Corrupt.into())
+        Ok(())
     }
 
     /// Overwrites a byte range, extending the file with zeros as needed.
@@ -341,6 +355,16 @@ impl Transaction {
     /// Rejects protected or non-regular files, overflowing ranges and edits
     /// beyond the staging limit. Propagates errors reading the original data.
     pub async fn write(&mut self, id: InodeId, offset: u64, bytes: &[u8]) -> Result<()> {
+        self.write_input(id, offset, Cow::Borrowed(bytes)).await
+    }
+
+    /// Stages a borrowed or transferred payload with the same size and verification limits.
+    pub(crate) async fn write_input(
+        &mut self,
+        id: InodeId,
+        offset: u64,
+        bytes: Cow<'_, [u8]>,
+    ) -> Result<()> {
         if bytes.is_empty() {
             self.number(id)?;
             return Ok(());
@@ -348,10 +372,7 @@ impl Transaction {
         let end = offset
             .checked_add(bytes.len() as u64)
             .ok_or(WriteError::InvalidInput)?;
-        let edit = self.stage(id, offset, end, false).await?;
-        let start = (offset - edit.range.start) as usize;
-        edit.bytes[start..start + bytes.len()].copy_from_slice(bytes);
-        Ok(())
+        self.stage(id, offset, end, Some(bytes)).await
     }
 
     /// Changes the file length. A subsequent extension reads as zeros, even
@@ -360,8 +381,7 @@ impl Transaction {
     /// # Errors
     /// See [`Self::write`].
     pub async fn set_len(&mut self, id: InodeId, len: u64) -> Result<()> {
-        self.stage(id, len, len, true).await?;
-        Ok(())
+        self.stage(id, len, len, None).await
     }
 
     /// Discards every reservation and staged edit without writing to the image.

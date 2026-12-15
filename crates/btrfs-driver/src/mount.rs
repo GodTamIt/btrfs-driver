@@ -1,6 +1,7 @@
 //! Native mount operations across committed generations.
 
 use std::{
+    borrow::Cow,
     path::Path,
     sync::{
         Arc,
@@ -321,17 +322,46 @@ impl Mount {
         position: WritePosition,
         bytes: &[u8],
     ) -> std::result::Result<usize, WriteError> {
-        self.change(async |tx| {
+        self.write_input(id, position, Cow::Borrowed(bytes)).await
+    }
+
+    /// Like [`Self::write`], but takes ownership of the payload. A write that
+    /// covers its entire replacement window can reuse the caller's allocation
+    /// through publication. The buffer is consumed even on error or cancellation.
+    ///
+    /// # Errors
+    /// See [`Self::write`].
+    pub async fn write_owned(
+        &self,
+        id: InodeId,
+        position: WritePosition,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<usize, WriteError> {
+        self.write_input(id, position, Cow::Owned(bytes)).await
+    }
+
+    async fn write_input(
+        &self,
+        id: InodeId,
+        position: WritePosition,
+        mut bytes: Cow<'_, [u8]>,
+    ) -> std::result::Result<usize, WriteError> {
+        self.change(async move |tx| {
             let meta = tx.writable_file(id)?;
-            let (offset, count) = match position {
-                WritePosition::Offset(offset) => (offset, bytes.len()),
-                WritePosition::Append => (meta.size, bytes.len()),
-                WritePosition::Within(offset) => (
-                    offset,
-                    meta.size.saturating_sub(offset).min(bytes.len() as u64) as usize,
-                ),
+            let offset = match position {
+                WritePosition::Offset(offset) => offset,
+                WritePosition::Append => meta.size,
+                WritePosition::Within(offset) => {
+                    let len = meta.size.saturating_sub(offset).min(bytes.len() as u64) as usize;
+                    match &mut bytes {
+                        Cow::Owned(data) => data.truncate(len),
+                        Cow::Borrowed(data) => *data = &data[..len],
+                    }
+                    offset
+                }
             };
-            tx.write(id, offset, &bytes[..count]).await?;
+            let count = bytes.len();
+            tx.write_input(id, offset, bytes).await?;
             Ok(count)
         })
         .await

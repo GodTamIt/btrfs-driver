@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use btrfs_diskformat::{
     AllocationType, Header, Item, KeyType, RootBackup, RootItem, SuperBlock, constants::*,
 };
+use bytes::Bytes;
 use zerocopy::{FromBytes, FromZeros, TryFromBytes};
 
 use super::{
@@ -18,7 +19,7 @@ use crate::{Error, SuperblockLocation, device::CommitTarget, storage::Logical, t
 #[derive(Default)]
 pub(super) struct Plan {
     generation: u64,
-    blocks: Vec<(Vec<u64>, Vec<u8>)>,
+    blocks: Vec<(Vec<u64>, Bytes)>,
     superblocks: Vec<(u64, Vec<u8>)>,
 }
 
@@ -28,8 +29,9 @@ impl Plan {
         store: &Store,
         addr: Logical,
         class: AllocationType,
-        bytes: Vec<u8>,
+        bytes: impl Into<Bytes>,
     ) -> Result<()> {
+        let bytes = bytes.into();
         let offsets = store.storage.replicas(addr, bytes.len() as u64, &class)?;
         self.blocks.push((offsets, bytes));
         Ok(())
