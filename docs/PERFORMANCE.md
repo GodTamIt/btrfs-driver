@@ -103,6 +103,20 @@ mounted space reporting:
 | `overwrite-batch` | 262.98 | 42.06 |
 | `overwrite-sync` | 85.86 | 40.77 |
 
+Five verified trials at `e026b9c` use a single pair of release binaries
+with sliced extent writes, range cloning and multi-root validation:
+
+| Operation | Linux Btrfs | Writable FUSE |
+| --- | ---: | ---: |
+| `read-first` | 462.41 | 1,007.37 |
+| `read-repeat` | 13,957.24 | 1,177.20 |
+| `overwrite-batch` | 229.32 | 44.44 |
+| `overwrite-sync` | 79.52 | 43.81 |
+
+The Linux first pass ranged from 277.75 to 709.53 MiB/s. The FUSE batched
+write ranged from 23.33 to 47.19 MiB/s. This workload uses aligned 128 KiB
+writes; it does not isolate the cost of small partial writes or cloning.
+
 These short, fixed-order runs measure the mounted paths, not raw disk speed
 or FUSE overhead in isolation. Host load, storage, virtualization and extent
 layout affect the results. Repeat on the same host and kernel before

@@ -293,7 +293,7 @@ impl Transaction {
             + self.catalog.names.items()
             + self.edits.values().map(files::Edit::items).sum::<usize>()
             + additional
-            > 65536
+            > trees::MAX_ITEMS
         {
             return Err(WriteError::NoSpace);
         }

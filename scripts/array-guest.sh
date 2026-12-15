@@ -109,8 +109,12 @@ case $profile in
 esac
 if [ "$profile" = fuse-subvolume ]; then
     [ "$count" = 1 ] && [ -c /dev/fuse ] || exit 1
-    mkfs.btrfs -K -d single -m dup /dev/vda
+    mkfs.btrfs -K -s 4096 -n 4096 -d single -m dup /dev/vda
     mount -t btrfs -o nodiscard /dev/vda /mnt
+    mkdir /mnt/deep
+    for i in $(seq 1 320); do
+        printf '%01800d' "$i" > "/mnt/deep/$i"
+    done
     btrfs subvolume create /mnt/source
     yes 'snapshot bytes' | head -c 131072 > /original
     cp /original /mnt/source/data
@@ -128,6 +132,7 @@ if [ "$profile" = fuse-subvolume ]; then
     umount /mnt
     wait "$server"
     start_fuse /dev/vda 5
+    printf 'changed' > /mnt/deep/170
     printf top > /mnt/name
     cmp /original /mnt/source/data
     cmp /original /mnt/protected/data
@@ -136,7 +141,11 @@ if [ "$profile" = fuse-subvolume ]; then
     wait "$server"
     btrfs-conformance guest-snapshots
     btrfs check --readonly --check-data-csum /dev/vda
+    btrfs inspect-internal dump-tree -t 5 /dev/vda > /tree
+    grep '^node .* level 2 ' /tree
     mount -t btrfs -o nodiscard,noatime,subvolid=5 /dev/vda /mnt
+    [ "$(cat /mnt/deep/170)" = changed ]
+    [ "$(cat /mnt/deep/320)" = "$(printf '%01800d' 320)" ]
     [ ! -e /mnt/rust ]
     btrfs subvolume show /mnt/frozen
     btrfs property get /mnt/frozen ro | grep -q '^ro=true$'

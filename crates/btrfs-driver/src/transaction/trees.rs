@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use btrfs_diskformat::{
-    AllocationType, BackrefRevision, CompatRoFlags, DevExtent, Header, IncompatFlags, Item, Key,
-    KeyPointer, KeyType, SuperBlock, constants::*,
+    BackrefRevision, CompatRoFlags, DevExtent, Header, IncompatFlags, Item, Key, KeyPointer,
+    KeyType, SuperBlock, constants::*,
 };
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
@@ -16,8 +16,14 @@ use crate::{
     Error, ReadDevice, SuperblockLocation,
     members::DeviceId,
     storage::Logical,
-    tree::{Order, OriginalLeaf, Store, Tree},
+    tree::{Inventory, Order, OriginalLeaf, Store, Tree},
 };
+
+/// Bound the complete verified walk as well as the planned replacement.
+const MAX_BLOCKS: usize = 1024;
+
+/// Limit index memory separately from packed bytes on large-node volumes.
+pub(super) const MAX_ITEMS: usize = 1 << 18;
 
 /// Owned items in the same order as their on-disk keys.
 pub(super) type Records = BTreeMap<Order, Vec<u8>>;
@@ -28,7 +34,7 @@ pub(super) struct Catalog {
     pub(super) primary: Vec<u8>,
     /// Validated new label, or `None` to preserve the exact original bytes.
     pub(super) label: Option<String>,
-    pub(super) header: Header,
+    generation: u64,
     pub(super) roots: Records,
     pub(super) subvolumes: Subvolumes,
     pub(super) files: Records,
@@ -50,7 +56,7 @@ pub(super) struct Catalog {
 
 impl Catalog {
     pub(super) fn generation(&self) -> u64 {
-        self.header.generation.get()
+        self.generation
     }
 
     /// Accept only clean, matching superblocks. Read recovery can choose one
@@ -76,8 +82,6 @@ impl Catalog {
             || (flags - CompatRoFlags::BLOCK_GROUP_TREE).bits() != required.bits()
             || sb.incompat_flags.get() & IncompatFlags::SKINNY_METADATA.bits() == 0
             || sb.dev_item.total_bytes.get() != device.len_bytes()
-            || sb.root_level > 1
-            || sb.chunk_root_level != 0
             || sb.generation.get() == u64::MAX
         {
             return Err(WriteError::Unsupported);
@@ -135,44 +139,25 @@ impl Catalog {
     ) -> Result<Self> {
         let node = u64::from(sb.nodesize.get());
         let root = Tree::roots(sb);
-        let roots = items(&root, store).await?;
+        let (roots, inventory) = items(&root, store, false).await?;
         if sb.root_dir_objectid.get() != ROOT_TREE_DIR_OBJECTID
             || sb.incompat_flags.get() & IncompatFlags::DEFAULT_SUBVOL.bits() == 0
                 && super::subvolumes::default_root(&roots)? != FS_TREE_OBJECTID
         {
             return Err(WriteError::Unsupported);
         }
-        let mut buf = vec![0; node as usize];
-        let header = store
-            .storage
-            .read(
-                Logical(sb.root.get()),
-                AllocationType::METADATA,
-                &mut buf,
-                |bytes| {
-                    let (header, _) = Header::try_read_from_prefix(bytes).ok()?;
-                    (store.checksum.metadata(bytes)
-                        && header.fs_uuid == sb.fsid
-                        && header.generation == sb.generation
-                        && header.logical_address == sb.root
-                        && header.tree_id.get() == ROOT_TREE_OBJECTID
-                        && header.level == sb.root_level)
-                        .then_some(header)
-                },
-            )
-            .await?;
         let mut live = Allocation::default();
         let mut retired = Vec::new();
-        for (addr, generation, level) in root.compact_blocks(store).await? {
+        for (addr, generation, level) in inventory.blocks {
             live.metadata(addr, ROOT_TREE_OBJECTID, generation, level)?;
             retired.push((addr.0, KeyType::MetadataItem as u8, u64::from(level)));
         }
-        live.metadata(
-            Logical(sb.chunk_root.get()),
-            CHUNK_TREE_OBJECTID,
-            sb.chunk_root_generation.get(),
-            0,
-        )?;
+        let chunks = Tree::chunks(sb)
+            .inventory(store, MAX_BLOCKS, false, |_, _| Ok(()))
+            .await?;
+        for (addr, generation, level) in chunks.blocks {
+            live.metadata(addr, CHUNK_TREE_OBJECTID, generation, level)?;
+        }
         let mut trees = BTreeMap::new();
         let mut original = BTreeMap::new();
         let mut filesystems = BTreeMap::new();
@@ -232,12 +217,12 @@ impl Catalog {
                 || item.drop_progress.objectid.get() != 0
                 || item.drop_progress.key_type != 0
                 || item.drop_progress.offset.get() != 0
-                || item.level > 1
             {
                 return Err(WriteError::Unsupported);
             }
-            let blocks = tree.compact_blocks(store).await?;
-            if blocks.len() > 256 || item.bytes_used.get() != node * blocks.len() as u64 {
+            let retain = owner == selected || owner == CSUM_TREE_OBJECTID;
+            let (records, Inventory { blocks, leaves }) = items(&tree, store, retain).await?;
+            if item.bytes_used.get() != node * blocks.len() as u64 {
                 return Err(WriteError::Unsupported);
             }
             if filesystem(owner) {
@@ -258,10 +243,9 @@ impl Catalog {
                     pinned.entry(owner).or_default().push(key);
                 }
             }
-            if owner == selected || owner == CSUM_TREE_OBJECTID {
-                original.insert(owner, tree.original_leaves(store).await?);
+            if retain {
+                original.insert(owner, leaves);
             }
-            let records = items(&tree, store).await?;
             if owner == DATA_RELOC_TREE_OBJECTID
                 && records.keys().any(|k| k.1 == KeyType::ExtentData as u8)
             {
@@ -286,7 +270,7 @@ impl Catalog {
             None
         };
         let devices = take(DEV_TREE_OBJECTID)?;
-        verify_devices(store, &header, devices)?;
+        verify_devices(store, devices)?;
         if trees.contains_key(&BLOCK_GROUP_TREE_OBJECTID) {
             return Err(Error::Corrupt.into());
         }
@@ -361,7 +345,7 @@ impl Catalog {
         Ok(Self {
             primary,
             label: None,
-            header,
+            generation: sb.generation.get(),
             roots,
             subvolumes,
             files,
@@ -383,7 +367,8 @@ impl Catalog {
 
 /// Cross-check the physical map in both directions. A consistent logical
 /// free-space tree alone cannot detect a displaced physical stripe.
-fn verify_devices(store: &Store, header: &Header, mut records: Records) -> Result<()> {
+fn verify_devices(store: &Store, mut records: Records) -> Result<()> {
+    let (_, chunk_tree_uuid) = store.writable_identity()?;
     let mut allocated = BTreeMap::<DeviceId, u64>::new();
     for (start, _, _) in store.storage.groups() {
         let (stripes, span) = store.storage.stripes(start)?;
@@ -395,7 +380,7 @@ fn verify_devices(store: &Store, header: &Header, mut records: Records) -> Resul
                 || extent.chunk_objectid.get() != FIRST_CHUNK_TREE_OBJECTID
                 || extent.chunk_offset.get() != start.0
                 || extent.length.get() != span
-                || extent.chunk_tree_uuid != header.chunk_tree_uuid
+                || extent.chunk_tree_uuid != chunk_tree_uuid
             {
                 return Err(Error::Corrupt.into());
             }
@@ -415,24 +400,20 @@ fn verify_devices(store: &Store, header: &Header, mut records: Records) -> Resul
     Ok(())
 }
 
-async fn items(tree: &Tree, store: &Store) -> Result<Records> {
+async fn items(tree: &Tree, store: &Store, retain: bool) -> Result<(Records, Inventory)> {
     let mut items = Records::new();
-    tree.range(
-        store,
-        (0, 0, 0)..=(u64::MAX, u8::MAX, u64::MAX),
-        |key, bytes| {
-            if items.len() >= 65536 {
+    let inventory = tree
+        .inventory(store, MAX_BLOCKS, retain, |key, bytes| {
+            if items.len() >= MAX_ITEMS {
                 return Err(Error::Unsupported);
             }
-            items.insert(
-                (key.objectid.get(), key.key_type, key.offset.get()),
-                bytes.to_vec(),
-            );
+            if items.insert(key, bytes.to_vec()).is_some() {
+                return Err(Error::Corrupt);
+            }
             Ok(())
-        },
-    )
-    .await?;
-    Ok(items)
+        })
+        .await?;
+    Ok((items, inventory))
 }
 
 pub(super) fn key((id, kind, offset): Order) -> Key {
@@ -468,7 +449,7 @@ impl TreeImage {
             return Self::pack(records, node);
         }
         let count = records.len();
-        if count > 65536 {
+        if count > MAX_ITEMS {
             return Err(WriteError::NoSpace);
         }
         let mut dirty = Records::new();
@@ -491,18 +472,13 @@ impl TreeImage {
         if !dirty.is_empty() {
             leaves.extend(Self::pack(dirty, node)?);
         }
-        if leaves.len() >= 256
-            || leaves.len() * size_of::<KeyPointer>() > node - size_of::<Header>()
-        {
-            return Err(WriteError::NoSpace);
-        }
+        Self::levels(leaves.len(), node)?;
         Ok(leaves)
     }
 
-    /// Packs sorted leaf items from the end of each block. A single internal
-    /// root suffices for the supported compact trees.
+    /// Packs sorted leaf items from the end of each block.
     pub(super) fn pack(records: Records, node: usize) -> Result<Vec<Leaf>> {
-        if records.len() > 65536 {
+        if records.len() > MAX_ITEMS {
             return Err(WriteError::NoSpace);
         }
         let mut leaves = Vec::new();
@@ -535,78 +511,112 @@ impl TreeImage {
             header.num_items = (count as u32).into();
         }
         leaves.push(Leaf::New(leaf));
-        if leaves.len() >= 256 || leaves.len() * size_of::<KeyPointer>() > capacity {
-            return Err(WriteError::NoSpace);
-        }
+        Self::levels(leaves.len(), node)?;
         Ok(leaves)
     }
 
-    /// Assembles an optional pointer level and fills every checksum last.
+    /// Number of blocks at each level, from leaves to the single root. Both
+    /// the allocation fixed point and the encoder use this reservation order.
+    pub(super) fn levels(leaves: usize, node: usize) -> Result<Vec<usize>> {
+        let fanout = (node - size_of::<Header>()) / size_of::<KeyPointer>();
+        let mut levels = Vec::new();
+        let mut count = leaves.max(1);
+        let mut total = 0;
+        loop {
+            total += count;
+            if total > MAX_BLOCKS || levels.len() == 8 || fanout < 2 {
+                return Err(WriteError::NoSpace);
+            }
+            levels.push(count);
+            if count == 1 {
+                return Ok(levels);
+            }
+            count = count.div_ceil(fanout);
+        }
+    }
+
+    /// Build balanced pointer levels bottom-up. Retained leaves keep their
+    /// original generation and never enter the physical write plan.
     pub(super) fn encode(
         owner: u64,
         addresses: &[Logical],
-        mut leaves: Vec<Leaf>,
-        template: &Header,
+        leaves: Vec<Leaf>,
+        generation: u64,
         store: &Store,
     ) -> Result<Self> {
-        let generation = template.generation.get() + 1;
-        let level = u8::from(leaves.len() > 1);
-        if addresses.len() != leaves.len() + usize::from(level) {
+        let node = store.node_size as usize;
+        let levels = Self::levels(leaves.len(), node)?;
+        if leaves.is_empty() || addresses.len() != levels.iter().sum::<usize>() {
             return Err(WriteError::NoSpace);
         }
-        if level != 0 {
-            let mut root = vec![0; store.node_size as usize];
-            let (header, body) =
-                Header::try_mut_from_prefix(&mut root).map_err(|_| Error::Corrupt)?;
-            header.num_items = (leaves.len() as u32).into();
-            for ((leaf, addr), slot) in leaves
-                .iter()
-                .zip(&addresses[1..])
-                .zip(body.as_chunks_mut::<{ size_of::<KeyPointer>() }>().0)
-            {
-                let pointer = match leaf {
-                    Leaf::Retained(pointer) => *pointer,
-                    Leaf::New(bytes) => {
-                        let (first, _) = Item::read_from_prefix(&bytes[size_of::<Header>()..])
-                            .map_err(|_| Error::Corrupt)?;
-                        KeyPointer {
-                            key: first.key,
-                            block_pointer: addr.0.into(),
-                            generation: generation.into(),
-                        }
-                    }
-                };
-                *KeyPointer::mut_from_bytes(slot).map_err(|_| Error::Corrupt)? = pointer;
-            }
-            leaves.insert(0, Leaf::New(root));
-        }
+        let (fs_uuid, chunk_tree_uuid) = store.writable_identity()?;
         let mut blocks = Vec::new();
-        for (i, (&addr, leaf)) in addresses.iter().zip(leaves).enumerate() {
-            let Leaf::New(mut block) = leaf else {
-                continue;
-            };
-            let (header, _) =
-                Header::try_mut_from_prefix(&mut block).map_err(|_| Error::Corrupt)?;
-            let count = header.num_items;
-            *header = Header {
-                csum: [0; CSUM_SIZE],
-                fs_uuid: template.fs_uuid,
-                chunk_tree_uuid: template.chunk_tree_uuid,
-                flags: [1, 0, 0, 0, 0, 0, 0],
-                backref_rev: BackrefRevision::Mixed,
-                tree_id: owner.into(),
-                logical_address: addr.0.into(),
-                generation: generation.into(),
-                num_items: count,
-                level: if i == 0 { level } else { 0 },
-            };
-            let (csum, bytes) = block.split_at_mut(CSUM_SIZE);
-            csum.copy_from_slice(&store.checksum.digest(bytes));
-            blocks.push((addr, block));
+        let mut children = Vec::<KeyPointer>::new();
+        let mut addresses = addresses.iter().copied();
+        let mut leaves = leaves.into_iter();
+        for (level, &count) in levels.iter().enumerate() {
+            let mut next = Vec::with_capacity(count);
+            let mut remaining = children.as_slice();
+            for index in 0..count {
+                let addr = addresses.next().ok_or(Error::Corrupt)?;
+                let mut block = if level == 0 {
+                    match leaves.next().ok_or(Error::Corrupt)? {
+                        Leaf::Retained(pointer) => {
+                            if count == 1 || pointer.block_pointer.get() != addr.0 {
+                                return Err(Error::Corrupt.into());
+                            }
+                            next.push(pointer);
+                            continue;
+                        }
+                        Leaf::New(bytes) => bytes,
+                    }
+                } else {
+                    let width = remaining.len().div_ceil(count - index);
+                    let (group, rest) = remaining.split_at(width);
+                    remaining = rest;
+                    let mut bytes = vec![0; node];
+                    let (header, body) =
+                        Header::try_mut_from_prefix(&mut bytes).map_err(|_| Error::Corrupt)?;
+                    header.num_items = (width as u32).into();
+                    for (i, &pointer) in group.iter().enumerate() {
+                        let (slot, _) =
+                            KeyPointer::mut_from_prefix(&mut body[i * size_of::<KeyPointer>()..])
+                                .map_err(|_| Error::Corrupt)?;
+                        *slot = pointer;
+                    }
+                    bytes
+                };
+                let (header, body) =
+                    Header::try_mut_from_prefix(&mut block).map_err(|_| Error::Corrupt)?;
+                *header = Header {
+                    csum: [0; CSUM_SIZE],
+                    fs_uuid,
+                    chunk_tree_uuid,
+                    flags: [1, 0, 0, 0, 0, 0, 0],
+                    backref_rev: BackrefRevision::Mixed,
+                    tree_id: owner.into(),
+                    logical_address: addr.0.into(),
+                    generation: generation.into(),
+                    num_items: header.num_items,
+                    level: level as u8,
+                };
+                if count > 1 {
+                    let (key, _) = Key::read_from_prefix(body).map_err(|_| Error::Corrupt)?;
+                    next.push(KeyPointer {
+                        key,
+                        block_pointer: addr.0.into(),
+                        generation: generation.into(),
+                    });
+                }
+                let (csum, bytes) = block.split_at_mut(CSUM_SIZE);
+                csum.copy_from_slice(&store.checksum.digest(bytes));
+                blocks.push((addr, block));
+            }
+            children = next;
         }
         Ok(Self {
-            root: addresses[0],
-            level,
+            root: blocks.last().ok_or(Error::Corrupt)?.0,
+            level: (levels.len() - 1) as u8,
             blocks,
         })
     }

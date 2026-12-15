@@ -284,12 +284,12 @@ applies the caller's umask only when there is no template.
   Mixed data/metadata groups require equal node and sector sizes. One
   reservation pool supplies file data and tree blocks, so both consume
   reported free data space.
-- The chunk tree must fit one leaf. The other trees can have one internal
-  level and up to 256 blocks each, subject to the node's pointer capacity.
+- The editor walks all levels of each tree and builds balanced pointer
+  levels above changed and retained leaves. Each tree must fit 1,024 blocks.
   Allocation and free-space indexes must fit after including their own
   reservations. A layout that cannot stabilize fails before writing.
   All filesystem trees together must fit 1,024 blocks. The editor admits
-  at most 65,536 items per tree. Checksum capacity depends
+  at most 262,144 items per editable tree. Checksum capacity depends
   on digest width and run packing, not a separate sector count. The same
   limits apply to the new generation.
 - Stage at most 8 MiB of replacement bytes per transaction. The budget covers

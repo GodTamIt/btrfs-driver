@@ -72,7 +72,8 @@ impl Edit {
             .sum();
         self.unwritten.iter().fold(data, |count, range| {
             let items = (range.end - range.start).div_ceil(RUN as u64);
-            count + items.min(65537) as usize
+            let limit = super::trees::MAX_ITEMS + 1;
+            (count + items.min(limit as u64) as usize).min(limit)
         })
     }
 

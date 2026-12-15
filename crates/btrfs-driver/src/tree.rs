@@ -235,12 +235,7 @@ impl Store {
                     .build()
             }),
         };
-        let tree = Tree(Expected::root(
-            CHUNK_TREE_OBJECTID,
-            sb.chunk_root.get(),
-            sb.chunk_root_generation.get(),
-            sb.chunk_root_level,
-        ));
+        let tree = Tree::chunks(sb);
         let members = &store.storage.members;
         let mut records = 0;
         let mut chunks = ChunkMap::default();
@@ -265,6 +260,17 @@ impl Store {
         }
         store.storage.install(chunks)?;
         Ok(store)
+    }
+
+    /// Filesystem and chunk-tree UUIDs verified on every block of a writable
+    /// generation. A recovery reader must never supply a publication identity.
+    pub(crate) fn writable_identity(&self) -> Result<([u8; 16], [u8; 16])> {
+        let chunks = self
+            .writable_uuid
+            .as_ref()
+            .and_then(OnceLock::get)
+            .ok_or(Error::Corrupt)?;
+        Ok((self.fsid, *chunks))
     }
 
     /// Confirms a surviving snapshot's ownership when its source no longer
@@ -443,11 +449,29 @@ impl OriginalLeaf {
     }
 }
 
+/// The metadata allocations reached by a complete, verified tree walk.
+pub(crate) struct Inventory {
+    /// Address, generation and level for each direct metadata reference.
+    pub(crate) blocks: Vec<(Logical, u64, u8)>,
+    /// Verified child leaves in key order when requested for path copying.
+    pub(crate) leaves: Vec<OriginalLeaf>,
+}
+
 /// A tree rooted at one immutable block.
 #[derive(Clone)]
 pub(crate) struct Tree(Expected);
 
 impl Tree {
+    /// Returns the system tree supplying this generation's chunk map.
+    pub(crate) fn chunks(sb: &SuperBlock) -> Self {
+        Self(Expected::root(
+            CHUNK_TREE_OBJECTID,
+            sb.chunk_root.get(),
+            sb.chunk_root_generation.get(),
+            sb.chunk_root_level,
+        ))
+    }
+
     /// Returns the tree of roots for the selected commit.
     pub(crate) fn roots(sb: &SuperBlock) -> Self {
         Self(Expected::root(
@@ -534,42 +558,45 @@ impl Tree {
         Ok((Self(root), item))
     }
 
-    /// Pins the child leaves of a compact tree for path-copy updates. The
-    /// tree root itself always receives the new generation.
-    pub(crate) async fn original_leaves(&self, store: &Store) -> Result<Vec<OriginalLeaf>> {
-        if self.0.level == 0 {
-            return Ok(Vec::new());
+    /// Walk every child under its parent's key and generation constraints.
+    /// Collect allocation identities and item payloads in the same pass, even
+    /// when the cache cannot hold the tree. The root itself is never retained.
+    pub(crate) async fn inventory(
+        &self,
+        store: &Store,
+        limit: usize,
+        retain: bool,
+        mut visit: impl FnMut(Order, &[u8]) -> Result<()>,
+    ) -> Result<Inventory> {
+        let mut blocks = Vec::new();
+        let mut leaves = Vec::new();
+        let mut pending = vec![(self.0.clone(), None)];
+        while let Some((expected, pointer)) = pending.pop() {
+            if blocks.len() >= limit {
+                return Err(Error::Unsupported);
+            }
+            blocks.push((expected.addr, expected.generation, expected.level));
+            let block = store.block(expected.clone()).await?;
+            match &*block {
+                Block::Node(pointers) => {
+                    if blocks.len() + pending.len() + pointers.len() > limit {
+                        return Err(Error::Unsupported);
+                    }
+                    for (i, &pointer) in pointers.iter().enumerate().rev() {
+                        pending.push((expected.child(pointers, i), Some(pointer)));
+                    }
+                }
+                Block::Leaf { items, body } => {
+                    for item in items {
+                        visit(order(item.key), &body[payload_range(item)])?;
+                    }
+                    if retain && let Some(pointer) = pointer {
+                        leaves.push(OriginalLeaf { pointer, block });
+                    }
+                }
+            }
         }
-        if self.0.level != 1 {
-            return Err(Error::Unsupported);
-        }
-        let parent = store.block(self.0.clone()).await?;
-        let Block::Node(pointers) = &*parent else {
-            return Err(Error::Corrupt);
-        };
-        let mut leaves = Vec::with_capacity(pointers.len());
-        for (index, &pointer) in pointers.iter().enumerate() {
-            let block = store.block(self.0.child(pointers, index)).await?;
-            leaves.push(OriginalLeaf { pointer, block });
-        }
-        Ok(leaves)
-    }
-
-    /// Lists the block addresses, generations and levels of a compact tree.
-    /// The caller verifies the payloads separately with a complete range walk.
-    pub(crate) async fn compact_blocks(&self, store: &Store) -> Result<Vec<(Logical, u64, u8)>> {
-        if self.0.level > 1 {
-            return Err(Error::Unsupported);
-        }
-        let mut blocks = vec![(self.0.addr, self.0.generation, self.0.level)];
-        if let Block::Node(pointers) = &*store.block(self.0.clone()).await? {
-            blocks.extend(
-                pointers
-                    .iter()
-                    .map(|p| (Logical(p.block_pointer.get()), p.generation.get(), 0)),
-            );
-        }
-        Ok(blocks)
+        Ok(Inventory { blocks, leaves })
     }
 
     /// Reads one exact key without traversing unrelated branches.

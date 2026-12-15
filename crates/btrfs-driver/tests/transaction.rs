@@ -1033,6 +1033,105 @@ async fn mixed_groups_share_one_reservation_pool_across_generations() {
 }
 
 #[tokio::test]
+#[ignore = "creates a directory with more than 65,536 tree items"]
+async fn a_large_directory_keeps_earlier_names_across_a_second_publication() {
+    let (_dir, image) = fixture(&["-s", "4096", "-n", "16384"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    for n in 0..17000 {
+        tx.create_file(root, format!("entry-{n}").as_bytes(), 1, 2, 0o640)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let last = tx.lookup(root, b"entry-16999").unwrap();
+    tx.write(last, 0, b"last").await.unwrap();
+    tx.rename(root, b"entry-8192", root, b"middle").unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let volume = Volume::open_image(&image).await.unwrap();
+    assert_eq!(volume.entries(root).await.unwrap().len(), 17004);
+    volume.lookup(root, b"entry-0").await.unwrap();
+    volume.lookup(root, b"middle").await.unwrap();
+    assert_eq!(
+        volume.lookup(root, b"entry-8192").await,
+        Err(Error::NotFound)
+    );
+    let last = volume.lookup(root, b"entry-16999").await.unwrap();
+    assert_eq!(volume.read_bytes(last, 0, 4).await.unwrap(), &b"last"[..]);
+}
+
+#[tokio::test]
+async fn filesystem_tree_grows_past_one_pointer_block_and_collapses_after_deletion() {
+    let (_dir, image) = fixture(&["-s", "4096", "-n", "4096"]);
+    let shape = || {
+        let tree = Command::new("btrfs")
+            .args(["inspect-internal", "dump-tree", "-t", "5"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(tree.status.success());
+        let text = String::from_utf8(tree.stdout).unwrap();
+        let leaves = text
+            .lines()
+            .filter(|line| line.starts_with("leaf ") && line.contains(" items "))
+            .count();
+        (
+            text.lines()
+                .any(|line| line.starts_with("node ") && line.contains(" level 2 ")),
+            leaves,
+        )
+    };
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    for n in 0..300 {
+        let file = tx
+            .create_file(root, format!("deep-{n}").as_bytes(), 10, 20, 0o600)
+            .await
+            .unwrap();
+        tx.set_xattr(file, b"user.payload", &[n as u8; 2200])
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    check(&image);
+    let (deep, leaves) = shape();
+    assert!(deep && leaves >= 300);
+    let mut tx = btrfs_driver::OpenOptions::new()
+        .cache_bytes(0)
+        .open_transaction(&image)
+        .await
+        .unwrap();
+    for n in [0, 143, 299] {
+        let file = tx.lookup(root, format!("deep-{n}").as_bytes()).unwrap();
+        assert_eq!(
+            tx.get_xattr(file, b"user.payload").unwrap().unwrap(),
+            [n as u8; 2200]
+        );
+        tx.write(file, 0, b"edited").await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    for n in 0..300 {
+        let name = format!("deep-{n}");
+        if matches!(n, 0 | 143 | 299) {
+            let file = tx.lookup(root, name.as_bytes()).unwrap();
+            assert_eq!(
+                tx.base().read_bytes(file, 0, 6).await.unwrap(),
+                &b"edited"[..]
+            );
+        }
+        tx.unlink(root, name.as_bytes()).unwrap();
+    }
+    tx.commit().await.unwrap();
+    check(&image);
+    assert_eq!(shape(), (false, 1));
+    Transaction::open_image(&image).await.unwrap().abort();
+}
+
+#[tokio::test]
 async fn allocation_trees_grow_and_shrink_on_four_kib_nodes() {
     let (_dir, image) = fixture(&["-s", "4096", "-n", "4096"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

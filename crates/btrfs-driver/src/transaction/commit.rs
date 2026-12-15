@@ -108,28 +108,36 @@ impl Layout {
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..16 {
             let shape: Vec<_> = trees.values().map(|leaves| leaves.len().max(1)).collect();
-            if !seen.insert(shape) {
+            if !seen.insert(shape.clone()) {
                 break;
             }
             let mut allocation = base.clone();
             let mut reservations = BTreeMap::new();
             for (&owner, leaves) in trees.iter() {
-                let level = u8::from(leaves.len() > 1);
-                let count = leaves.len().max(1) + usize::from(level);
-                let mut addresses = Vec::with_capacity(count);
-                for i in 0..count {
-                    if i > 0
-                        && let Leaf::Retained(pointer) = &leaves[i - 1]
-                    {
-                        let addr = Logical(pointer.block_pointer.get());
-                        allocation.metadata(addr, owner, pointer.generation.get(), 0)?;
+                let levels = TreeImage::levels(leaves.len(), node)?;
+                let mut addresses = Vec::with_capacity(levels.iter().sum());
+                for (level, &count) in levels.iter().enumerate() {
+                    for i in 0..count {
+                        let (addr, written) = if level == 0
+                            && let Some(Leaf::Retained(pointer)) = leaves.get(i)
+                        {
+                            (
+                                Logical(pointer.block_pointer.get()),
+                                pointer.generation.get(),
+                            )
+                        } else {
+                            (
+                                allocation.reserve(
+                                    AllocationType::METADATA,
+                                    node as u64,
+                                    node as u64,
+                                )?,
+                                generation,
+                            )
+                        };
+                        allocation.metadata(addr, owner, written, level as u8)?;
                         addresses.push(addr);
-                        continue;
                     }
-                    let addr =
-                        allocation.reserve(AllocationType::METADATA, node as u64, node as u64)?;
-                    allocation.metadata(addr, owner, generation, if i == 0 { level } else { 0 })?;
-                    addresses.push(addr);
                 }
                 reservations.insert(owner, addresses);
             }
@@ -145,9 +153,7 @@ impl Layout {
                 TreeImage::pack(allocation.extents, node)?,
             );
             trees.insert(FREE_SPACE_TREE_OBJECTID, TreeImage::pack(free, node)?);
-            if trees.iter().all(|(owner, leaves)| {
-                reservations[owner].len() == leaves.len() + usize::from(leaves.len() > 1)
-            }) {
+            if trees.values().map(Vec::len).eq(shape) {
                 return Ok(Self { reservations, used });
             }
         }
@@ -189,9 +195,6 @@ impl Catalog {
         self.names.encode(&mut self.files);
         for (number, data) in edits {
             self.replace(store, &mut plan, number, data, time)?;
-        }
-        if self.files.len() > 65536 {
-            return Err(WriteError::NoSpace);
         }
         let sb = SuperBlock::try_read_from_bytes(&self.primary).map_err(|_| Error::Corrupt)?;
         let node = sb.nodesize.get() as usize;
@@ -248,8 +251,7 @@ impl Catalog {
         }
         trees.remove(&ROOT_TREE_OBJECTID);
         for (owner, leaves) in trees {
-            let tree =
-                TreeImage::encode(owner, &reservations[&owner], leaves, &self.header, store)?;
+            let tree = TreeImage::encode(owner, &reservations[&owner], leaves, generation, store)?;
             let key = self.subvolumes.keys.get(&owner).copied().unwrap_or((
                 owner,
                 KeyType::RootItem as u8,
@@ -274,7 +276,7 @@ impl Catalog {
             ROOT_TREE_OBJECTID,
             &reservations[&ROOT_TREE_OBJECTID],
             TreeImage::pack(self.roots.clone(), node)?,
-            &self.header,
+            generation,
             store,
         )?;
         for (addr, bytes) in root.blocks {
