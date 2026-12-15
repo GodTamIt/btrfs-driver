@@ -173,6 +173,17 @@ impl Transaction {
         OpenOptions::new().open_transaction_images(paths).await
     }
 
+    /// Completes a verified interrupted superblock publication on exclusive
+    /// regular image files. Unlike [`crate::Mount::repair_paths`], this never
+    /// accepts a raw device. Supply one disposable copy of every member.
+    ///
+    /// # Errors
+    /// See [`crate::Mount::repair_paths`] for the required history and checks.
+    /// A cancelled or indeterminate repair can leave some copies updated.
+    pub async fn repair_images(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Result<u64> {
+        Self::repair(ExclusiveDevice::open_images(paths).await?).await
+    }
+
     /// Opens an eligible image after checking the requested mount policy.
     pub(crate) async fn open_with(options: OpenOptions, path: &Path) -> Result<Self> {
         Self::begin(options, vec![ExclusiveDevice::open(path).await?]).await

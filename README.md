@@ -45,6 +45,10 @@ operations into device queues and shared metadata reads. Linux uses
 positional I/O fallback. See [asynchronous I/O](docs/ARCHITECTURE.md#asynchronous-io)
 for concurrency, buffer ownership, and cancellation.
 
+Use [btrfs-admin](docs/ADMIN.md) on Linux, Windows or macOS to manage
+subvolumes and snapshots or finish a verified interrupted superblock
+publication on unmounted image copies. No native mount runtime is required.
+
 ## Native mounts
 
 Use `--write` on FUSE or WinFsp and `-W` on FSKit to request writes explicitly.
