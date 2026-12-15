@@ -7,7 +7,9 @@ ID such as `5` for the top-level tree. Supply each additional member with
 partitions, and requires `/proc/self/fd`. The command runs in the foreground
 until unmount.
 Use an empty mountpoint owned by the mounting user. Keep all members off
-other mounts and do not modify them externally.
+other mounts and do not modify them externally. Read-only opens retain the
+kernel page cache across closes. Writable mounts bypass that cache even for
+read-only handles so a commit through another name is immediately visible.
 
 The mount uses `noexec`, `nosuid`, and `nodev`. Only the mounting user has
 access. The default policy does not check Unix permissions. Use `--permissions`

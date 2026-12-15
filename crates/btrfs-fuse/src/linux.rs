@@ -320,14 +320,15 @@ impl Image {
             (id, b".".as_slice(), Kind::Directory),
             (directory.parent, b"..".as_slice(), Kind::Directory),
         ];
-        let children = directory
-            .entries
-            .iter()
-            .map(|(entry, kind)| (entry.id, entry.name.as_slice(), *kind));
-        // Resume in this stream's snapshot, even after a last-link removal.
+        // Cookies index this stream's snapshot, not the live directory.
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        for (index, (child, name, kind)) in dots.into_iter().chain(children).enumerate().skip(start)
-        {
+        for index in start..dots.len() + directory.entries.len() {
+            let (child, name, kind) = if index < dots.len() {
+                dots[index]
+            } else {
+                let (entry, kind) = &directory.entries[index - dots.len()];
+                (entry.id, entry.name.as_slice(), *kind)
+            };
             if reply.add(
                 self.node(child),
                 index as u64 + 1,
@@ -852,7 +853,7 @@ impl Filesystem for Image {
             Err(error) => reply.error(error),
             // Readers must bypass the page cache too, even across a second open.
             Ok(()) if writable => reply.opened(FileHandle(0), FopenFlags::FOPEN_DIRECT_IO),
-            Ok(()) => reply.opened(FileHandle(0), FopenFlags::empty()),
+            Ok(()) => reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE),
         }
     }
 
