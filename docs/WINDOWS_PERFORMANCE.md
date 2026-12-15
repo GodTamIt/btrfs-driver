@@ -49,6 +49,29 @@ read file. These checks do not simulate power loss. If the client retains a
 scratch directory on failure, confirm the server has exited and the mount has
 detached before deleting it.
 
+## Hosted measurements
+
+[Four verified trials](https://github.com/GodTamIt/btrfs-driver/actions/runs/49668836916)
+at `0e3b656` used `windows-2025` image `20261207.335.1`, WinFsp 2.1.25156
+and Rust 1.100.1. Median rates on one hosted VM:
+
+| Operation | Unit | Off | Lookups | Full | Writable |
+| --- | --- | ---: | ---: | ---: | ---: |
+| First read | MiB/s | 758 | 746 | 641 | 755 |
+| Repeated reads | MiB/s | 763 | 756 | 6,726 | 763 |
+| Reads after reopen | MiB/s | 766 | 779 | 7,019 | 770 |
+| Handle metadata | ops/s | 21,007 | 20,704 | 495,442 | 20,176 |
+| Open and close | ops/s | 5,131 | 5,601 | 9,141 | 4,998 |
+| Directory listing | ops/s | 1,187 | 1,673 | 2,356 | 1,174 |
+| Batched overwrite | MiB/s | — | — | — | 1.43 |
+| Synced overwrite | MiB/s | — | — | — | 3.22 |
+
+Full caching improved repeated reads and metadata queries in every trial,
+but reduced first-pass throughput. The two overwrite workloads ran in fixed
+order on different files. Their difference does not establish a benefit
+from requesting extra flushes. These measurements do not compare Windows
+with a Linux kernel mount or characterize physical drive performance.
+
 ## Timed work
 
 One client uses ordinary Windows file handles. `BENCH` rows report elapsed
