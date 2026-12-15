@@ -89,6 +89,9 @@ capacity and alignment. No device enumeration or partition scan takes place.
 
 All paths in one open share four positional I/O workers and 12 queue slots.
 Workers round raw requests to logical sectors and align their own buffers.
+Each pool retains at most 16 idle read allocations of at most 256 KiB each.
+They are reusable only after the last slice is dropped. A worker fills the
+entire transfer before exposing any bytes; an incomplete read exposes none.
 The worker owns the handle and buffer until the system call returns, even if
 the caller drops the future. A short raw transfer fails the request.
 

@@ -67,19 +67,22 @@ power loss.
 
 ## Example results
 
-Median MiB/s over five verified runs of the same release binaries with guest
+Median MiB/s over five verified trials per build with guest
 Linux `7.3.6-xanmod1`, QEMU 11.1.2 and btrfs-progs 7.3. The host uses a
 Threadripper PRO 5955WX and a Btrfs scratch directory.
 
-| Operation | Linux Btrfs | Writable FUSE |
-| --- | ---: | ---: |
-| `read-first` | 591.25 | 346.08 |
-| `read-repeat` | 13,071.84 | 365.91 |
-| `overwrite-batch` | 266.78 | 21.98 |
-| `overwrite-sync` | 79.47 | 21.95 |
+| Operation | Linux Btrfs | FUSE (owned reads) | Linux Btrfs | FUSE (owned reads + accelerated CRC32C) |
+| --- | ---: | ---: | ---: | ---: |
+| `read-first` | 627.37 | 350.49 | 675.77 | 948.88 |
+| `read-repeat` | 13,237.63 | 370.73 | 12,910.77 | 1,169.40 |
+| `overwrite-batch` | 251.47 | 21.82 | 258.73 | 28.85 |
+| `overwrite-sync` | 75.02 | 21.13 | 75.13 | 28.41 |
+
+Each Linux column is the control for the FUSE build immediately to its right.
+The second build also clears only holes in the output buffer. These disks
+use CRC32C; the results do not measure other checksum algorithms.
 
 These short, fixed-order runs measure the mounted paths, not raw disk speed
 or FUSE overhead in isolation. Host load, storage, virtualization and extent
-layout affect the results. For example, the first Linux read ranges from
-482 to 713 MiB/s in this sample. Repeat on the same host and kernel before
+layout affect the results. Repeat on the same host and kernel before
 attributing a change to the driver.

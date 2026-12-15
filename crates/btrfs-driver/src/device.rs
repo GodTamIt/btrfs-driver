@@ -1,4 +1,10 @@
-use std::{fs::File, io, path::Path, sync::Arc, thread};
+use std::{
+    fs::File,
+    io,
+    path::Path,
+    sync::{Arc, Mutex, Weak},
+    thread,
+};
 
 use async_channel::bounded;
 use async_trait::async_trait;
@@ -89,7 +95,63 @@ impl ReadDevice for &[u8] {
 /// One bounded queue per volume. Workers exit when the last member drops
 /// its sender. A running job owns its file handle and can finish independently.
 #[derive(Clone)]
-struct FilePool(priority::Sender<Job>);
+struct FilePool {
+    jobs: priority::Sender<Job>,
+    buffers: Arc<Buffers>,
+}
+
+/// Keep initialized transfer storage across requests without retaining files,
+/// work queues or leases while a caller keeps an owned range.
+#[derive(Default)]
+struct Buffers(Mutex<Vec<Vec<u8>>>);
+
+struct Transfer {
+    pool: Weak<Buffers>,
+    bytes: Vec<u8>,
+}
+
+impl Buffers {
+    fn take(self: &Arc<Self>, size: usize) -> io::Result<Transfer> {
+        let reused = self.0.lock().ok().and_then(|mut idle| {
+            let index = idle.iter().position(|buf| buf.len() == size)?;
+            Some(idle.swap_remove(index))
+        });
+        let bytes = if let Some(bytes) = reused {
+            bytes
+        } else {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(size)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            bytes.resize(size, 0);
+            bytes
+        };
+        Ok(Transfer {
+            pool: Arc::downgrade(self),
+            bytes,
+        })
+    }
+}
+
+impl AsRef<[u8]> for Transfer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        if self.bytes.capacity() <= 256 << 10
+            && let Some(pool) = self.pool.upgrade()
+            && let Ok(mut idle) = pool.0.lock()
+        {
+            if idle.len() == 16 {
+                idle.remove(0);
+            }
+            idle.push(std::mem::take(&mut self.bytes));
+        }
+    }
+}
 
 impl FilePool {
     fn new() -> Result<Self> {
@@ -111,7 +173,10 @@ impl FilePool {
                 })
                 .map_err(|_| Error::Io)?;
         }
-        Ok(Self(jobs))
+        Ok(Self {
+            jobs,
+            buffers: Arc::default(),
+        })
     }
 
     /// A cancelled job can skip the system call until a worker starts it.
@@ -120,7 +185,7 @@ impl FilePool {
         f: impl FnOnce(&mut Worker) -> io::Result<T> + Send + 'static,
     ) -> Result<T> {
         let (reply, result) = bounded(1);
-        self.0
+        self.jobs
             .send(Box::new(move |worker| {
                 if !reply.is_closed() {
                     let _ = reply.try_send(f(worker));
@@ -192,15 +257,16 @@ impl Image {
         })
     }
 
-    /// Read whole sectors into aligned storage and return the index of the
-    /// requested byte. Capacity is a multiple of the logical sector size.
+    /// Fill every sector before exposing any recycled bytes. The final
+    /// slice excludes both address alignment and sector rounding.
     fn read_aligned(
+        buffers: &Arc<Buffers>,
         offset: u64,
         len: usize,
         sector: usize,
         alignment: usize,
         mut read: impl FnMut(u64, &mut [u8]) -> io::Result<usize>,
-    ) -> io::Result<(Vec<u8>, usize)> {
+    ) -> io::Result<Bytes> {
         let prefix = (offset % sector as u64) as usize;
         let count = prefix
             .checked_add(len)
@@ -209,13 +275,9 @@ impl Image {
         let size = count
             .checked_add(alignment - 1)
             .ok_or(io::ErrorKind::InvalidInput)?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        bytes.resize(size, 0);
-        let start = bytes.as_ptr().align_offset(alignment);
-        let mut buf = &mut bytes[start..start + count];
+        let mut transfer = buffers.take(size)?;
+        let start = transfer.bytes.as_ptr().align_offset(alignment);
+        let mut buf = &mut transfer.bytes[start..start + count];
         let mut at = offset - prefix as u64;
         while !buf.is_empty() {
             match read(at, buf) {
@@ -231,7 +293,8 @@ impl Image {
                 Err(e) => return Err(e),
             }
         }
-        Ok((bytes, start + prefix))
+        let first = start + prefix;
+        Ok(Bytes::from_owner(transfer).slice(first..first + len))
     }
 }
 
@@ -260,16 +323,15 @@ impl ReadDevice for Image {
         let file = self.file.clone();
         let (sector, alignment) = (self.sector, self.alignment);
         // The system call can outlive the future, but not the worker's buffer.
-        let (bytes, start) = self
-            .pool
+        let buffers = self.pool.buffers.clone();
+        self.pool
             .run(move |worker| {
                 let mut io = worker.file(&file.0);
-                Self::read_aligned(offset, len, sector, alignment, |at, bytes| {
+                Self::read_aligned(&buffers, offset, len, sector, alignment, |at, bytes| {
                     io.read(at, bytes)
                 })
             })
-            .await?;
-        Ok(Bytes::from(bytes).slice(start..start + len))
+            .await
     }
 }
 
@@ -430,21 +492,47 @@ mod tests {
     fn unaligned_reads_use_whole_sectors_and_an_aligned_buffer() {
         for (sector, alignment) in [(512, 4096), (4096, 4096), (65536, 65536)] {
             let offset = 2 * sector as u64 - 1;
-            let (bytes, start) = Image::read_aligned(offset, 3, sector, alignment, |at, buf| {
-                assert_eq!(at, sector as u64);
-                assert_eq!(buf.len(), 2 * sector);
-                assert_eq!(buf.as_ptr().align_offset(alignment), 0);
-                buf[sector - 1..sector + 2].copy_from_slice(b"abc");
-                Ok(buf.len())
-            })
-            .unwrap();
-            assert_eq!(&bytes[start..start + 3], b"abc");
+            let bytes =
+                Image::read_aligned(&Arc::default(), offset, 3, sector, alignment, |at, buf| {
+                    assert_eq!(at, sector as u64);
+                    assert_eq!(buf.len(), 2 * sector);
+                    assert_eq!(buf.as_ptr().align_offset(alignment), 0);
+                    buf[sector - 1..sector + 2].copy_from_slice(b"abc");
+                    Ok(buf.len())
+                })
+                .unwrap();
+            assert_eq!(&bytes[..], b"abc");
         }
     }
 
     #[test]
+    fn retained_slices_survive_reuse_and_a_short_read_cannot_expose_old_bytes() {
+        let pool = Arc::default();
+        let read = |byte| {
+            Image::read_aligned(&pool, 0, 4096, 1, 1, |_, out| {
+                out.fill(byte);
+                Ok(out.len())
+            })
+            .unwrap()
+        };
+        let retained = read(1).slice(1..5);
+        drop(read(2));
+        let failed = Image::read_aligned(&pool, 0, 4096, 1, 1, |at, out| {
+            if at != 0 {
+                return Ok(0);
+            }
+            out[..100].fill(3);
+            Ok(100)
+        });
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(read(4)[..], [4; 4096]);
+        drop(pool);
+        assert_eq!(retained[..], [1; 4]);
+    }
+
+    #[test]
     fn short_raw_transfer_fails_without_reading_a_misaligned_suffix() {
-        let result = Image::read_aligned(513, 1, 512, 4096, |at, _| {
+        let result = Image::read_aligned(&Arc::default(), 513, 1, 512, 4096, |at, _| {
             assert_eq!(at, 512);
             Ok(511)
         });

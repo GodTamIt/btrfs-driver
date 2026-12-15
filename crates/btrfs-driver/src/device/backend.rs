@@ -180,10 +180,11 @@ impl CommitTarget for FileIo<'_> {
         let mut bytes = if bytes.as_ptr().align_offset(self.alignment) == 0 {
             bytes
         } else {
-            aligned = vec![0; bytes.len() + self.alignment - 1];
+            aligned = Vec::<u8>::with_capacity(bytes.len() + self.alignment - 1);
             let start = aligned.as_ptr().align_offset(self.alignment);
-            aligned[start..start + bytes.len()].copy_from_slice(bytes);
-            &aligned[start..start + bytes.len()]
+            aligned.resize(start, 0);
+            aligned.extend_from_slice(bytes);
+            &aligned[start..]
         };
         while !bytes.is_empty() {
             match self
