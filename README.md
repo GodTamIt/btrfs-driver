@@ -102,7 +102,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |
 | Sparse files and preallocation | ✅      | Seek data and holes. Sparse extension and punching on `NO_HOLES`. Preallocate with or without `KEEP_SIZE` on non-parity data. |
 | Compression                    | ✅      | Read zlib, Zstandard and Btrfs-framed LZO. [Write whole regular extents](docs/TRANSACTIONS.md#compression) on compression-marked files. |
-| Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links offline, via FUSE or via FSKit.                    |
+| Hard links and symbolic links  | 🟡     | Shared identity, extended inode references, raw inline targets and confined Windows reparse points. Create links offline, via FUSE or via FSKit.                    |
 | Extended attributes            | 🟡     | Read, set and remove binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes).            |
 | Permissions and ACLs           | 🟡     | Edit and inherit POSIX ACLs. Linux FUSE can enforce caller permissions. Fixed credentials and SID mapping are read-only.                        |
 | Subvolumes                     | 🟡     | Select and move roots via Rust or FUSE. [Create, delete and change defaults or read-only flags](docs/TRANSACTIONS.md#subvolumes-and-snapshots) via Rust.                          |

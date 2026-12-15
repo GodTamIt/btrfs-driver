@@ -223,6 +223,10 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     mount -t btrfs -o "$options" /dev/vda /busy
     printf 'original' > /busy/file
     ln /busy/file /busy/alias
+    if [ "$profile" = fuse-mixed ]; then
+        mkdir /busy/aliases
+        for i in $(seq 1 32); do ln /busy/file "/busy/aliases/$(printf '%0180d' "$i")"; done
+    fi
     fallocate -l 16384 /busy/reserved
     if [ "$profile" = fuse-write ]; then
         mkdir /busy/fragmented
@@ -262,6 +266,11 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     printf 'updated' > /mnt/file
     printf ' data' >> /mnt/alias
     [ "$(cat /mnt/file)" = 'updated data' ]
+    if [ "$profile" = fuse-mixed ]; then
+        [ "$(cat "/mnt/aliases/$(printf '%0180d' 32)")" = 'updated data' ]
+        rm "/mnt/aliases/$(printf '%0180d' 30)"
+        ln /mnt/file "/mnt/aliases/$(printf '%0180d' 33)"
+    fi
     truncate -s 8193 /mnt/file
     printf X | dd of=/mnt/alias bs=1 seek=8192 conv=notrunc,fsync
     fallocate -l 32768 /mnt/reserved
@@ -327,6 +336,10 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     printf X >> /expected
     cmp /expected /mnt/file
     cmp /expected /mnt/alias
+    if [ "$profile" = fuse-mixed ]; then
+        cmp /expected "/mnt/aliases/$(printf '%0180d' 33)"
+        [ "$(stat -c %h /mnt/file)" = 34 ]
+    fi
     printf 'head' > /expected
     truncate -s 16777216 /expected
     printf 'tail' >> /expected

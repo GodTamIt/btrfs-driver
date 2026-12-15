@@ -1025,8 +1025,49 @@ async fn packed_names_and_attributes_survive_independent_removal() {
 }
 
 #[tokio::test]
+async fn hard_links_spill_to_extended_references_and_move_back_into_a_parent_bucket() {
+    let (_dir, image) = fixture(&["-s", "4096", "-n", "4096", "-O", "extref"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let child = tx.create_dir(root, b"child", 1, 2, 0o700).unwrap();
+    let file = tx.lookup(root, b"hello").unwrap();
+    let name = |i: usize| format!("{i:0255}");
+    for i in 0..64 {
+        tx.hard_link(file, child, name(i).as_bytes()).unwrap();
+    }
+    // Equal-length CRC32C collisions also share the parent-seeded bucket.
+    let first = format!("{:0>255}", "07f1fdde41e53057");
+    let second = format!("{:0>255}", "5f45dbd7d975f825");
+    tx.hard_link(file, child, first.as_bytes()).unwrap();
+    tx.hard_link(file, child, second.as_bytes()).unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(tx.base().entries(child).await.unwrap().len(), 66);
+    tx.unlink(child, first.as_bytes()).unwrap();
+    assert_eq!(tx.base().lookup(child, name(63).as_bytes()).await, Ok(file));
+    tx.unlink(child, name(19).as_bytes()).unwrap();
+    tx.rename(child, name(63).as_bytes(), root, b"moved")
+        .unwrap();
+    tx.exchange(child, name(61).as_bytes(), root, b"large")
+        .unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(tx.base().lookup(root, b"moved").await, Ok(file));
+    assert_eq!(tx.base().lookup(root, b"large").await, Ok(file));
+    assert_eq!(tx.base().lookup(child, name(62).as_bytes()).await, Ok(file));
+    assert_eq!(tx.metadata(file).unwrap().nlink, 66);
+    assert_eq!(tx.base().lookup(child, second.as_bytes()).await, Ok(file));
+    assert_eq!(
+        tx.base().lookup(child, first.as_bytes()).await,
+        Err(Error::NotFound)
+    );
+}
+
+#[tokio::test]
 async fn an_oversized_backreference_fails_before_changing_the_directory() {
-    let (_dir, image) = fixture(&["-s", "4096", "-n", "16384"]);
+    let (_dir, image) = fixture(&["-s", "4096", "-n", "16384", "-O", "^extref"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();
     let root = tx.base().root();
     let file = tx.lookup(root, b"hello").unwrap();

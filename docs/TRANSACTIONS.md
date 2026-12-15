@@ -324,8 +324,9 @@ applies the caller's umask only when there is no template.
   contiguous free space, and new metadata must fit before old space is freed.
 - Only regular files, directories and inline symlinks are accepted. The
   writer checks directory sizes and parentage, link counts, hash buckets,
-  directory indexes and ordinary inode references. Extended inode references
-  and noncanonical index layouts are unsupported.
+  directory indexes and ordinary and extended inode references. On filesystems
+  with `extref`, new hard links use a parent-seeded hash bucket when the
+  ordinary reference item fills. Noncanonical index layouts are unsupported.
 - Protected inodes, set-ID files, invalid default ACLs, preallocation
   without `NO_HOLES` and shared or sliced reservations prevent the corresponding
   edits or writable open. Access ACLs change only on explicit ACL or mode edits.

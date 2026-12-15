@@ -317,12 +317,13 @@ impl Catalog {
             original.insert(selected, Vec::new());
         }
         let mut files = filesystems.remove(&selected).ok_or(Error::NotFound)?;
-        let mut names = Names::load(selected, &mut files, sb.generation.get(), &roots)?;
+        let extrefs = sb.incompat_flags.get() & IncompatFlags::EXTENDED_IREF.bits() != 0;
+        let mut names = Names::load(selected, &mut files, sb.generation.get(), &roots, extrefs)?;
         let attr_bytes = Self::verify_attributes(&files)?;
         let mut others = BTreeMap::new();
         for (owner, mut files) in filesystems {
             Self::verify_attributes(&files)?;
-            let names = Names::load(owner, &mut files, sb.generation.get(), &roots)?;
+            let names = Names::load(owner, &mut files, sb.generation.get(), &roots, extrefs)?;
             let mut blocks = pinned.remove(&owner).ok_or(Error::Corrupt)?;
             if rewrite.contains(&owner) {
                 retired.append(&mut blocks);

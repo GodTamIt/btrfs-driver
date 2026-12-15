@@ -253,10 +253,11 @@ impl Transaction {
             return Err(WriteError::Unsupported);
         }
         let (mode, inherited) = self.inherit(parent_id, number, mode)?;
-        let added =
-            self.catalog
-                .names
-                .check_insert(parent, number, name, &[], self.item_capacity())?;
+        let (added, [extended]) = self.catalog.names.placement(
+            &[],
+            [(parent, name, Some(number))],
+            self.item_capacity(),
+        )?;
         self.check_items(added + 1 + usize::from(target.is_some()) + inherited.len())?;
         let catalog = &mut self.catalog;
         let generation = catalog.generation() + 1;
@@ -301,6 +302,7 @@ impl Transaction {
                 kind,
                 generation,
                 index,
+                extended,
                 root_offset: None,
                 stub: false,
             },
@@ -322,10 +324,11 @@ impl Transaction {
         }
         let parent = self.number(parent)?;
         let index = self.catalog.names.vacant(parent, name)?;
-        let added =
-            self.catalog
-                .names
-                .check_insert(parent, number, name, &[], self.item_capacity())?;
+        let (added, [extended]) = self.catalog.names.placement(
+            &[],
+            [(parent, name, Some(number))],
+            self.item_capacity(),
+        )?;
         self.check_items(added)?;
         let catalog = &mut self.catalog;
         let time = now()?;
@@ -349,6 +352,7 @@ impl Transaction {
                 kind: Kind::File,
                 generation,
                 index,
+                extended,
                 root_offset: None,
                 stub: false,
             },
@@ -468,11 +472,12 @@ impl Transaction {
         }
         self.catalog.check_move(first, b)?;
         self.catalog.check_move(second, a)?;
-        self.check_items(self.catalog.names.check_exchange(
-            (a, name, first),
-            (b, other_name, second),
+        let (added, [at_a, at_b]) = self.catalog.names.placement(
+            &[(a, name, first), (b, other_name, second)],
+            [(a, name, second.local()), (b, other_name, first.local())],
             self.item_capacity(),
-        )?)?;
+        )?;
+        self.check_items(added)?;
         let time = now()?;
         let generation = self.catalog.generation() + 1;
         let dir = self.catalog.parent_update(a, 0, 0, time)?;
@@ -493,9 +498,9 @@ impl Transaction {
         }
         self.catalog.names.detach(a, name);
         self.catalog.names.detach(b, other_name);
-        for (to, target, index, link, inode) in [
-            (a, name, first.index, second, right),
-            (b, other_name, second.index, first, left),
+        for (to, target, index, link, inode, extended) in [
+            (a, name, first.index, second, right, at_a),
+            (b, other_name, second.index, first, left, at_b),
         ] {
             if let Some(item) = inode {
                 self.catalog.save(link.number, item);
@@ -508,6 +513,7 @@ impl Transaction {
                 Link {
                     generation,
                     index,
+                    extended,
                     ..link
                 },
             );
@@ -557,24 +563,16 @@ impl Transaction {
         }
         self.catalog.check_move(source, to)?;
         let index = destination.next_index()?;
-        let mut removed = vec![(from, source.number, old_name)];
+        let mut removed = vec![(from, old_name, source)];
         if let Some(entry) = replaced {
-            removed.push((to, entry.number, new_name));
+            removed.push((to, new_name, entry));
         }
-        let added = if root {
-            self.catalog
-                .names
-                .check_root(to, new_name, self.item_capacity())?
-        } else {
-            self.catalog.names.check_insert(
-                to,
-                source.number,
-                new_name,
-                &removed,
-                self.item_capacity(),
-            )?
-        };
-        self.check_items(added.saturating_sub(removed.len()))?;
+        let (added, [extended]) = self.catalog.names.placement(
+            &removed,
+            [(to, new_name, source.local())],
+            self.item_capacity(),
+        )?;
+        self.check_items(added)?;
         let generation = self.catalog.generation() + 1;
         let time = now()?;
         let moved = (!root)
@@ -619,6 +617,7 @@ impl Transaction {
             Link {
                 index,
                 generation,
+                extended,
                 ..source
             },
         );

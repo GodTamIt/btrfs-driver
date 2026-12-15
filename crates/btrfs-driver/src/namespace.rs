@@ -164,6 +164,13 @@ pub(crate) fn name_hash(name: &[u8]) -> u64 {
     (!hash.finalize()).into()
 }
 
+/// Extended references use the low 32 bits of the parent ID as the raw CRC.
+pub(crate) fn extref_hash(parent: u64, name: &[u8]) -> u64 {
+    let mut hash = Crc32C::with_initial(!(parent as u32));
+    hash.update(name);
+    (!hash.finalize()).into()
+}
+
 /// A packed directory or attribute record borrowed from a hash bucket.
 pub(crate) struct Record<'a> {
     /// Location, generation, lengths and type from the packed item.
@@ -401,6 +408,7 @@ impl Object {
         &self,
         store: &Store,
         child: u64,
+        name: Option<&[u8]>,
         mut visit: impl FnMut(&[u8], u64) -> Result<bool>,
     ) -> Result<()> {
         if let Some(bytes) = self
@@ -422,26 +430,39 @@ impl Object {
         }
         let key = |offset| (child, KeyType::InodeExtRef as u8, offset);
         self.tree()
-            .range(store, key(0)..=key(u64::MAX), |_, mut bytes| {
-                while !bytes.is_empty() {
-                    let (r, tail) =
-                        InodeExtRef::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
-                    let (candidate, tail) = tail
-                        .split_at_checked(r.name_len.get().into())
-                        .ok_or(Error::Corrupt)?;
-                    if r.parent_objectid.get() == self.number {
-                        visit(candidate, r.index.get())?;
+            .range(
+                store,
+                match name {
+                    Some(name) => {
+                        let exact = key(extref_hash(self.number, name));
+                        exact..=exact
                     }
-                    bytes = tail;
-                }
-                Ok(())
-            })
+                    None => key(0)..=key(u64::MAX),
+                },
+                |record, mut bytes| {
+                    while !bytes.is_empty() {
+                        let (r, tail) =
+                            InodeExtRef::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+                        let (candidate, tail) = tail
+                            .split_at_checked(r.name_len.get().into())
+                            .ok_or(Error::Corrupt)?;
+                        if extref_hash(r.parent_objectid.get(), candidate) != record.offset.get() {
+                            return Err(Error::Corrupt);
+                        }
+                        if r.parent_objectid.get() == self.number {
+                            visit(candidate, r.index.get())?;
+                        }
+                        bytes = tail;
+                    }
+                    Ok(())
+                },
+            )
             .await
     }
 
     async fn index(&self, store: &Store, child: u64, name: &[u8]) -> Result<u64> {
         let mut index = None;
-        self.references(store, child, |candidate, at| {
+        self.references(store, child, Some(name), |candidate, at| {
             if candidate == name && index.replace(at).is_some() {
                 return Err(Error::Corrupt);
             }
@@ -798,7 +819,7 @@ impl Namespace {
             }
         }
         for (number, mut names) in links {
-            dir.references(store, number, |name, index| {
+            dir.references(store, number, None, |name, index| {
                 if names.remove(name) != Some(index) {
                     return Err(Error::Corrupt);
                 }

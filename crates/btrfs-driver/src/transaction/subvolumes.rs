@@ -311,7 +311,10 @@ impl Transaction {
         let dir = self.number(parent)?;
         let catalog = &self.catalog;
         let index = catalog.names.vacant(dir, name)?;
-        self.check_items(catalog.names.check_root(dir, name, self.item_capacity())?)?;
+        let (added, _) = catalog
+            .names
+            .placement(&[], [(dir, name, None)], self.item_capacity())?;
+        self.check_items(added)?;
         let id = catalog
             .names
             .history
@@ -367,7 +370,13 @@ impl Transaction {
         if staged > super::LIMIT || catalog.subvolumes.keys.len() >= 256 {
             return Err(WriteError::NoSpace);
         }
-        let names = Names::load(id, &mut files, generation, &catalog.roots)?;
+        let names = Names::load(
+            id,
+            &mut files,
+            generation,
+            &catalog.roots,
+            catalog.names.extrefs,
+        )?;
         let branch = Branch {
             files,
             names,
@@ -402,6 +411,7 @@ impl Transaction {
                 index,
                 root_offset: Some(location),
                 stub: false,
+                extended: false,
             },
         );
         catalog.save(dir, directory);

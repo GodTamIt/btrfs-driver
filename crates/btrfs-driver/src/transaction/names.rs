@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use btrfs_diskformat::{
-    DirItem, InodeRef, KeyType,
+    DirItem, InodeExtRef, InodeRef, KeyType,
     constants::{FIRST_FREE_OBJECTID as ROOT, LAST_FREE_OBJECTID, ORPHAN_OBJECTID},
 };
-use zerocopy::IntoBytes;
+use zerocopy::{FromBytes, IntoBytes};
 
 use super::{
     Result, WriteError,
@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     Error, InodeId, Kind, Metadata,
-    namespace::{Namespace, Record, name_hash},
+    namespace::{Namespace, Record, extref_hash, name_hash},
     tree::Order,
 };
 
@@ -31,6 +31,14 @@ pub(super) struct Link {
     pub(super) root_offset: Option<u64>,
     /// A nested root captured without a root reference by a snapshot.
     pub(super) stub: bool,
+    /// An extended reference is keyed by a parent-seeded hash of the name.
+    pub(super) extended: bool,
+}
+
+impl Link {
+    pub(super) fn local(self) -> Option<u64> {
+        self.root_offset.is_none().then_some(self.number)
+    }
 }
 
 #[derive(Default)]
@@ -51,6 +59,7 @@ impl Directory {
 /// recycled within the mount, even after the last open reference is gone.
 pub(super) struct Names {
     pub(super) owner: u64,
+    pub(super) extrefs: bool,
     directories: BTreeMap<u64, Directory>,
     handles: BTreeMap<InodeId, u64>,
     pub(super) history: super::HandleHistory,
@@ -93,9 +102,11 @@ impl Names {
         files: &mut Records,
         generation: u64,
         roots: &Records,
+        extrefs: bool,
     ) -> Result<Self> {
         let mut names = Self {
             owner,
+            extrefs,
             directories: BTreeMap::new(),
             handles: BTreeMap::new(),
             history: super::HandleHistory::default(),
@@ -113,7 +124,8 @@ impl Names {
             original.insert(key, bytes);
         }
         let mut metadata = BTreeMap::new();
-        for (&(number, kind, _), bytes) in files.iter() {
+        let mut extended = BTreeSet::new();
+        for (&(number, kind, hash), bytes) in files.iter() {
             if kind == KeyType::InodeItem as u8 {
                 let meta = Metadata::decode(bytes)?;
                 if meta.kind == Kind::Directory {
@@ -126,6 +138,25 @@ impl Names {
                 metadata.insert(number, meta);
             } else if !metadata.contains_key(&number) {
                 return Err(Error::Corrupt.into());
+            } else if kind == KeyType::InodeExtRef as u8 {
+                if !extrefs {
+                    return Err(Error::Corrupt.into());
+                }
+                let mut rest = bytes.as_slice();
+                while !rest.is_empty() {
+                    let (item, tail) =
+                        InodeExtRef::read_from_prefix(rest).map_err(|_| Error::Corrupt)?;
+                    let (name, tail) = tail
+                        .split_at_checked(item.name_len.get() as usize)
+                        .ok_or(Error::Corrupt)?;
+                    let parent = item.parent_objectid.get();
+                    if extref_hash(parent, name) != hash
+                        || !extended.insert((parent, number, item.index.get()))
+                    {
+                        return Err(Error::Corrupt.into());
+                    }
+                    rest = tail;
+                }
             }
         }
         names
@@ -147,9 +178,6 @@ impl Names {
                 Ok(KeyType::DirIndex | KeyType::DirItem | KeyType::InodeRef | KeyType::InodeExtRef)
             )
         }) {
-            if kind == KeyType::InodeExtRef as u8 {
-                return Err(WriteError::Unsupported);
-            }
             if kind == KeyType::DirIndex as u8 {
                 let mut tail = bytes.as_slice();
                 let record = Record::take(&mut tail)?;
@@ -175,6 +203,7 @@ impl Names {
                     index,
                     generation: record.item.transid.get(),
                     root_offset,
+                    extended: root_offset.is_none() && extended.remove(&(parent, number, index)),
                     stub: root_offset.is_some()
                         && !roots.contains_key(&(owner, KeyType::RootRef as u8, number)),
                 };
@@ -278,14 +307,22 @@ impl Names {
                 if link.root_offset.is_some() {
                     continue;
                 }
-                let reference = InodeRef {
-                    index: link.index.into(),
-                    name_len: entry.name_len,
-                };
-                let refs = files
-                    .entry((link.number, KeyType::InodeRef as u8, parent))
-                    .or_default();
-                refs.extend_from_slice(reference.as_bytes());
+                let (bucket, _) = Self::reference(parent, link.number, name, link.extended);
+                let refs = files.entry(bucket).or_default();
+                if link.extended {
+                    let reference = InodeExtRef {
+                        parent_objectid: parent.into(),
+                        index: link.index.into(),
+                        name_len: entry.name_len,
+                    };
+                    refs.extend_from_slice(reference.as_bytes());
+                } else {
+                    let reference = InodeRef {
+                        index: link.index.into(),
+                        name_len: entry.name_len,
+                    };
+                    refs.extend_from_slice(reference.as_bytes());
+                }
                 refs.extend_from_slice(name);
             }
         }
@@ -345,88 +382,84 @@ impl Names {
         self.count + self.buckets.len() + self.orphans.len()
     }
 
-    fn buckets(parent: u64, number: u64, name: &[u8]) -> [(Order, usize); 2] {
-        [
+    fn hash(parent: u64, name: &[u8]) -> (Order, usize) {
+        (
+            (parent, KeyType::DirItem as u8, name_hash(name)),
+            size_of::<DirItem>() + name.len(),
+        )
+    }
+
+    fn reference(parent: u64, number: u64, name: &[u8], extended: bool) -> (Order, usize) {
+        if extended {
             (
-                (parent, KeyType::DirItem as u8, name_hash(name)),
-                size_of::<DirItem>() + name.len(),
-            ),
+                (
+                    number,
+                    KeyType::InodeExtRef as u8,
+                    extref_hash(parent, name),
+                ),
+                size_of::<InodeExtRef>() + name.len(),
+            )
+        } else {
             (
                 (number, KeyType::InodeRef as u8, parent),
                 size_of::<InodeRef>() + name.len(),
-            ),
-        ]
+            )
+        }
     }
 
-    /// A packed hash or backreference item cannot straddle leaves. Credit
-    /// removed names before sizing a replacement or same-directory rename.
-    pub(super) fn check_insert(
+    fn buckets(parent: u64, link: Link, name: &[u8]) -> impl Iterator<Item = (Order, usize)> {
+        std::iter::once(Self::hash(parent, name)).chain(
+            link.local()
+                .map(|n| Self::reference(parent, n, name, link.extended)),
+        )
+    }
+
+    /// Credit every detached edge before placing the new ones. A full parent
+    /// bucket spills to a name-hashed reference only on EXTENDED_IREF volumes.
+    /// Root links have a directory hash and index but no inode reference.
+    pub(super) fn placement<const N: usize>(
         &self,
-        parent: u64,
-        number: u64,
-        name: &[u8],
-        removed: &[(u64, u64, &[u8])],
+        removed: &[(u64, &[u8], Link)],
+        added: [(u64, &[u8], Option<u64>); N],
         capacity: usize,
-    ) -> Result<usize> {
-        let mut new_items = 1;
-        for (key, len) in Self::buckets(parent, number, name) {
-            let mut existing = self.buckets.get(&key).copied().unwrap_or(0);
-            new_items += usize::from(existing == 0);
-            for &(dir, child, old) in removed {
-                for (prior, size) in Self::buckets(dir, child, old) {
-                    if prior == key {
-                        existing = existing.checked_sub(size).ok_or(Error::Corrupt)?;
-                    }
+    ) -> Result<(usize, [bool; N])> {
+        let mut sizes = BTreeMap::new();
+        let existing = |key: Order| self.buckets.get(&key).copied().unwrap_or_default();
+        for &(parent, name, link) in removed {
+            for (key, len) in Self::buckets(parent, link, name) {
+                let size = sizes.entry(key).or_insert_with(|| existing(key));
+                *size = size.checked_sub(len).ok_or(Error::Corrupt)?;
+            }
+        }
+        let mut extended = [false; N];
+        let mut insert = |(key, len): (Order, usize)| {
+            let size = sizes.entry(key).or_insert_with(|| existing(key));
+            if *size + len > capacity {
+                return false;
+            }
+            *size += len;
+            true
+        };
+        for (i, (parent, name, number)) in added.into_iter().enumerate() {
+            if !insert(Self::hash(parent, name)) {
+                return Err(WriteError::NoSpace);
+            }
+            if let Some(number) = number
+                && !insert(Self::reference(parent, number, name, false))
+            {
+                if !self.extrefs || !insert(Self::reference(parent, number, name, true)) {
+                    return Err(WriteError::NoSpace);
                 }
-            }
-            if existing + len > capacity {
-                return Err(WriteError::NoSpace);
+                extended[i] = true;
             }
         }
-        Ok(new_items)
-    }
-
-    /// An exchange keeps both names and directory indexes in place. Only
-    /// inode backreference buckets can grow, shrink, appear or disappear.
-    pub(super) fn check_exchange(
-        &self,
-        left: (u64, &[u8], Link),
-        right: (u64, &[u8], Link),
-        capacity: usize,
-    ) -> Result<usize> {
-        let mut changes = BTreeMap::<Order, isize>::new();
-        for ((from, name, link), (to, new, _)) in [(left, right), (right, left)] {
-            if link.root_offset.is_none() {
-                let key = |parent| (link.number, KeyType::InodeRef as u8, parent);
-                *changes.entry(key(from)).or_default() -=
-                    (size_of::<InodeRef>() + name.len()) as isize;
-                *changes.entry(key(to)).or_default() +=
-                    (size_of::<InodeRef>() + new.len()) as isize;
-            }
+        let mut before = removed.len();
+        let mut after = N;
+        for (key, size) in sizes {
+            before += usize::from(existing(key) != 0);
+            after += usize::from(size != 0);
         }
-        let mut added = 0usize;
-        let mut removed = 0usize;
-        for (key, change) in changes {
-            let old = self.buckets.get(&key).copied().unwrap_or_default();
-            let new = old.checked_add_signed(change).ok_or(Error::Corrupt)?;
-            if new > capacity {
-                return Err(WriteError::NoSpace);
-            }
-            added += usize::from(old == 0);
-            removed += usize::from(new == 0);
-        }
-        Ok(added.saturating_sub(removed))
-    }
-
-    /// Nested root links have a hash record and index, but no inode backref
-    /// in the containing tree. The root tree carries the two references.
-    pub(super) fn check_root(&self, parent: u64, name: &[u8], capacity: usize) -> Result<usize> {
-        let key = (parent, KeyType::DirItem as u8, name_hash(name));
-        let existing = self.buckets.get(&key).copied().unwrap_or_default();
-        if existing + size_of::<DirItem>() + name.len() > capacity {
-            return Err(WriteError::NoSpace);
-        }
-        Ok(1 + usize::from(existing == 0))
+        Ok((after.saturating_sub(before), extended))
     }
 
     pub(super) fn vacant(&self, parent: u64, name: &[u8]) -> Result<u64> {
@@ -440,10 +473,7 @@ impl Names {
 
     /// Apply a fully validated insertion. A directory move also changes `..`.
     pub(super) fn insert(&mut self, parent: u64, name: &[u8], link: Link) {
-        for (key, len) in Self::buckets(parent, link.number, name)
-            .into_iter()
-            .take(if link.root_offset.is_some() { 1 } else { 2 })
-        {
+        for (key, len) in Self::buckets(parent, link, name) {
             *self.buckets.entry(key).or_default() += len;
         }
         if link.root_offset.is_none() && link.number > self.history.last {
@@ -467,10 +497,7 @@ impl Names {
             .and_then(|dir| dir.entries.remove(name))
         {
             self.count -= 1;
-            for (key, len) in Self::buckets(parent, link.number, name)
-                .into_iter()
-                .take(if link.root_offset.is_some() { 1 } else { 2 })
-            {
+            for (key, len) in Self::buckets(parent, link, name) {
                 if let Some(total) = self.buckets.get_mut(&key) {
                     *total -= len;
                     if *total == 0 {

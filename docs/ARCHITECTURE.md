@@ -316,7 +316,7 @@ own device item and receives a separate barrier. Reopening creates a new cache
 and namespace.
 
 The offline editor holds one staged directory graph. It checks both directory
-indexes, ordinary inode references, parent reachability, link counts and sizes
+indexes, ordinary and extended inode references, parent reachability, link counts and sizes
 before admitting mutations. A move validates both parents, the destination and
 the source before changing an edge. The commit rebuilds every name index from
 the same graph. A retained regular file loses its last name without losing
