@@ -233,10 +233,11 @@ replica agreement from the bootstrap chunk tree onward. Unlike a read-only
 mount, it cannot choose a preferred history when replicas differ.
 
 The transaction owns one replacement interval per edited inode, separate
-from verified cached blocks. It extends each interval to cover whole original
-extent references. Inside each interval, staged runs override the original
-data and intervening gaps read as zeros. On `NO_HOLES` volumes only retained
-and written sectors need staging. Unrelated data, checksums and allocation
+from verified cached blocks. On `NO_HOLES` volumes the interval can split
+an uncompressed mapping at either sector boundary. Compressed streams and
+private reservations expand it to whole file items. Inside each interval,
+staged runs override the original data and intervening gaps read as zeros.
+Unrelated data, checksums and allocation
 references stay in place. Filesystem and checksum trees retain verified leaves whose complete
 key and payload sequences are unchanged. Parent pointers retain their original
 generations for those children. The new root and changed leaves are written
@@ -244,6 +245,9 @@ elsewhere.
 
 For shared data, the writer reconstructs each direct backreference from the
 file extent records and checks the packed list in descending hash order.
+A reference identifies a tree, an inode and the file offset minus the
+slice's offset within the decoded allocation, modulo 2⁶⁴. Splitting a
+mapping increments the count in that record rather than adding another.
 All references must agree on the allocation generation, stored and decoded
 lengths and codec. Only the last removal retires the allocation and checksums.
 An unwritten extent cannot have a second reference.
@@ -258,6 +262,13 @@ Allocation indexes describe their own blocks. The planner reserves a candidate
 layout from the original free pool, regenerates the extent, group and free-space
 trees, and compares the resulting block counts with the reservations. A cycle
 or an exhausted iteration budget fails before writing.
+
+`Catalog` checks every filesystem tree, including those not reachable from
+the mount's selected root. Each has its own namespace and inode numbers.
+Forward and backward root references identify nested roots. A snapshot stub
+has neither. New snapshots get private metadata blocks and share written
+data; deletion releases only the deleted tree's references. The UUID index
+is rewritten alongside the root tree when roots are created or removed.
 
 `Catalog` reconstructs live references and compares them with the extent,
 free-space, block group and device indexes. `Allocation` reserves only

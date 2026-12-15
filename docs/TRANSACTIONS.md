@@ -195,7 +195,8 @@ Mounted and offline edits honor `COMPRESS` on regular files. An explicit
 the writer prefers Zstandard, then LZO, then zlib. Zstandard and LZO require
 the corresponding filesystem feature to be enabled already. Runs that cannot
 save a full sector stay uncompressed. New inline items are uncompressed.
-Each edited compressed extent must refer to a complete allocation.
+Edits to compressed slices verify the full stored stream and rewrite the
+intersected file extent, not the other slices of the same allocation.
 
 ## Reflinks
 
@@ -207,10 +208,12 @@ attributes. A subsequent write through either inode is private. Removing
 one reference leaves the others and their checksums in place.
 
 Use a source without unwritten extents. Both files must be eligible for
-writes. Only whole extents with up to 16 inline direct references in the
-same filesystem tree are supported. Partial references, keyed backreferences,
-hash collisions and repeated references to one allocation within the clone
-source are not supported. FUSE accepts `copy_file_range` for complete copies
+writes. Written extents may be sliced and have up to 16 distinct inline
+direct references across trees. Multiple slices of one mapping contribute
+to a shared reference count. Keyed backreferences and hash collisions are
+unsupported. On `NO_HOLES`, partial writes, punches and truncation preserve
+unaffected sectors of uncompressed mappings without copying them. The whole
+allocation stays charged to the filesystem until the last slice is removed. FUSE accepts `copy_file_range` for complete copies
 at offset zero into empty files, not the `FICLONE` ioctl.
 
 `tx.deduplicate_range(src, src_offset, dst, dst_offset, len)` verifies and
@@ -281,8 +284,8 @@ applies the caller's umask only when there is no template.
   limits apply to the new generation.
 - Stage at most 8 MiB of replacement bytes per transaction. The budget covers
   data in the interval between the first and last edit to each file, including
-  retained bytes of touched extents, but excludes implicit whole-sector holes.
-  A small write within a large original extent can exceed the budget. A
+  retained bytes of touched sectors, but excludes implicit whole-sector holes.
+  A small write within a large explicit-hole filesystem extent can exceed the budget. A
   truncation need not stage data past the new EOF. Each new data run needs
   contiguous free space, and new metadata must fit before old space is freed.
 - Only regular files, directories and inline symlinks are accepted. The
@@ -290,7 +293,7 @@ applies the caller's umask only when there is no template.
   directory indexes and ordinary inode references. Extended inode references
   and noncanonical index layouts are unsupported.
 - Protected inodes, set-ID files, invalid default ACLs, preallocation
-  without `NO_HOLES`, shared preallocation and sliced extents prevent the corresponding
+  without `NO_HOLES` and shared or sliced reservations prevent the corresponding
   edits or writable open. Access ACLs change only on explicit ACL or mode edits.
 
 ## Parity writes

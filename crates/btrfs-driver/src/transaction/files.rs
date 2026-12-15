@@ -20,8 +20,8 @@ use crate::{
     storage::Logical, tree::Store,
 };
 
-/// The retirement interval covers whole original extents. Gaps between
-/// staged runs inside it are zero, not references to the original data.
+/// Gaps between staged runs inside the retirement interval are zero, not
+/// references to the original data. Untouched slices stay on disk.
 pub(super) struct Edit {
     pub(super) range: Range<u64>,
     pub(super) size: u64,
@@ -379,14 +379,16 @@ impl Catalog {
                             continue;
                         }
                         let len = item.disk_num_bytes.get();
-                        if item.offset.get() != 0
-                            || item.num_bytes.get() != item.ram_bytes.get()
-                            || item.extent_type == FileExtentType::Prealloc
-                                && (!no_holes || offset + item.num_bytes.get() > 1 << 63)
+                        if item.extent_type == FileExtentType::Prealloc
+                            && (!no_holes
+                                || offset + item.num_bytes.get() > 1 << 63
+                                || item.offset.get() != 0
+                                || item.num_bytes.get() != item.ram_bytes.get())
                         {
                             return Err(WriteError::Unsupported);
                         }
                         let addr = Logical(address);
+                        let base = super::reflink::base(offset, &item);
                         if item.extent_type == FileExtentType::Regular {
                             let layout = (
                                 len,
@@ -398,17 +400,15 @@ impl Catalog {
                                 if prior != layout {
                                     return Err(Error::Corrupt.into());
                                 }
-                                let refs = live.shared(
+                                live.share(
                                     addr,
                                     len,
                                     FileId {
                                         tree,
                                         inode: number,
                                     },
-                                    offset,
+                                    base,
                                 )?;
-                                live.extents
-                                    .insert((address, KeyType::ExtentItem as u8, len), refs);
                                 continue;
                             }
                             remaining.remove(addr, len)?;
@@ -423,7 +423,7 @@ impl Catalog {
                                 tree,
                                 inode: number,
                             },
-                            offset,
+                            base,
                         )?;
                     }
                     Ok(
@@ -446,8 +446,8 @@ impl Catalog {
         Ok(sectors)
     }
 
-    /// Expand the edit to avoid splitting any original allocation. Btrfs
-    /// backreferences are for the original extent, not arbitrary subranges.
+    /// Keep sector-aligned edges of written data in place. Reservations and
+    /// compressed streams still move as units, as do explicit hole records.
     pub(super) fn replacement(
         &self,
         number: u64,
@@ -489,20 +489,39 @@ impl Catalog {
                 (extent.num_bytes.get(), extent.disk_bytenr.get() != 0)
             };
             let end = start.checked_add(len).ok_or(Error::Corrupt)?;
-            if end <= range.start {
+            if end <= range.start || range.is_empty() {
                 continue;
             }
-            range.start = range.start.min(start);
-            range.end = range.end.max(end);
-            if charged {
-                retained = retained.checked_sub(len).ok_or(Error::Corrupt)?;
-                if !previous.is_some_and(|prior| prior.range.contains(&start)) {
-                    if header.extent_type == FileExtentType::Prealloc {
-                        unwritten.push(start..end);
-                    } else {
-                        data.push(start..end);
-                    }
+            if !self.no_holes
+                || !charged
+                || header.extent_type != FileExtentType::Regular
+                || header.compression != CompressionType::None
+            {
+                range.start = range.start.min(start);
+                range.end = range.end.max(end);
+            }
+            if !charged {
+                continue;
+            }
+            let from = start.max(range.start);
+            let to = end.min(range.end);
+            retained = retained.checked_sub(to - from).ok_or(Error::Corrupt)?;
+            let runs = if header.extent_type == FileExtentType::Prealloc {
+                &mut unwritten
+            } else {
+                &mut data
+            };
+            // A prior punch or truncate may have removed the middle of this
+            // same mapping. Never reintroduce it when widening a staged edit.
+            if let Some(prior) = previous {
+                if from < prior.range.start {
+                    runs.push(from..to.min(prior.range.start));
                 }
+                if to > prior.range.end {
+                    runs.push(from.max(prior.range.end)..to);
+                }
+            } else {
+                runs.push(from..to);
             }
         }
         if !self.no_holes {
@@ -528,18 +547,88 @@ impl Catalog {
     pub(super) fn retire_data(&mut self, number: u64, range: Range<u64>) -> Result<Reservations> {
         let mut reservations = Reservations::default();
         let extent = |offset| (number, KeyType::ExtentData as u8, offset);
+        if range.is_empty() {
+            return Ok(reservations);
+        }
+        let first = self
+            .files
+            .range(extent(0)..extent(range.start))
+            .next_back()
+            .map_or(range.start, |(key, _)| key.2);
         let old: Vec<_> = self
             .files
-            .range(extent(range.start)..extent(range.end))
+            .range(extent(first)..extent(range.end))
             .map(|(&key, _)| key)
             .collect();
         for key in old {
+            let bytes = self.files.get(&key).ok_or(Error::Corrupt)?;
+            let (header, _) =
+                FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+            if header.extent_type != FileExtentType::Inline {
+                let item =
+                    FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+                let end = key
+                    .2
+                    .checked_add(item.num_bytes.get())
+                    .ok_or(Error::Corrupt)?;
+                if end <= range.start {
+                    continue;
+                }
+                if key.2 < range.start || end > range.end {
+                    self.keep_edges(key, &range, item, end)?;
+                    continue;
+                }
+            } else if key.2 < range.start {
+                if header.ram_bytes.get() > range.start {
+                    return Err(Error::Corrupt.into());
+                }
+                continue;
+            }
             let bytes = self.files.remove(&key).ok_or(Error::Corrupt)?;
             if let Some(reserved) = self.release_extent(self.names.file(number), key.2, &bytes)? {
                 reservations.0.insert(key.2, reserved);
             }
         }
         Ok(reservations)
+    }
+
+    /// Both survivors keep the original mapping base and checksum coverage.
+    /// Only a split into two pieces changes the direct reference count.
+    fn keep_edges(
+        &mut self,
+        key: crate::tree::Order,
+        range: &Range<u64>,
+        item: FileExtentItem,
+        end: u64,
+    ) -> Result<()> {
+        if item.extent_type != FileExtentType::Regular || item.disk_bytenr.get() == 0 {
+            return Err(Error::Corrupt.into());
+        }
+        let left = key.2 < range.start;
+        let right = end > range.end;
+        if left && right {
+            self.allocation.share(
+                Logical(item.disk_bytenr.get()),
+                item.disk_num_bytes.get(),
+                self.names.file(key.0),
+                super::reflink::base(key.2, &item),
+            )?;
+        }
+        if left {
+            let mut prefix = item;
+            prefix.num_bytes = (range.start - key.2).into();
+            self.files.insert(key, prefix.as_bytes().to_vec());
+        } else {
+            self.files.remove(&key);
+        }
+        if right {
+            let mut suffix = item;
+            suffix.offset = (item.offset.get() + (range.end - key.2)).into();
+            suffix.num_bytes = (end - range.end).into();
+            self.files
+                .insert((key.0, key.1, range.end), suffix.as_bytes().to_vec());
+        }
+        Ok(())
     }
 
     /// Releases exactly one direct reference. Only a private unwritten
@@ -561,7 +650,10 @@ impl Catalog {
             return Ok(None);
         }
         let len = item.disk_num_bytes.get();
-        if !self.allocation.release(addr, len, file, offset)? {
+        if !self
+            .allocation
+            .release(addr, len, file, super::reflink::base(offset, &item))?
+        {
             if item.extent_type != FileExtentType::Regular {
                 return Err(Error::Corrupt.into());
             }

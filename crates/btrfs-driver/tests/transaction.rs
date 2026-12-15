@@ -67,6 +67,49 @@ fn shared_allocations(image: &Path, references: u64) -> usize {
 }
 
 #[tokio::test]
+async fn split_reflinks_preserve_edges_and_never_restore_a_staged_hole() {
+    let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let source = tx.create_file(root, b"src", 1, 2, 0o644).await.unwrap();
+    let mut expected = vec![0x65; 128 << 10];
+    tx.write(source, 0, &expected).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.punch_hole(source, 40960, 8192).await.unwrap();
+    expected[40960..49152].fill(0);
+    tx.write(source, 53248, b"right").await.unwrap();
+    expected[53248..53253].copy_from_slice(b"right");
+    tx.write(source, 32768, b"left").await.unwrap();
+    expected[32768..32772].copy_from_slice(b"left");
+    let mut staged = vec![1; expected.len()];
+    tx.read(source, 0, &mut staged).await.unwrap();
+    assert_eq!(staged, expected);
+    tx.commit().await.unwrap();
+    check(&image);
+    assert_eq!(shared_allocations(&image, 2), 1);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let copy = tx.create_file(root, b"copy", 1, 2, 0o600).await.unwrap();
+    tx.clone_file(source, copy).unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    assert_eq!(shared_allocations(&image, 4), 1);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.unlink(root, b"src").unwrap();
+    tx.set_len(copy, 65537).await.unwrap();
+    tx.set_len(copy, expected.len() as u64).await.unwrap();
+    expected[65537..].fill(0);
+    tx.commit().await.unwrap();
+    check(&image);
+    let volume = Volume::open_image(image).await.unwrap();
+    let id = volume.lookup(root, b"copy").await.unwrap();
+    assert_eq!(
+        volume.read_bytes(id, 0, expected.len()).await.unwrap()[..],
+        expected
+    );
+}
+
+#[tokio::test]
 async fn deduplication_compares_every_byte_before_sharing_multiple_runs() {
     let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

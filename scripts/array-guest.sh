@@ -168,6 +168,10 @@ if [ "$profile" = fuse-write ]; then
     printf 'original' > /busy/file
     ln /busy/file /busy/alias
     fallocate -l 16384 /busy/reserved
+    awk 'BEGIN {for (i=0; i<8192; i++) printf "%015d\n", i}' > /slices
+    dd if=/slices of=/busy/sliced bs=131072 conv=fsync
+    printf 'Linux' | dd of=/busy/sliced bs=1 seek=40960 conv=notrunc,fsync
+    printf 'Linux' | dd of=/slices bs=1 seek=40960 conv=notrunc
     touch /busy/compressed
     chattr +c /busy/compressed
     for codec in zstd lzo; do
@@ -178,6 +182,9 @@ if [ "$profile" = fuse-write ]; then
     if btrfs-fuse --write /dev/vda /mnt; then exit 1; fi
     umount /busy
     start_fuse /dev/vda
+    cmp /slices /mnt/sliced
+    printf 'Rust' | dd of=/mnt/sliced bs=1 seek=53248 conv=notrunc,fsync
+    printf 'Rust' | dd of=/slices bs=1 seek=53248 conv=notrunc
     [ "$(cat /mnt/file)" = original ]
     printf 'updated' > /mnt/file
     printf ' data' >> /mnt/alias
@@ -218,6 +225,7 @@ if [ "$profile" = fuse-write ]; then
     grep 'extent compression 3 (zstd)' /tree
     grep 'extent compression 2 (lzo)' /tree
     mount -t btrfs -o ro,noatime /dev/vda /mnt
+    cmp /slices /mnt/sliced
     cmp /pattern /mnt/compressed
     cmp /pattern /mnt/zstd
     cmp /pattern /mnt/lzo

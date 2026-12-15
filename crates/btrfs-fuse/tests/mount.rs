@@ -164,13 +164,15 @@ fn write_files_and_names_then_reopen() -> Result<()> {
             seek(&cursor, SeekFrom::Hole(first + 12288)),
             Err(rustix::io::Errno::NXIO)
         );
-        assert_eq!(statvfs(root)?.f_bavail, free - 2);
+        // Both surviving slices still pin the same three-sector allocation.
+        assert_eq!(statvfs(root)?.f_bavail, free - 3);
         let clone = File::create_new(root.join("clone"))?;
         let len = data.metadata()?.len() as usize;
         assert_eq!(copy_file_range(&data, None, &clone, None, len)?, len);
         assert_eq!(clone.metadata()?.blocks(), 16);
-        assert_eq!(statvfs(root)?.f_bavail, free - 2);
+        assert_eq!(statvfs(root)?.f_bavail, free - 3);
         clone.write_all_at(b"clone", 1 << 30)?;
+        assert_eq!(statvfs(root)?.f_bavail, free - 4);
         data.read_exact_at(&mut buf, 1 << 30)?;
         assert_eq!(buf, [0xab; 5]);
         data.read_exact_at(&mut buf, (1 << 30) + 4094)?;

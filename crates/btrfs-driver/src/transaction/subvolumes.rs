@@ -20,7 +20,6 @@ use super::{
 use crate::{
     Error, InodeId, Kind, Volume,
     namespace::{Record, name_hash},
-    storage::Logical,
     tree::{Order, uuid_key},
 };
 
@@ -293,16 +292,14 @@ impl Transaction {
                 FileExtentType::Regular => (),
             }
             let extent = FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
-            let addr = Logical(extent.disk_bytenr.get());
-            if addr.0 == 0 {
-                continue;
+            if extent.disk_bytenr.get() != 0 {
+                changes.stage_share(
+                    &catalog.allocation,
+                    FileId { tree: new, inode },
+                    offset,
+                    &extent,
+                )?;
             }
-            let len = extent.disk_num_bytes.get();
-            let key = (addr.0, KeyType::ExtentItem as u8, len);
-            let old = catalog.allocation.extents.get(&key).ok_or(Error::Corrupt)?;
-            changes.extents.entry(key).or_insert_with(|| old.clone());
-            let value = changes.shared(addr, len, FileId { tree: new, inode }, offset)?;
-            changes.extents.insert(key, value);
         }
         Ok((files, changes.extents))
     }

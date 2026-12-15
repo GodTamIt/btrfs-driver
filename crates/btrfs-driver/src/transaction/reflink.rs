@@ -1,4 +1,4 @@
-//! Whole data references across filesystem trees. Only written extents can
+//! Direct data references across filesystem trees. Only written extents can
 //! be shared: a preallocation must remain private for first writes in place.
 
 use btrfs_diskformat::{
@@ -18,7 +18,13 @@ use super::{
 use crate::{Error, InodeId, storage::Logical};
 
 const REFERENCE: usize = 1 + size_of::<ExtentDataRef>();
-const MAX_DIRECT: u64 = 16;
+const MAX_DIRECT: usize = 16;
+
+/// Multiple file items cut from the same mapping share one backreference.
+/// A clone can move a later slice to byte zero; the base is modulo 2^64.
+pub(super) fn base(offset: u64, item: &FileExtentItem) -> u64 {
+    offset.wrapping_sub(item.offset.get())
+}
 
 /// Inline data references sort by descending hash, not inode number. The
 /// low register continues across the little-endian inode and file offset.
@@ -32,7 +38,13 @@ fn rank(file: FileId, offset: u64) -> u64 {
 
 fn references(bytes: &[u8], count: u64) -> Result<&[[u8; REFERENCE]]> {
     let (refs, tail) = bytes.as_chunks::<REFERENCE>();
-    if count == 0 || refs.len() as u64 != count || !tail.is_empty() {
+    if refs.is_empty() || !tail.is_empty() || refs.len() > MAX_DIRECT {
+        return Err(Error::Corrupt.into());
+    }
+    let total = refs.iter().try_fold(0_u64, |total, bytes| -> Result<u64> {
+        Ok(total + u64::from(reference(bytes)?.count.get()))
+    })?;
+    if total != count {
         return Err(Error::Corrupt.into());
     }
     Ok(refs)
@@ -41,33 +53,48 @@ fn references(bytes: &[u8], count: u64) -> Result<&[[u8; REFERENCE]]> {
 fn reference(bytes: &[u8]) -> Result<ExtentDataRef> {
     let (&kind, body) = bytes.split_first().ok_or(Error::Corrupt)?;
     let entry = ExtentDataRef::read_from_bytes(body).map_err(|_| Error::Corrupt)?;
-    if kind != ExtentInlineRefType::ExtentDataRef as u8 || entry.count.get() != 1 {
+    if kind != ExtentInlineRefType::ExtentDataRef as u8 || entry.count.get() == 0 {
         return Err(WriteError::Unsupported);
     }
     Ok(entry)
 }
 
 impl Allocation {
-    /// Prepares the new backreference item without changing the allocation.
-    /// A collision or a need for keyed references rejects the entire clone.
-    pub(super) fn shared(
-        &self,
+    /// Copies only touched allocation records into a private change set.
+    /// A later failure must discard all earlier reference increments.
+    pub(super) fn stage_share(
+        &mut self,
+        live: &Allocation,
+        file: FileId,
+        offset: u64,
+        item: &FileExtentItem,
+    ) -> Result<()> {
+        let addr = Logical(item.disk_bytenr.get());
+        let len = item.disk_num_bytes.get();
+        let key = (addr.0, KeyType::ExtentItem as u8, len);
+        let bytes = live.extents.get(&key).ok_or(Error::Corrupt)?;
+        self.extents.entry(key).or_insert_with(|| bytes.clone());
+        self.share(addr, len, file, base(offset, item))
+    }
+
+    /// Add a mapping or increment a split mapping's count, preserving hash order.
+    pub(super) fn share(
+        &mut self,
         addr: Logical,
         len: u64,
         file: FileId,
         offset: u64,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<()> {
         let key = (addr.0, KeyType::ExtentItem as u8, len);
-        let existing = self.extents.get(&key).ok_or(Error::Corrupt)?;
+        let existing = self.extents.get_mut(&key).ok_or(Error::Corrupt)?;
         let (mut header, refs) =
             ExtentItem::read_from_prefix(existing).map_err(|_| Error::Corrupt)?;
-        if header.refs.get() >= MAX_DIRECT {
-            return Err(WriteError::Unsupported);
-        }
+        let entries = references(refs, header.refs.get())?;
         let value = rank(file, offset);
-        let mut index = 0;
-        for bytes in references(refs, header.refs.get())? {
-            let entry = reference(bytes)?;
+        let mut index = size_of::<ExtentItem>();
+        let mut matching = None;
+        for bytes in entries {
+            let mut entry = reference(bytes)?;
             let hash = rank(
                 FileId {
                     tree: entry.root.get(),
@@ -76,28 +103,47 @@ impl Allocation {
                 entry.offset.get(),
             );
             if hash == value {
-                return Err(WriteError::Unsupported);
+                if entry.root.get() != file.tree
+                    || entry.objectid.get() != file.inode
+                    || entry.offset.get() != offset
+                {
+                    return Err(WriteError::Unsupported);
+                }
+                entry.count = entry
+                    .count
+                    .get()
+                    .checked_add(1)
+                    .ok_or(WriteError::NoSpace)?
+                    .into();
+                matching = Some(entry);
+                break;
             }
             if hash < value {
                 break;
             }
             index += REFERENCE;
         }
+        if let Some(entry) = matching {
+            existing[index + 1..index + REFERENCE].copy_from_slice(entry.as_bytes());
+        } else {
+            if entries.len() >= MAX_DIRECT {
+                return Err(WriteError::Unsupported);
+            }
+            let entry = ExtentDataRef {
+                root: file.tree.into(),
+                objectid: file.inode.into(),
+                offset: offset.into(),
+                count: 1.into(),
+            };
+            existing.splice(
+                index..index,
+                std::iter::once(ExtentInlineRefType::ExtentDataRef as u8)
+                    .chain(entry.as_bytes().iter().copied()),
+            );
+        }
         header.refs = (header.refs.get() + 1).into();
-        let entry = ExtentDataRef {
-            root: file.tree.into(),
-            objectid: file.inode.into(),
-            offset: offset.into(),
-            count: 1.into(),
-        };
-        Ok([
-            header.as_bytes(),
-            &refs[..index],
-            &[ExtentInlineRefType::ExtentDataRef as u8],
-            entry.as_bytes(),
-            &refs[index..],
-        ]
-        .concat())
+        existing[..size_of::<ExtentItem>()].copy_from_slice(header.as_bytes());
+        Ok(())
     }
 
     /// Drops one direct reference. Only the final removal permits retirement
@@ -119,11 +165,11 @@ impl Allocation {
                 && entry.objectid.get() == file.inode
                 && entry.offset.get() == offset
             {
-                found = Some(size_of::<ExtentItem>() + index * REFERENCE);
+                found = Some((size_of::<ExtentItem>() + index * REFERENCE, entry));
                 break;
             }
         }
-        let start = found.ok_or(Error::Corrupt)?;
+        let (start, mut entry) = found.ok_or(Error::Corrupt)?;
         if header.refs.get() == 1 {
             self.extents.remove(&key);
             return Ok(true);
@@ -135,7 +181,12 @@ impl Allocation {
             .ok_or(Error::Corrupt)?
             .into();
         item[..size_of::<ExtentItem>()].copy_from_slice(header.as_bytes());
-        item.drain(start..start + REFERENCE);
+        if entry.count.get() == 1 {
+            item.drain(start..start + REFERENCE);
+        } else {
+            entry.count = (entry.count.get() - 1).into();
+            item[start + 1..start + REFERENCE].copy_from_slice(entry.as_bytes());
+        }
         Ok(false)
     }
 }
@@ -169,13 +220,22 @@ impl Catalog {
         let mut files = Records::new();
         for (offset, from, to) in changes {
             let old = key(&to);
-            if refs.release(Logical(old.0), old.2, self.names.file(dst), offset)? {
+            if refs.release(
+                Logical(old.0),
+                old.2,
+                self.names.file(dst),
+                base(offset, &to),
+            )? {
                 checksums.remove(Logical(old.0), old.2)?;
                 retired.push(old);
             }
             let new = key(&from);
-            let bytes = refs.shared(Logical(new.0), new.2, self.names.file(dst), offset)?;
-            refs.extents.insert(new, bytes);
+            refs.share(
+                Logical(new.0),
+                new.2,
+                self.names.file(dst),
+                base(offset, &from),
+            )?;
             files.insert(
                 (dst, KeyType::ExtentData as u8, offset),
                 from.as_bytes().to_vec(),
@@ -323,7 +383,7 @@ impl Transaction {
             return Err(WriteError::Unsupported);
         }
         let mut files = Records::new();
-        let mut refs = Records::new();
+        let mut refs = Allocation::default();
         for (&(_, _, offset), bytes) in self.catalog.files.range(key(src, 0)..=key(src, u64::MAX)) {
             let (header, _) =
                 FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
@@ -333,21 +393,13 @@ impl Transaction {
                 FileExtentType::Regular => {
                     let item =
                         FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
-                    let addr = Logical(item.disk_bytenr.get());
-                    let len = item.disk_num_bytes.get();
-                    if addr.0 != 0 {
-                        let updated = self.catalog.allocation.shared(
-                            addr,
-                            len,
+                    if item.disk_bytenr.get() != 0 {
+                        refs.stage_share(
+                            &self.catalog.allocation,
                             self.catalog.names.file(dst),
                             offset,
+                            &item,
                         )?;
-                        if refs
-                            .insert((addr.0, KeyType::ExtentItem as u8, len), updated)
-                            .is_some()
-                        {
-                            return Err(WriteError::Unsupported);
-                        }
                     }
                 }
             }
@@ -358,7 +410,7 @@ impl Transaction {
         touch(&mut inode, now()?, self.catalog.generation() + 1)?;
         inode.size = source_meta.size.into();
         inode.nbytes = source_meta.allocated.into();
-        self.catalog.allocation.extents.extend(refs);
+        self.catalog.allocation.extents.extend(refs.extents);
         self.catalog.files.extend(files);
         self.catalog.save(dst, inode);
         Ok(())
