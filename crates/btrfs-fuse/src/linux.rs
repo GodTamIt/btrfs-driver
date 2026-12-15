@@ -8,16 +8,16 @@ use std::{
 };
 
 use btrfs_driver::{
-    AclKind, Entry, Error, InodeId, Kind, Metadata, Mount, OpenOptions, SetAttributes, Timestamp,
-    WriteError, WritePosition, XattrMode,
+    AclKind, Entry, Error, InodeId, Kind, Metadata, Mount, OpenOptions, SeekKind, SetAttributes,
+    Timestamp, WriteError, WritePosition, XattrMode,
     priority::{self, Priority},
 };
 use fuser::{
     AccessFlags, BsdFileFlags, Config, CopyFileRangeFlags, Errno, FileAttr, FileHandle, FileType,
     Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption,
     OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyStatx, ReplyWrite, ReplyXattr, Request, StatxAttr,
-    StatxMask, TimeOrNow, WriteFlags,
+    ReplyEntry, ReplyLseek, ReplyOpen, ReplyStatfs, ReplyStatx, ReplyWrite, ReplyXattr, Request,
+    StatxAttr, StatxMask, TimeOrNow, WriteFlags,
 };
 use tokio::{
     runtime::{Handle, Runtime},
@@ -910,6 +910,33 @@ impl Filesystem for Image {
         match self.wait(req, self.volume.clone_file(source, destination, limit)) {
             Ok(count) => reply.written(count as u32),
             Err(error) => reply.error(write_errno(error)),
+        }
+    }
+
+    fn lseek(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: i64,
+        whence: i32,
+        reply: ReplyLseek,
+    ) {
+        let kind = match whence {
+            libc::SEEK_DATA => SeekKind::Data,
+            libc::SEEK_HOLE => SeekKind::Hole,
+            _ => return reply.error(Errno::EINVAL),
+        };
+        let Ok(offset) = u64::try_from(offset) else {
+            return reply.error(Errno::ENXIO);
+        };
+        match self.wait(req, self.volume.seek(self.inode(ino), offset, kind)) {
+            Ok(Some(at)) => match i64::try_from(at) {
+                Ok(at) => reply.offset(at),
+                Err(_) => reply.error(Errno::EOVERFLOW),
+            },
+            Ok(None) => reply.error(Errno::ENXIO),
+            Err(error) => reply.error(errno(error)),
         }
     }
 

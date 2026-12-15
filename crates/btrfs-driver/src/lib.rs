@@ -50,7 +50,7 @@ pub use mount::{Mount, MountError, WritePosition, XattrMode};
 pub use namespace::{Entry, InodeId, Kind, Metadata, Special, Timestamp};
 pub use superblock::SuperblockLocation;
 pub use transaction::{ScrubReport, SetAttributes, Transaction, WriteError};
-pub use volume::{OpenOptions, Volume};
+pub use volume::{OpenOptions, SeekKind, Volume};
 
 /// An error returned by a device or filesystem operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

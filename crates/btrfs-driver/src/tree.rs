@@ -610,6 +610,18 @@ impl Tree {
         keys: RangeInclusive<Order>,
         mut visit: impl FnMut(Key, &[u8]) -> Result<()>,
     ) -> Result<()> {
+        self.range_while(store, keys, |key, bytes| visit(key, bytes).map(|()| true))
+            .await
+    }
+
+    /// As [`Self::range`], but a false result stops before loading any
+    /// subsequent leaves. Only use for queries that need no suffix proof.
+    pub(crate) async fn range_while(
+        &self,
+        store: &Store,
+        keys: RangeInclusive<Order>,
+        mut visit: impl FnMut(Key, &[u8]) -> Result<bool>,
+    ) -> Result<()> {
         if keys.is_empty() {
             return Ok(());
         }
@@ -621,6 +633,7 @@ impl Tree {
             &mut visit,
         )
         .await
+        .map(drop)
     }
 
     async fn visit(
@@ -628,8 +641,8 @@ impl Tree {
         expected: Expected,
         start: Order,
         end: Order,
-        visit: &mut impl FnMut(Key, &[u8]) -> Result<()>,
-    ) -> Result<()> {
+        visit: &mut impl FnMut(Key, &[u8]) -> Result<bool>,
+    ) -> Result<bool> {
         let block = store.block(expected.clone()).await?;
         match &*block {
             Block::Node(pointers) => {
@@ -639,18 +652,22 @@ impl Tree {
                 let limit = pointers.partition_point(|p| order(p.key) <= end);
                 for index in first..limit {
                     let child = expected.child(pointers, index);
-                    Box::pin(Self::visit(store, child, start, end, visit)).await?;
+                    if !Box::pin(Self::visit(store, child, start, end, visit)).await? {
+                        return Ok(false);
+                    }
                 }
             }
             Block::Leaf { items, body } => {
                 let limit = items.partition_point(|i| order(i.key) <= end);
                 let first = items.partition_point(|i| order(i.key) < start);
                 for item in &items[first..limit] {
-                    visit(item.key, &body[payload_range(item)])?;
+                    if !visit(item.key, &body[payload_range(item)])? {
+                        return Ok(false);
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

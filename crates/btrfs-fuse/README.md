@@ -25,6 +25,8 @@ serves `user.*` attributes and raw `system.posix_acl_access` and
 Access, modification, and change times retain nanosecond precision. Creation
 time is available through `statx` when the inode records it and the kernel
 supports FUSE `statx`. Block counts reflect the inode's allocated bytes.
+`SEEK_DATA` and `SEEK_HOLE` distinguish written sectors from holes and
+unwritten reservations. A seek at or beyond EOF returns `ENXIO`.
 Read-only mounts report zero available space. Writable mounts report [free
 data space](../../docs/TRANSACTIONS.md#mounted-writes) in existing chunks.
 

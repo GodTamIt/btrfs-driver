@@ -201,6 +201,7 @@ async fn a_search_path_need_not_fit_in_cache() {
 #[tokio::test]
 #[ignore = "requires sparse files and mkfs.btrfs with sparse rootdir support"]
 async fn predecessor_lookup_across_leaves_and_four_gib() {
+    use btrfs_driver::SeekKind::{Data, Hole};
     let dir = tempdir().unwrap();
     let seed = dir.path().join("seed");
     fs::create_dir(&seed).unwrap();
@@ -214,6 +215,13 @@ async fn predecessor_lookup_across_leaves_and_four_gib() {
     let path = image(dir.path(), &seed);
     let (volume, trace) = traced(&path, 0).await;
     let id = volume.lookup(volume.root(), b"sparse").await.unwrap();
+    assert_eq!(volume.seek(id, 4096, Data).await, Ok(Some(8192)));
+    assert_eq!(
+        volume.seek(id, 249 * 8192 + 4096, Data).await,
+        Ok(Some(1 << 32))
+    );
+    assert_eq!(volume.seek(id, marker, Hole).await, Ok(Some(marker + 7)));
+    assert_eq!(volume.seek(id, marker + 7, Hole).await, Ok(None));
     let mut buf = [0xa5; 8];
     volume.read(id, marker - 1, &mut buf).await.unwrap();
     assert_eq!(&buf, b"\0past 4G");
@@ -222,6 +230,10 @@ async fn predecessor_lookup_across_leaves_and_four_gib() {
     assert_eq!(&buf[..7], b"past 4G");
     assert!(trace.calls.load(Relaxed) < 24);
     for i in [1, 48, 100, 179, 249] {
+        assert_eq!(
+            volume.seek(id, i * 8192 + 7, Hole).await,
+            Ok(Some(i * 8192 + 4096))
+        );
         volume.read(id, i * 8192 + 4092, &mut buf).await.unwrap();
         assert_eq!(buf[..4], [i as u8; 4]);
         assert_eq!(buf[4..], [0; 4]);

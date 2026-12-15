@@ -184,6 +184,10 @@ validates the file's extent order and allocation total, retaining only records
 that intersect the request. Later reads locate the preceding extent and scan
 through the requested end. Inline bytes are covered by the leaf checksum.
 Holes and unwritten preallocation require no file data I/O.
+`Volume::seek` streams the extent map without retaining matching runs. The
+first seek validates the full map. Later searches can stop at the first match
+without visiting unrelated leaves. Written zeros count as data; unwritten
+reservations count as holes.
 
 Compressed extents require all stored sectors, including padding. The decoder
 bounds the input and decoded lengths to 128 KiB and applies the extent's

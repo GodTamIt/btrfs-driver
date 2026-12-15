@@ -18,7 +18,7 @@ use std::{
 };
 
 use btrfs_conformance::{Result, check_images, generate, test_mounts};
-use rustix::fs::{FallocateFlags, copy_file_range, fallocate, statvfs};
+use rustix::fs::{FallocateFlags, SeekFrom, copy_file_range, fallocate, seek, statvfs};
 
 const POLL: Duration = Duration::from_millis(20);
 
@@ -141,7 +141,16 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         fallocate(&data, FallocateFlags::empty(), 1 << 30, 12288)?;
         data.read_exact_at(&mut buf, 1 << 30)?;
         assert_eq!(buf, [0; 5]);
-        data.write_all_at(&[0xab; 12288], 1 << 30)?;
+        let cursor = File::open(&sparse)?;
+        let first = 1 << 30;
+        assert_eq!(
+            seek(&cursor, SeekFrom::Data(0)),
+            Err(rustix::io::Errno::NXIO)
+        );
+        assert_eq!(seek(&cursor, SeekFrom::Hole(first))?, first);
+        data.write_all_at(&[0xab; 12288], first)?;
+        assert_eq!(seek(&cursor, SeekFrom::Data(0))?, first);
+        assert_eq!(seek(&cursor, SeekFrom::Hole(first + 1))?, first + 12288);
         fallocate(
             &data,
             FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
@@ -149,6 +158,12 @@ fn write_files_and_names_then_reopen() -> Result<()> {
             4096,
         )?;
         assert_eq!(data.metadata()?.blocks(), 16);
+        assert_eq!(seek(&cursor, SeekFrom::Hole(first))?, first + 4096);
+        assert_eq!(seek(&cursor, SeekFrom::Data(first + 4096))?, first + 8192);
+        assert_eq!(
+            seek(&cursor, SeekFrom::Hole(first + 12288)),
+            Err(rustix::io::Errno::NXIO)
+        );
         assert_eq!(statvfs(root)?.f_bavail, free - 2);
         let clone = File::create_new(root.join("clone"))?;
         let len = data.metadata()?.len() as usize;

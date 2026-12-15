@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::{ops::Range, sync::atomic::Ordering};
 
 use btrfs_diskformat::{
     IncompatFlags, KeyType,
@@ -200,6 +200,15 @@ pub struct Volume {
     pub(crate) credential: Option<Credentials>,
     /// Verified store and checksum tree for this generation.
     pub(crate) data: Data,
+}
+
+/// Which kind of file range to find with [`Volume::seek`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SeekKind {
+    /// Inline or written regular data, including compressed data and stored zeros.
+    Data,
+    /// A gap, explicit hole, unwritten reservation or the implicit hole at EOF.
+    Hole,
 }
 
 impl Volume {
@@ -440,8 +449,52 @@ impl Volume {
         extents.into_bytes(&self.data, offset, len).await
     }
 
-    /// Both destinations require the same access and extent-map validation.
+    /// Finds the first matching byte at or after `offset` without reading
+    /// external file data. Returns `None` at or beyond EOF, or when there is
+    /// no more data. A hole search starting in the final data run returns EOF.
+    /// This does not change a shared cursor or verify stored data checksums.
+    ///
+    /// # Errors
+    /// Access and extent-map errors are the same as for [`Self::read`].
+    pub async fn seek(&self, id: InodeId, offset: u64, kind: SeekKind) -> Result<Option<u64>> {
+        let mut data = None;
+        let mut hole = offset;
+        let (_, len) = self
+            .walk_file(id, offset, None, |written| {
+                if written.end <= offset {
+                    return true;
+                }
+                if kind == SeekKind::Data {
+                    data.get_or_insert(offset.max(written.start));
+                    return false;
+                }
+                if written.start > hole {
+                    return false;
+                }
+                hole = written.end;
+                true
+            })
+            .await?;
+        Ok(match kind {
+            SeekKind::Data => data,
+            SeekKind::Hole => (len != 0).then_some(hole),
+        })
+    }
+
     async fn file_range(&self, id: InodeId, offset: u64, len: usize) -> Result<(Extents, usize)> {
+        let (extents, count) = self.walk_file(id, offset, Some(len), |_| true).await?;
+        Ok((extents, count as usize))
+    }
+
+    /// Read requests retain only intersecting items. A seek streams the
+    /// remaining map through the visitor without retaining individual items.
+    async fn walk_file(
+        &self,
+        id: InodeId,
+        offset: u64,
+        count: Option<usize>,
+        mut visit: impl FnMut(Range<u64>) -> bool,
+    ) -> Result<(Extents, u64)> {
         self.check_read(id).await?;
         let object = self.namespace.object(id)?;
         let store = &self.data.store;
@@ -451,30 +504,44 @@ impl Volume {
             Kind::Symlink | Kind::Special(_) => return Err(Error::Unsupported),
             Kind::File => {}
         }
-        let len = metadata.size.saturating_sub(offset).min(len as u64) as usize;
+        let len = metadata
+            .size
+            .saturating_sub(offset)
+            .min(count.map_or(u64::MAX, |n| n as u64));
         if len == 0 {
             return Ok((Extents::default(), 0));
         }
         let key = |start| (object.number, KeyType::ExtentData as u8, start);
-        let end = offset + len as u64;
-        let mut extents = Extents::for_range(offset..end, &store.codecs);
+        let end = offset + len;
+        let keep = if count.is_some() { offset..end } else { 0..0 };
+        let mut extents = Extents::for_range(keep, &store.codecs);
         let tree = object.tree();
         // Only a complete pass can distinguish a hole from a missing extent.
         // The device is immutable, so later reads need only the requested range.
         let verified = object.verified_extents.load(Ordering::Relaxed);
+        let mut searching = true;
+        let mut record = |start, bytes: &[u8]| -> Result<bool> {
+            if let Some(written) = extents.record(start, metadata.size, bytes, store.sector)?
+                && searching
+            {
+                searching = visit(written);
+            }
+            Ok(searching || !verified)
+        };
         let mut start = 0;
         if verified && offset > 0 {
             if let Some(((owner, kind, at), bytes)) = tree.floor(store, key(offset)).await?
                 && owner == object.number
                 && kind == KeyType::ExtentData as u8
+                && !record(at, &bytes)?
             {
-                extents.push(at, metadata.size, &bytes, store.sector)?;
+                return Ok((extents, len));
             }
             start = offset + 1;
         }
         let last = if verified { end - 1 } else { u64::MAX };
-        tree.range(store, key(start)..=key(last), |key, bytes| {
-            extents.push(key.offset.get(), metadata.size, bytes, store.sector)
+        tree.range_while(store, key(start)..=key(last), |key, bytes| {
+            record(key.offset.get(), bytes)
         })
         .await?;
         if !verified {

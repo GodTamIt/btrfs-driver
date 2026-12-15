@@ -13,7 +13,7 @@ use async_lock::{Mutex, RwLock};
 
 use crate::{
     AclKind, Credentials, Entry, Error, InodeId, Kind, Metadata, OpenOptions, Permissions, Result,
-    SetAttributes, Transaction, Volume, WriteDevice, WriteError, device::ExclusiveDevice,
+    SeekKind, SetAttributes, Transaction, Volume, WriteDevice, WriteError, device::ExclusiveDevice,
 };
 
 /// Failure to acquire a native device lease or validate its filesystem.
@@ -274,6 +274,7 @@ impl Mount {
         entries(parent: InodeId) -> Vec<Entry>;
         read(id: InodeId, offset: u64, buf: &mut [u8]) -> usize;
         read_bytes(id: InodeId, offset: u64, len: usize) -> bytes::Bytes;
+        seek(id: InodeId, offset: u64, kind: SeekKind) -> Option<u64>;
         read_link(id: InodeId) -> Vec<u8>;
         get_xattr(id: InodeId, name: &[u8]) -> Option<Vec<u8>>;
         list_xattrs(id: InodeId) -> Vec<Vec<u8>>;

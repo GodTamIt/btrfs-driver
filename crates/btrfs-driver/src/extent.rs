@@ -73,6 +73,18 @@ impl Extents {
     /// Appends a file extent item at byte offset `start`. The first item can
     /// start anywhere. Unwritten preallocation may lie wholly beyond EOF.
     pub(crate) fn push(&mut self, start: u64, size: u64, bytes: &[u8], sector: u64) -> Result<()> {
+        self.record(start, size, bytes, sector).map(drop)
+    }
+
+    /// Validates an extent and reports its visible written range, excluding
+    /// implicit holes, explicit holes, preallocation and sector padding.
+    pub(crate) fn record(
+        &mut self,
+        start: u64,
+        size: u64,
+        bytes: &[u8],
+        sector: u64,
+    ) -> Result<Option<Range<u64>>> {
         let (header, inline) =
             FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
         if header.encryption != 0 || header.other_encoding.get() != 0 {
@@ -114,6 +126,7 @@ impl Extents {
             }
         };
         self.end = end;
+        let written = !matches!(source, Source::Hole | Source::Prealloc);
         if !matches!(source, Source::Hole) {
             self.allocated += end - start;
         }
@@ -124,7 +137,7 @@ impl Extents {
         {
             self.items.push(Extent { start, end, source });
         }
-        Ok(())
+        Ok(written.then_some(start..end.min(size)))
     }
 
     /// Returns the bytes charged to the inode by these items. Compressed
