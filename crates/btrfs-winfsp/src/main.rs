@@ -27,8 +27,8 @@ struct Args {
     mountpoint: std::ffi::OsString,
     /// Select a subvolume or snapshot by ID instead of the default.
     subvolume_id: Option<u64>,
-    /// Modify files and directories on one exclusive image or volume.
-    #[arg(long, conflicts_with_all = ["act_as", "identity_map", "subvolume_id", "member"])]
+    /// Modify the selected root on exclusive member images or one lockable volume.
+    #[arg(long, conflicts_with_all = ["act_as", "identity_map"])]
     write: bool,
     /// Cache policy for unrestricted read-only mounts (default: full).
     #[arg(long, value_enum, conflicts_with_all = ["write", "act_as", "identity_map"])]
@@ -110,14 +110,17 @@ mod tests {
     }
 
     #[test]
-    fn writes_require_an_explicit_unrestricted_single_member_mount() {
+    fn writes_allow_selected_roots_and_members_but_not_translated_credentials() {
         let base = ["btrfs-winfsp", "scratch.img", "X:"];
         assert!(!Args::try_parse_from(base).unwrap().write);
         let write = base.into_iter().chain(["--write"]);
         assert!(Args::try_parse_from(write.clone()).unwrap().write);
+        let args =
+            Args::try_parse_from(write.clone().chain(["256", "--member", "other.img"])).unwrap();
+        assert_eq!(args.subvolume_id, Some(256));
+        assert_eq!(args.member, [std::path::PathBuf::from("other.img")]);
+        assert_eq!(args.cache(), ReadCache::Off);
         for conflict in [
-            &["5"][..],
-            &["--member", "other.img"],
             &["--act-as", "uid=0,gid=0"],
             &["--identity-map", "identity.map"],
         ] {

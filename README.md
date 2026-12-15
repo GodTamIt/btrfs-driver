@@ -52,9 +52,9 @@ publication on unmounted image copies. No native mount runtime is required.
 ## Native mounts
 
 Use `--write` on FUSE or WinFsp and `-W` on FSKit to request writes explicitly.
-FUSE accepts one or more exclusive Linux block devices or images. WinFsp accepts an
-image or a lockable single-partition Windows volume, not a whole physical
-disk for writing. FSKit uses one writable block resource.
+FUSE accepts one or more exclusive Linux block devices or images. WinFsp accepts
+complete sets of regular images or one lockable single-partition Windows volume,
+not a whole physical disk for writing. FSKit uses one writable block resource.
 
 | Host    | Adapter                                 | Read verification                                              | Write verification                                                     |
 | ------- | --------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------- |

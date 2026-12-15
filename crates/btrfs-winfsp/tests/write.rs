@@ -10,9 +10,8 @@ use std::{
         io::AsRawHandle,
     },
     path::Path,
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant, UNIX_EPOCH},
+    process::Command,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use btrfs_conformance::{Result, write};
@@ -33,15 +32,17 @@ use windows::{
             PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         },
         Storage::FileSystem::{
-            CreateDirectoryW, DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
-            FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA,
-            FileDispositionInfo, SetFileInformationByHandle,
+            CreateDirectoryW, DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_DISPOSITION_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING,
+            FILE_FLAG_WRITE_THROUGH, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, FileDispositionInfo,
+            SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
     core::{HSTRING, Owned, w},
 };
+
+mod common;
 
 const EXPECTED: &[u8] = b"ab\0\0XY!";
 
@@ -139,49 +140,16 @@ fn edit_and_reopen(image: &Path) -> Result<()> {
 }
 
 fn mount_and_edit(image: &Path, point: &Path) -> Result<()> {
-    let mut server = Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"))
+    let mut server = Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"));
+    server
         .args(["--write", "--symlink-root", "/empty"])
         .arg(image)
-        .arg(point)
-        .stdin(Stdio::piped())
-        .spawn()?;
-    let root = point.to_owned();
+        .arg(point);
     let copy = image.to_owned();
-    // Bound the whole run, including blocked requests and draining on EOF.
-    let checks = thread::spawn(move || -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if attached(&root) {
-                assert!(Runtime::new()?.block_on(Volume::open_image(&copy)).is_err());
-                return edit(&root);
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        Err("no WinFsp mount appeared".into())
-    });
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if checks.is_finished() {
-            drop(server.stdin.take());
-        }
-        if let Some(status) = server.try_wait()? {
-            if !status.success() || !checks.is_finished() || attached(point) {
-                return Err(format!("unexpected WinFsp shutdown: {status}").into());
-            }
-            return checks.join().map_err(|_| "WinFsp check thread panicked")?;
-        }
-        if Instant::now() >= deadline {
-            let _ = server.kill();
-            let _ = server.wait();
-            return Err("WinFsp request or unmount timed out".into());
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn attached(point: &Path) -> bool {
-    fs::symlink_metadata(point)
-        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
+    common::mount(server, point, move |root| {
+        assert!(Runtime::new()?.block_on(Volume::open_image(&copy)).is_err());
+        edit(root)
+    })
 }
 
 fn edit(root: &Path) -> Result<()> {

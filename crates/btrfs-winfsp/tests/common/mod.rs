@@ -1,0 +1,56 @@
+//! Native writable tests run the client and shutdown under one deadline.
+
+use std::{
+    fs,
+    os::windows::fs::MetadataExt,
+    path::Path,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use btrfs_conformance::Result;
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+/// Request a clean shutdown even when the client returns an error.
+pub(super) fn mount(
+    mut command: Command,
+    point: &Path,
+    edit: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let mut server = command.stdin(Stdio::piped()).spawn()?;
+    let root = point.to_owned();
+    let checks = thread::spawn(move || -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if attached(&root) {
+                return edit(&root);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Err("no WinFsp mount appeared".into())
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if checks.is_finished() {
+            drop(server.stdin.take());
+        }
+        if let Some(status) = server.try_wait()? {
+            if !status.success() || server.stdin.is_some() || attached(point) {
+                return Err(format!("unexpected WinFsp shutdown: {status}").into());
+            }
+            return checks.join().map_err(|_| "WinFsp check thread panicked")?;
+        }
+        if Instant::now() >= deadline {
+            let _ = server.kill();
+            let _ = server.wait();
+            return Err("WinFsp request or unmount timed out".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn attached(point: &Path) -> bool {
+    fs::symlink_metadata(point)
+        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
+}

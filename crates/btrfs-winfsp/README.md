@@ -68,10 +68,17 @@ three modes and measure writable mounts on disposable image copies.
 `btrfs-winfsp --write IMAGE MOUNTPOINT` **changes the backing storage in place**.
 Use a private copy of a disposable image and restrict access to the mount.
 Anyone who can reach it can request writes. The adapter does not infer Unix
-identities from Windows accounts. `--write` conflicts with `--act-as`,
-`--identity-map`, `--member` and an explicit subvolume ID.
+identities from Windows accounts. `--write` conflicts with `--act-as` and
+`--identity-map`. Supply a numeric ID after the mount point to edit a
+non-default writable tree. Nested roots remain read-only through their parent.
 
-Supply one supported image or an explicit volume path (`\\.\X:`,
+For a complete array, supply only regular images, one per member. For example:
+
+```powershell
+.\target\debug\btrfs-winfsp.exe --write copy-2.img X: 256 --member copy-1.img
+```
+
+For a single member, supply an image or an explicit volume path (`\\.\X:`,
 `\\?\Volume{GUID}` or `\\?\GLOBALROOT\Device\HarddiskN\PartitionM`, without a
 trailing slash). The driver requires an exclusive lock for the entire mount.
 It rejects whole Windows disks, busy volumes and unsupported layouts without
@@ -215,6 +222,13 @@ edits across aliases and on a directory, rejection of invalid batches,
 creation, rename, replacement, delete cancellation, final cleanup and a
 read-only reopen after unmount. It verifies the original fixtures again
 afterwards. It does not test a real disk or volume.
+
+To exercise array selection, create two new 256 MiB regular files named
+`raid1-1.img` and `raid1-2.img` on Linux. Format them together with
+`mkfs.btrfs -m raid1 -d raid1 raid1-1.img raid1-2.img`. Transfer both to
+`BTRFS_FIXTURES` and run `cargo test --locked -p btrfs-winfsp --test array -- --ignored`.
+The test selects a new branch on disposable copies, writes with reversed
+member order and checks both replicas after unmount.
 
 ## Manual drive-letter mount
 

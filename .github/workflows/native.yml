@@ -30,6 +30,8 @@ jobs:
           nix shell --inputs-from path:./nix nixpkgs#btrfs-progs nixpkgs#attr -c target/debug/btrfs-conformance generate fixtures
           nix shell --inputs-from path:./nix nixpkgs#btrfs-progs nixpkgs#attr nixpkgs#acl -c target/debug/btrfs-conformance generate-compat compat
           tar -czf compat.tar.gz compat
+          truncate -s 256M fixtures/raid1-{1,2}.img
+          nix shell --inputs-from path:./nix nixpkgs#btrfs-progs -c mkfs.btrfs -q -m raid1 -d raid1 fixtures/raid1-{1,2}.img
       - name: Wrap the populated fixture in a fixed virtual disk
         run: |
           # None of these tools depend on the runner's third-party repositories.
@@ -162,7 +164,7 @@ jobs:
         if: runner.os == 'Windows'
         env:
           BTRFS_FIXTURES: ${{ github.workspace }}/fixtures
-        run: cargo test --locked -p btrfs-winfsp --test write -- --ignored --nocapture
+        run: cargo test --locked -p btrfs-winfsp --test write --test array -- --ignored --nocapture
       - name: Write through WinFsp to a partition on a private virtual disk
         if: runner.os == 'Windows'
         shell: pwsh

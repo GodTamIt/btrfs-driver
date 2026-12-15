@@ -108,6 +108,24 @@ impl OpenOptions {
         .await
     }
 
+    /// Exclusively leases regular images for a writable mount of the selected
+    /// root. Use this instead of [`Self::open_writable_paths`] when a host
+    /// cannot establish disjointness between raw volumes and image files.
+    ///
+    /// # Errors
+    /// See [`Self::open_transaction_images`]. Rejects raw devices, fixed
+    /// credentials, read-only roots and incomplete member sets.
+    pub async fn open_writable_images(
+        self,
+        paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
+    ) -> std::result::Result<crate::Mount, crate::WriteError> {
+        if self.credential.is_some() {
+            return Err(crate::WriteError::Unsupported);
+        }
+        let devices = crate::device::ExclusiveDevice::open_images(paths).await?;
+        crate::Mount::writable(self, devices).await
+    }
+
     /// Exclusively leases all paths for a writable mount of the selected root.
     /// Nested roots remain readable but cannot be edited via their parent.
     ///

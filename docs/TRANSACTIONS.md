@@ -24,8 +24,9 @@ and remove files and directories, with different host constraints.
   Attribute and rename conditions are checked under the writer lock.
   The driver requests an exclusive kernel
   claim and checks write protection. This does not stop arbitrary raw writers.
-- [WinFsp](../crates/btrfs-winfsp/README.md): `--write` accepts an image or
-  a lockable local volume covering one partition. Whole-disk writes, spanned
+- [WinFsp](../crates/btrfs-winfsp/README.md): `--write` accepts a complete
+  set of exclusive images or one lockable local volume covering one partition.
+  Select a writable subvolume by ID or use the default. Whole-disk writes, spanned
   volumes and forced dismounts are not supported. Access and last-write
   times can be changed together. Writable EAs map to `user.*` names. A
   pending deletion can be cancelled; final cleanup removes the name.

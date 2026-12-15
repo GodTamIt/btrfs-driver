@@ -67,17 +67,23 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .as_deref()
         .map(Mappings::load)
         .transpose()?;
-    let volume = if args.write {
-        runtime.block_on(Mount::open_path(&args.image))
+    let mut options = OpenOptions::new();
+    if let Some(id) = args.subvolume_id {
+        options = options.subvolume(id);
+    }
+    if let Some(user) = args.act_as {
+        options = options.act_as(user);
+    }
+    let members = std::iter::once(&args.image).chain(&args.member);
+    let volume = if args.write && !args.member.is_empty() {
+        // A volume lock alone cannot prove that an image on another volume
+        // does not overlap that partition. Arrays require image-only leases.
+        runtime
+            .block_on(options.open_writable_images(members))
+            .map_err(btrfs_driver::MountError::Filesystem)
+    } else if args.write {
+        runtime.block_on(options.open_writable_paths(members))
     } else {
-        let mut options = OpenOptions::new();
-        if let Some(id) = args.subvolume_id {
-            options = options.subvolume(id);
-        }
-        if let Some(user) = args.act_as {
-            options = options.act_as(user);
-        }
-        let members = std::iter::once(&args.image).chain(&args.member);
         runtime
             .block_on(options.open_paths(members))
             .map(Mount::from)
