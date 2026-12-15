@@ -1,12 +1,9 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-};
+use std::{collections::BTreeMap, ops::Range};
 
 use btrfs_diskformat::{
     AllocationType, CompressionType, FileExtentItem, FileExtentItemHeader, FileExtentType,
     IncompatFlags, InodeFlags, InodeItem, KeyType, Time,
-    constants::{EXTENT_CSUM_OBJECTID, FIRST_FREE_OBJECTID, LAST_FREE_OBJECTID},
+    constants::{FIRST_FREE_OBJECTID, LAST_FREE_OBJECTID},
 };
 use bytes::Bytes;
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
@@ -14,6 +11,7 @@ use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 use super::{
     Result, WriteError,
     allocation::Allocation,
+    checksums::Checksums,
     commit::Plan,
     trees::{Catalog, Records},
 };
@@ -287,28 +285,9 @@ impl Catalog {
         live: &mut Allocation,
         store: &Store,
         no_holes: bool,
-    ) -> Result<BTreeMap<u64, Vec<u8>>> {
-        let width = store.checksum.width();
-        let mut sectors = BTreeMap::new();
-        for ((id, kind, mut addr), bytes) in sums {
-            if id != EXTENT_CSUM_OBJECTID
-                || kind != KeyType::ExtentCsum as u8
-                || bytes.is_empty()
-                || !bytes.len().is_multiple_of(width)
-            {
-                return Err(Error::Corrupt.into());
-            }
-            for digest in bytes.chunks_exact(width) {
-                if sectors.len() >= 65536 {
-                    return Err(WriteError::Unsupported);
-                }
-                if sectors.insert(addr, digest.to_vec()).is_some() {
-                    return Err(Error::Corrupt.into());
-                }
-                addr = addr.checked_add(store.sector).ok_or(Error::Corrupt)?;
-            }
-        }
-        let mut remaining: BTreeSet<_> = sectors.keys().copied().collect();
+    ) -> Result<Checksums> {
+        let sectors = Checksums::load(sums, store.checksum, store.sector)?;
+        let mut remaining = sectors.clone();
         let mut current = None;
         let mut extents = Extents::for_range(0..0, &store.codecs);
         for (&(number, kind, offset), bytes) in files {
@@ -371,15 +350,7 @@ impl Catalog {
                         // them must remain unmatched and fail the final check.
                         continue;
                     }
-                    for i in 0..len / store.sector {
-                        if !remaining.remove(
-                            &address
-                                .checked_add(i * store.sector)
-                                .ok_or(Error::Corrupt)?,
-                        ) {
-                            return Err(Error::Corrupt.into());
-                        }
-                    }
+                    remaining.remove(Logical(address), len)?;
                 }
                 Ok(
                     KeyType::DirIndex
@@ -478,12 +449,7 @@ impl Catalog {
 
     /// Retires data only in the new allocation map. The old root still owns
     /// the data until publication, even after a last-link deletion.
-    pub(super) fn retire_data(
-        &mut self,
-        number: u64,
-        sector: u64,
-        range: Range<u64>,
-    ) -> Result<Reservations> {
+    pub(super) fn retire_data(&mut self, number: u64, range: Range<u64>) -> Result<Reservations> {
         let mut reservations = Reservations::default();
         let extent = |offset| (number, KeyType::ExtentData as u8, offset);
         let old: Vec<_> = self
@@ -512,11 +478,7 @@ impl Catalog {
                 reservations.0.insert(key.2, (Logical(addr), len));
                 continue;
             }
-            for index in 0..len / sector {
-                self.checksums
-                    .remove(&(addr + index * sector))
-                    .ok_or(Error::Corrupt)?;
-            }
+            self.checksums.remove(Logical(addr), len)?;
         }
         Ok(reservations)
     }
@@ -547,7 +509,7 @@ impl Catalog {
         time: Time,
     ) -> Result<()> {
         let inline = edit.inline();
-        let reservations = self.retire_data(number, store.sector, edit.range)?;
+        let reservations = self.retire_data(number, edit.range)?;
         let extent = |offset| (number, KeyType::ExtentData as u8, offset);
         let generation = self.generation() + 1;
         let mut inode = self.inode(number)?;
@@ -640,12 +602,7 @@ impl Catalog {
                 let addr = self.data_address(store, reserved, len)?;
                 self.allocation
                     .data(addr, len, generation, number, offset)?;
-                for (i, sector) in data.chunks_exact(store.sector as usize).enumerate() {
-                    self.checksums.insert(
-                        addr.0 + i as u64 * store.sector,
-                        store.checksum.digest(sector)[..store.checksum.width()].to_vec(),
-                    );
-                }
+                self.checksums.add(addr, &data)?;
                 plan.add(store, addr, AllocationType::DATA, data)?;
                 let item = FileExtentItem {
                     generation: generation.into(),

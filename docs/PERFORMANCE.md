@@ -82,6 +82,17 @@ Each Linux column is the control for the FUSE build immediately to its right.
 The second build also clears only holes in the output buffer. These disks
 use CRC32C; the results do not measure other checksum algorithms.
 
+The same workload with accelerated CRC32C compares per-sector checksum
+entries with packed checksum runs during transaction planning and reopen.
+Each pair uses five verified trials with one release build.
+
+| Operation | Linux Btrfs | FUSE (per sector) | Linux Btrfs | FUSE (packed runs) |
+| --- | ---: | ---: | ---: | ---: |
+| `read-first` | 690.81 | 981.75 | 563.89 | 988.63 |
+| `read-repeat` | 13,681.00 | 1,204.96 | 13,888.80 | 1,211.06 |
+| `overwrite-batch` | 287.69 | 29.71 | 216.99 | 40.63 |
+| `overwrite-sync` | 80.44 | 30.67 | 79.23 | 40.99 |
+
 These short, fixed-order runs measure the mounted paths, not raw disk speed
 or FUSE overhead in isolation. Host load, storage, virtualization and extent
 layout affect the results. Repeat on the same host and kernel before

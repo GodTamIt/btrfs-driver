@@ -589,6 +589,39 @@ async fn a_small_overwrite_preserves_unrelated_data_and_tree_blocks() {
 }
 
 #[tokio::test]
+#[ignore = "requires room for a 1 GiB image and 257 MiB source file"]
+async fn checksums_span_more_than_sixty_five_thousand_sectors() {
+    use std::io::Write;
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("scratch.img");
+    let seed = dir.path().join("seed");
+    fs::create_dir(&seed).unwrap();
+    let mut source = File::create_new(seed.join("data")).unwrap();
+    let block = vec![0x53; 1 << 20];
+    for _ in 0..257 {
+        source.write_all(&block).unwrap();
+    }
+    drop(source);
+    File::create_new(&image).unwrap().set_len(1 << 30).unwrap();
+    run(Command::new("mkfs.btrfs")
+        .args(["-q", "-s", "4096", "--rootdir"])
+        .arg(&seed)
+        .arg(&image));
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let id = tx.lookup(tx.base().root(), b"data").unwrap();
+    let offset = (256 << 20) - 2;
+    tx.write(id, offset, b"edit").await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    let id = tx.lookup(tx.base().root(), b"data").unwrap();
+    assert_eq!(
+        tx.base().read_bytes(id, offset - 1, 6).await.unwrap(),
+        &b"SeditS"[..]
+    );
+}
+
+#[tokio::test]
 async fn allocation_trees_grow_and_shrink_on_four_kib_nodes() {
     let (_dir, image) = fixture(&["-s", "4096", "-n", "4096"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

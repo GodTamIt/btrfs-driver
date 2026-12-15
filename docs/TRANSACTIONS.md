@@ -171,8 +171,9 @@ applies the caller's umask only when there is no template.
   level and up to 256 blocks each, subject to the node's pointer capacity.
   Allocation and free-space indexes must fit after including their own
   reservations. A layout that cannot stabilize fails before writing.
-  The editor admits at most 65,536 items per tree and 65,536 checksummed
-  sectors. These limits also apply to the new generation.
+  The editor admits at most 65,536 items per tree. Checksum capacity depends
+  on digest width and run packing, not a separate sector count. The same
+  limits apply to the new generation.
 - Stage at most 8 MiB of replacement bytes per transaction. The budget covers
   data in the interval between the first and last edit to each file, including
   retained bytes of touched extents, but excludes implicit whole-sector holes.
@@ -234,8 +235,9 @@ primary are not repaired.
 Run `cargo test -p btrfs-driver --test transaction` on Linux with `btrfs-progs`.
 The tests check independent `btrfs check --readonly --check-data-csum` and
 `btrfs restore` results, aborts, multi-leaf trees, lock exclusion and repeated
-commits. With `mkfs.btrfs --compress` available, add `-- --include-ignored`
-to cover edits of existing compressed files. The library tests inject failed writes and flushes, including torn
+commits. With `mkfs.btrfs --compress` available and space for a 1 GiB image
+and a 257 MiB source, add `-- --include-ignored` to cover compressed input
+and large checksum trees. The library tests inject failed writes and flushes, including torn
 superblocks. These simulations do not establish hardware power-loss safety.
 
 Use [the native image check](VALIDATION.md#validate-an-offline-commit) for the

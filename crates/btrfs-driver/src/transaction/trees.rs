@@ -28,7 +28,7 @@ pub(super) struct Catalog {
     pub(super) dirty: bool,
     pub(super) attr_limit: usize,
     pub(super) attr_bytes: usize,
-    pub(super) checksums: BTreeMap<u64, Vec<u8>>,
+    pub(super) checksums: super::checksums::Checksums,
     pub(super) allocation: Allocation,
     pub(super) separate_groups: bool,
     /// Whether gaps need no explicit extent record.

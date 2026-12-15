@@ -236,6 +236,12 @@ key and payload sequences are unchanged. Parent pointers retain their original
 generations for those children. The new root and changed leaves are written
 elsewhere.
 
+The writer keeps checksums packed by logical address. Validation consumes
+each stored allocation's range from a private index sharing the same bytes.
+An overlap, missing checksum or unclaimed digest fails validation. Retiring
+an extent splits at most two boundary runs, and new sectors are hashed into
+one buffer per stored allocation.
+
 Allocation indexes describe their own blocks. The planner reserves a candidate
 layout from the original free pool, regenerates the extent, group and free-space
 trees, and compares the resulting block counts with the reservations. A cycle

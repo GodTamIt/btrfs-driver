@@ -145,7 +145,7 @@ impl Catalog {
         let time = now()?;
         let removed = std::mem::take(&mut self.names.removed);
         for &number in &removed {
-            self.retire_data(number, store.sector, 0..u64::MAX)?;
+            self.retire_data(number, 0..u64::MAX)?;
         }
         if !removed.is_empty() {
             self.files.retain(|key, _| !removed.contains(&key.0));
@@ -154,29 +154,14 @@ impl Catalog {
         for (number, data) in edits {
             self.replace(store, &mut plan, number, data, time)?;
         }
-        if self.files.len() > 65536 || self.checksums.len() > 65536 {
+        if self.files.len() > 65536 {
             return Err(WriteError::NoSpace);
         }
         let sb = SuperBlock::try_read_from_bytes(&self.primary).map_err(|_| Error::Corrupt)?;
         let node = sb.nodesize.get() as usize;
         // A checksum run must leave room to split the item at both ends.
         let max_sum = node - size_of::<Header>() - 4 * size_of::<Item>();
-        let mut sums = Records::new();
-        let mut next = None;
-        for (address, digest) in self.checksums {
-            if next == Some(address)
-                && let Some(mut entry) = sums.last_entry()
-                && entry.get().len() + digest.len() <= max_sum
-            {
-                entry.get_mut().extend_from_slice(&digest);
-            } else {
-                sums.insert(
-                    (EXTENT_CSUM_OBJECTID, KeyType::ExtentCsum as u8, address),
-                    digest,
-                );
-            }
-            next = Some(address + store.sector);
-        }
+        let sums = self.checksums.records(max_sum);
         let mut trees = BTreeMap::from([
             (
                 FS_TREE_OBJECTID,
@@ -335,15 +320,12 @@ impl super::Transaction {
         // reused their blocks between two superblock writes in this commit.
         Box::pin(Catalog::load(previous.clone(), &old, store)).await?;
         let mut sector = vec![0; store.sector as usize];
-        for (&address, checksum) in &catalog.checksums {
+        for (address, checksum) in catalog.checksums.sectors() {
             store
                 .storage
-                .read(
-                    Logical(address),
-                    AllocationType::DATA,
-                    &mut sector,
-                    |bytes| store.checksum.matches(bytes, checksum).then_some(()),
-                )
+                .read(address, AllocationType::DATA, &mut sector, |bytes| {
+                    store.checksum.matches(bytes, checksum).then_some(())
+                })
                 .await?;
         }
         let mut plan = Plan {
