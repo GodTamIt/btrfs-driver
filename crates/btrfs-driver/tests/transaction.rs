@@ -704,6 +704,53 @@ async fn stages_aliases_and_publishes_one_generation() {
 }
 
 #[tokio::test]
+async fn range_clones_split_reservations_without_exposing_bytes_past_eof() {
+    use btrfs_driver::SeekKind;
+    let (_dir, image) = fixture(&["-s", "4096"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let source = tx
+        .create_file(root, b"reserved", 1, 2, 0o600)
+        .await
+        .unwrap();
+    let target = tx.create_file(root, b"target", 1, 2, 0o600).await.unwrap();
+    tx.preallocate(source, 0, 65536, true).await.unwrap();
+    tx.set_len(source, 12289).await.unwrap();
+    tx.preallocate(target, 0, 65536, true).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let copy = tx.create_file(root, b"copy", 1, 2, 0o600).await.unwrap();
+    tx.clone_file(source, copy).unwrap();
+    assert_eq!(tx.metadata(copy).unwrap().allocated, 16384);
+    tx.clone_range(source, 4096, target, 8192, 8192).unwrap();
+    assert_eq!(tx.metadata(target).unwrap().allocated, 65536);
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.write(target, 12286, b"copy").await.unwrap();
+    tx.write(source, 8190, b"orig").await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let volume = Volume::open_image(&image).await.unwrap();
+    let copy = volume.lookup(root, b"copy").await.unwrap();
+    assert_eq!(volume.seek(copy, 0, SeekKind::Data).await.unwrap(), None);
+    assert_eq!(
+        volume.read_bytes(copy, 0, 65536).await.unwrap()[..],
+        vec![0; 12289]
+    );
+    for (name, offset, expected) in [
+        (b"reserved".as_slice(), 8190, b"orig"),
+        (b"target", 12286, b"copy"),
+    ] {
+        let file = volume.lookup(root, name).await.unwrap();
+        assert_eq!(
+            &volume.read_bytes(file, offset, 4).await.unwrap()[..],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn punching_through_partial_eof_releases_the_final_reserved_sector() {
     let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

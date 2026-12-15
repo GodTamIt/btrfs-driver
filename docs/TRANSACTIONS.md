@@ -242,12 +242,14 @@ intersected file extent, not the other slices of the same allocation.
 Use `tx.clone_file(source, destination)` to clone file data into an empty
 regular file with no reservations. Neither endpoint may have pending data
 edits. The operation copies inline records and shares stored extents, including
-compressed data. It does not copy the owner, permissions, timestamps or
+compressed data and unwritten reservations up to the sector-rounded EOF.
+Reservations entirely beyond EOF stay private to the source. Cloning does
+not copy the owner, permissions, timestamps or
 attributes. A subsequent write through either inode is private. Removing
 one reference leaves the others and their checksums in place.
 
-Use a source without unwritten extents. Both files must be eligible for
-writes. Written extents may be sliced and have up to 4,096 distinct direct
+Both files must be eligible for writes. Data extents may be sliced and
+have up to 4,096 distinct direct
 references across trees, subject to the aggregate tree limits. Multiple
 slices of one mapping contribute to a shared reference count. References
 that exceed the inline budget use separate extent-tree items. Their keys
@@ -260,8 +262,8 @@ Use `tx.clone_range(src, src_offset, dst, dst_offset, len)` to replace a
 range in another file. Both offsets must be sector aligned. The length must
 cover whole sectors unless it ends at source EOF and reaches or extends
 destination EOF. A gap beyond destination EOF requires a sector-aligned
-old size. Holes in the source clear the corresponding
-destination range. Partial inline copies and overlapping reservations are
+old size. Holes in the source clear the corresponding destination range.
+Reserved sectors are shared and read as zeros. Partial inline copies are
 unsupported. `Mount::copy_file_range` and FUSE `copy_file_range` clip the
 request to source EOF. FUSE does not implement the `FICLONE` ioctl.
 
@@ -270,7 +272,8 @@ compares the decoded bytes of two corresponding ranges in distinct files.
 It shares the source allocations only after the entire comparison succeeds.
 A byte mismatch returns `false` without changing any references. Use aligned
 ranges as for cloning, except that a partial final sector must end at both
-EOFs. Extent boundaries, stored lengths and codecs may differ. Common sparse
+EOFs. Deduplication excludes unwritten reservations and inline records.
+Extent boundaries, stored lengths and codecs may differ. Common sparse
 gaps require no I/O. `Mount::deduplicate_range` holds the writer lock through
 comparison and publication. FUSE does not implement `FIDEDUPERANGE`.
 

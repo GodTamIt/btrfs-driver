@@ -138,9 +138,29 @@ async fn clones(image: &Path, oracle: &Path, seed: u64) -> Result<()> {
     let root = tx.base().root();
     let source = tx.create_file(root, b"file-00", 0, 0, 0o644).await?;
     tx.write(source, 0, &data).await?;
-    tx.commit().await?;
     fs::write(oracle.join("file-00"), data)?;
-    let original = File::open(oracle.join("file-00"))?;
+    let original = File::options()
+        .read(true)
+        .write(true)
+        .open(oracle.join("file-00"))?;
+    for edit in [
+        Edit::Reserve {
+            offset: 32768,
+            len: 65536,
+            keep_size: false,
+            zero: true,
+        },
+        Edit::Reserve {
+            offset: 256 << 10,
+            len: 8192,
+            keep_size: true,
+            zero: false,
+        },
+    ] {
+        edit.stage(&mut tx, source).await?;
+        edit.replay(&original)?;
+    }
+    tx.commit().await?;
     let mut tx = Transaction::open_image(image).await?;
     let root = tx.base().root();
     let source = tx.lookup(root, b"file-00")?;
@@ -149,6 +169,14 @@ async fn clones(image: &Path, oracle: &Path, seed: u64) -> Result<()> {
         tx.clone_file(source, target)?;
         let copy = File::create_new(oracle.join(name))?;
         ioctl_ficlone(&copy, &original)?;
+        let reserved = copy.metadata()?.blocks() * 512;
+        if tx.metadata(target)?.allocated != reserved {
+            return Err(format!(
+                "{name}: Linux cloned {reserved} allocated bytes, expected {}",
+                tx.metadata(target)?.allocated
+            )
+            .into());
+        }
     }
     tx.commit().await?;
     compare(image, oracle).await

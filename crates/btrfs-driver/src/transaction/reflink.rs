@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use btrfs_diskformat::{
     ExtentDataRef, ExtentInlineRefType, ExtentItem, FileExtentItem, FileExtentItemHeader,
-    FileExtentType, KeyType,
+    FileExtentType, InodeFlags, KeyType,
 };
 use rscrypto::{Checksum as _, Crc32C};
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
@@ -247,9 +247,6 @@ impl Catalog {
             if end <= range.start {
                 continue;
             }
-            if item.extent_type != FileExtentType::Regular {
-                return Err(WriteError::Unsupported);
-            }
             visit(start, item, start.max(range.start)..end.min(range.end))?;
         }
         Ok(())
@@ -268,6 +265,9 @@ impl Remap {
         let mappings = |number, range: &Range<u64>| {
             let mut spans = Vec::new();
             catalog.mappings(number, range, |start, item, part| {
+                if item.extent_type == FileExtentType::Prealloc {
+                    return Err(WriteError::Unsupported);
+                }
                 if item.disk_bytenr.get() == 0 {
                     return Ok(());
                 }
@@ -344,6 +344,9 @@ impl Remap {
         catalog.mappings(self.src, &self.source, |start, mut item, part| {
             if item.disk_bytenr.get() == 0 {
                 return Ok(());
+            }
+            if item.extent_type == FileExtentType::Prealloc {
+                inode.flags = (inode.flags.get() | InodeFlags::PREALLOC.bits()).into();
             }
             let offset = self.target.start + (part.start - self.source.start);
             item.offset = (item.offset.get() + (part.start - start)).into();
@@ -424,14 +427,15 @@ impl Transaction {
     }
 
     /// Replaces a range in a distinct regular file with shared source data.
-    /// Source holes clear the destination. Bytes outside the range are retained.
+    /// Source holes clear the destination. Unwritten sectors stay reserved
+    /// and read as zeros. Bytes outside the range are retained.
     /// Both offsets must be sector aligned. A partial final sector must end at
     /// source EOF and reach or extend destination EOF.
     ///
     /// # Errors
     /// Rejects empty or out-of-bounds ranges, aliases, pending data edits,
-    /// unsupported reference layouts, unwritten reservations and partial inline
-    /// copies. A failed operation leaves prior edits intact.
+    /// unsupported reference layouts and partial inline copies. A failed
+    /// operation leaves prior edits intact.
     pub fn clone_range(
         &mut self,
         source: InodeId,
@@ -445,6 +449,7 @@ impl Transaction {
             && destination_offset == 0
             && len == self.metadata(source)?.size
             && self.metadata(destination)?.size == 0
+            && self.metadata(destination)?.allocated == 0
         {
             return self.clone_file(source, destination);
         }
@@ -506,12 +511,13 @@ impl Transaction {
     /// Shares a regular file's data with a distinct, empty regular file.
     /// Holes remain holes. Inline bytes are copied into the destination inode's
     /// tree records. Other data and checksums stay at their original addresses.
+    /// Reservations are shared only through the sector containing EOF.
     /// Names, ownership, mode and attributes are not copied. Later writes to
     /// either file are private, including within the same transaction.
     ///
     /// # Errors
     /// Rejects stale, identical or protected handles, nonempty destinations,
-    /// pending data edits on either file, unwritten extents and unsupported
+    /// pending data edits on either file and unsupported
     /// reference layouts. Failure leaves all earlier edits intact.
     pub fn clone_file(&mut self, source: InodeId, destination: InodeId) -> Result<()> {
         let source_meta = self.writable_file(source)?;
@@ -540,32 +546,40 @@ impl Transaction {
         }
         let mut files = Records::new();
         let mut refs = Allocation::default();
-        for (&(_, _, offset), bytes) in self.catalog.files.range(key(src, 0)..=key(src, u64::MAX)) {
+        let mut inode = self.catalog.editable(dst)?;
+        let mut allocated = 0;
+        let end = source_meta
+            .size
+            .next_multiple_of(self.base.data.store.sector);
+        for (&(_, _, offset), bytes) in self.catalog.files.range(key(src, 0)..key(src, end)) {
             let (header, _) =
                 FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
-            match header.extent_type {
-                FileExtentType::Prealloc => return Err(WriteError::Unsupported),
-                FileExtentType::Inline => (),
-                FileExtentType::Regular => {
-                    let item =
-                        FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
-                    if item.disk_bytenr.get() != 0 {
-                        refs.stage_share(
-                            &self.catalog.allocation,
-                            self.catalog.names.file(dst),
-                            offset,
-                            &item,
-                        )?;
-                    }
-                }
+            if header.extent_type == FileExtentType::Inline {
+                allocated += header.ram_bytes.get();
+                files.insert(key(dst, offset), bytes.clone());
+                continue;
             }
-            files.insert(key(dst, offset), bytes.clone());
+            let mut item =
+                FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+            item.num_bytes = item.num_bytes.get().min(end - offset).into();
+            if item.extent_type == FileExtentType::Prealloc {
+                inode.flags = (inode.flags.get() | InodeFlags::PREALLOC.bits()).into();
+            }
+            if item.disk_bytenr.get() != 0 {
+                refs.stage_share(
+                    &self.catalog.allocation,
+                    self.catalog.names.file(dst),
+                    offset,
+                    &item,
+                )?;
+                allocated += item.num_bytes.get();
+            }
+            files.insert(key(dst, offset), item.as_bytes().to_vec());
         }
         self.check_items(files.len())?;
-        let mut inode = self.catalog.editable(dst)?;
         touch(&mut inode, now()?, self.catalog.generation() + 1)?;
         inode.size = source_meta.size.into();
-        inode.nbytes = source_meta.allocated.into();
+        inode.nbytes = allocated.into();
         self.catalog.allocation.extents.extend(refs.extents);
         self.catalog.files.extend(files);
         self.catalog.save(dst, inode);
