@@ -207,7 +207,7 @@ impl Extents {
             return Ok(());
         }
         let end = offset.checked_add(out.len() as u64).ok_or(Error::Corrupt)?;
-        out.fill(0);
+        let mut filled = 0;
         // A reflink or partial overwrite can leave several slices of one
         // compressed allocation. Keep just the last stream for this read.
         let mut previous = None;
@@ -219,7 +219,10 @@ impl Extents {
         {
             let from = extent.start.max(offset);
             let to = extent.end.min(end);
-            let part = &mut out[(from - offset) as usize..(to - offset) as usize];
+            let start = (from - offset) as usize;
+            out[filled..start].fill(0);
+            filled = (to - offset) as usize;
+            let part = &mut out[start..filled];
             let skip = from - extent.start;
             match &extent.source {
                 Source::Inline(bytes) => part.copy_from_slice(&bytes[skip as usize..to as usize]),
@@ -242,9 +245,10 @@ impl Extents {
                     let part_bytes = bytes.get(start..start + part.len()).ok_or(Error::Corrupt)?;
                     part.copy_from_slice(part_bytes);
                 }
-                Source::Prealloc | Source::Hole => {}
+                Source::Prealloc | Source::Hole => part.fill(0),
             }
         }
+        out[filled..].fill(0);
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 use blake2::{Blake2b, digest::consts::U32};
 use btrfs_diskformat::{ChecksumType, constants::CSUM_SIZE};
-use crc::{CRC_32_ISCSI, Crc};
+use rscrypto::{Checksum as _, Crc32C};
 use sha2::{Digest, Sha256};
 use xxhash_rust::xxh64::xxh64;
 
@@ -32,10 +32,11 @@ impl Checksum {
 
     /// Returns a zero-padded metadata checksum. Sector records use only `width` bytes.
     pub(crate) fn digest(self, bytes: &[u8]) -> [u8; CSUM_SIZE] {
-        const CRC: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
         let mut digest = [0; CSUM_SIZE];
         match self.0 {
-            ChecksumType::CRC32C => digest[..4].copy_from_slice(&CRC.checksum(bytes).to_le_bytes()),
+            ChecksumType::CRC32C => {
+                digest[..4].copy_from_slice(&Crc32C::checksum(bytes).to_le_bytes())
+            }
             ChecksumType::XXHASH64 => digest[..8].copy_from_slice(&xxh64(bytes, 0).to_le_bytes()),
             ChecksumType::SHA256 => digest.copy_from_slice(&Sha256::digest(bytes)),
             // The output size is part of BLAKE2's parameter block. Truncating

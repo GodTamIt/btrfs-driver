@@ -9,7 +9,7 @@ use btrfs_diskformat::{
         FIRST_FREE_OBJECTID, FS_TREE_OBJECTID, LAST_FREE_OBJECTID, ROOT_TREE_DIR_OBJECTID,
     },
 };
-use crc::{Algorithm, CRC_32_ISCSI, Crc};
+use rscrypto::{Checksum as _, Crc32C};
 use zerocopy::FromBytes;
 
 use crate::{
@@ -158,12 +158,10 @@ pub struct Entry {
 /// The directory hash uses an initial reflected register of `!1` and no
 /// final complement, regardless of the volume's data checksum algorithm.
 pub(crate) fn name_hash(name: &[u8]) -> u64 {
-    const HASH: Crc<u32> = Crc::<u32>::new(&Algorithm {
-        init: 0x7fff_ffff,
-        xorout: 0,
-        ..CRC_32_ISCSI
-    });
-    HASH.checksum(name).into()
+    // The streaming API resumes from a finalized (complemented) CRC.
+    let mut hash = Crc32C::with_initial(1);
+    hash.update(name);
+    (!hash.finalize()).into()
 }
 
 /// A packed directory or attribute record borrowed from a hash bucket.
