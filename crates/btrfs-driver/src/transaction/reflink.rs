@@ -9,7 +9,11 @@ use rscrypto::{Checksum as _, Crc32C};
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
 use super::{
-    Result, Transaction, WriteError, allocation::Allocation, files::touch, now, trees::Records,
+    Result, Transaction, WriteError,
+    allocation::Allocation,
+    files::touch,
+    now,
+    trees::{Catalog, Records},
 };
 use crate::{Error, InodeId, storage::Logical};
 
@@ -130,7 +134,153 @@ impl Allocation {
     }
 }
 
+impl Catalog {
+    /// Prepares all reference-count changes before modifying the destination.
+    fn share_verified(
+        &mut self,
+        dst: u64,
+        changes: Vec<(u64, FileExtentItem, FileExtentItem)>,
+    ) -> Result<()> {
+        // Work on only the affected references. Multiple runs can point at
+        // the same allocation, including through other files in this batch.
+        let key = |item: &FileExtentItem| {
+            (
+                item.disk_bytenr.get(),
+                KeyType::ExtentItem as u8,
+                item.disk_num_bytes.get(),
+            )
+        };
+        let mut refs = Allocation::default();
+        for (_, from, to) in &changes {
+            for item in [from, to] {
+                let key = key(item);
+                let bytes = self.allocation.extents.get(&key).ok_or(Error::Corrupt)?;
+                refs.extents.entry(key).or_insert_with(|| bytes.clone());
+            }
+        }
+        let mut checksums = self.checksums.clone();
+        let mut retired = Vec::new();
+        let mut files = Records::new();
+        for (offset, from, to) in changes {
+            let old = key(&to);
+            if refs.release(Logical(old.0), old.2, dst, offset)? {
+                checksums.remove(Logical(old.0), old.2)?;
+                retired.push(old);
+            }
+            let new = key(&from);
+            let bytes = refs.shared(Logical(new.0), new.2, dst, offset)?;
+            refs.extents.insert(new, bytes);
+            files.insert(
+                (dst, KeyType::ExtentData as u8, offset),
+                from.as_bytes().to_vec(),
+            );
+        }
+        let inode = self.changed(dst, now()?)?;
+        for key in retired {
+            self.allocation.extents.remove(&key);
+        }
+        self.allocation.extents.extend(refs.extents);
+        self.files.extend(files);
+        self.checksums = checksums;
+        self.save(dst, inode);
+        Ok(())
+    }
+}
+
 impl Transaction {
+    /// Compares two byte ranges and shares the source allocations if equal.
+    /// Returns `false` without changing either file on a byte mismatch. Both
+    /// ranges must cover corresponding whole written extents. The final
+    /// extent may end at EOF before its last sector boundary. Files retain
+    /// their size, mode and modification time.
+    ///
+    /// # Errors
+    /// Rejects empty or overflowing ranges, aliases, pending data edits,
+    /// holes, unwritten or inline extents and differing extent boundaries.
+    /// Verification, reference or allocation errors leave earlier edits intact.
+    pub async fn deduplicate_range(
+        &mut self,
+        source: InodeId,
+        source_offset: u64,
+        destination: InodeId,
+        destination_offset: u64,
+        len: u64,
+    ) -> Result<bool> {
+        let source_meta = self.writable_file(source)?;
+        let dest_meta = self.writable_file(destination)?;
+        let src = self.number(source)?;
+        let dst = self.number(destination)?;
+        if src == dst
+            || len == 0
+            || len > source_meta.size.saturating_sub(source_offset)
+            || len > dest_meta.size.saturating_sub(destination_offset)
+        {
+            return Err(WriteError::InvalidInput);
+        }
+        if self.edits.contains_key(&src) || self.edits.contains_key(&dst) {
+            return Err(WriteError::Unsupported);
+        }
+        let count = usize::try_from(len).map_err(|_| WriteError::Unsupported)?;
+        let data = &self.base.data;
+        let (left, _) = self.catalog.file_range(data, src, source_offset, count)?;
+        let (right, _) = self
+            .catalog
+            .file_range(data, dst, destination_offset, count)?;
+        let extent = |number, offset| {
+            let key = (number, KeyType::ExtentData as u8, offset);
+            let bytes = self
+                .catalog
+                .files
+                .get(&key)
+                .ok_or(WriteError::Unsupported)?;
+            let item =
+                FileExtentItem::try_read_from_bytes(bytes).map_err(|_| WriteError::Unsupported)?;
+            if item.extent_type != FileExtentType::Regular || item.disk_bytenr.get() == 0 {
+                return Err(WriteError::Unsupported);
+            }
+            Ok(item)
+        };
+        let mut changes = Vec::new();
+        let mut at = 0;
+        while at < len {
+            let from = extent(src, source_offset + at)?;
+            let to = extent(dst, destination_offset + at)?;
+            let span = from.num_bytes.get();
+            if span != to.num_bytes.get()
+                || span > len - at
+                    && (source_offset + len != source_meta.size
+                        || destination_offset + len != dest_meta.size)
+            {
+                return Err(WriteError::Unsupported);
+            }
+            if from.disk_bytenr != to.disk_bytenr {
+                changes.push((destination_offset + at, from, to));
+            }
+            at += span.min(len - at);
+        }
+        // Equal checksums are not proof of equal contents. Reuse two bounded
+        // windows even when comparing files larger than the staging budget.
+        let window = count.min(128 << 10);
+        let mut a = vec![0; window];
+        let mut b = vec![0; window];
+        for pos in (0..count).step_by(window) {
+            let n = window.min(count - pos);
+            left.read(data, source_offset + pos as u64, &mut a[..n])
+                .await?;
+            right
+                .read(data, destination_offset + pos as u64, &mut b[..n])
+                .await?;
+            if a[..n] != b[..n] {
+                return Ok(false);
+            }
+        }
+        if changes.is_empty() {
+            return Ok(true);
+        }
+        self.catalog.share_verified(dst, changes)?;
+        Ok(true)
+    }
+
     /// Shares a regular file's data with a distinct, empty regular file.
     /// Holes remain holes. Inline bytes are copied into the destination inode's
     /// tree records. Other data and checksums stay at their original addresses.

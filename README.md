@@ -105,7 +105,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Mounted writes                 | 🟡     | File data on all adapters. FUSE also creates, links, renames and removes names. One commit per mutation; 8 MiB staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No subvolume operations.                    |
 | Space management               | 🟡     | Use existing SINGLE or DUP chunks, skinny metadata and extent-based free space. Retire old extents after publication.                       |
-| Reflinks and deduplication     | 🟡     | Clone a whole file to an empty file offline or via FUSE `copy_file_range`. Private writes to whole references. No range deduplication.                                                            |
+| Reflinks and deduplication     | 🟡     | Whole-file clones offline or via FUSE `copy_file_range`. Offline deduplication of matching whole extents. No sliced-extent edits.                                                            |
 | Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit mirror recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition. |
 | Tree log and replay            | ⬜     | A pending log prevents opening. No automatic repair or log replay.                                                                          |
 | Special files and inode flags  | 🟡     | List FIFO, socket, device and NODATASUM metadata. Set regular-file compression hints offline. No device activation or unchecked data reads.                               |

@@ -48,6 +48,81 @@ fn check(image: &Path) {
         .arg(image));
 }
 
+fn shared_allocations(image: &Path, references: u64) -> usize {
+    let tree = Command::new("btrfs")
+        .args(["inspect-internal", "dump-tree", "-t", "extent"])
+        .arg(image)
+        .output()
+        .unwrap();
+    assert!(tree.status.success());
+    let count = format!("refs {references} gen");
+    String::from_utf8_lossy(&tree.stdout)
+        .lines()
+        .filter(|line| line.contains(&count) && line.contains("DATA"))
+        .count()
+}
+
+#[tokio::test]
+async fn deduplication_compares_every_byte_before_sharing_multiple_runs() {
+    let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let source = tx.create_file(root, b"src", 12, 34, 0o600).await.unwrap();
+    let target = tx.create_file(root, b"dst", 42, 43, 0o640).await.unwrap();
+    let offset = 1 << 20;
+    let len = (256 << 10) + 37;
+    let mut payload = vec![0x5a; len as usize];
+    tx.set_compression(source, true).unwrap();
+    tx.write(source, offset, &payload).await.unwrap();
+    *payload.last_mut().unwrap() = 1;
+    tx.write(target, 0, &payload).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let source = tx.lookup(tx.base().root(), b"src").unwrap();
+    let target = tx.lookup(tx.base().root(), b"dst").unwrap();
+    assert_eq!(
+        tx.deduplicate_range(source, offset, target, 0, len - 1)
+            .await,
+        Err(WriteError::Unsupported)
+    );
+    assert_eq!(
+        tx.deduplicate_range(source, offset, target, 0, len).await,
+        Ok(false)
+    );
+    tx.write(target, len - 1, b"Z").await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let source = tx.lookup(tx.base().root(), b"src").unwrap();
+    let target = tx.lookup(tx.base().root(), b"dst").unwrap();
+    let modified = tx.metadata(target).unwrap().modified;
+    assert_eq!(
+        tx.deduplicate_range(source, offset, target, 0, len).await,
+        Ok(true)
+    );
+    tx.commit().await.unwrap();
+    check(&image);
+    assert_eq!(shared_allocations(&image, 2), 3);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let source = tx.lookup(tx.base().root(), b"src").unwrap();
+    let target = tx.lookup(tx.base().root(), b"dst").unwrap();
+    assert_eq!(tx.metadata(target).unwrap().modified, modified);
+    tx.write(source, offset + 17, b"private").await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    assert_eq!(shared_allocations(&image, 2), 2);
+    let volume = Volume::open_image(image).await.unwrap();
+    let target = volume.lookup(volume.root(), b"dst").await.unwrap();
+    assert_eq!(volume.metadata(target).await.unwrap().uid, 42);
+    assert!(
+        volume
+            .read_bytes(target, 0, len as usize)
+            .await
+            .unwrap()
+            .iter()
+            .all(|&byte| byte == 0x5a)
+    );
+}
+
 #[tokio::test]
 async fn reflinks_keep_shared_checksums_until_the_last_reference() {
     let (_dir, image) = fixture(&[]);
@@ -66,17 +141,7 @@ async fn reflinks_keep_shared_checksums_until_the_last_reference() {
     }
     tx.commit().await.unwrap();
     check(&image);
-    let tree = Command::new("btrfs")
-        .args(["inspect-internal", "dump-tree", "-t", "extent"])
-        .arg(&image)
-        .output()
-        .unwrap();
-    assert!(tree.status.success());
-    assert!(
-        String::from_utf8_lossy(&tree.stdout)
-            .lines()
-            .any(|line| line.contains("refs 3 gen") && line.contains("DATA"))
-    );
+    assert!(shared_allocations(&image, 3) > 0);
 
     let mut tx = Transaction::open_image(&image).await.unwrap();
     let root = tx.base().root();

@@ -281,7 +281,8 @@ impl Catalog {
         Ok(())
     }
 
-    fn file_range(
+    /// Collects current stored extents for a clipped read or range comparison.
+    pub(super) fn file_range(
         &self,
         data: &Data,
         number: u64,

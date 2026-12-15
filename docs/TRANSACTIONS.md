@@ -139,6 +139,13 @@ hash collisions and repeated references to one allocation within the clone
 source are not supported. FUSE accepts `copy_file_range` for complete copies
 at offset zero into empty files, not the `FICLONE` ioctl.
 
+`tx.deduplicate_range(src, src_offset, dst, dst_offset, len)` verifies and
+compares the decoded bytes of two corresponding ranges in distinct files.
+It shares the source allocations only after the entire comparison succeeds.
+A byte mismatch returns `false` without changing any references. The ranges
+must consist of whole, written extents with matching boundaries; stored
+lengths and codecs may differ. Deduplication is offline only.
+
 ## Stage namespace changes
 
 Create directories with `create_dir` and regular files with `create_file`.
