@@ -104,8 +104,9 @@ Without `BTRFS_FIXTURES` the Linux test generates a temporary pair. Linux-only
 tests check non-UTF-8 filenames, exact `errno` values, concurrent file reads,
 and independent directory streams. The access tests require `setfacl` from
 `acl`. Install `getfattr` and `setfattr` from `attr` for compatibility and
-writable mounts. The writable test edits file data, names, links and binary
-attributes, remounts read-only and checks the image with `btrfs check`. See the
+writable mounts. The writable test edits file data, names, links, binary
+attributes, compression properties and inode flags. It remounts read-only
+and checks the image with `btrfs check`. See the
 [FUSE guide](../crates/btrfs-fuse/README.md) for manual mounting.
 
 On an x86_64 NixOS host with the [array guest prerequisites](ARRAY_FIXTURES.md),
@@ -115,6 +116,7 @@ exercise the Linux block path without exposing host disks:
 scratch=$(mktemp -d /tmp/btrfs-block.XXXX)
 nix develop path:./nix -c just test-block-write "$scratch/guest"
 nix develop path:./nix -c just test-array-write "$scratch/arrays"
+nix develop path:./nix -c just test-send "$scratch/send"
 ```
 
 `test-array-write` creates complete RAID0, RAID1, RAID10, RAID1C3, RAID1C4, RAID5 and RAID6
@@ -131,7 +133,12 @@ compressible data to files marked for zlib, Zstandard and LZO. After unmount
 it sets the device read-only, runs a full checksum check and checks the three
 extent encodings. A native Linux Btrfs remount verifies file contents, link
 count, sparse allocation, ownership, mode, the ACL mask and default ACL
-inheritance under a restrictive umask.
+inheritance under a restrictive umask. The guest also checks label changes,
+append-only and immutable inodes, 200 Linux-created reflinks, and writes to
+snapshots sharing internal nodes, leaves and partially written reservations.
+
+`test-send` exchanges [full and incremental streams](REPLICATION.md) between
+Linux and the Rust driver. The guest checks and remounts both destinations.
 
 ### Windows
 
@@ -171,8 +178,12 @@ follow the manual steps in the FSKit guide. Do not run Cargo as root.
 
 ## CI coverage
 
-[CI](../.github/workflows/native.yml) generates both sets with the pinned
-Linux tools. Every native host builds and tests the reader against all 18
+A new push to `main` cancels the previous [workflow](../.github/workflows/native.yml)
+for that branch. Updates to a pull request supersede only that pull request's
+run. Manual runs are independent. A cancelled run does not establish that
+its revision passed validation.
+
+CI generates both sets with the pinned Linux tools. Every native host builds and tests the reader against all 18
 images. Linux and Windows also mount the two smoke images and the SHA-256
 image with Zstandard compression. Windows also attaches a fixed VHD containing
 `populated.img` read-only without a drive letter. The job verifies the attached
@@ -188,10 +199,10 @@ An FSKit mount requires a signed, registered extension. The hosted macOS job
 does not mount either image. See [native mounts](../README.md#native-mounts)
 for verification status.
 
-The separate Linux guest job runs the complete array suite, the writable
-FUSE block test and six seeded workloads with a pinned kernel and matching
-modules. It requires neither
-host mounts nor a privileged runner. Reproduce it on x86_64 Linux with:
+The separate Linux guest job runs the complete array suite, writable FUSE
+block tests, bidirectional replication and seven seeded workloads with a
+pinned kernel and matching modules. It requires neither host mounts nor a
+privileged runner. Reproduce it on x86_64 Linux with:
 
 ```sh
 scratch=$(mktemp -d /tmp/btrfs-guests.XXXX)

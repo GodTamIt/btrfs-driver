@@ -58,11 +58,13 @@ only the successful run in that directory.
 ## Transaction oracle
 
 The guest formats two independent filesystems. The Rust writer edits a regular
-file in the initramfs. Linux mounts a separate virtual disk read-write. All three
+file in the initramfs. Linux mounts a separate virtual disk read-write. All four
 profiles group edits into batches of up to 12 operations.
 
 - `fuzz-write` starts with two clones of one file using `FICLONE` on Linux
-  and `Transaction::clone_file` on the driver. One clone remains untouched.
+  and `Transaction::clone_file` on the driver. The source includes a zeroed
+  reservation and a `KEEP_SIZE` reservation beyond EOF. Compare the clones'
+  allocated bytes before editing. One clone remains untouched.
   The trace creates and edits files across 16 names and includes
   overwrites, sparse extension, truncation, preallocation with and without
   `KEEP_SIZE`, `ZERO_RANGE`, hole punching, zero-length writes and aborts. Offsets

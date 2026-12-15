@@ -239,13 +239,15 @@ assembly is unsupported.
 
 [`Transaction`](TRANSACTIONS.md) owns one exclusive lease per member and an
 immutable base `Volume`. Regular-file readers hold shared locks. The editor requires
-replica agreement from the bootstrap chunk tree onward. Unlike a read-only
-mount, it cannot choose a preferred history when replicas differ.
+every superblock copy to verify and agree before loading the bootstrap chunk
+tree. Selection retains the verified primary bytes and records whether all
+candidates agreed. A read-only mount can use a surviving valid copy. The
+editor cannot choose a preferred history when replicas differ.
 
 The transaction owns one replacement interval per edited inode, separate
-from verified cached blocks. The interval can split
-an uncompressed mapping at either sector boundary. Compressed streams and
-private reservations expand it to whole file items. Inside each interval,
+from verified cached blocks. The interval can split an uncompressed mapping
+at either sector boundary. Compressed streams and whole private reservations
+expand it to whole file items. Inside each interval,
 staged runs override the original data and intervening gaps read as zeros.
 Unrelated data, checksums and allocation
 references stay in place. Filesystem and checksum trees retain verified leaves whose complete
@@ -254,19 +256,23 @@ generations for those children. The new root and changed leaves are written
 elsewhere.
 
 For shared data, the writer reconstructs each direct backreference from the
-file extent records and checks the packed list in descending hash order.
-A reference identifies a tree, an inode and the file offset minus the
-slice's offset within the decoded allocation, modulo 2⁶⁴. Splitting a
-mapping increments the count in that record rather than adding another.
-All references must agree on the allocation generation, stored and decoded
-lengths and codec. Only the last removal retires the allocation and checksums.
-An unwritten extent cannot have a second reference.
+file extent records. It verifies each keyed reference's hash separately and
+merges the references with the inline list in descending hash order. A
+reference identifies a tree, an inode and the file offset minus the slice's
+offset within the decoded allocation, modulo 2⁶⁴. Splitting a mapping
+increments the count in that record rather than adding another. All mappings
+must agree on the stored and decoded lengths and codec. In-place conversion
+of a reservation can make a file item newer than the allocation. Only the
+last removal retires the allocation and its checksums.
 
 The writer keeps checksums packed by logical address. Validation consumes
 each stored allocation's range from a private index sharing the same bytes.
-An overlap, missing checksum or unclaimed digest fails validation. Retiring
-an extent splits at most two boundary runs, and new sectors are hashed into
-one buffer per stored allocation.
+Every written slice needs full coverage; every compressed slice requires
+the entire encoded frame. Unwritten sectors have no digests, even if the
+same allocation also contains written sectors. An overlap, missing checksum
+or unclaimed digest fails validation. Retiring an allocation removes all its
+runs, preserving neighboring digests on either side. New sectors are hashed
+into one buffer per stored allocation.
 
 Full qgroup accounting uses one membership set per subvolume. For a shared
 allocation, the union of those sets receives the referenced bytes and their
@@ -290,8 +296,13 @@ or an exhausted iteration budget fails before writing.
 `Catalog` checks every filesystem tree, including those not reachable from
 the mount's selected root. Each has its own namespace and inode numbers.
 Forward and backward root references identify nested roots. A snapshot stub
-has neither. New snapshots get private metadata blocks and share written
-data; deletion releases only the deleted tree's references. The UUID index
+has neither. A shared metadata block has two distinct sets of owners:
+the physical parents that refer to it and the roots that reach it. Each
+physical parent contributes its outgoing references once, independently of
+how many roots use it. The writer verifies the physical representation
+before rebuilding shared paths as private metadata. New snapshots share
+written data and reservations; deletion releases only the deleted tree's
+references. The UUID index
 is rewritten alongside the root tree when roots are created or removed.
 
 `Catalog` reconstructs live references and compares them with the extent,
@@ -356,7 +367,9 @@ an orphan only when the mount still owns an open reference. A fresh mount
 hides abandoned orphans and retires them with the next mutation. Open
 directories cannot be removed or replaced. Directory streams retain
 names and types from one generation, not the backing blocks. `Mount::check_write`
-checks eligibility at open; the mutation checks again under the writer lock.
+and `Mount::check_append` distinguish an ordinary write from an append at
+open. The mutation checks again under the writer lock, where it resolves
+the current EOF for an append.
 
 `WriteDevice` extends `ReadDevice` with synchronous full writes and barriers
 on a dedicated worker. The adapter owns resource lifetime and any alignment,
