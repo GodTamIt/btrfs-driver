@@ -41,6 +41,36 @@ fn fresh(dir: &Path) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+async fn quota_queries_distinguish_an_absent_tree_from_format_time_accounting() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    assert_eq!(
+        Volume::open_image(&image)
+            .await
+            .unwrap()
+            .quotas()
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        Command::new("mkfs.btrfs")
+            .args(["-q", "-f", "-n", "16384", "-R", "quota"])
+            .arg(&image)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let volume = Volume::open_image(&image).await.unwrap();
+    let quotas = volume.quotas().await.unwrap().unwrap();
+    assert!(quotas.enabled);
+    assert_eq!(quotas.simple_since, None);
+    let root = &quotas.groups[&btrfs_driver::QgroupId::new(0, 5).unwrap()];
+    assert_eq!(root.referenced, 16384);
+    assert_eq!(root.referenced, root.exclusive);
+}
+
+#[tokio::test]
 async fn exchange_checks_both_ancestor_paths_and_moves_root_references() {
     let dir = tempfile::tempdir().unwrap();
     let image = fresh(dir.path());

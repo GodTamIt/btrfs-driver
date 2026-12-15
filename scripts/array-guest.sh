@@ -386,6 +386,37 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     printf 'VERIFIED %s\n' "$profile"
     exit 0
 fi
+if [ "$profile" = quota ] || [ "$profile" = squota ]; then
+    mkfs.btrfs -K -L "$profile" -d single -m dup /dev/vda
+    mount -t btrfs -o nodiscard,noatime /dev/vda /mnt
+    if [ "$profile" = squota ]; then
+        btrfs quota enable --simple /mnt
+    else
+        btrfs quota enable /mnt
+        btrfs quota rescan -W /mnt
+    fi
+    btrfs subvolume create /mnt/source
+    dd if=/dev/zero of=/mnt/source/shared bs=131072 count=2 conv=fsync
+    btrfs subvolume snapshot /mnt/source /mnt/branch
+    dd if=/dev/zero of=/mnt/branch/private bs=4096 count=2 conv=fsync
+    btrfs subvolume create /mnt/limited
+    btrfs qgroup limit 1M /mnt/limited
+    btrfs qgroup limit -e 512K /mnt/limited
+    if [ "$profile" = quota ]; then
+        btrfs qgroup create 1/7 /mnt
+        btrfs qgroup assign --no-rescan 0/256 1/7 /mnt
+        btrfs qgroup assign --no-rescan 0/257 1/7 /mnt
+        btrfs qgroup limit 4M 1/7 /mnt
+        btrfs quota rescan -w /mnt
+    fi
+    btrfs filesystem sync /mnt
+    btrfs qgroup show --raw -pcre /mnt
+    umount /mnt
+    btrfs check --readonly --check-data-csum /dev/vda
+    btrfs inspect-internal dump-tree -t quota /dev/vda
+    printf 'VERIFIED %s\n' "$profile"
+    exit 0
+fi
 if [ "$profile" = legacy ]; then
     mkfs.btrfs -K -L "$profile" -n 4096 -O ^skinny-metadata -d single -m dup "$@"
 elif [ "$profile" = fuzz-explicit ]; then

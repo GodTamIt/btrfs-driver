@@ -23,6 +23,44 @@ fn payload() -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires quota and squota images from scripts/array-fixtures.sh"]
+fn linux_quota_counters_distinguish_shared_space_from_simple_ownership() {
+    use btrfs_driver::QgroupId;
+    block_on(async {
+        let id = |level, number| QgroupId::new(level, number).unwrap();
+        for (profile, simple) in [("quota", false), ("squota", true)] {
+            let volume = Volume::open_image(image(profile)).await.unwrap();
+            let quotas = volume.quotas().await.unwrap().unwrap();
+            assert!(quotas.consistent);
+            assert_eq!(quotas.simple_since.is_some(), simple);
+            let source = &quotas.groups[&id(0, 256)];
+            let branch = &quotas.groups[&id(0, 257)];
+            let limited = &quotas.groups[&id(0, 258)];
+            assert_eq!(limited.max_referenced, Some(1 << 20));
+            assert_eq!(limited.max_exclusive, Some(512 << 10));
+            assert_eq!(source.referenced, (256 + 16) << 10);
+            assert_eq!(branch.exclusive, (16 + 8) << 10);
+            if simple {
+                assert_eq!(source.exclusive, source.referenced);
+                assert_eq!(branch.referenced, branch.exclusive);
+                assert!(source.parents.is_empty());
+            } else {
+                assert_eq!(source.exclusive, 16 << 10);
+                assert_eq!(branch.referenced, (16 + 8 + 256) << 10);
+                assert_eq!(source.parents, [id(1, 7)]);
+                assert_eq!(branch.parents, source.parents);
+                let aggregate = &quotas.groups[&id(1, 7)];
+                assert_eq!(aggregate.max_referenced, Some(4 << 20));
+                assert_eq!(aggregate.referenced, (256 + 16 + 16 + 8) << 10);
+                assert_eq!(aggregate.exclusive, aggregate.referenced);
+            }
+            let root = volume.lookup(volume.root(), b"branch").await.unwrap();
+            assert_eq!(contents(&volume, root, b"shared").await, vec![0; 256 << 10]);
+        }
+    });
+}
+
+#[test]
 #[ignore = "requires BTRFS_ARRAYS from scripts/array-fixtures.sh"]
 fn striped_and_mirrored_payloads() {
     block_on(async {

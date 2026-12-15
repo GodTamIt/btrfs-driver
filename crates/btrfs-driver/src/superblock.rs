@@ -120,6 +120,7 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
         | IncompatFlags::EXTENDED_IREF
         | IncompatFlags::SKINNY_METADATA
         | IncompatFlags::NO_HOLES
+        | IncompatFlags::SIMPLE_QUOTA
         | IncompatFlags::RAID1C34
         | IncompatFlags::RAID56;
     if sb.log_root.get() != 0 || sb.incompat_flags.get() & !supported.bits() != 0 {

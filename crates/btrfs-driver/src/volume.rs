@@ -237,6 +237,7 @@ impl OpenOptions {
             .unwrap_or(sb.label.len());
         Ok(Volume {
             uuid: sb.fsid,
+            simple_quota: sb.incompat_flags.get() & IncompatFlags::SIMPLE_QUOTA.bits() != 0,
             label: String::from_utf8_lossy(&sb.label[..end]).into_owned(),
             total_bytes: sb.total_bytes.get(),
             namespace,
@@ -253,6 +254,8 @@ impl OpenOptions {
 /// the volume is dropped.
 pub struct Volume {
     uuid: [u8; 16],
+    /// The quota tree must agree with the superblock's accounting mode.
+    pub(crate) simple_quota: bool,
     label: String,
     total_bytes: u64,
     /// Registry of identifiers issued to this volume's callers.

@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY bench\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY bench\n' "$0" >&2
     exit 1
 fi
 
@@ -55,7 +55,7 @@ mkdir -- "$1"
 cd -- "$1"
 shift
 if (( $# == 0 )); then
-    set -- snapshot deleted legacy raid1 raid0 raid10 raid1c3 raid1c4 raid5 raid6
+    set -- snapshot deleted legacy quota squota raid1 raid0 raid10 raid1c3 raid1c4 raid5 raid6
 fi
 
 if [[ -n $bench ]]; then
@@ -126,7 +126,7 @@ for profile in "$@"; do
             images=(kernel.img fuse.img)
             accel=kvm
             cache=,cache=none ;;
-        snapshot|deleted|legacy) images=("$profile.img") ;;
+        snapshot|deleted|legacy|quota|squota) images=("$profile.img") ;;
         raid0|raid1|fuse-raid1) images=("$profile"-{1,2}.img) ;;
         raid1c3|raid5|fuse-raid0|fuse-raid1c3|fuse-raid5) images=("$profile"-{1,2,3}.img) ;;
         raid10|raid1c4|raid6|fuse-raid10|fuse-raid1c4|fuse-raid6) images=("$profile"-{1,2,3,4}.img) ;;

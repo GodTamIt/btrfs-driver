@@ -25,7 +25,8 @@ nix shell nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c \
 (cd "$scratch/images" && sha256sum -c SHA256SUMS)
 ```
 
-Omit the profile arguments for all three snapshot variants and all seven RAID sets.
+Omit the profile arguments for all three snapshot variants, both quota modes
+and all seven RAID sets. Simple quotas require Linux 6.7 or newer.
 
 `just test-array-write NEW_DIRECTORY` uses a release FUSE server on separate
 virtual disks. It fills each initial data group, appends a data chunk and
@@ -46,7 +47,7 @@ BTRFS_GUEST_READER="$PWD/target/debug/btrfs-conformance" \
 ```
 
 Each file has a logical length of 256 MiB. The default set occupies about
-130 MiB on a sparse filesystem, but a dense copy takes 6.25 GiB. Keep every
+140 MiB on a sparse filesystem, but a dense copy takes 6.75 GiB. Keep every
 member of a set together. UUIDs, timestamps, generations and physical layouts
 may differ between runs. `SHA256SUMS` covers the images from this run only;
 it does not authenticate images from another source. If generation fails,
@@ -63,9 +64,16 @@ is the device ID, starting at 1. RAID5 and RAID6 are for disposable tests only;
 | Profiles | Images per set | Example |
 | --- | ---: | --- |
 | `snapshot`, `deleted`, `legacy` | 1 | `snapshot.img` |
+| `quota`, `squota` | 1 | `quota.img` |
 | `raid0`, `raid1` | 2 | `raid1-1.img`, `raid1-2.img` |
 | `raid1c3`, `raid5` | 3 | `raid5-1.img` through `raid5-3.img` |
 | `raid10`, `raid1c4`, `raid6` | 4 | `raid6-1.img` through `raid6-4.img` |
+
+Both quota images share a 256 KiB file between `source` and `branch` and
+set referenced and exclusive limits on `limited`. The full quota image
+assigns both branches to `1/7` and waits for a rescan. The group counts
+the shared file once. The simple quota image charges it only to its creator.
+Compare the Rust results with `btrfs qgroup show --raw -pcre` in each log.
 
 Every RAID root (ID 5) contains `hello.txt` (`hello\n`) and `payload.bin`.
 The latter contains exactly 1,048,576 bytes: for each integer from 0 through

@@ -314,6 +314,7 @@ impl Mount {
     }
 
     readers! {
+        quotas() -> Option<crate::Quotas>;
         metadata(id: InodeId) -> Metadata;
         lookup(parent: InodeId, name: &[u8]) -> InodeId;
         entries(parent: InodeId) -> Vec<Entry>;

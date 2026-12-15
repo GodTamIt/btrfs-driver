@@ -357,6 +357,11 @@ impl Store {
         })
     }
 
+    /// The root tree and committed generation for filesystem-wide indexes.
+    pub(crate) fn root_tree(&self) -> (&Tree, u64) {
+        (&self.roots, self.roots.0.generation)
+    }
+
     /// Filesystem and chunk-tree UUIDs verified on every block of a writable
     /// generation. A recovery reader must never supply a publication identity.
     pub(crate) fn writable_identity(&self) -> Result<([u8; 16], [u8; 16])> {
@@ -610,7 +615,8 @@ impl Tree {
         }
         let item = RootItem::read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
         if item.generation.get() > self.0.generation
-            || item.refs.get() == 0
+            // Format-time quota roots can have zero recorded references.
+            || item.refs.get() == 0 && owner != btrfs_diskformat::constants::QUOTA_TREE_OBJECTID
             || offset > item.generation.get()
             || offset != 0 && (item.parent_uuid == [0; 16] || offset != item.otransid.get())
         {
