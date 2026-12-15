@@ -15,13 +15,16 @@ use crate::Error;
 const DIRECT: u8 = KeyType::ExtentDataRef as u8;
 const SHARED: u8 = KeyType::SharedDataRef as u8;
 const TREE: u8 = KeyType::TreeBlockRef as u8;
+const PARENT: u8 = KeyType::SharedBlockRef as u8;
 
 /// Validates both encodings without inferring missing edges from the file
 /// trees. The caller still compares all counts, identities and header bytes
 /// with the independently reconstructed physical graph.
 pub(in crate::transaction) fn normalize(disk: &mut Records) -> Result<()> {
     let keyed: Vec<_> = disk
-        .extract_if(.., |key, _| matches!(key.1, DIRECT | SHARED | TREE))
+        .extract_if(.., |key, _| {
+            matches!(key.1, DIRECT | SHARED | TREE | PARENT)
+        })
         .collect();
     for group in keyed.chunk_by(|a, b| a.0.0 == b.0.0) {
         if group.len() > MAX_DIRECT {
@@ -43,10 +46,10 @@ pub(in crate::transaction) fn normalize(disk: &mut Records) -> Result<()> {
                     let (entry, rest) = tail.split_at_checked(REFERENCE).ok_or(Error::Corrupt)?;
                     (DIRECT, hash(&reference(entry)?), &entry[1..], rest)
                 }
-                kind @ (TREE | SHARED) => {
+                kind @ (TREE | PARENT | SHARED) => {
                     let (header, tail) = ExtentInlineRefHeader::try_read_from_prefix(tail)
                         .map_err(|_| Error::Corrupt)?;
-                    let size = if kind == TREE {
+                    let size = if kind != SHARED {
                         0
                     } else {
                         size_of::<SharedDataRef>()
@@ -71,7 +74,7 @@ pub(in crate::transaction) fn normalize(disk: &mut Records) -> Result<()> {
                     }
                 }
                 SHARED if body.len() == size_of::<SharedDataRef>() => (),
-                TREE if body.is_empty() => (),
+                TREE | PARENT if body.is_empty() => (),
                 _ => return Err(Error::Corrupt.into()),
             }
             edges.push(((kind, Reverse(offset)), body.as_slice()));

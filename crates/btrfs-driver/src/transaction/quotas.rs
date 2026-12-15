@@ -16,7 +16,7 @@ use super::{
     Result, Transaction, WriteError,
     allocation::Allocation,
     reflink,
-    shared::Leaves,
+    shared::Blocks,
     subvolumes::filesystem,
     trees::{Leaf, Records, TreeImage},
 };
@@ -97,7 +97,7 @@ impl Counters {
         &mut self,
         live: &Allocation,
         node: u64,
-        shared: Option<&Leaves>,
+        shared: Option<&Blocks>,
         simple: Option<&simple::Owners>,
     ) -> Result<()> {
         let mut roots = BTreeSet::new();
@@ -204,7 +204,7 @@ impl Accounting {
         roots: &BTreeMap<u64, Order>,
         live: &Allocation,
         disk: &mut Records,
-        shared: &Leaves,
+        shared: &Blocks,
     ) -> Result<Self> {
         let generation = sb.generation.get();
         let is_simple = sb.incompat_flags.get() & IncompatFlags::SIMPLE_QUOTA.bits() != 0;

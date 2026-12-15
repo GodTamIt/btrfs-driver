@@ -61,7 +61,10 @@ struct Expected {
 }
 
 enum Block {
-    Node(Box<[KeyPointer]>),
+    Node {
+        owner: u64,
+        pointers: Box<[KeyPointer]>,
+    },
     Leaf {
         owner: u64,
         items: Box<[Item]>,
@@ -168,7 +171,10 @@ impl Expected {
                 }
                 pointers.push(pointer);
             }
-            Ok(Block::Node(pointers.into_boxed_slice()))
+            Ok(Block::Node {
+                owner,
+                pointers: pointers.into_boxed_slice(),
+            })
         } else {
             let mut items = Vec::new();
             let mut rest = body;
@@ -543,19 +549,6 @@ impl OriginalLeaf {
         order(self.pointer.key)
     }
 
-    /// The on-disk owner can be an ancestor, not the tree we walked. Use
-    /// the actual inclusive key bounds, not the parent's separator interval.
-    pub(crate) fn identity(&self) -> Result<(u64, Order, Order)> {
-        let Block::Leaf { owner, items, .. } = &*self.block else {
-            return Err(Error::Corrupt);
-        };
-        Ok((
-            *owner,
-            self.first(),
-            order(items.last().ok_or(Error::Corrupt)?.key),
-        ))
-    }
-
     /// Compares a complete proposed replacement, including item order.
     pub(crate) fn matches<'a>(
         &self,
@@ -577,10 +570,27 @@ impl OriginalLeaf {
     }
 }
 
+/// One physical edge visited in a verified tree walk. The block may be
+/// reached from several roots through the same parent.
+pub(crate) struct TreeBlock {
+    /// Logical start of the metadata allocation.
+    pub(crate) addr: Logical,
+    /// Generation verified against the parent pointer or root item.
+    pub(crate) generation: u64,
+    /// Distance from the leaves.
+    pub(crate) level: u8,
+    /// Owner stored in the header, which can be an ancestor of this tree.
+    pub(crate) owner: u64,
+    /// Physical parent, absent only for the tree root.
+    pub(crate) parent: Option<Logical>,
+    /// Actual inclusive key bounds for nonempty leaves, not separators.
+    pub(crate) bounds: Option<(Order, Order)>,
+}
+
 /// The metadata allocations reached by a complete, verified tree walk.
 pub(crate) struct Inventory {
-    /// Address, generation and level for each direct metadata reference.
-    pub(crate) blocks: Vec<(Logical, u64, u8)>,
+    /// One entry for each block in this tree, including the root.
+    pub(crate) blocks: Vec<TreeBlock>,
     /// Verified child leaves in key order when requested for path copying.
     pub(crate) leaves: Vec<OriginalLeaf>,
 }
@@ -704,22 +714,39 @@ impl Tree {
             if blocks.len() >= limit {
                 return Err(Error::Unsupported);
             }
-            blocks.push((expected.addr, expected.generation, expected.level));
             let block = store.block(expected.clone()).await?;
+            let (owner, bounds) = match &*block {
+                Block::Node { owner, .. } => (*owner, None),
+                Block::Leaf { owner, items, .. } => (
+                    *owner,
+                    items
+                        .first()
+                        .zip(items.last())
+                        .map(|(first, last)| (order(first.key), order(last.key))),
+                ),
+            };
+            blocks.push(TreeBlock {
+                addr: expected.addr,
+                generation: expected.generation,
+                level: expected.level,
+                owner,
+                parent: pointer.map(|(parent, _)| parent),
+                bounds,
+            });
             match &*block {
-                Block::Node(pointers) => {
+                Block::Node { pointers, .. } => {
                     if blocks.len() + pending.len() + pointers.len() > limit {
                         return Err(Error::Unsupported);
                     }
                     for (i, &pointer) in pointers.iter().enumerate().rev() {
-                        pending.push((expected.child(pointers, i), Some(pointer)));
+                        pending.push((expected.child(pointers, i), Some((expected.addr, pointer))));
                     }
                 }
                 Block::Leaf { items, body, .. } => {
                     for item in items {
                         visit(order(item.key), &body[payload_range(item)])?;
                     }
-                    if retain && let Some(pointer) = pointer {
+                    if retain && let Some((_, pointer)) = pointer {
                         leaves.push(OriginalLeaf { pointer, block });
                     }
                 }
@@ -750,7 +777,7 @@ impl Tree {
         loop {
             let block = store.block(expected.clone()).await?;
             match &*block {
-                Block::Node(pointers) => {
+                Block::Node { pointers, .. } => {
                     let limit = pointers.partition_point(|p| order(p.key) <= key);
                     if limit == 0 {
                         return Ok(None);
@@ -815,7 +842,7 @@ impl Tree {
     ) -> Result<bool> {
         let block = store.block(expected.clone()).await?;
         match &*block {
-            Block::Node(pointers) => {
+            Block::Node { pointers, .. } => {
                 let first = pointers
                     .partition_point(|p| order(p.key) <= start)
                     .saturating_sub(1);

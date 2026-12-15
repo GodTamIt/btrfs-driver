@@ -1,6 +1,6 @@
-//! A shared leaf contributes its data references once, even when several
-//! filesystem trees point at it. Verify that physical view before replacing
-//! it with private leaves and one set of direct references per tree.
+//! A physical parent contributes its outgoing references once, even when
+//! several roots reach it. Verify that graph before replacing shared paths
+//! with private blocks and one set of direct references per tree.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,44 +19,45 @@ use super::{
 use crate::{
     Error,
     storage::Logical,
-    tree::{Order, OriginalLeaf},
+    tree::{Order, TreeBlock},
 };
 
 struct Owners {
     header_owner: u64,
-    first: Order,
-    last: Order,
+    bounds: Option<(Order, Order)>,
     generation: u64,
+    level: u8,
     trees: BTreeSet<u64>,
+    parents: BTreeSet<Logical>,
 }
 
-/// Incoming root references for non-root filesystem leaves. Internal nodes
-/// must still be private, so every incoming edge has a distinct tree ID.
+/// Distinguish the roots that reach a block (for quota accounting) from
+/// the distinct immediate parents that own its physical backreferences.
 #[derive(Default)]
-pub(super) struct Leaves(BTreeMap<Logical, Owners>);
+pub(super) struct Blocks(BTreeMap<Logical, Owners>);
 
-impl Leaves {
-    pub(super) fn record(&mut self, tree: u64, leaves: &[OriginalLeaf]) -> Result<()> {
-        for leaf in leaves {
-            let address = Logical(leaf.pointer.block_pointer.get());
-            let generation = leaf.pointer.generation.get();
-            let (header_owner, first, last) = leaf.identity()?;
-            let owners = self.0.entry(address).or_insert_with(|| Owners {
-                header_owner,
-                first,
-                last,
-                generation,
+impl Blocks {
+    pub(super) fn record(&mut self, tree: u64, blocks: &[TreeBlock]) -> Result<()> {
+        for block in blocks {
+            let owners = self.0.entry(block.addr).or_insert_with(|| Owners {
+                header_owner: block.owner,
+                bounds: block.bounds,
+                generation: block.generation,
+                level: block.level,
                 trees: BTreeSet::new(),
+                parents: BTreeSet::new(),
             });
-            if (
-                owners.header_owner,
-                owners.first,
-                owners.last,
-                owners.generation,
-            ) != (header_owner, first, last, generation)
+            if owners.header_owner != block.owner
+                || owners.bounds != block.bounds
+                || owners.generation != block.generation
+                || owners.level != block.level
+                || !owners.trees.is_empty() && (block.parent.is_none() || owners.parents.is_empty())
                 || !owners.trees.insert(tree)
             {
                 return Err(Error::Corrupt.into());
+            }
+            if let Some(parent) = block.parent {
+                owners.parents.insert(parent);
             }
         }
         Ok(())
@@ -76,6 +77,28 @@ impl Leaves {
             .is_some_and(|owners| owners.trees.len() > 1 && owners.trees.contains(&tree))
     }
 
+    /// FULL_BACKREF controls outgoing edges. Resolve it for every parent
+    /// before projecting a child, independent of physical address order.
+    fn full_blocks(&self, disk: &Records) -> Result<BTreeSet<Logical>> {
+        let mut full_blocks = BTreeSet::new();
+        for (&addr, owners) in &self.0 {
+            let key = (addr.0, KeyType::MetadataItem as u8, u64::from(owners.level));
+            let bytes = disk.get(&key).ok_or(Error::Corrupt)?;
+            let (header, _) = ExtentItem::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+            // diskformat 38a9f5e reports FULL_BACKREF one bit low. The Linux
+            // snapshot and deleted-source fixtures both encode 0x102. Only
+            // accept this exact combination; never emit it on publication.
+            if header.flags.get() == 0x102 && !owners.parents.is_empty() {
+                full_blocks.insert(addr);
+            } else if header.flags.get() != ExtentFlags::TREE_BLOCK.bits()
+                || !owners.trees.contains(&owners.header_owner)
+            {
+                return Err(WriteError::Unsupported);
+            }
+        }
+        Ok(full_blocks)
+    }
+
     /// Substitute the normalized record only after comparing every byte of
     /// the physical one. The ordinary full-index comparison still checks all
     /// unrelated references, extra items, free ranges and block group usage.
@@ -87,34 +110,44 @@ impl Leaves {
     ) -> Result<BTreeSet<u64>> {
         let mut rewrite = BTreeSet::new();
         let mut data = PhysicalData::default();
-        for (addr, owners) in self.0 {
-            let key = (addr.0, KeyType::MetadataItem as u8, 0);
-            let bytes = disk.get_mut(&key).ok_or(Error::Corrupt)?;
-            let (header, _) = ExtentItem::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
-            // diskformat 38a9f5e reports FULL_BACKREF one bit low. The Linux
-            // snapshot and deleted-source fixtures both encode 0x102. Only
-            // accept this exact combination; never emit it on publication.
-            let full = match header.flags.get() {
-                flags if flags == ExtentFlags::TREE_BLOCK.bits() => false,
-                0x102 => true,
-                _ => return Err(WriteError::Unsupported),
-            };
-            if !full && !owners.trees.contains(&owners.header_owner) {
-                return Err(WriteError::Unsupported);
-            }
-            if !full && owners.trees.len() == 1 {
+        let full_blocks = self.full_blocks(disk)?;
+        for (&addr, owners) in &self.0 {
+            let full = full_blocks.contains(&addr);
+            if !full && owners.trees.len() == 1 && owners.parents.is_disjoint(&full_blocks) {
                 continue;
             }
+            let key = (addr.0, KeyType::MetadataItem as u8, u64::from(owners.level));
+            let bytes = disk.get_mut(&key).ok_or(Error::Corrupt)?;
+            let (header, _) = ExtentItem::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
             let item = ExtentItem {
                 generation: owners.generation.into(),
-                refs: (owners.trees.len() as u64).into(),
+                refs: (owners.parents.len() as u64).into(),
                 flags: header.flags,
             };
             let mut expected = item.as_bytes().to_vec();
-            for &tree in owners.trees.iter().rev() {
+            let mut direct = BTreeSet::new();
+            for parent in owners.parents.difference(&full_blocks) {
+                let owner = self.header_owner(*parent).ok_or(Error::Corrupt)?;
+                if !direct.insert(owner) {
+                    return Err(Error::Corrupt.into());
+                }
+            }
+            for tree in direct.into_iter().rev() {
                 let backref = ExtentInlineRefHeader {
                     ref_type: ExtentInlineRefType::TreeBlockRef,
                     offset: tree.into(),
+                };
+                expected.extend_from_slice(backref.as_bytes());
+            }
+            for parent in owners
+                .parents
+                .iter()
+                .rev()
+                .filter(|p| full_blocks.contains(p))
+            {
+                let backref = ExtentInlineRefHeader {
+                    ref_type: ExtentInlineRefType::SharedBlockRef,
+                    offset: parent.0.into(),
                 };
                 expected.extend_from_slice(backref.as_bytes());
             }
@@ -123,11 +156,14 @@ impl Leaves {
             }
             bytes.clone_from(live.extents.get(&key).ok_or(Error::Corrupt)?);
             rewrite.extend(&owners.trees);
+            let Some((first, last)) = owners.bounds else {
+                continue;
+            };
             let first_tree = owners.trees.first().ok_or(Error::Corrupt)?;
             for (&(inode, kind, offset), bytes) in files
                 .get(first_tree)
                 .ok_or(Error::Corrupt)?
-                .range(owners.first..=owners.last)
+                .range(first..=last)
             {
                 if kind != KeyType::ExtentData as u8 {
                     continue;

@@ -16,7 +16,7 @@ use crate::{
     Error, ReadDevice, SuperblockLocation,
     members::DeviceId,
     storage::Logical,
-    tree::{Inventory, Order, OriginalLeaf, Store, Tree},
+    tree::{Inventory, Order, OriginalLeaf, Store, Tree, TreeBlock},
 };
 
 /// Bound the complete verified walk as well as the planned replacement.
@@ -55,6 +55,16 @@ pub(super) struct Catalog {
     pub(super) no_holes: bool,
     /// Compression features already advertised by all superblocks.
     pub(super) compression: IncompatFlags,
+}
+
+impl TreeBlock {
+    fn extent_key(&self) -> Order {
+        (
+            self.addr.0,
+            KeyType::MetadataItem as u8,
+            u64::from(self.level),
+        )
+    }
 }
 
 impl Catalog {
@@ -162,15 +172,25 @@ impl Catalog {
         }
         let mut live = Allocation::default();
         let mut retired = Vec::new();
-        for (addr, generation, level) in inventory.blocks {
-            live.metadata(addr, ROOT_TREE_OBJECTID, generation, level)?;
-            retired.push((addr.0, KeyType::MetadataItem as u8, u64::from(level)));
+        for block in inventory.blocks {
+            live.metadata(
+                block.addr,
+                ROOT_TREE_OBJECTID,
+                block.generation,
+                block.level,
+            )?;
+            retired.push(block.extent_key());
         }
         let (chunks, inventory) = items(&Tree::chunks(sb), store, false).await?;
         let mut physical_blocks = Vec::new();
-        for (addr, generation, level) in inventory.blocks {
-            live.metadata(addr, CHUNK_TREE_OBJECTID, generation, level)?;
-            physical_blocks.push((addr.0, KeyType::MetadataItem as u8, u64::from(level)));
+        for block in inventory.blocks {
+            live.metadata(
+                block.addr,
+                CHUNK_TREE_OBJECTID,
+                block.generation,
+                block.level,
+            )?;
+            physical_blocks.push(block.extent_key());
         }
         let mut trees = BTreeMap::new();
         let mut original = BTreeMap::new();
@@ -178,7 +198,7 @@ impl Catalog {
         let mut keys = BTreeMap::new();
         let mut pinned = BTreeMap::<u64, Vec<Order>>::new();
         let mut fs_blocks = 0usize;
-        let mut uses = super::shared::Leaves::default();
+        let mut uses = super::shared::Blocks::default();
         for &(owner, kind, offset) in roots.keys() {
             if kind != KeyType::RootItem as u8 {
                 let supported = match KeyType::try_from(kind) {
@@ -240,26 +260,25 @@ impl Catalog {
                 return Err(WriteError::Unsupported);
             }
             let retain = owner == selected || owner == CSUM_TREE_OBJECTID;
-            let (records, Inventory { blocks, leaves }) =
-                items(&tree, store, retain || filesystem(owner)).await?;
+            let (records, Inventory { blocks, leaves }) = items(&tree, store, retain).await?;
             if item.bytes_used.get() != node * blocks.len() as u64 {
                 return Err(WriteError::Unsupported);
             }
             if filesystem(owner) {
-                uses.record(owner, &leaves)?;
+                uses.record(owner, &blocks)?;
                 fs_blocks += blocks.len();
                 if fs_blocks > super::subvolumes::MAX_FS_BLOCKS {
                     return Err(WriteError::Unsupported);
                 }
             }
-            for (addr, generation, level) in blocks {
-                let key = (addr.0, KeyType::MetadataItem as u8, u64::from(level));
+            for block in blocks {
+                let key = block.extent_key();
                 if live.extents.contains_key(&key) {
-                    if level != 0 || !uses.shared(addr, owner) {
+                    if !uses.shared(block.addr, owner) {
                         return Err(WriteError::Unsupported);
                     }
                 } else {
-                    live.metadata(addr, owner, generation, level)?;
+                    live.metadata(block.addr, owner, block.generation, block.level)?;
                 }
                 if mutable {
                     retired.push(key);

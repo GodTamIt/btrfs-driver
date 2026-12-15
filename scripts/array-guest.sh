@@ -250,7 +250,7 @@ if [ "$profile" = fuse-subvolume ]; then
     yes 'snapshot bytes' | head -c 131072 > /original
     cp /original /mnt/source/data
     mkdir /mnt/source/files
-    for i in $(seq 1 48); do
+    for i in $(seq 1 330); do
         printf '%01200d' "$i" > "/mnt/source/files/$i"
     done
     cp /original /mnt/source/other
@@ -263,10 +263,12 @@ if [ "$profile" = fuse-subvolume ]; then
     btrfs subvolume set-default "$branch" /mnt
     umount /mnt
     btrfs inspect-internal dump-tree -t extent /dev/vda > /before
-    grep 'shared data backref parent' /before
+    grep -m1 'shared block backref parent' /before
+    grep -m1 'shared data backref parent' /before
     if btrfs-fuse --write /dev/vda /mnt "$protected"; then exit 1; fi
     start_fuse /dev/vda
     cmp /original /mnt/data
+    printf 'private' > /mnt/files/309
     printf 'edited' | dd of=/mnt/data bs=1 seek=4094 conv=notrunc,fsync
     printf branch > /mnt/name
     umount /mnt
@@ -299,6 +301,9 @@ if [ "$profile" = fuse-subvolume ]; then
     [ "$(stat -c %t:%T /mnt/character)" = 1ff:1001 ]
     [ "$(stat -c %t:%T /mnt/block)" = 1ff:1002 ]
     cmp /original /mnt/protected/other
+    [ "$(cat /mnt/branch/files/309)" = private ]
+    [ "$(cat /mnt/protected/files/309)" = "$(printf '%01200d' 309)" ]
+    cmp /mnt/source/files/309 /mnt/protected/files/309
     cmp /original /mnt/branch/other
     cmp /original /mnt/source/other
     [ "$(cat /mnt/deep/170)" = changed ]

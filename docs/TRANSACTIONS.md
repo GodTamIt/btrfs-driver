@@ -130,13 +130,14 @@ and removals before snapshotting the selected tree. The source cannot
 contain unwritten reservations. New trees have a separate 8 MiB staging
 budget for serialized items and require fewer than 256 existing roots.
 
-When Linux snapshots share leaves, the first mutation repacks the affected
-trees into private metadata blocks. It checks the physical leaf and data
-references first, including parent-address references left by a deleted
-source. This may require extra metadata space even for a small edit. An
+When Linux snapshots share internal nodes or leaves, the first mutation
+repacks the affected trees into private metadata blocks. Before writing,
+the driver checks the incoming edges of each block against its physical
+parents. A shared parent contributes only one edge to a child, even when
+several trees reach the parent. Quota accounting still considers all those
+trees. The driver also verifies references left by a deleted source. This may require extra metadata space even for a small edit. An
 unchanged read-only sibling retains its contents, UUID and change time.
-Root references to shared leaves and parent-address references to data may
-be inline or keyed. Shared internal nodes remain unsupported.
+Both root and parent-address references may be inline or keyed.
 
 These management operations are Rust APIs,
 not Linux Btrfs ioctls on the FUSE mount.
@@ -274,7 +275,7 @@ comparison and publication. FUSE does not implement `FIDEDUPERANGE`.
 direct parents in both full and simple mode. A fixed-credential reader cannot
 inspect the filesystem-wide quota tree. A missing tree returns `None`.
 Check `consistent` before relying on a report. A writable open also recomputes
-the full accounting from the verified extent graph, including shared leaves,
+the full accounting from the verified extent graph, including shared nodes and leaves,
 and requires exact agreement. Active rescans, inconsistent counters and
 unsupported limit flags prevent a writable open.
 
@@ -380,8 +381,8 @@ applies the caller's umask only when there is no template.
 
 - Supply a device or image exactly the size of the formatted member, with at
   least two matching valid superblocks. A pending log prevents opening.
-- Use clean filesystem trees without shared internal nodes,
-  writable received roots or relocation in progress. [Received roots](REPLICATION.md)
+- Use clean filesystem trees without writable received roots or relocation
+  in progress. [Received roots](REPLICATION.md)
   must be read-only with unique received UUIDs. Both legacy and skinny metadata
   extents are supported, including retained legacy records after an upgrade.
   Use a valid free space tree or a filesystem with the space cache disabled.
