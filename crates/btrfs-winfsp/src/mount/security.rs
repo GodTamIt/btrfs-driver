@@ -290,6 +290,7 @@ mod tests {
             ))?)),
             lookups: None,
             host_cache: false,
+            buffered: false,
         };
         let file = server
             .volume

@@ -169,7 +169,7 @@ impl Trial {
             }
         }
         self.report("enumerate", 32, 0, elapsed);
-        if self.mode == "writable" {
+        if matches!(self.mode, "writable" | "buffered") {
             self.overwrite(root, &expected[..4 * MIB])?;
         } else {
             let Err(error) = File::options().write(true).open(&path) else {

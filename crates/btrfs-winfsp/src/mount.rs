@@ -143,6 +143,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         mappings,
         lookups: (cache != ReadCache::Off).then(Lookups::default),
         host_cache,
+        buffered: args.buffered,
     };
     let mut host = FileSystemHost::<Btrfs>::new_async(params, context)?;
     host.mount(point)
@@ -178,6 +179,7 @@ struct Btrfs {
     mappings: Option<Mappings>,
     lookups: Option<Lookups>,
     host_cache: bool,
+    buffered: bool,
 }
 
 /// Links are relative to this directory entry, not to the first path that
@@ -197,6 +199,7 @@ struct Handle {
     token: Option<Arc<()>>,
     access: Access,
     granted: u32,
+    buffered: bool,
     descriptor: Option<Descriptor>,
     directory: DirBuffer,
 }
@@ -208,11 +211,13 @@ impl Handle {
         granted: u32,
         descriptor: Option<Descriptor>,
         token: Option<Arc<()>>,
+        buffered: bool,
     ) -> Self {
         Self {
             node,
             access,
             granted,
+            buffered,
             descriptor,
             token,
             directory: DirBuffer::new(),
@@ -221,6 +226,15 @@ impl Handle {
 }
 
 impl Btrfs {
+    fn buffer_writes(&self, options: u32, access: &Access) -> bool {
+        use windows::Wdk::Storage::FileSystem::{
+            FILE_NO_INTERMEDIATE_BUFFERING, FILE_WRITE_THROUGH,
+        };
+        self.buffered
+            && *access != Access::ReadOnly
+            && options & (FILE_NO_INTERMEDIATE_BUFFERING.0 | FILE_WRITE_THROUGH.0) == 0
+    }
+
     /// Bypass write-back and stale reads even on a second, read-only handle.
     fn disable_cache(&self) -> Result<()> {
         // SAFETY: Open and Create run synchronously on the dispatcher thread and
@@ -443,7 +457,15 @@ impl FileSystemContext for Btrfs {
             .map(|state| state.open(node.id, name))
             .transpose()?;
         *info.as_mut() = node.info.clone();
-        Ok(Handle::new(node, access, granted_access, descriptor, token))
+        let buffered = self.buffer_writes(options, &access);
+        Ok(Handle::new(
+            node,
+            access,
+            granted_access,
+            descriptor,
+            token,
+            buffered,
+        ))
     }
 
     fn close(&self, handle: Handle) {
@@ -608,9 +630,14 @@ impl FileSystemContext for Btrfs {
         if kind == Kind::File {
             self.disable_cache()?;
         }
-        let handle = self
-            .runtime
-            .block_on(self.create_node(name, kind, access, granted_access))?;
+        let buffered = self.buffer_writes(options, &access);
+        let handle = self.runtime.block_on(self.create_node(
+            name,
+            kind,
+            access,
+            granted_access,
+            buffered,
+        ))?;
         *info.as_mut() = handle.node.info.clone();
         Ok(handle)
     }
@@ -621,11 +648,18 @@ impl FileSystemContext for Btrfs {
     }
 
     fn cleanup(&self, handle: &Handle, path: Option<&U16CStr>, flags: u32) {
-        if !self.volume.is_writable() || !FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
+        let delete = FspCleanupFlags::FspCleanupDelete.is_flagged(flags);
+        if !self.volume.is_writable() || !(delete || handle.buffered) {
             return;
         }
         let mut state = self.mutation.blocking_write();
         let result = self.runtime.block_on(async {
+            if handle.buffered {
+                self.volume.sync().await.map_err(write_status)?;
+            }
+            if !delete {
+                return Ok(());
+            }
             let name = match path {
                 Some(path) => literal(path)?,
                 None => state.path(handle)?.to_owned(),
@@ -634,7 +668,7 @@ impl FileSystemContext for Btrfs {
         });
         if let Err(error) = result {
             state.cleanup_error();
-            eprintln!("WinFsp delete cleanup failed: {error}");
+            eprintln!("WinFsp cleanup failed: {error}");
         }
     }
 
@@ -736,9 +770,13 @@ impl AsyncFileSystemContext for Btrfs {
         if !buffer.is_empty() {
             let start = match position {
                 Some(WritePosition::Offset(at)) => Some(at),
-                Some(WritePosition::Append) => {
-                    Some(self.current_info(handle, &state).await?.file_size)
-                }
+                Some(WritePosition::Append) => Some(
+                    self.volume
+                        .staged_metadata(handle.node.id)
+                        .await
+                        .map_err(write_status)?
+                        .size,
+                ),
                 Some(WritePosition::Within(_)) | None => None,
             };
             if let Some(start) = start {
@@ -748,6 +786,30 @@ impl AsyncFileSystemContext for Btrfs {
                         .ok_or(STATUS_FILE_TOO_LARGE)?,
                 )?;
             }
+        }
+        if handle.buffered
+            && let Some(position) = position
+        {
+            let id = handle.node.id;
+            let count = self
+                .volume
+                .write_buffered(id, position, buffer)
+                .await
+                .map_err(write_status)?;
+            // Querying the committed generation here would immediately drain
+            // the batch. WinFsp needs the new EOF for the next request.
+            let meta = self
+                .volume
+                .staged_metadata(id)
+                .await
+                .map_err(write_status)?;
+            *info = self.info(id, meta)?;
+            info.ea_size = state
+                .sizes
+                .get(&id)
+                .copied()
+                .unwrap_or(handle.node.info.ea_size);
+            return Ok(count as u32);
         }
         let count = match position {
             Some(position) => self

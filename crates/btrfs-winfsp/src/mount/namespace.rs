@@ -320,6 +320,7 @@ impl Btrfs {
         kind: Kind,
         access: Access,
         granted: u32,
+        buffered: bool,
     ) -> Result<Handle> {
         let mut state = self.mutation.write().await;
         let (parent, name) = self.parent(&path).await?;
@@ -338,7 +339,14 @@ impl Btrfs {
         let depth = path.split('\\').count();
         let node = self.node(id, parent, depth).await?;
         let token = state.register(id, path);
-        Ok(Handle::new(node, access, granted, None, Some(token)))
+        Ok(Handle::new(
+            node,
+            access,
+            granted,
+            None,
+            Some(token),
+            buffered,
+        ))
     }
 
     /// SetDelete is reversible. Only the final CleanupDelete removes the name.

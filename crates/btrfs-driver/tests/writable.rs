@@ -517,7 +517,11 @@ async fn buffered_writes_share_a_generation_and_flush_before_observation() {
             .await
             .is_err()
     );
-    append(b"second").await.unwrap();
+    mount
+        .write_buffered(alias, WritePosition::Append, b"second")
+        .await
+        .unwrap();
+    assert_eq!(mount.staged_metadata(file).await.unwrap().size, 14);
     assert_eq!(
         mount
             .write_buffered_owned(alias, WritePosition::Within(13), b"!outside".to_vec())

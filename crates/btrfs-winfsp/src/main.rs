@@ -30,6 +30,9 @@ struct Args {
     /// Modify the selected root on exclusive member images or one lockable volume.
     #[arg(long, conflicts_with_all = ["act_as", "identity_map"])]
     write: bool,
+    /// Defer ordinary write publication until a flush, cleanup or read.
+    #[arg(long, requires = "write")]
+    buffered: bool,
     /// Cache policy for unrestricted read-only mounts (default: full).
     #[arg(long, value_enum, conflicts_with_all = ["write", "act_as", "identity_map"])]
     read_cache: Option<ReadCache>,

@@ -54,8 +54,8 @@ separate transaction; a series of writes from an application is not atomic.
 An uncertain publication, cancellation during commit or failed reopen
 fences the mount. Unmount and inspect a copy before proceeding.
 
-`Mount::write_buffered_owned` and FUSE `--write --buffered` opt into deferred
-publication. Appends and constrained writes use the staged size. `Mount::sync`,
+`Mount::write_buffered`, `Mount::write_buffered_owned` and FUSE or WinFsp
+`--write --buffered` opt into deferred publication. Appends and constrained writes use the staged size. `Mount::sync`,
 reading a generation and ordinary changes publish earlier buffered writes
 first. If the next write exceeds the staging budget, the mount publishes
 the batch and retries the request once. Synchronous inodes always commit

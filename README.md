@@ -59,7 +59,7 @@ not a whole physical disk for writing. FSKit uses one writable block resource.
 | Host    | Adapter                                 | Read verification                                              | Write verification                                                     |
 | ------- | --------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------- |
 | macOS   | [FSKit](crates/btrfs-fskit/README.md)   | 🧪 Intel and Apple silicon callbacks and unsigned builds.      | 🧪 Data and metadata via callbacks. Signed mounts unverified. |
-| Windows | [WinFsp](crates/btrfs-winfsp/README.md) | ✅ Image mounts, reparse points, EAs, ACLs and a read-only VHD. | ✅ Image and a locked partition on a disposable VHD.                    |
+| Windows | [WinFsp](crates/btrfs-winfsp/README.md) | ✅ Image mounts, reparse points, EAs, ACLs and a read-only VHD. | ✅ Images, selected RAID1 root and a locked partition on a disposable VHD.                    |
 | Linux   | [FUSE](crates/btrfs-fuse/README.md)     | ✅ Images, arrays, snapshots, ACLs and virtual block devices.   | ✅ Image and virtual block mounts; Linux Btrfs remount.                 |
 
 ✅ Native check passed · 🧪 Partial verification. Callback and build tests
@@ -112,7 +112,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Subvolumes                     | 🟡     | Select and move roots via Rust or FUSE. [Create, delete and change defaults or read-only flags](docs/TRANSACTIONS.md#subvolumes-and-snapshots) via Rust.                          |
 | Snapshots                      | 🟡     | Create snapshots and edit branches with shared internal nodes and leaves, including deleted-source snapshots. Writes privatize affected trees.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Grow and shrink multilevel trees. Support legacy and skinny metadata. Retain unchanged leaves and complete internal branches.                                         |
-| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. Immediate publication by default; optional buffered Rust and FUSE writes. 8 MiB staging budget.                            |
+| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. Immediate publication by default; optional buffered Rust, FUSE and WinFsp writes. 8 MiB staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move, exchange or replace names, link, unlink and remove empty directories. No cross-root moves.                    |
 | Space management               | 🟡     | Handle free-space extents, bitmaps and disabled caches. [Grow data, metadata and mixed groups](docs/TRANSACTIONS.md#chunk-growth) on single devices and arrays.                       |
 | Reflinks and deduplication     | 🟡     | Clone data and reservations via Rust or FUSE `copy_file_range`. Deduplicate via Rust. Inline and keyed references. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |

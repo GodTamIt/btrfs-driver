@@ -52,6 +52,32 @@ fn write_and_reopen() -> Result<()> {
     write::test_mount(edit_and_reopen)
 }
 
+#[test]
+#[ignore = "requires WinFsp, NTFS temporary storage and BTRFS_FIXTURES"]
+fn buffered_cleanup_publishes_the_final_write() -> Result<()> {
+    write::test_mount(|image| {
+        let point = image.with_file_name("mount");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"));
+        command
+            .args(["--write", "--buffered"])
+            .arg(image)
+            .arg(&point);
+        common::mount(command, &point, |root| {
+            write::check_mount(root)?;
+            let path = root.join("buffered");
+            let mut file = fs::File::create_new(&path)?;
+            file.write_all(&[1; 8192])?;
+            file.write_all(&[2; 8192])?;
+            drop(file);
+            let bytes = fs::read(path)?;
+            assert_eq!(bytes.len(), 16384);
+            assert_eq!(bytes[..8192], [1; 8192]);
+            assert_eq!(bytes[8192..], [2; 8192]);
+            Ok(())
+        })
+    })
+}
+
 fn edit_and_reopen(image: &Path) -> Result<()> {
     // WinFsp cannot create hard links or reparse points.
     let runtime = Runtime::new()?;

@@ -44,8 +44,9 @@ pub(super) fn run() -> Result<()> {
     let runtime = Runtime::new()?;
     runtime.block_on(workload::prepare(&seed))?;
     let mut modes = ["off", "lookups", "full"];
+    let mut writes = ["writable", "buffered"];
     for number in 1..=args.trials {
-        for mode in modes.into_iter().chain(["writable"]) {
+        for mode in modes.into_iter().chain(writes) {
             let trial = Trial { number, mode };
             let image = temp.path().join("trial.img");
             copy(&seed, &image)?;
@@ -54,7 +55,7 @@ pub(super) fn run() -> Result<()> {
                 // Never recurse into a directory that may still be attached.
                 return Err(format!("{error}; retained {}", temp.keep().display()).into());
             }
-            if mode == "writable" {
+            if writes.contains(&mode) {
                 runtime.block_on(workload::verify(&image))?;
             } else {
                 unchanged(&seed, &image)?;
@@ -63,6 +64,7 @@ pub(super) fn run() -> Result<()> {
             println!("VERIFIED trial={number} mode={mode}");
         }
         modes.reverse();
+        writes.reverse();
     }
     check_images(&fixtures)?;
     println!("VERIFIED winfsp-bench trials={}", args.trials);
@@ -137,8 +139,11 @@ impl Trial {
     /// Bound startup, blocked client I/O and shutdown from outside the mount.
     fn mount(self, server: &Path, image: &Path, point: &Path) -> Result<()> {
         let mut command = Command::new(server);
-        if self.mode == "writable" {
+        if matches!(self.mode, "writable" | "buffered") {
             command.arg("--write");
+            if self.mode == "buffered" {
+                command.arg("--buffered");
+            }
         } else {
             command.args(["--read-cache", self.mode]);
         }

@@ -88,7 +88,7 @@ including writers on other hosts. See [transaction limits](../../docs/TRANSACTIO
 Create or open a regular file to overwrite bytes, append, truncate or extend
 it. Immutable files appear read-only. For append-only files, request
 `FILE_APPEND_DATA` without `FILE_WRITE_DATA`; the driver resolves EOF under
-the writer lock. Extensions read as zeros until written. The driver commits each data
+the writer lock. Extensions read as zeros until written. By default the driver commits each data
 change before reporting success and updates the modification and change
 times. WinFsp bypasses the file cache on these mounts. File and volume flushes
 check durability. On Enter or EOF the host drains pending requests and checks
@@ -132,6 +132,17 @@ logical data bytes in existing chunks.
 Directory enumeration retains one listing per open handle. Resuming a scan
 returns the original entries and sizes. Restart the scan or open the directory
 again to see updated sizes and timestamps.
+
+### Buffered writes
+
+`--write --buffered` lets ordinary file writes share a driver transaction.
+The driver reports staged lengths to WinFsp, finalizing timestamps on commit.
+Windows file caching remains disabled. Write-through and unbuffered handles
+and synchronous inodes still commit each write. Reads, metadata queries,
+other mutations, flushes and writable handle cleanup drain pending changes.
+**Call `FlushFileBuffers` and check the result** before relying on stored
+data. A successful buffered write can be lost on process exit. Cleanup has
+no error result; a failed flush disables further I/O and fails unmount.
 
 ## Symbolic links
 

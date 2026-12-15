@@ -91,7 +91,7 @@ impl XattrMode {
 /// media only. Writable access is privileged and uses no translated identity.
 ///
 /// Each read holds one committed generation until it returns. Except for
-/// [`Self::write_buffered_owned`], a successful mutation is durable before
+/// buffered writes, a successful mutation is durable before
 /// returning. Subsequent reads see it through existing handles. Removing the last name invalidates
 /// the handle unless a retained file is still open. Use [`Self::retain_file`]
 /// and [`Self::retain_directory`] to order opens against removal. An uncertain
@@ -554,6 +554,45 @@ impl Mount {
         position: WritePosition,
         bytes: Vec<u8>,
     ) -> std::result::Result<usize, WriteError> {
+        self.buffer(id, position, Cow::Owned(bytes)).await
+    }
+
+    /// Stages borrowed bytes under the same durability contract as
+    /// [`Self::write_buffered_owned`]. Call [`Self::sync`] before unmount.
+    ///
+    /// # Errors
+    /// See [`Self::write_buffered_owned`], including deferred errors.
+    pub async fn write_buffered(
+        &self,
+        id: InodeId,
+        position: WritePosition,
+        bytes: &[u8],
+    ) -> std::result::Result<usize, WriteError> {
+        self.buffer(id, position, Cow::Borrowed(bytes)).await
+    }
+
+    /// Reports the writer's current length and planned allocation without
+    /// flushing a buffered write. Data timestamps are finalized at commit.
+    /// Use [`Self::metadata`] to obtain committed attributes instead.
+    ///
+    /// # Errors
+    /// Rejects read-only or fenced mounts and handles outside the editable
+    /// tree. See [`Transaction::metadata`].
+    pub async fn staged_metadata(&self, id: InodeId) -> std::result::Result<Metadata, WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let state = writer.transaction.lock().await;
+        state
+            .as_ref()
+            .ok_or(WriteError::Indeterminate)?
+            .metadata(id)
+    }
+
+    async fn buffer(
+        &self,
+        id: InodeId,
+        position: WritePosition,
+        bytes: Cow<'_, [u8]>,
+    ) -> std::result::Result<usize, WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let mut state = writer.transaction.lock().await;
         let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
@@ -565,12 +604,12 @@ impl Mount {
                 Err(WriteError::NoSpace) => {
                     self.publish(writer, &mut state).await?;
                     let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
-                    Self::place(tx, id, position, Cow::Owned(bytes)).await?
+                    Self::place(tx, id, position, bytes).await?
                 }
                 result => result?,
             }
         } else {
-            Self::place(tx, id, position, Cow::Owned(bytes)).await?
+            Self::place(tx, id, position, bytes).await?
         };
         if count != 0 {
             if sync {
