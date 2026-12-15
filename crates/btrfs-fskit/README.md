@@ -333,11 +333,15 @@ through close or failed open. The writable open takes a retained context and
 releases it after the final callback, even on failure. Shutdown stops admission
 and waits for outstanding requests and callback ownership to drain.
 
-All block I/O uses [FSKit's buffer cache](https://developer.apple.com/documentation/fskit/fsblockdeviceresource).
-The cache keys buffers by offset alone. Probes and mounted operations therefore
-use the same aligned 4096-byte ranges with `metadataRead` and synchronous
-`metadataWrite`, never overlapping differently sized buffers or mixing direct
-I/O with cached I/O. Each driver barrier calls synchronous `metadataFlush()`;
+[FSKit](https://developer.apple.com/documentation/fskit/fsblockdeviceresource)
+requires disjoint direct and cached ranges. The bridge freezes this partition
+at open. Dedicated data chunks use synchronous `read` and `write` for the
+whole device request. A short transfer fails without a cached retry. The
+driver still checks sector checksums and decodes compressed extents. Probes,
+superblock stripes, metadata, mixed groups and chunks added during the mount
+use `metadataRead` and synchronous `metadataWrite` on aligned 4096-byte
+blocks because the buffer cache keys by offset, not length.
+Each driver barrier calls synchronous `metadataFlush()`;
 the extension neither treats a successful direct write as a flush nor has a
 separate hardware-cache flush interface.
 

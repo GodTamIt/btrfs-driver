@@ -67,6 +67,42 @@ fn shared_allocations(image: &Path, references: u64) -> usize {
 }
 
 #[tokio::test]
+async fn direct_ranges_cover_both_data_copies_but_no_mixed_groups_or_superblocks() {
+    use std::os::unix::fs::FileExt;
+    let (_dir, image) = fixture(&["-d", "dup", "-s", "4096"]);
+    let volume = Volume::open_image(&image).await.unwrap();
+    let regions = volume.dedicated_data_ranges();
+    assert!(regions.windows(2).all(|pair| pair[0].end <= pair[1].start));
+    let file = File::open(image).unwrap();
+    for sb in btrfs_driver::SuperblockLocation::candidates(file.metadata().unwrap().len()) {
+        assert!(
+            !regions
+                .iter()
+                .any(|range| range.contains(&sb.byte_offset()))
+        );
+    }
+    let mut copies = 0;
+    let mut buf = vec![0; 128 << 10];
+    for range in regions {
+        let end = range.end;
+        for at in range.step_by(buf.len()) {
+            let n = buf.len().min((end - at) as usize);
+            file.read_exact_at(&mut buf[..n], at).unwrap();
+            copies += buf[..n]
+                .as_chunks::<4096>()
+                .0
+                .iter()
+                .filter(|sector| **sector == [7; 4096])
+                .count();
+        }
+    }
+    assert_eq!(copies, 2 * (20000 / 4096));
+    let (_dir, image) = fixture(&["-M", "-d", "dup", "-s", "4096", "-n", "4096"]);
+    let volume = Volume::open_image(image).await.unwrap();
+    assert!(volume.dedicated_data_ranges().is_empty());
+}
+
+#[tokio::test]
 async fn lightweight_uuid_changes_preserve_tree_identity_across_publication_and_recovery() {
     use std::os::unix::fs::FileExt;
 

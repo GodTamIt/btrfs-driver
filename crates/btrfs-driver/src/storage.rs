@@ -304,6 +304,40 @@ impl Storage {
                 .all(|(addr, mapping)| self.chunks.ranges.get(addr) == Some(mapping))
     }
 
+    /// Physical byte ranges reserved exclusively for file data on a unary
+    /// device. Exclude the superblock stripes even when a chunk spans them.
+    pub(crate) fn data_regions(&self) -> Vec<Range<u64>> {
+        let mut regions = Vec::new();
+        if self.members.len() != 1 {
+            return regions;
+        }
+        for (&start, map) in &self.chunks.ranges {
+            if map.allocation != AllocationType::DATA.bits() {
+                continue;
+            }
+            let span = (map.end - start.0) / map.layout.data as u64;
+            for stripe in &map.stripes {
+                let mut from = stripe.offset;
+                let end = from + span;
+                for location in SuperblockLocation::candidates(u64::MAX) {
+                    let at = location.byte_offset();
+                    if at >= end {
+                        break;
+                    }
+                    if from < at {
+                        regions.push(from..at);
+                    }
+                    from = from.max(at + 65536);
+                }
+                if from < end {
+                    regions.push(from..end);
+                }
+            }
+        }
+        regions.sort_unstable_by_key(|r| r.start);
+        regions
+    }
+
     /// Enumerates logical groups with the original allocation and profile bits.
     pub(crate) fn groups(&self) -> impl Iterator<Item = (Logical, u64, u64)> {
         self.chunks.ranges.iter().map(|(&start, mapping)| {

@@ -26,9 +26,13 @@ private final class Device {
 }
 
 private func readDevice(_ context: UnsafeMutableRawPointer, _ offset: UInt64,
-                        _ buffer: UnsafeMutableRawPointer, _ length: Int) -> Bool {
+                        _ buffer: UnsafeMutableRawPointer, _ length: Int, _ direct: Bool) -> Bool {
     let device = Unmanaged<Device>.fromOpaque(context).takeUnretainedValue()
     let bytes = UnsafeMutableRawBufferPointer(start: buffer, count: length)
+    if direct {
+        guard let start = off_t(exactly: offset) else { return false }
+        return (try? device.resource.read(into: bytes, startingAt: start, length: length)) == length
+    }
     return device.transfer(offset: offset, length: length) { start, range in
         try device.resource.metadataRead(into: UnsafeMutableRawBufferPointer(rebasing: bytes[range]),
                                          startingAt: start, length: range.count)
@@ -36,10 +40,14 @@ private func readDevice(_ context: UnsafeMutableRawPointer, _ offset: UInt64,
 }
 
 private func writeDevice(_ context: UnsafeMutableRawPointer, _ offset: UInt64,
-                         _ buffer: UnsafeRawPointer, _ length: Int) -> Bool {
+                         _ buffer: UnsafeRawPointer, _ length: Int, _ direct: Bool) -> Bool {
     let device = Unmanaged<Device>.fromOpaque(context).takeUnretainedValue()
     guard device.resource.isWritable else { return false }
     let bytes = UnsafeRawBufferPointer(start: buffer, count: length)
+    if direct {
+        guard let start = off_t(exactly: offset) else { return false }
+        return (try? device.resource.write(from: bytes, startingAt: start, length: length)) == length
+    }
     return device.transfer(offset: offset, length: length) { start, range in
         try device.resource.metadataWrite(from: UnsafeRawBufferPointer(rebasing: bytes[range]),
                                           startingAt: start, length: range.count)

@@ -61,9 +61,10 @@ typedef struct {
 
 // Fill exactly length bytes synchronously; never retain the buffer. I/O calls
 // are serial per device, but may use different threads. Read-only opens borrow
-// the context and function until close returns or open fails.
+// the context and function until close returns or open fails. Use direct I/O
+// only when direct is true, never as a fallback for a cached transfer.
 typedef bool (*BtrfsRead)(void *_Nonnull context, uint64_t offset,
-                          void *_Nonnull buffer, size_t length);
+                          void *_Nonnull buffer, size_t length, bool direct);
 
 // Out parameters are initialized, exclusive caller storage, valid only on OK.
 // The handle owns the label. Copy before close. Calls may overlap, but close
@@ -79,7 +80,7 @@ BtrfsStatus btrfs_fskit_open_with_policy(void *_Nonnull context, BtrfsRead _Nonn
 // Write exactly length bytes without retaining the buffer. Flush synchronously
 // persists all preceding writes. A failed operation must not report success.
 typedef bool (*BtrfsWrite)(void *_Nonnull context, uint64_t offset,
-                           const void *_Nonnull buffer, size_t length);
+                           const void *_Nonnull buffer, size_t length, bool direct);
 typedef bool (*BtrfsFlush)(void *_Nonnull context);
 typedef void (*BtrfsRelease)(void *_Nonnull context);
 

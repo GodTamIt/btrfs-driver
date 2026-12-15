@@ -5,7 +5,9 @@
 
 use std::{
     ffi::{CStr, c_char, c_void},
-    io, ptr, slice,
+    io,
+    ops::Range,
+    ptr, slice,
     sync::{Arc, Mutex},
     thread,
 };
@@ -20,8 +22,8 @@ use futures_lite::future::block_on;
 mod namespace;
 use namespace::Session;
 
-type Read = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> bool;
-type Write = unsafe extern "C" fn(*mut c_void, u64, *const u8, usize) -> bool;
+type Read = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize, bool) -> bool;
+type Write = unsafe extern "C" fn(*mut c_void, u64, *const u8, usize, bool) -> bool;
 type Flush = unsafe extern "C" fn(*mut c_void) -> bool;
 type Release = unsafe extern "C" fn(*mut c_void);
 
@@ -35,6 +37,26 @@ struct Callback {
     context: *mut c_void,
     read: Read,
     writer: Option<Writer>,
+    data: Vec<Range<u64>>,
+}
+
+impl Callback {
+    /// Never retry direct I/O through the metadata cache or vice versa.
+    /// A valid block transfer stays within a single class.
+    fn direct(&self, offset: u64, len: usize) -> Result<bool, Error> {
+        let index = self.data.partition_point(|range| range.end <= offset);
+        let Some(range) = self.data.get(index) else {
+            return Ok(false);
+        };
+        let end = offset.checked_add(len as u64).ok_or(Error::Io)?;
+        if end <= range.start {
+            return Ok(false);
+        }
+        if offset < range.start || end > range.end {
+            return Err(Error::Corrupt);
+        }
+        Ok(true)
+    }
 }
 
 // SAFETY: Swift permits serial calls from different threads. Read-only opens
@@ -64,9 +86,16 @@ impl Request {
         output.try_reserve_exact(self.len).map_err(|_| Error::Io)?;
         output.resize(self.len, 0);
         let callback = callback.lock().map_err(|_| Error::Io)?;
+        let direct = callback.direct(self.offset, self.len)?;
         // SAFETY: The callback borrows exactly len writable bytes until return.
         let ok = unsafe {
-            (callback.read)(callback.context, self.offset, output.as_mut_ptr(), self.len)
+            (callback.read)(
+                callback.context,
+                self.offset,
+                output.as_mut_ptr(),
+                self.len,
+                direct,
+            )
         };
         ok.then_some(output).ok_or(Error::Io)
     }
@@ -115,7 +144,7 @@ impl Device {
         })
     }
 
-    fn publish(&self, operation: impl FnOnce(&Writer, *mut c_void) -> bool) -> io::Result<()> {
+    fn publish(&self, operation: impl FnOnce(&Writer, &Callback) -> bool) -> io::Result<()> {
         let callback = self
             .callback
             .lock()
@@ -124,7 +153,7 @@ impl Device {
             .writer
             .as_ref()
             .ok_or(io::ErrorKind::PermissionDenied)?;
-        operation(writer, callback.context)
+        operation(writer, &callback)
             .then_some(())
             .ok_or_else(|| io::Error::other(Error::Io))
     }
@@ -183,16 +212,27 @@ impl WriteDevice for Device {
         if offset > self.bytes || bytes.len() as u64 > self.bytes - offset {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.publish(|writer, context| {
+        self.publish(|writer, callback| {
+            let Ok(direct) = callback.direct(offset, bytes.len()) else {
+                return false;
+            };
             // SAFETY: The publication worker owns the plan through this synchronous call.
-            unsafe { (writer.write)(context, offset, bytes.as_ptr(), bytes.len()) }
+            unsafe {
+                (writer.write)(
+                    callback.context,
+                    offset,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    direct,
+                )
+            }
         })
     }
 
     fn sync_all(&self) -> io::Result<()> {
-        self.publish(|writer, context| {
+        self.publish(|writer, callback| {
             // SAFETY: The device keeps the context alive throughout the flush.
-            unsafe { (writer.flush)(context) }
+            unsafe { (writer.flush)(callback.context) }
         })
     }
 }
@@ -455,6 +495,7 @@ unsafe extern "C" fn btrfs_fskit_open_with_policy(
             Callback {
                 context,
                 read,
+                data: Vec::new(),
                 writer: None,
             },
             bytes,
@@ -464,11 +505,9 @@ unsafe extern "C" fn btrfs_fskit_open_with_policy(
         Ok(device) => device,
         Err(error) => return error.into(),
     };
+    let callback = device.callback.clone();
     match block_on(options.open(device)) {
-        Ok(volume) => {
-            *out = Mount::from(volume).into();
-            Status::Ok
-        }
+        Ok(volume) => install(Mount::from(volume), &callback, out),
         Err(error) => error.into(),
     }
 }
@@ -493,6 +532,7 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
     let callback = Callback {
         context,
         read,
+        data: Vec::new(),
         writer: Some(Writer {
             write,
             flush,
@@ -508,13 +548,27 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
     if device.sync_all().is_err() {
         return Status::Io;
     }
+    let callback = device.callback.clone();
     match block_on(Mount::open_device(device)) {
-        Ok(volume) => {
-            *out = volume.into();
-            Status::Ok
-        }
+        Ok(volume) => install(volume, &callback, out),
         Err(error) => error.into(),
     }
+}
+
+/// Unary open probes only superblocks and metadata. Freeze the I/O split
+/// before exposing a session. Chunks appended later stay on the cached path.
+fn install(volume: Mount, callback: &Mutex<Callback>, out: &mut Info) -> Status {
+    let data = match block_on(volume.pin()) {
+        Ok(view) => view.dedicated_data_ranges(),
+        Err(error) => return error.into(),
+    };
+    let Ok(mut device) = callback.lock() else {
+        return Status::Io;
+    };
+    device.data = data;
+    drop(device);
+    *out = volume.into();
+    Status::Ok
 }
 
 impl From<Mount> for Info {
@@ -859,6 +913,7 @@ mod tests {
             _: u64,
             buffer: *mut u8,
             length: usize,
+            _: bool,
         ) -> bool {
             if length != 4096 {
                 return false;
@@ -882,6 +937,7 @@ mod tests {
                 Callback {
                     context,
                     read: paused_read,
+                    data: Vec::new(),
                     writer: None,
                 },
                 4096,
@@ -900,7 +956,7 @@ mod tests {
         assert_eq!(buf, [2]);
     }
 
-    extern "C" fn fail_read(_: *mut c_void, _: u64, _: *mut u8, _: usize) -> bool {
+    extern "C" fn fail_read(_: *mut c_void, _: u64, _: *mut u8, _: usize, _: bool) -> bool {
         false
     }
 
@@ -949,6 +1005,7 @@ mod tests {
         offset: u64,
         buffer: *mut u8,
         length: usize,
+        _: bool,
     ) -> bool {
         // SAFETY: The test keeps file live through close. Device passes the
         // exclusive slice for the duration of the synchronous read.
@@ -966,6 +1023,7 @@ mod tests {
         offset: u64,
         buffer: *const u8,
         length: usize,
+        _: bool,
     ) -> bool {
         // SAFETY: The device owns the File until release and lends initialized data.
         let (file, bytes) = unsafe {
@@ -988,11 +1046,64 @@ mod tests {
     }
 
     #[test]
+    fn data_transfers_stay_whole_and_never_cross_into_the_buffer_cache() {
+        const START: u64 = 65536;
+        const LEN: usize = 128 << 10;
+        unsafe extern "C" fn data_read(
+            _: *mut c_void,
+            at: u64,
+            buffer: *mut u8,
+            len: usize,
+            direct: bool,
+        ) -> bool {
+            if direct && (at != START || len != LEN) {
+                return false;
+            }
+            // SAFETY: The request lends the worker buffer for this call.
+            unsafe { buffer.write_bytes(u8::from(direct), len) };
+            true
+        }
+        unsafe extern "C" fn data_write(
+            _: *mut c_void,
+            at: u64,
+            _: *const u8,
+            len: usize,
+            direct: bool,
+        ) -> bool {
+            direct && at == START && len == LEN
+        }
+        let file = tempfile::tempfile().unwrap();
+        let callback = Callback {
+            context: Box::into_raw(Box::new(file)).cast(),
+            read: data_read,
+            data: vec![START..START + LEN as u64, 262144..327680],
+            writer: Some(Writer {
+                write: data_write,
+                flush: flush_image,
+                release: release_image,
+            }),
+        };
+        // SAFETY: The device owns a private file and no buffer escapes a callback.
+        let device = unsafe { Device::new(callback, 1 << 20, 4096) }.unwrap();
+        let data = block_on(device.read_bytes_at(START, LEN)).unwrap();
+        assert!(data.iter().all(|&b| b == 1));
+        device.write_all_at(START, &data).unwrap();
+        assert_eq!(block_on(device.read_bytes_at(START - 1, 1)).unwrap()[0], 0);
+        assert_eq!(
+            block_on(device.read_bytes_at(START - 1, 2)),
+            Err(Error::Corrupt)
+        );
+        assert!(device.write_all_at(START + 4096, &data).is_err());
+        assert_eq!(block_on(device.read_bytes_at(START, 4096)), Err(Error::Io));
+    }
+
+    #[test]
     fn unaligned_owned_read_survives_publication_and_device_release() {
         let file = tempfile::tempfile().unwrap();
         let callback = Callback {
             context: Box::into_raw(Box::new(file)).cast(),
             read: read_image,
+            data: Vec::new(),
             writer: Some(Writer {
                 write: write_image,
                 flush: flush_image,
@@ -1028,7 +1139,7 @@ mod tests {
             let released = unsafe { Box::from_raw(context.cast::<mpsc::Sender<()>>()) };
             let _ = released.send(());
         }
-        extern "C" fn fail_write(_: *mut c_void, _: u64, _: *const u8, _: usize) -> bool {
+        extern "C" fn fail_write(_: *mut c_void, _: u64, _: *const u8, _: usize, _: bool) -> bool {
             false
         }
         let (sender, released) = mpsc::channel::<()>();

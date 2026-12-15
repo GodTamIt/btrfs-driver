@@ -337,6 +337,18 @@ impl Volume {
         self.data.store.storage.members.len()
     }
 
+    /// Returns sorted, disjoint physical byte ranges in data-only chunks
+    /// on a single device. Mixed groups, superblock stripes and unallocated
+    /// space are excluded. Returns an empty list for a multi-device volume.
+    ///
+    /// A device adapter can select a separate transfer path for these ranges.
+    /// Choose once before serving file I/O and keep the same partition for
+    /// the mount lifetime, including when new chunks are added. This does not
+    /// identify allocated file extents or authorize direct access to the data.
+    pub fn dedicated_data_ranges(&self) -> Vec<Range<u64>> {
+        self.data.store.storage.data_regions()
+    }
+
     /// Returns the number of logical ranges successfully verified after a
     /// mirror or parity retry, including metadata reads during open. A range
     /// may span several sectors. Concurrent reads can advance this counter.
