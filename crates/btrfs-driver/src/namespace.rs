@@ -9,7 +9,7 @@ use btrfs_diskformat::{
         FIRST_FREE_OBJECTID, FS_TREE_OBJECTID, LAST_FREE_OBJECTID, ROOT_TREE_DIR_OBJECTID,
     },
 };
-use rscrypto::{Checksum as _, Crc32C};
+use rscrypto::{Checksum as _, Crc32C, FastHash, Xxh64};
 use zerocopy::FromBytes;
 
 use crate::{
@@ -27,7 +27,7 @@ pub struct InodeId(pub u64);
 impl InodeId {
     /// Derives the same handle for every name of a non-root inode.
     pub(crate) fn child(root: u64, number: u64, stub: bool) -> Self {
-        let hash = xxhash_rust::xxh64::xxh64(&number.to_le_bytes(), root);
+        let hash = Xxh64::hash_with_seed(root, &number.to_le_bytes());
         let bit = if stub { 61 } else { 62 };
         Self((hash & ((1 << bit) - 1)) | (1 << bit))
     }

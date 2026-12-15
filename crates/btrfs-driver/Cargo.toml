@@ -14,7 +14,6 @@ async-trait.workspace = true
 futures-lite.workspace = true
 btrfs-diskformat.workspace = true
 btrfs-priority.workspace = true
-blake2.workspace = true
 bytes.workspace = true
 rscrypto.workspace = true
 lzo.workspace = true
@@ -22,7 +21,6 @@ zlib-rs.workspace = true
 moka.workspace = true
 zenzstd.workspace = true
 sha2.workspace = true
-xxhash-rust.workspace = true
 zerocopy.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]

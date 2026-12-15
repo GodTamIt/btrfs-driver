@@ -49,6 +49,25 @@ fn check(image: &Path) {
 }
 
 #[tokio::test]
+async fn all_checksum_formats_publish_verifiable_data_and_metadata() {
+    for algorithm in ["crc32c", "xxhash", "sha256", "blake2"] {
+        let (_dir, image) = fixture(&["--csum", algorithm]);
+        let mut tx = Transaction::open_image(&image).await.unwrap();
+        let id = tx.lookup(tx.base().root(), b"large").unwrap();
+        tx.write(id, 4095, b"change").await.unwrap();
+        tx.commit().await.unwrap();
+        check(&image);
+        let volume = Volume::open_image(&image).await.unwrap();
+        let id = volume.lookup(volume.root(), b"large").await.unwrap();
+        assert_eq!(
+            volume.read_bytes(id, 4094, 8).await.unwrap(),
+            &b"\x07change\x07"[..],
+            "{algorithm}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn stages_aliases_and_publishes_one_generation() {
     let (dir, image) = fixture(&[]);
     let mut tx = Transaction::open_image(&image).await.unwrap();
