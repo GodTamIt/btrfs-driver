@@ -61,7 +61,9 @@ falling back to a read-only mount. Keep all other writers off the storage,
 including writers on other hosts. See [transaction limits](../../docs/TRANSACTIONS.md#eligibility-and-limits).
 
 Create or open a regular file to overwrite bytes, append, truncate or extend
-it. Extensions read as zeros until written. The driver commits each data
+it. Immutable files appear read-only. For append-only files, request
+`FILE_APPEND_DATA` without `FILE_WRITE_DATA`; the driver resolves EOF under
+the writer lock. Extensions read as zeros until written. The driver commits each data
 change before reporting success and updates the modification and change
 times. WinFsp bypasses the file cache on these mounts. File and volume flushes
 check durability. On Enter or EOF the host drains pending requests and checks

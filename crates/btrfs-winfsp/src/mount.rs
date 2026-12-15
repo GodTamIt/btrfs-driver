@@ -1,7 +1,8 @@
 use std::{collections::HashMap, ffi::c_void, io, sync::Arc};
 
 use btrfs_driver::{
-    Error, InodeId, Kind, Metadata, Mount, OpenOptions, Timestamp, WritePosition, priority,
+    Error, FileFlags, InodeId, Kind, Metadata, Mount, OpenOptions, Timestamp, WritePosition,
+    priority,
 };
 use tokio::{
     runtime::{self, Runtime},
@@ -219,7 +220,10 @@ impl Btrfs {
 
     fn info(&self, id: InodeId, metadata: Metadata) -> Result<FileInfo> {
         let mut info = file_info(id, metadata)?;
-        if self.volume.is_writable() && metadata.kind == Kind::File {
+        if self.volume.is_writable()
+            && metadata.kind == Kind::File
+            && !metadata.flags.contains(FileFlags::IMMUTABLE)
+        {
             info.file_attributes = FILE_ATTRIBUTE_NORMAL.0;
         }
         Ok(info)
@@ -396,10 +400,16 @@ impl FileSystemContext for Btrfs {
             options,
             granted_access,
         )?;
-        if access != Access::ReadOnly {
-            self.runtime
+        match access {
+            Access::ReadOnly => (),
+            Access::Write => self
+                .runtime
                 .block_on(self.volume.check_write(node.id))
-                .map_err(write_status)?;
+                .map_err(write_status)?,
+            Access::Append => self
+                .runtime
+                .block_on(self.volume.check_append(node.id))
+                .map_err(write_status)?,
         }
         if granted_access & (FILE_READ_DATA | FILE_READ_EA).0 != 0 {
             self.runtime

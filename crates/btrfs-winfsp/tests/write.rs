@@ -16,7 +16,7 @@ use std::{
 };
 
 use btrfs_conformance::{Result, check_images};
-use btrfs_driver::{Mount, Timestamp, Volume};
+use btrfs_driver::{FileFlags, Mount, Timestamp, Transaction, Volume};
 use tokio::runtime::Runtime;
 use windows::{
     Wdk::Storage::FileSystem::{
@@ -63,6 +63,17 @@ fn write_and_reopen() -> Result<()> {
     // WinFsp cannot create hard links or reparse points.
     let runtime = Runtime::new()?;
     runtime.block_on(async {
+        let mut tx = Transaction::open_image(&image).await?;
+        let root = tx.base().root();
+        for (name, flags) in [
+            (b"journal".as_slice(), FileFlags::APPEND),
+            (b"frozen", FileFlags::IMMUTABLE),
+        ] {
+            let file = tx.create_file(root, name, 1000, 1000, 0o644).await?;
+            tx.write(file, 0, b"base").await?;
+            tx.set_protection(file, flags)?;
+        }
+        tx.commit().await?;
         let mount = Mount::open_path(&image).await?;
         let file = mount.lookup(mount.root(), b"hello.txt").await?;
         mount.hard_link(file, mount.root(), b"alias").await?;
@@ -79,6 +90,9 @@ fn write_and_reopen() -> Result<()> {
 
     runtime.block_on(async {
         let volume = Volume::open_image(&image).await?;
+        let journal = volume.lookup(volume.root(), b"journal").await?;
+        assert_eq!(&volume.read_bytes(journal, 0, 16).await?[..], b"base-added");
+        assert_eq!(volume.metadata(journal).await?.flags, FileFlags::APPEND);
         let file = volume.lookup(volume.root(), b"hello.txt").await?;
         let mut data = [0; EXPECTED.len() + 1];
         let n = volume.read(file, 0, &mut data).await?;
@@ -183,6 +197,16 @@ fn attached(point: &Path) -> bool {
 }
 
 fn edit(root: &Path) -> Result<()> {
+    let frozen = root.join("frozen");
+    assert!(frozen.metadata()?.permissions().readonly());
+    assert!(fs::File::options().append(true).open(&frozen).is_err());
+    let journal = root.join("journal");
+    assert!(fs::File::options().write(true).open(&journal).is_err());
+    let mut log = fs::File::options().append(true).open(&journal)?;
+    log.write_all(b"-added")?;
+    log.sync_all()?;
+    drop(log);
+    assert_eq!(fs::read(&journal)?, b"base-added");
     let path = root.join("hello.txt");
     let mut reader = fs::File::open(&path)?;
     let before = reader.metadata()?;
