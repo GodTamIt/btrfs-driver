@@ -116,7 +116,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Tree log and replay            | ⬜     | A pending log prevents opening. No automatic repair or log replay.                                                                          |
 | Special files and inode flags  | 🟡     | Create inert FIFOs, sockets and device nodes via Rust. Read device numbers and set file compression hints. No device activation or unchecked reads.                               |
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
-| Quotas                         | 🟡     | Read full and simple quotas. [Account for shared space and enforce hierarchical limits](docs/TRANSACTIONS.md#quota-groups) on consistent full qgroups. |
+| Quotas                         | 🟡     | Read full and simple quotas. [Enable, manage and enforce full qgroup hierarchies](docs/TRANSACTIONS.md#quota-groups). No simple quota writes. |
 | Replication                    | ⬜     | No send or receive.                                                                                      |
 | Maintenance                    | 🟡     | Array scrub, offline repair and label changes, [bounded file defrag](docs/TRANSACTIONS.md#file-defragmentation). No balance, relocation or resize. |
 | Additional storage formats     | 🟡     | Mixed data/metadata groups with equal node and sector sizes. No zoned allocation, seed/sprout, extent tree v2, RAID stripe tree or discard.                         |

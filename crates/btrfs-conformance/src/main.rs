@@ -106,8 +106,16 @@ async fn guest_snapshots() -> Result<()> {
         .subvolume(5)
         .open_writable_paths(["/dev/vda"])
         .await?;
+    top.set_quotas_enabled(true).await?;
+    let family = btrfs_driver::QgroupId::new(1, 42).ok_or("invalid group ID")?;
+    top.create_qgroup(family).await?;
     let frozen = top.snapshot(source, root, b"frozen", true).await?;
     let work = top.snapshot(frozen, root, b"default", false).await?;
+    for id in [source, frozen, work] {
+        let child = btrfs_driver::QgroupId::new(0, id).ok_or("invalid subvolume ID")?;
+        top.set_qgroup_parent(child, family, true).await?;
+    }
+    top.set_quota_limits(family, Some(4 << 20), None).await?;
     top.set_default_subvolume(work).await?;
     top.delete_subvolume(root, b"rust").await?;
     drop(top);

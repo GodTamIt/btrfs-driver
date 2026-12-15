@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use btrfs_diskformat::{
     ExtentInlineRefHeader, ExtentItem, KeyType, QgroupInfoItem, QgroupLimitFlags, QgroupLimitItem,
-    QgroupStatusItemHeader,
+    QgroupStatusFlags, QgroupStatusItem, QgroupStatusItemHeader, RootItem,
+    constants::QUOTA_TREE_OBJECTID,
 };
 use zerocopy::{FromBytes, FromZeros, IntoBytes, TryFromBytes};
 
@@ -131,6 +132,22 @@ fn limit(id: QgroupId) -> Order {
 }
 
 impl Accounting {
+    fn new(generation: u64) -> Result<Self> {
+        let status = QgroupStatusItem {
+            version: 1.into(),
+            generation: generation.into(),
+            flags: QgroupStatusFlags::ON.bits().into(),
+            rescan: u64::MAX.into(),
+            enable_gen: 0.into(),
+        };
+        let records = Records::from([(
+            (0, KeyType::QgroupStatus as u8, 0),
+            status.as_bytes().to_vec(),
+        )]);
+        let groups = Quotas::decode(&records, generation, false)?;
+        Ok(Self { records, groups })
+    }
+
     /// Require an exact accounting baseline before enforcing any limits.
     pub(super) fn load(
         records: Records,
@@ -257,6 +274,142 @@ impl Accounting {
 }
 
 impl Transaction {
+    /// Enables full hierarchical quota accounting or removes the entire quota
+    /// tree, including every limit and group relationship. Enabling charges
+    /// existing data and metadata, not just subsequent allocations. The first
+    /// complete counters are published in the same commit as the new root.
+    ///
+    /// # Errors
+    /// See [`Self::commit`] for placement and accounting limits. This does
+    /// not convert simple quotas or repair an inconsistent hierarchy.
+    pub fn set_quotas_enabled(&mut self, enabled: bool) -> Result<()> {
+        if self.catalog.quotas.is_some() == enabled {
+            return Ok(());
+        }
+        let key = (QUOTA_TREE_OBJECTID, KeyType::RootItem as u8, 0);
+        if enabled {
+            let generation = self.catalog.generation();
+            let mut quotas = Accounting::new(generation)?;
+            quotas.sync_roots(&self.catalog.subvolumes.keys)?;
+            let mut root = RootItem::new_zeroed();
+            root.refs = 1.into();
+            self.catalog.roots.insert(key, root.as_mut_bytes().to_vec());
+            self.catalog.quotas = Some(quotas);
+        } else {
+            self.catalog.roots.remove(&key);
+            self.catalog.quotas = None;
+        }
+        self.catalog.dirty = true;
+        Ok(())
+    }
+
+    /// Creates an empty higher-level quota group without limits. Level-zero
+    /// groups are created and deleted with their subvolumes instead.
+    ///
+    /// # Errors
+    /// Rejects disabled accounting, level zero and duplicate IDs.
+    pub fn create_qgroup(&mut self, id: QgroupId) -> Result<()> {
+        if id.level() == 0 {
+            return Err(WriteError::InvalidInput);
+        }
+        let quotas = self
+            .catalog
+            .quotas
+            .as_mut()
+            .ok_or(WriteError::Unsupported)?;
+        if quotas.records.contains_key(&info(id)) {
+            return Err(WriteError::Exists);
+        }
+        if quotas.records.len() + 2 > super::trees::MAX_ITEMS {
+            return Err(WriteError::NoSpace);
+        }
+        quotas.ensure_group(id);
+        self.catalog.dirty = true;
+        Ok(())
+    }
+
+    /// Removes an empty higher-level group and its limits.
+    ///
+    /// # Errors
+    /// Rejects disabled accounting, unknown or level-zero groups and groups
+    /// that still have parents or children.
+    pub fn remove_qgroup(&mut self, id: QgroupId) -> Result<()> {
+        if id.level() == 0 {
+            return Err(WriteError::InvalidInput);
+        }
+        let quotas = self
+            .catalog
+            .quotas
+            .as_mut()
+            .ok_or(WriteError::Unsupported)?;
+        if !quotas.records.contains_key(&info(id)) {
+            return Err(Error::NotFound.into());
+        }
+        // A child subvolume may already have been deleted in this batch.
+        quotas.sync_roots(&self.catalog.subvolumes.keys)?;
+        if quotas
+            .records
+            .keys()
+            .any(|&(a, kind, b)| kind == KeyType::QgroupRelation as u8 && (a == id.0 || b == id.0))
+        {
+            return Err(WriteError::NotEmpty);
+        }
+        quotas.records.remove(&info(id));
+        quotas.records.remove(&limit(id));
+        self.catalog.dirty = true;
+        Ok(())
+    }
+
+    /// Assigns or unassigns a direct parent. Existing allocations count toward
+    /// all ancestors at commit, even when several paths reach the same group.
+    ///
+    /// # Errors
+    /// Rejects unknown groups, disabled accounting and a parent whose level
+    /// is not strictly higher. Commit can fail if a new charge exceeds a limit.
+    pub fn set_qgroup_parent(
+        &mut self,
+        child: QgroupId,
+        parent: QgroupId,
+        assigned: bool,
+    ) -> Result<()> {
+        if child.level() >= parent.level() {
+            return Err(WriteError::InvalidInput);
+        }
+        let quotas = self
+            .catalog
+            .quotas
+            .as_mut()
+            .ok_or(WriteError::Unsupported)?;
+        if !quotas.records.contains_key(&info(parent)) {
+            return Err(Error::NotFound.into());
+        }
+        if child.level() == 0 {
+            if !self.catalog.subvolumes.keys.contains_key(&child.number()) {
+                return Err(Error::NotFound.into());
+            }
+            quotas.ensure_group(child);
+        } else if !quotas.records.contains_key(&info(child)) {
+            return Err(Error::NotFound.into());
+        }
+        let forward = (child.0, KeyType::QgroupRelation as u8, parent.0);
+        let back = (parent.0, KeyType::QgroupRelation as u8, child.0);
+        if quotas.records.contains_key(&forward) == assigned {
+            return Ok(());
+        }
+        if assigned {
+            if quotas.records.len() + 2 > super::trees::MAX_ITEMS {
+                return Err(WriteError::NoSpace);
+            }
+            quotas.records.insert(forward, Vec::new());
+            quotas.records.insert(back, Vec::new());
+        } else {
+            quotas.records.remove(&forward);
+            quotas.records.remove(&back);
+        }
+        self.catalog.dirty = true;
+        Ok(())
+    }
+
     /// Changes both byte limits for an existing full quota group. Use `None`
     /// to remove a limit. A limit below current usage blocks further growth
     /// but does not prevent operations that reduce usage.
@@ -286,6 +439,12 @@ impl Transaction {
         let mut flags = QgroupLimitFlags::empty();
         flags.set(QgroupLimitFlags::MAX_RFER, referenced.is_some());
         flags.set(QgroupLimitFlags::MAX_EXCL, exclusive.is_some());
+        if item.flags.get() == flags.bits()
+            && item.max_rfer.get() == referenced.unwrap_or_default()
+            && item.max_excl.get() == exclusive.unwrap_or_default()
+        {
+            return Ok(());
+        }
         item.flags = flags.bits().into();
         item.max_rfer = referenced.unwrap_or_default().into();
         item.max_excl = exclusive.unwrap_or_default().into();

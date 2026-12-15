@@ -71,6 +71,75 @@ async fn quota_queries_distinguish_an_absent_tree_from_format_time_accounting() 
 }
 
 #[tokio::test]
+async fn overlapping_quota_hierarchies_charge_bytes_once_and_disable_cleanly() {
+    use btrfs_driver::QgroupId;
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let data = tx.create_file(root, b"data", 1, 2, 0o600).await.unwrap();
+    tx.write(data, 0, &[1; 65536]).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let id = |level, number| QgroupId::new(level, number).unwrap();
+    let source = id(0, 5);
+    let branch = id(0, tx.snapshot(5, root, b"branch", false).unwrap());
+    tx.set_quotas_enabled(true).unwrap();
+    let a = id(1, 1);
+    let b = id(1, 2);
+    let top = id(2, 1);
+    for group in [a, b, top] {
+        tx.create_qgroup(group).unwrap();
+    }
+    for (child, parent) in [(source, a), (source, b), (branch, b), (a, top), (b, top)] {
+        tx.set_qgroup_parent(child, parent, true).unwrap();
+    }
+    assert_eq!(
+        tx.set_qgroup_parent(top, b, true),
+        Err(WriteError::InvalidInput)
+    );
+    assert_eq!(tx.remove_qgroup(a), Err(WriteError::NotEmpty));
+    tx.set_quota_limits(top, Some(96 << 10), None).unwrap();
+    let temporary = id(
+        0,
+        tx.create_subvolume(root, b"temporary", 1, 2, 0o700)
+            .unwrap(),
+    );
+    let temporary_parent = id(1, 42);
+    tx.create_qgroup(temporary_parent).unwrap();
+    tx.set_qgroup_parent(temporary, temporary_parent, true)
+        .unwrap();
+    tx.delete_subvolume(root, b"temporary").unwrap();
+    tx.remove_qgroup(temporary_parent).unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let mount = Mount::open_path(&image).await.unwrap();
+    let quotas = mount.quotas().await.unwrap().unwrap();
+    assert_eq!(quotas.groups[&source].parents, [a, b]);
+    assert_eq!(quotas.groups[&a].exclusive, 16384);
+    assert_eq!(quotas.groups[&top].referenced, 96 << 10);
+    assert_eq!(quotas.groups[&top].exclusive, 96 << 10);
+    assert_eq!(
+        mount.write(data, WritePosition::Offset(0), b"new").await,
+        Err(WriteError::QuotaExceeded)
+    );
+    mount.set_qgroup_parent(source, a, false).await.unwrap();
+    mount.set_qgroup_parent(a, top, false).await.unwrap();
+    mount.remove_qgroup(a).await.unwrap();
+    let quotas = mount.quotas().await.unwrap().unwrap();
+    assert_eq!(quotas.groups[&top].referenced, 96 << 10);
+    assert!(!quotas.groups.contains_key(&a));
+    mount.set_quotas_enabled(false).await.unwrap();
+    assert!(mount.quotas().await.unwrap().is_none());
+    mount
+        .write(data, WritePosition::Offset(0), b"new")
+        .await
+        .unwrap();
+    drop(mount);
+    check(&image);
+}
+
+#[tokio::test]
 async fn exchange_checks_both_ancestor_paths_and_moves_root_references() {
     let dir = tempfile::tempdir().unwrap();
     let image = fresh(dir.path());

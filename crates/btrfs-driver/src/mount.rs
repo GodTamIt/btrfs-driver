@@ -641,6 +641,44 @@ impl Mount {
             .await
     }
 
+    /// Enables full accounting or removes all quota records and limits.
+    ///
+    /// # Errors
+    /// See [`Transaction::set_quotas_enabled`] and [`Transaction::commit`].
+    pub async fn set_quotas_enabled(&self, enabled: bool) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.set_quotas_enabled(enabled)).await
+    }
+
+    /// Creates a higher-level quota group.
+    ///
+    /// # Errors
+    /// See [`Transaction::create_qgroup`] and [`Transaction::commit`].
+    pub async fn create_qgroup(&self, id: crate::QgroupId) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.create_qgroup(id)).await
+    }
+
+    /// Removes an empty higher-level quota group.
+    ///
+    /// # Errors
+    /// See [`Transaction::remove_qgroup`] and [`Transaction::commit`].
+    pub async fn remove_qgroup(&self, id: crate::QgroupId) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.remove_qgroup(id)).await
+    }
+
+    /// Changes one membership and recomputes the affected quota counters.
+    ///
+    /// # Errors
+    /// See [`Transaction::set_qgroup_parent`] and [`Transaction::commit`].
+    pub async fn set_qgroup_parent(
+        &self,
+        child: crate::QgroupId,
+        parent: crate::QgroupId,
+        assigned: bool,
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.set_qgroup_parent(child, parent, assigned))
+            .await
+    }
+
     /// Updates both limits on an existing quota group in one generation.
     ///
     /// # Errors

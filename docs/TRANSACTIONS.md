@@ -264,6 +264,14 @@ the full accounting from the verified extent graph, including shared leaves,
 and requires exact agreement. Simple quotas, active rescans, inconsistent
 counters and unsupported limit flags prevent a writable open.
 
+Use `set_quotas_enabled(true)` on `Transaction` or `Mount` to enable full
+accounting, including existing allocations. `set_quotas_enabled(false)`
+**removes the entire quota tree**, including all groups and limits.
+`create_qgroup` and `remove_qgroup` manage higher-level groups. Use
+`set_qgroup_parent(child, parent, assigned)` to change membership. The
+parent must have a higher level, and removal requires an empty group with
+no parents. Each commit accounts for the whole resulting hierarchy.
+
 `Transaction::set_quota_limits` and `Mount::set_quota_limits` take a
 `QgroupId` and two optional byte limits: referenced and exclusive. `None`
 clears the corresponding limit. Lowering a limit below existing usage does

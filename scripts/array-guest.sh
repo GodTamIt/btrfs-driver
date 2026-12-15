@@ -173,6 +173,13 @@ if [ "$profile" = fuse-subvolume ]; then
     btrfs inspect-internal dump-tree -t 5 /dev/vda > /tree
     grep '^node .* level 2 ' /tree
     mount -t btrfs -o nodiscard,noatime,subvolid=5,nodev /dev/vda /mnt
+    btrfs filesystem sync /mnt
+    btrfs qgroup show --raw -re /mnt > /qgroups
+    grep '^1/42 .*4194304' /qgroups
+    btrfs quota rescan -w /mnt
+    btrfs filesystem sync /mnt
+    btrfs qgroup show --raw -re /mnt > /rescanned
+    cmp /qgroups /rescanned
     stat -c '%n %F %t:%T' /mnt/fifo /mnt/socket /mnt/character /mnt/block
     [ -p /mnt/fifo ] && [ -S /mnt/socket ] || exit 1
     [ -c /mnt/character ] && [ -b /mnt/block ] || exit 1
@@ -198,6 +205,8 @@ if [ "$profile" = fuse-subvolume ]; then
     btrfs subvolume snapshot /mnt/frozen /mnt/thawed
     btrfs subvolume delete /mnt/frozen
     btrfs subvolume sync /mnt
+    # Linux can mark ancestor totals inconsistent when it drops a child.
+    btrfs quota rescan -w /mnt
     umount /mnt
     mount -t btrfs -o nodiscard,noatime /dev/vda /mnt
     cmp /original /mnt/data
@@ -208,7 +217,7 @@ if [ "$profile" = fuse-subvolume ]; then
     umount /mnt
     blockdev --setro /dev/vda
     btrfs inspect-internal dump-tree /dev/vda > /after
-    if grep 'ORPHAN_ITEM' /after; then exit 1; fi
+    if grep -E 'ORPHAN_ITEM|flags .*INCONSISTENT' /after; then exit 1; fi
     btrfs check --readonly --check-data-csum /dev/vda
     printf 'VERIFIED %s\n' "$profile"
     exit 0
