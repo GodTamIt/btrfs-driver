@@ -1388,6 +1388,65 @@ async fn moves_replacements_and_last_unlink_preserve_the_live_graph() {
 }
 
 #[tokio::test]
+async fn compound_create_publishes_both_colliding_attributes_and_the_reservation_or_neither() {
+    use btrfs_driver::{CreateOptions, Kind, XattrEdit};
+    let (_dir, image) = fixture(&["-s", "4096"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let first = XattrEdit {
+        name: b"user.07f1fdde41e53057",
+        value: Some(&[]),
+    };
+    let second = XattrEdit {
+        name: b"user.5f45dbd7d975f825",
+        value: Some(b"binary\0\xff"),
+    };
+    let options = CreateOptions {
+        allocation_size: 16385,
+        xattrs: &[first, second],
+        ..CreateOptions::new(1000, 1000, 0o600)
+    };
+    let before = tx.metadata(root).unwrap();
+    assert_eq!(
+        tx.create_with(root, b"draft", Kind::Directory, options),
+        Err(WriteError::InvalidInput)
+    );
+    let duplicate = [first, first];
+    let oversized = [
+        first,
+        XattrEdit {
+            value: Some(&[0; 65536]),
+            ..second
+        },
+    ];
+    for xattrs in [&duplicate, &oversized] {
+        assert!(
+            tx.create_with(
+                root,
+                b"draft",
+                Kind::File,
+                CreateOptions { xattrs, ..options }
+            )
+            .is_err()
+        );
+        assert_eq!(tx.lookup(root, b"draft"), Err(Error::NotFound.into()));
+        assert_eq!(tx.metadata(root).unwrap(), before);
+    }
+    let file = tx.create_with(root, b"draft", Kind::File, options).unwrap();
+    assert_eq!(tx.metadata(file).unwrap().allocated, 20480);
+    tx.commit().await.unwrap();
+    check(&image);
+    let volume = Volume::open_image(image).await.unwrap();
+    let file = volume.lookup(root, b"draft").await.unwrap();
+    let meta = volume.metadata(file).await.unwrap();
+    assert_eq!((meta.size, meta.allocated), (0, 20480));
+    let attrs = volume.user_xattrs(file).await.unwrap();
+    assert_eq!(attrs.len(), 2);
+    assert!(attrs[first.name].is_empty());
+    assert_eq!(attrs[second.name], b"binary\0\xff");
+}
+
+#[tokio::test]
 async fn attribute_batches_are_atomic_across_distinct_and_colliding_buckets() {
     use btrfs_driver::XattrEdit;
     let (_dir, image) = fixture(&[]);

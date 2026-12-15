@@ -790,6 +790,22 @@ impl Mount {
         Ok(id)
     }
 
+    /// Creates a regular file or directory together with user attributes and
+    /// an optional unwritten reservation in one publication.
+    ///
+    /// # Errors
+    /// See [`Transaction::create_with`] and [`Transaction::commit`].
+    pub async fn create_with(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        kind: Kind,
+        options: crate::CreateOptions<'_>,
+    ) -> std::result::Result<InodeId, WriteError> {
+        self.change(async |tx| tx.create_with(parent, name, kind, options))
+            .await
+    }
+
     /// Creates and commits an empty directory with the low nine permission bits.
     ///
     /// # Errors

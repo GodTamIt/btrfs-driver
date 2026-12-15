@@ -309,25 +309,36 @@ impl Transaction {
         parent: InodeId,
         number: u64,
         mode: u32,
+        xattrs: &[XattrEdit<'_>],
     ) -> Result<(u32, Vec<Bucket>)> {
-        let mut buckets = Vec::new();
         let kind = mode & 0o170000;
         if self.receiving || kind == 0o120000 {
-            return Ok((mode, buckets));
+            return Ok((mode, Vec::new()));
         }
+        if xattrs.len() > 65536 {
+            return Err(WriteError::NoSpace);
+        }
+        let mut records = Records::new();
+        let mut total = self.catalog.attr_bytes;
+        let mut append = |name: &[u8], value: &[u8]| {
+            let bytes = records.entry(attr(number, name_hash(name))).or_default();
+            let before = bytes.len();
+            self.append_attr(bytes, name, value)?;
+            total += bytes.len() - before;
+            if total > self.catalog.attr_limit {
+                return Err(WriteError::NoSpace);
+            }
+            Ok(())
+        };
         let mut mode = mode;
         if let Some(bytes) = self.default_acl(parent)? {
             let acl = AccessAcl::parse(bytes)?;
             mode = kind | (mode & acl.mode());
             if acl.extended() {
-                buckets.push(self.bucket(
-                    number,
-                    AclKind::Access.name(),
-                    Some(&acl.chmod(mode)),
-                )?);
+                append(AclKind::Access.name(), &acl.chmod(mode))?;
             }
             if kind == 0o040000 {
-                buckets.push(self.bucket(number, AclKind::Default.name(), Some(bytes))?);
+                append(AclKind::Default.name(), bytes)?;
             }
         }
         // Linux propagates an explicit codec to regular files and directories.
@@ -336,20 +347,20 @@ impl Transaction {
             && let Some(property @ CompressionProperty::Codec(_)) =
                 self.compression_property(parent)?
         {
-            buckets.push(self.bucket(
-                number,
-                CompressionProperty::NAME,
-                Some(property.as_bytes()),
-            )?);
+            append(CompressionProperty::NAME, property.as_bytes())?;
         }
-        let mut total = self.catalog.attr_bytes;
-        for bucket in &mut buckets {
-            total += bucket.bytes.len();
-            if total > self.catalog.attr_limit {
-                return Err(WriteError::NoSpace);
+        let mut names = BTreeSet::new();
+        for edit in xattrs {
+            user(edit.name)?;
+            if !names.insert(edit.name) {
+                return Err(WriteError::InvalidInput);
             }
-            bucket.total = total;
+            append(edit.name, edit.value.ok_or(WriteError::InvalidInput)?)?;
         }
+        let buckets = records
+            .into_iter()
+            .map(|(key, bytes)| Bucket { key, bytes, total })
+            .collect();
         Ok((mode, buckets))
     }
 

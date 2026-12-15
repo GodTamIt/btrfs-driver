@@ -32,6 +32,7 @@ use btrfs_diskformat::Time;
 use self::trees::Catalog;
 pub use self::{
     attributes::{SetAttributes, XattrEdit},
+    directory::CreateOptions,
     receive::ReceiveError,
     scrub::ScrubReport,
 };
@@ -328,10 +329,7 @@ impl Transaction {
         gid: u32,
         mode: u32,
     ) -> Result<InodeId> {
-        if mode > 0o777 {
-            return Err(WriteError::InvalidInput);
-        }
-        self.create(parent, name, (uid, gid), 0o100000 | mode, 0, None)
+        self.create_with(parent, name, Kind::File, CreateOptions::new(uid, gid, mode))
     }
 
     fn number(&self, id: InodeId) -> Result<u64> {

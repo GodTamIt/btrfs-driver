@@ -14,6 +14,35 @@ use super::{
 };
 use crate::{CompressionProperty, Entry, Error, InodeId, Kind, Metadata, extent::Extents};
 
+/// Initial state applied atomically with a new regular file or directory.
+#[derive(Clone, Copy, Debug)]
+pub struct CreateOptions<'a> {
+    /// Owner and group as stored on disk, not translated host identities.
+    pub uid: u32,
+    /// Numeric group ID.
+    pub gid: u32,
+    /// Low nine permission bits before default ACL inheritance.
+    pub mode: u32,
+    /// Bytes to reserve from offset zero, rounded to whole sectors. A new
+    /// file still has length zero. Directories require zero.
+    pub allocation_size: u64,
+    /// Distinct `user.*` names. Each value must be present, but may be empty.
+    pub xattrs: &'a [super::XattrEdit<'a>],
+}
+
+impl CreateOptions<'_> {
+    /// Starts without user attributes or preallocation.
+    pub const fn new(uid: u32, gid: u32, mode: u32) -> Self {
+        Self {
+            uid,
+            gid,
+            mode,
+            allocation_size: 0,
+            xattrs: &[],
+        }
+    }
+}
+
 const HINTS: u64 = InodeFlags::COMPRESS.bits() | InodeFlags::NO_COMPRESS.bits();
 const PROTECTED: u64 = InodeFlags::APPEND.bits() | InodeFlags::IMMUTABLE.bits();
 
@@ -258,10 +287,33 @@ impl Transaction {
         gid: u32,
         mode: u32,
     ) -> Result<InodeId> {
-        if mode > 0o777 {
-            return Err(WriteError::InvalidInput);
-        }
-        self.create(parent, name, (uid, gid), 0o040000 | mode, 0, None)
+        self.create_with(
+            parent,
+            name,
+            Kind::Directory,
+            CreateOptions::new(uid, gid, mode),
+        )
+    }
+
+    /// Stages a regular file or directory with its initial user attributes
+    /// and any requested file reservation. No name is installed on failure.
+    ///
+    /// # Errors
+    /// Rejects other types, directory reservations, parity reservations,
+    /// duplicate attributes and removals. Space is checked again at commit.
+    pub fn create_with(
+        &mut self,
+        parent: InodeId,
+        name: &[u8],
+        kind: Kind,
+        options: CreateOptions<'_>,
+    ) -> Result<InodeId> {
+        let file_type = match kind {
+            Kind::File => 0o100000,
+            Kind::Directory if options.allocation_size == 0 => 0o040000,
+            _ => return Err(WriteError::InvalidInput),
+        };
+        self.create(parent, name, options, file_type, 0, None)
     }
 
     /// Creates an inert Unix special inode. `mode` includes the file type and
@@ -289,7 +341,14 @@ impl Transaction {
             (0o020000 | 0o060000, Some(n)) => n.packed().ok_or(WriteError::InvalidInput)?,
             _ => return Err(WriteError::InvalidInput),
         };
-        self.create(parent, name, (uid, gid), mode, rdev, None)
+        self.create(
+            parent,
+            name,
+            CreateOptions::new(uid, gid, mode & 0o777),
+            mode & 0o170000,
+            rdev,
+            None,
+        )
     }
 
     /// Creates an inline Unix symbolic link with mode `0777`. The target is
@@ -309,7 +368,14 @@ impl Transaction {
         if target.is_empty() || target.contains(&0) || target.len() > super::INLINE {
             return Err(WriteError::InvalidInput);
         }
-        self.create(parent, name, (uid, gid), 0o120777, 0, Some(target))
+        self.create(
+            parent,
+            name,
+            CreateOptions::new(uid, gid, 0o777),
+            0o120000,
+            0,
+            Some(target),
+        )
     }
 
     /// Returns the raw target of an existing or newly staged symbolic link.
@@ -336,16 +402,23 @@ impl Transaction {
         )?)
     }
 
-    pub(super) fn create(
+    fn create(
         &mut self,
         parent: InodeId,
         name: &[u8],
-        (uid, gid): (u32, u32),
-        mode: u32,
+        options: CreateOptions<'_>,
+        file_type: u32,
         rdev: u32,
         target: Option<&[u8]>,
     ) -> Result<InodeId> {
-        if uid == u32::MAX || gid == u32::MAX {
+        let CreateOptions {
+            uid,
+            gid,
+            mode,
+            allocation_size,
+            xattrs,
+        } = options;
+        if uid == u32::MAX || gid == u32::MAX || mode > 0o777 {
             return Err(WriteError::InvalidInput);
         }
         let parent_id = parent;
@@ -361,13 +434,20 @@ impl Transaction {
         {
             return Err(WriteError::Unsupported);
         }
-        let (mode, inherited) = self.inherit(parent_id, number, mode)?;
+        let (mode, inherited) = self.inherit(parent_id, number, file_type | mode, xattrs)?;
+        let allocation = super::files::Edit::initial(&self.base.data.store, allocation_size)?;
         let (added, [extended]) = self.catalog.names.placement(
             &[],
             [(parent, name, Some(number))],
             self.item_capacity(),
         )?;
-        self.check_items(added + 1 + usize::from(target.is_some()) + inherited.len())?;
+        self.check_items(
+            added
+                + 1
+                + usize::from(target.is_some())
+                + inherited.len()
+                + allocation.as_ref().map_or(0, super::files::Edit::items),
+        )?;
         let catalog = &mut self.catalog;
         let generation = catalog.generation() + 1;
         let time = now()?;
@@ -401,6 +481,9 @@ impl Transaction {
                 (number, KeyType::ExtentData as u8, 0),
                 [header.as_bytes(), target].concat(),
             );
+        }
+        if let Some(edit) = allocation {
+            self.edits.insert(number, edit);
         }
         for bucket in inherited {
             bucket.apply(catalog);

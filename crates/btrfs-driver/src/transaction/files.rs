@@ -64,6 +64,30 @@ impl Reservations {
 const RUN: usize = 128 << 10;
 
 impl Edit {
+    /// A new inode has no extents to read or retire. Prepare KEEP_SIZE
+    /// before the caller makes its first directory entry visible.
+    pub(super) fn initial(store: &Store, size: u64) -> Result<Option<Self>> {
+        if size == 0 {
+            return Ok(None);
+        }
+        if size > i64::MAX as u64 {
+            return Err(WriteError::InvalidInput);
+        }
+        if store.storage.has_parity_data() {
+            return Err(WriteError::Unsupported);
+        }
+        let range = 0..size.next_multiple_of(store.sector);
+        Ok(Some(Self {
+            size: 0,
+            allocated: range.end,
+            unwritten: vec![range.clone()],
+            range,
+            runs: BTreeMap::new(),
+            force_regular: true,
+            modified: None,
+        }))
+    }
+
     pub(super) fn items(&self) -> usize {
         let data: usize = self
             .runs
