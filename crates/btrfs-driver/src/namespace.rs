@@ -404,7 +404,7 @@ impl Object {
             .get(store, (child, KeyType::InodeRef as u8, self.number))
             .await?
         {
-            let mut rest = bytes.as_slice();
+            let mut rest = &*bytes;
             while !rest.is_empty() {
                 let (r, tail) = InodeRef::read_from_prefix(rest).map_err(|_| Error::Corrupt)?;
                 let (candidate, tail) = tail
@@ -472,7 +472,7 @@ impl Namespace {
                     name_hash(b"default"),
                 );
                 let bytes = roots.get(store, key).await?.ok_or(Error::Corrupt)?;
-                let mut rest = bytes.as_slice();
+                let mut rest = &*bytes;
                 let mut found = None;
                 while !rest.is_empty() {
                     let record = Record::take(&mut rest)?;
@@ -650,7 +650,7 @@ impl Namespace {
             .get(store, (dir.number, KeyType::DirItem as u8, hash))
             .await?
             .ok_or(Error::NotFound)?;
-        let mut rest = bytes.as_slice();
+        let mut rest = &*bytes;
         let mut found = None;
         while !rest.is_empty() {
             let record = Record::take(&mut rest)?;
@@ -696,7 +696,7 @@ impl Namespace {
             .get(store, (dir.number, KeyType::DirIndex as u8, index))
             .await?
             .ok_or(Error::Corrupt)?;
-        let mut rest = bytes.as_slice();
+        let mut rest = &*bytes;
         let record = Record::take(&mut rest)?;
         if !rest.is_empty() || record.name != name || record.target()? != target {
             return Err(Error::Corrupt);

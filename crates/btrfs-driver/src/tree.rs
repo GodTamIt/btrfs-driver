@@ -1,5 +1,6 @@
 use std::{
-    ops::RangeInclusive,
+    marker::PhantomData,
+    ops::{Deref, Range, RangeInclusive},
     sync::{Arc, OnceLock},
 };
 
@@ -48,7 +49,29 @@ struct Expected {
 
 enum Block {
     Node(Box<[KeyPointer]>),
-    Leaf { items: Box<[Item]>, body: Box<[u8]> },
+    Leaf { items: Box<[Item]>, body: Arc<[u8]> },
+}
+
+/// A lookup pins the verified leaf's packed bytes, even after eviction, but
+/// the item can only be used within the originating store's generation.
+pub(crate) struct Payload<'store> {
+    body: Arc<[u8]>,
+    range: Range<usize>,
+    store: PhantomData<&'store Store>,
+}
+
+impl Deref for Payload<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.body[self.range.clone()]
+    }
+}
+
+/// Offsets are checked and rebased to the packed body by [`Expected::decode`].
+fn payload_range(item: &Item) -> Range<usize> {
+    let start = item.offset.get() as usize;
+    start..start + item.size.get() as usize
 }
 
 impl Expected {
@@ -418,12 +441,6 @@ impl OriginalLeaf {
 #[derive(Clone)]
 pub(crate) struct Tree(Expected);
 
-#[derive(Clone, Copy)]
-enum Query {
-    Range(Order, Order),
-    Floor(Order),
-}
-
 impl Tree {
     /// Returns the tree of roots for the selected commit.
     pub(crate) fn roots(sb: &SuperBlock) -> Self {
@@ -542,34 +559,47 @@ impl Tree {
     }
 
     /// Reads one exact key without traversing unrelated branches.
-    pub(crate) async fn get(&self, store: &Store, key: Order) -> Result<Option<Vec<u8>>> {
-        let mut found = None;
-        self.range(store, key..=key, |_, bytes| {
-            found = Some(bytes.to_vec());
-            Ok(())
-        })
-        .await?;
-        Ok(found)
+    pub(crate) async fn get<'store>(
+        &self,
+        store: &'store Store,
+        key: Order,
+    ) -> Result<Option<Payload<'store>>> {
+        Ok(self
+            .floor(store, key)
+            .await?
+            .and_then(|(found, bytes)| (found == key).then_some(bytes)))
     }
 
     /// Returns the last item at or before `key`, even between leaves.
-    pub(crate) async fn floor(
+    pub(crate) async fn floor<'store>(
         &self,
-        store: &Store,
+        store: &'store Store,
         key: Order,
-    ) -> Result<Option<(Order, Vec<u8>)>> {
-        let mut found = None;
-        Self::visit(
-            store,
-            self.0.clone(),
-            Query::Floor(key),
-            &mut |key, bytes| {
-                found = Some((order(key), bytes.to_vec()));
-                Ok(())
-            },
-        )
-        .await?;
-        Ok(found)
+    ) -> Result<Option<(Order, Payload<'store>)>> {
+        let mut expected = self.0.clone();
+        loop {
+            let block = store.block(expected.clone()).await?;
+            match &*block {
+                Block::Node(pointers) => {
+                    let limit = pointers.partition_point(|p| order(p.key) <= key);
+                    if limit == 0 {
+                        return Ok(None);
+                    }
+                    expected = expected.child(pointers, limit - 1);
+                }
+                Block::Leaf { items, body } => {
+                    let limit = items.partition_point(|i| order(i.key) <= key);
+                    return Ok(items[..limit].last().map(|item| {
+                        let payload = Payload {
+                            body: body.clone(),
+                            range: payload_range(item),
+                            store: PhantomData,
+                        };
+                        (order(item.key), payload)
+                    }));
+                }
+            }
+        }
     }
 
     /// Visits matching items in strictly increasing order. The payload is
@@ -586,7 +616,8 @@ impl Tree {
         Self::visit(
             store,
             self.0.clone(),
-            Query::Range(*keys.start(), *keys.end()),
+            *keys.start(),
+            *keys.end(),
             &mut visit,
         )
         .await
@@ -595,14 +626,11 @@ impl Tree {
     async fn visit(
         store: &Store,
         expected: Expected,
-        query: Query,
+        start: Order,
+        end: Order,
         visit: &mut impl FnMut(Key, &[u8]) -> Result<()>,
     ) -> Result<()> {
         let block = store.block(expected.clone()).await?;
-        let (start, end) = match query {
-            Query::Range(start, end) => (start, end),
-            Query::Floor(key) => (key, key),
-        };
         match &*block {
             Block::Node(pointers) => {
                 let first = pointers
@@ -611,18 +639,14 @@ impl Tree {
                 let limit = pointers.partition_point(|p| order(p.key) <= end);
                 for index in first..limit {
                     let child = expected.child(pointers, index);
-                    Box::pin(Self::visit(store, child, query, visit)).await?;
+                    Box::pin(Self::visit(store, child, start, end, visit)).await?;
                 }
             }
             Block::Leaf { items, body } => {
                 let limit = items.partition_point(|i| order(i.key) <= end);
-                let first = match query {
-                    Query::Range(..) => items.partition_point(|i| order(i.key) < start),
-                    Query::Floor(_) => limit.saturating_sub(1),
-                };
+                let first = items.partition_point(|i| order(i.key) < start);
                 for item in &items[first..limit] {
-                    let offset = item.offset.get() as usize;
-                    visit(item.key, &body[offset..offset + item.size.get() as usize])?;
+                    visit(item.key, &body[payload_range(item)])?;
                 }
             }
         }
@@ -648,8 +672,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn cached_blocks_cannot_satisfy_conflicting_parent_constraints() {
+    async fn cached_store() -> Store {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("identity.img");
         File::create_new(&image)
@@ -666,10 +689,34 @@ mod tests {
         );
         let device = Disk(File::open(image).unwrap());
         let (members, sb) = Members::assemble(vec![Box::new(device)]).await.unwrap();
-        let store = Store::open(members, &sb, 1 << 20, ReadMode::Recover, Default::default())
+        Store::open(members, &sb, 1 << 20, ReadMode::Recover, Default::default())
             .await
-            .unwrap();
-        let key = Tree::roots(&sb).0;
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn lookups_share_verified_bytes_and_survive_eviction() {
+        let store = cached_store().await;
+        let roots = &store.roots;
+        let key = (FS_TREE_OBJECTID, KeyType::RootItem as u8, 0);
+        let next = (key.0, key.1, 1);
+        assert!(roots.floor(&store, (0, 0, 0)).await.unwrap().is_none());
+        assert!(roots.get(&store, next).await.unwrap().is_none());
+        let exact = roots.get(&store, key).await.unwrap().unwrap();
+        let (found, previous) = roots.floor(&store, next).await.unwrap().unwrap();
+        assert_eq!(found, key);
+        assert!(std::ptr::eq(&*exact, &*previous));
+
+        store.cache.as_ref().unwrap().invalidate_all();
+        let reloaded = roots.get(&store, key).await.unwrap().unwrap();
+        assert_eq!(&*exact, &*reloaded);
+        assert_eq!(exact.len(), size_of::<RootItem>());
+    }
+
+    #[tokio::test]
+    async fn cached_blocks_cannot_satisfy_conflicting_parent_constraints() {
+        let store = cached_store().await;
+        let key = store.roots.0.clone();
         let cached = store.block(key.clone()).await.unwrap();
         for invalid in [
             Expected {
