@@ -14,7 +14,10 @@ Programs that save by replacing a file with a temporary one need namespace
 operations and cannot save through these mounts.
 
 - [FUSE](../crates/btrfs-fuse/README.md): `--write` accepts a regular image
-  or an explicit Linux block device. The driver requests an exclusive kernel
+  or an explicit Linux block device. It also supports `user.*` attribute
+  changes on eligible regular files and directories. Create-only and
+  replace-only conditions are checked under the writer lock.
+  The driver requests an exclusive kernel
   claim and checks write protection. This does not stop arbitrary raw writers.
 - [WinFsp](../crates/btrfs-winfsp/README.md): `--write` accepts an image or
   a lockable local volume covering one partition. Whole-disk writes, spanned

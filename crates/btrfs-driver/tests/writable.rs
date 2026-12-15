@@ -12,7 +12,9 @@ use std::{
 };
 
 use async_channel::{Receiver, Sender, bounded};
-use btrfs_driver::{Error, Mount, ReadDevice, Volume, WriteDevice, WriteError, WritePosition};
+use btrfs_driver::{
+    Error, Mount, ReadDevice, Volume, WriteDevice, WriteError, WritePosition, XattrMode,
+};
 use futures_lite::future::{or, zip};
 use tokio::time::timeout;
 
@@ -63,6 +65,49 @@ async fn concurrent_appends_use_the_committed_eof_and_keep_existing_handles() {
     let id = volume.lookup(volume.root(), b"log").await.unwrap();
     assert_eq!(volume.read(id, 5, &mut buf).await, Ok(2));
     assert_eq!(&buf[..2], b"12");
+}
+
+#[tokio::test]
+async fn conditional_attributes_are_atomic_across_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let mount = Mount::open_path(&path).await.unwrap();
+    let file = mount.lookup(mount.root(), b"log").await.unwrap();
+    let alias = mount.lookup(mount.root(), b"other").await.unwrap();
+    let name = b"user.test";
+    let attempts = zip(
+        mount.set_xattr(file, name, b"one", XattrMode::Create),
+        mount.set_xattr(alias, name, b"two", XattrMode::Create),
+    )
+    .await;
+    let winner = match attempts {
+        (Ok(()), Err(WriteError::Exists)) => b"one",
+        (Err(WriteError::Exists), Ok(())) => b"two",
+        other => panic!("unexpected create results: {other:?}"),
+    };
+    assert_eq!(
+        mount.get_xattr(alias, name).await.unwrap().as_deref(),
+        Some(winner.as_slice())
+    );
+    mount
+        .set_xattr(alias, name, b"", XattrMode::Replace)
+        .await
+        .unwrap();
+    assert_eq!(
+        mount.set_xattr(file, name, b"new", XattrMode::Create).await,
+        Err(WriteError::Exists)
+    );
+    mount.remove_xattr(file, name).await.unwrap();
+    assert_eq!(
+        mount
+            .set_xattr(alias, name, b"new", XattrMode::Replace)
+            .await,
+        Err(Error::NotFound.into())
+    );
+    drop(mount);
+    let volume = Volume::open_image(path).await.unwrap();
+    let file = volume.lookup(volume.root(), b"log").await.unwrap();
+    assert_eq!(volume.get_xattr(file, name).await, Ok(None));
 }
 
 #[tokio::test]

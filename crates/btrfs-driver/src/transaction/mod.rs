@@ -341,6 +341,11 @@ impl Transaction {
     /// Discards every reservation and staged edit without writing to the image.
     pub fn abort(self) {}
 
+    /// Whether publication would require a new generation.
+    pub(crate) fn is_dirty(&self) -> bool {
+        !self.edits.is_empty() || self.catalog.dirty
+    }
+
     /// Publishes all staged files as one generation and returns its number.
     /// An empty transaction leaves the generation unchanged. After submission,
     /// cancellation can stop waiting but cannot revoke a running commit.
@@ -351,7 +356,7 @@ impl Transaction {
     /// its flush fails, returns [`WriteError::Indeterminate`]. Reopen the image
     /// after this error or a cancelled commit; do not assume rollback.
     pub async fn commit(self) -> Result<u64> {
-        if self.edits.is_empty() && !self.catalog.dirty {
+        if !self.is_dirty() {
             return Ok(self.catalog.generation());
         }
         let plan = self.catalog.plan(&self.base.data.store, self.edits)?;

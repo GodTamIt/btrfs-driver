@@ -68,8 +68,9 @@ target/debug/btrfs-fuse --write scratch.img mnt
 
 The mounting user can overwrite, append to, extend and truncate existing
 regular files, including with `O_TRUNC`. The mount does not enforce stored
-Unix permissions. File creation, deletion, renames, directory changes,
-permission changes and extended attribute changes are unsupported.
+Unix permissions. Set, replace and remove binary `user.*` attributes on
+eligible files and directories. Other namespaces, permission changes,
+file creation, deletion, renames and directory changes are unsupported.
 
 All file handles use FUSE direct I/O and attributes expire immediately.
 Each successful write or truncation is durable before the reply. A single
@@ -80,7 +81,7 @@ image before retrying; a failed publication can already be visible.
 ## Mount tests
 
 The tests require `mkfs.btrfs` and `btrfs` from `btrfs-progs` and `setfacl`
-from `acl`. They exercise both [shared images](../../docs/VALIDATION.md),
+from `acl`, plus `setfattr` and `getfattr` from `attr`. They exercise both [shared images](../../docs/VALIDATION.md),
 concurrent reads at different offsets, non-UTF-8 names and link targets, and
 Linux error codes. The write test modifies a private copy of `populated.img`,
 remounts it read-only and runs `btrfs check --readonly --check-data-csum`.

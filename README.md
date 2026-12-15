@@ -96,7 +96,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Sparse files and preallocation | 🟡     | Read gaps, holes and unwritten extents as zeros. Writes materialize gaps. No fallocate or hole punching.                                    |
 | Compression                    | 🟡     | Replaceable readers for zlib (`zlib-rs`), Zstandard (`zenzstd`) and Btrfs-framed LZO. No compressed writes.                                 |
 | Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links only in offline transactions.                    |
-| Extended attributes            | 🟡     | Read binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes). Offline set and remove.            |
+| Extended attributes            | 🟡     | Read binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes). Set and remove offline and through FUSE.            |
 | Permissions and ACLs           | 🟡     | Preserve Unix metadata. Read-only mounts support fixed credentials or explicit Windows SID mappings. No ACL editing.                        |
 | Subvolumes                     | 🟡     | Read default, explicit and nested roots. FSKit selects the default. No creation, deletion or default-root changes.                          |
 | Snapshots                      | 🟡     | Read existing read-only and writable snapshots, including deleted-source trees and nested stubs. No snapshot edits or rollback.             |

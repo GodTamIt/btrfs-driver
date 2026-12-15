@@ -130,6 +130,20 @@ fn write_an_existing_file_and_reopen() -> Result<()> {
         assert_eq!(fs::read(&path)?, b"new data");
         assert!(backing.try_lock_shared().is_err());
 
+        for options in [
+            &["-n", "user.note", "-v", "0xff0001"][..],
+            &["-x", "user.note"],
+            &["-n", "user.note", "-v", "0x00ff"],
+        ] {
+            assert!(
+                Command::new("setfattr")
+                    .args(options)
+                    .arg(&path)
+                    .status()?
+                    .success()
+            );
+        }
+
         assert!(File::create_new(root.join("new")).is_err());
         assert!(fs::create_dir(root.join("dir")).is_err());
         assert!(fs::remove_dir(root.join("empty")).is_err());
@@ -143,6 +157,12 @@ fn write_an_existing_file_and_reopen() -> Result<()> {
     })?;
     with_mount(&image, None, |root| {
         assert_eq!(fs::read(root.join("hello.txt"))?, b"new data");
+        let value = Command::new("getfattr")
+            .args(["--only-values", "-n", "user.note"])
+            .arg(root.join("hello.txt"))
+            .output()?;
+        assert!(value.status.success());
+        assert_eq!(value.stdout, [0, 0xff]);
         Ok(())
     })?;
     let status = Command::new("btrfs")

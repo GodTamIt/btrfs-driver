@@ -59,11 +59,22 @@ pub enum WritePosition {
     Within(u64),
 }
 
+/// A condition checked atomically with a mounted user attribute update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum XattrMode {
+    /// Store the value whether or not a previous value exists.
+    Set,
+    /// Require the name to be absent.
+    Create,
+    /// Require the name to exist, even if its value is empty.
+    Replace,
+}
+
 /// A native adapter's view of an open filesystem.
 ///
 /// Convert a [`Volume`] with `Mount::from` for a read-only mount. Explicit
-/// writable opens take an exclusive lease on one device and support regular
-/// file content changes only. They require the same compact, clean layout as
+/// writable opens take an exclusive lease on one device and support file
+/// data and user attribute changes. They require the same compact, clean layout as
 /// [`Transaction`]. Keep all other software off the device. Use disposable
 /// media only. Writable access is privileged and uses no translated identity.
 ///
@@ -134,11 +145,6 @@ macro_rules! readers {
             generation.$name($($arg),*).await
         }
     )*};
-}
-
-enum Change<'a> {
-    Write(WritePosition, &'a [u8]),
-    Resize(u64),
 }
 
 impl Mount {
@@ -275,7 +281,20 @@ impl Mount {
         position: WritePosition,
         bytes: &[u8],
     ) -> std::result::Result<usize, WriteError> {
-        self.change(id, Change::Write(position, bytes)).await
+        self.change(async |tx| {
+            let meta = tx.writable_file(id)?;
+            let (offset, count) = match position {
+                WritePosition::Offset(offset) => (offset, bytes.len()),
+                WritePosition::Append => (meta.size, bytes.len()),
+                WritePosition::Within(offset) => (
+                    offset,
+                    meta.size.saturating_sub(offset).min(bytes.len() as u64) as usize,
+                ),
+            };
+            tx.write(id, offset, &bytes[..count]).await?;
+            Ok(count)
+        })
+        .await
     }
 
     /// Changes the length in bytes and commits the result. Growth is zero-filled.
@@ -283,7 +302,47 @@ impl Mount {
     /// # Errors
     /// See [`Self::write`] and [`Transaction::set_len`].
     pub async fn set_len(&self, id: InodeId, len: u64) -> std::result::Result<(), WriteError> {
-        self.change(id, Change::Resize(len)).await.map(drop)
+        self.change(async |tx| tx.set_len(id, len).await).await
+    }
+
+    /// Commits a binary `user.*` value under the specified existence condition.
+    ///
+    /// # Errors
+    /// Returns [`WriteError::Exists`] for a duplicate create and a base
+    /// [`Error::NotFound`] for a missing replacement. Propagates errors from
+    /// [`Transaction::set_xattr`] and [`Transaction::commit`].
+    pub async fn set_xattr(
+        &self,
+        id: InodeId,
+        name: &[u8],
+        value: &[u8],
+        mode: XattrMode,
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| {
+            match mode {
+                XattrMode::Create if tx.get_xattr(id, name)?.is_some() => {
+                    return Err(WriteError::Exists);
+                }
+                XattrMode::Replace if tx.get_xattr(id, name)?.is_none() => {
+                    return Err(Error::NotFound.into());
+                }
+                _ => (),
+            }
+            tx.set_xattr(id, name, value)
+        })
+        .await
+    }
+
+    /// Removes one `user.*` value and commits the change.
+    ///
+    /// # Errors
+    /// See [`Transaction::remove_xattr`] and [`Transaction::commit`].
+    pub async fn remove_xattr(
+        &self,
+        id: InodeId,
+        name: &[u8],
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.remove_xattr(id, name)).await
     }
 
     /// Waits for the current publication. All acknowledged writes are durable.
@@ -299,38 +358,21 @@ impl Mount {
         Ok(())
     }
 
-    async fn change(
+    /// Stage one atomic operation. The closure must leave the transaction
+    /// unchanged on failure or cancellation and never suspend after an edit.
+    async fn change<T>(
         &self,
-        id: InodeId,
-        change: Change<'_>,
-    ) -> std::result::Result<usize, WriteError> {
+        stage: impl AsyncFnOnce(&mut Transaction) -> std::result::Result<T, WriteError>,
+    ) -> std::result::Result<T, WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let mut state = writer.transaction.lock().await;
         let Some(tx) = state.as_mut() else {
             return Err(WriteError::Indeterminate);
         };
-        let meta = tx.writable_file(id)?;
-        let count = match change {
-            Change::Write(position, bytes) => {
-                let (offset, count) = match position {
-                    WritePosition::Offset(offset) => (offset, bytes.len()),
-                    WritePosition::Append => (meta.size, bytes.len()),
-                    WritePosition::Within(offset) => (
-                        offset,
-                        meta.size.saturating_sub(offset).min(bytes.len() as u64) as usize,
-                    ),
-                };
-                if count == 0 {
-                    return Ok(0);
-                }
-                tx.write(id, offset, &bytes[..count]).await?;
-                count
-            }
-            Change::Resize(len) => {
-                tx.set_len(id, len).await?;
-                0
-            }
-        };
+        let value = stage(tx).await?;
+        if !tx.is_dirty() {
+            return Ok(value);
+        }
         // CoW writes use only previously free space. Keep the current generation
         // readable while building, flushing and verifying its successor.
         let tx = state.take().ok_or(WriteError::Indeterminate)?;
@@ -355,6 +397,6 @@ impl Mount {
         *self.current.write().await = next.mounted_view();
         *state = Some(Box::new(next));
         publication.installed = true;
-        result.map(|_| count)
+        result.map(|_| value)
     }
 }

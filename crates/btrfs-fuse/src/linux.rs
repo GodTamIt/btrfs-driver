@@ -8,7 +8,7 @@ use std::{
 
 use btrfs_driver::{
     AclKind, Entry, Error, InodeId, Kind, Metadata, Mount, OpenOptions, Timestamp, WriteError,
-    WritePosition,
+    WritePosition, XattrMode,
     priority::{self, Priority},
 };
 use fuser::{
@@ -389,6 +389,45 @@ impl Filesystem for Image {
         }
     }
 
+    fn setxattr(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        name: &OsStr,
+        value: &[u8],
+        flags: i32,
+        position: u32,
+        reply: ReplyEmpty,
+    ) {
+        if !self.volume.is_writable() {
+            return reply.error(Errno::EROFS);
+        }
+        if position != 0 || !name.as_bytes().starts_with(b"user.") {
+            return reply.error(Errno::EOPNOTSUPP);
+        }
+        let mode = match flags {
+            0 => XattrMode::Set,
+            libc::XATTR_CREATE => XattrMode::Create,
+            libc::XATTR_REPLACE => XattrMode::Replace,
+            _ => return reply.error(Errno::EINVAL),
+        };
+        let set = self
+            .volume
+            .set_xattr(self.inode(ino), name.as_bytes(), value, mode);
+        reply_attribute_change(reply, self.wait(req, set));
+    }
+
+    fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        if !self.volume.is_writable() {
+            return reply.error(Errno::EROFS);
+        }
+        if !name.as_bytes().starts_with(b"user.") {
+            return reply.error(Errno::EOPNOTSUPP);
+        }
+        let remove = self.volume.remove_xattr(self.inode(ino), name.as_bytes());
+        reply_attribute_change(reply, self.wait(req, remove));
+    }
+
     fn getxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
         let id = self.inode(ino);
         let result = self.wait(req, async {
@@ -573,6 +612,14 @@ fn open_access(flags: OpenFlags, writable: bool) -> Result<AccessFlags, Errno> {
         libc::O_WRONLY => Ok(AccessFlags::W_OK),
         libc::O_RDWR => Ok(AccessFlags::R_OK | AccessFlags::W_OK),
         _ => Err(Errno::EINVAL),
+    }
+}
+
+fn reply_attribute_change(reply: ReplyEmpty, result: Result<(), WriteError>) {
+    match result {
+        Ok(()) => reply.ok(),
+        Err(WriteError::Base(Error::NotFound)) => reply.error(Errno::ENODATA),
+        Err(error) => reply.error(write_errno(error)),
     }
 }
 
