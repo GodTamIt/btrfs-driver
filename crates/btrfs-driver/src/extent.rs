@@ -197,7 +197,9 @@ impl Extents {
                     }
                     .decode(inline, 1, &self.codecs)?
                 };
-                (len, Source::Inline(contents.into()))
+                // A compressed inline prefix can occupy a whole sector in
+                // the decoder. Do not pin that spare capacity in the window.
+                (len, Source::Inline(contents.into_boxed_slice().into()))
             }
             FileExtentType::Regular | FileExtentType::Prealloc => {
                 let item =
