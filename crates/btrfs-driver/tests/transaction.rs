@@ -49,6 +49,77 @@ fn check(image: &Path) {
 }
 
 #[tokio::test]
+async fn compression_hint_only_rewrites_touched_runs() {
+    let (dir, image) = fixture(&[]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"hello").unwrap();
+    let mut expected = vec![0x5a; (384 << 10) + 11];
+    tx.set_compression(file, true).unwrap();
+    tx.write(file, 0, &expected).await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let alias = tx.lookup(tx.base().root(), b"alias").unwrap();
+    tx.set_compression(alias, false).unwrap();
+    tx.write(alias, 131073, b"plain").await.unwrap();
+    expected[131073..131078].copy_from_slice(b"plain");
+    tx.commit().await.unwrap();
+    check(&image);
+    let tree = Command::new("btrfs")
+        .args(["inspect-internal", "dump-tree", "-t", "fs"])
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(tree.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&tree.stdout)
+            .matches("extent compression 1 (zlib)")
+            .count(),
+        2
+    );
+    let restored = dir.path().join("restore");
+    fs::create_dir(&restored).unwrap();
+    run(Command::new("btrfs")
+        .arg("restore")
+        .arg(&image)
+        .arg(&restored));
+    assert!(fs::read(restored.join("hello")).unwrap() == expected);
+}
+
+#[tokio::test]
+#[ignore = "requires mkfs.btrfs --compress"]
+async fn edits_whole_compressed_extents_from_mkfs() {
+    for codec in ["zlib", "zstd", "lzo"] {
+        let (dir, image) = fixture(&["--compress", codec]);
+        let mut tx = Transaction::open_image(&image).await.unwrap();
+        let file = tx.lookup(tx.base().root(), b"large").unwrap();
+        tx.write(file, 17, b"modified").await.unwrap();
+        tx.write(file, 20000, &vec![9; 256 << 10]).await.unwrap();
+        tx.commit().await.unwrap();
+        check(&image);
+        let mut expected = vec![7; 20000];
+        expected[17..25].copy_from_slice(b"modified");
+        expected.resize(20000 + (256 << 10), 9);
+        let restored = dir.path().join("restore");
+        fs::create_dir(&restored).unwrap();
+        run(Command::new("btrfs")
+            .arg("restore")
+            .arg(&image)
+            .arg(&restored));
+        assert!(
+            fs::read(restored.join("large")).unwrap() == expected,
+            "{codec}"
+        );
+        let volume = Volume::open_image(&image).await.unwrap();
+        let id = volume.lookup(volume.root(), b"large").await.unwrap();
+        assert!(
+            volume.read_bytes(id, 0, expected.len()).await.unwrap()[..] == expected,
+            "{codec}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn all_checksum_formats_publish_verifiable_data_and_metadata() {
     for algorithm in ["crc32c", "xxhash", "sha256", "blake2"] {
         let (_dir, image) = fixture(&["--csum", algorithm]);

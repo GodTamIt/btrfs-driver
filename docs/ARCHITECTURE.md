@@ -194,7 +194,11 @@ when the logical address, stored length, codec and decoding bounds all match.
 `Compression` decodes one complete stream into a caller-sized slice. Install an
 implementation per format with `OpenOptions::compression`. The built-in `Codec`
 implementations use `zlib-rs`, `zenzstd` and `lzo`. `OpenOptions::open_transaction`
-uses the same decoders for the base image. New extents are uncompressed.
+uses the same decoders for the base image. For [compressed writes](TRANSACTIONS.md#compression),
+`Encoder` reuses zlib or Zstandard state per file, or frames independent LZO1X
+segments from `rust-lzo1x`. It never writes a stream that cannot save a full
+sector. The inode and file offset advance by decoded bytes. Physical space,
+checksums and allocation records cover the sector-padded stored bytes.
 
 The driver validates byte counts, locates the first Zstandard frame before
 sector padding, limits its window to 128 KiB, and splits Btrfs LZO records into

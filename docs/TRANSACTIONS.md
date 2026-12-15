@@ -99,6 +99,21 @@ A failed staging operation does not discard earlier successful operations.
 To require a whole batch to succeed, propagate each staging error before
 calling `commit`. Reopen the image after commit and obtain new handles.
 
+## Compression
+
+Use `tx.set_compression(id, true)` to mark a regular file for compression or
+`false` to request uncompressed data. The hint at commit applies to staged
+runs. Changing it alone does not rewrite existing data. Files with explicit
+`btrfs.compression` properties retain those properties; the hint setter
+rejects them.
+
+Mounted and offline edits honor `COMPRESS` on regular files. An explicit
+`zlib`, `zstd` or `lzo` property selects the encoder. Without a property,
+the writer prefers Zstandard, then LZO, then zlib. Zstandard and LZO require
+the corresponding filesystem feature to be enabled already. Runs that cannot
+save a full sector stay uncompressed. New inline items are uncompressed.
+Each edited compressed extent must be a complete, unshared allocation.
+
 ## Stage namespace changes
 
 Create directories with `create_dir` and regular files with `create_file`.
@@ -139,8 +154,8 @@ is bounded to 8 MiB per transaction, separately from staged file data.
   writer checks directory sizes and parentage, link counts, hash buckets,
   directory indexes and ordinary inode references. Extended inode references
   and noncanonical index layouts are unsupported.
-- Protected inodes, set-ID files, default ACL inheritance, non-inline compressed
-  data, preallocated ranges and shared or sliced data extents prevent the
+- Protected inodes, set-ID files, default ACL inheritance, preallocated ranges
+  and shared or sliced data extents prevent the
   corresponding edits or writable open. Access ACLs remain byte-for-byte intact.
 
 ## Publication and failures
@@ -189,7 +204,8 @@ primary are not repaired.
 Run `cargo test -p btrfs-driver --test transaction` on Linux with `btrfs-progs`.
 The tests check independent `btrfs check --readonly --check-data-csum` and
 `btrfs restore` results, aborts, multi-leaf trees, lock exclusion and repeated
-commits. The library tests inject failed writes and flushes, including torn
+commits. With `mkfs.btrfs --compress` available, add `-- --include-ignored`
+to cover edits of existing compressed files. The library tests inject failed writes and flushes, including torn
 superblocks. These simulations do not establish hardware power-loss safety.
 
 Use [the native image check](VALIDATION.md#validate-an-offline-commit) for the

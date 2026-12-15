@@ -33,6 +33,8 @@ pub(super) struct Catalog {
     pub(super) separate_groups: bool,
     /// Whether gaps need no explicit extent record.
     pub(super) no_holes: bool,
+    /// Compression features already advertised by all superblocks.
+    pub(super) compression: IncompatFlags,
 }
 
 impl Catalog {
@@ -259,6 +261,8 @@ impl Catalog {
             allocation: live,
             separate_groups,
             no_holes: sb.incompat_flags.get() & IncompatFlags::NO_HOLES.bits() != 0,
+            compression: IncompatFlags::from_bits_retain(sb.incompat_flags.get())
+                & (IncompatFlags::COMPRESS_ZSTD | IncompatFlags::COMPRESS_LZO),
         })
     }
 }

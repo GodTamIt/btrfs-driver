@@ -34,6 +34,7 @@ crc = "3"
 rscrypto = { version = "0.14", features = ["crc32", "xxh64", "blake2b"] }
 clap = { version = "4.6", features = ["derive"] }
 lzo = { version = "0.1.4", default-features = false }
+rust-lzo1x = "0.4"
 zlib-rs = { version = "0.6.9", default-features = false, features = ["std"] }
 moka = { version = "0.12", features = ["future"] }
 zenzstd = "0.2.4"

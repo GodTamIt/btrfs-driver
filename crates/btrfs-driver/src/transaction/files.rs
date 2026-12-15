@@ -5,7 +5,7 @@ use std::{
 
 use btrfs_diskformat::{
     AllocationType, CompressionType, FileExtentItem, FileExtentItemHeader, FileExtentType,
-    InodeItem, KeyType, Time,
+    IncompatFlags, InodeFlags, InodeItem, KeyType, Time,
     constants::{EXTENT_CSUM_OBJECTID, FIRST_FREE_OBJECTID, LAST_FREE_OBJECTID},
 };
 use bytes::Bytes;
@@ -17,7 +17,10 @@ use super::{
     commit::Plan,
     trees::{Catalog, Records},
 };
-use crate::{Error, Kind, Metadata, extent::Extents, file::Data, storage::Logical, tree::Store};
+use crate::{
+    Codec, Error, InodeId, Kind, Metadata, compression::Encoder, extent::Extents, file::Data,
+    storage::Logical, tree::Store,
+};
 
 /// The retirement interval covers whole original extents. Gaps between
 /// staged runs inside it are zero, not references to the original data.
@@ -125,6 +128,34 @@ pub(super) fn touch(inode: &mut InodeItem, time: Time, generation: u64) -> Resul
     Ok(())
 }
 
+impl super::Transaction {
+    /// Sets the compression hint on a regular file. When enabled, newly
+    /// written non-inline data prefers Zstandard, then LZO when enabled
+    /// on disk, otherwise zlib. A run must save at least one sector. Disabling
+    /// compression sets the no-compression hint. Existing extents are not
+    /// rewritten by this operation.
+    ///
+    /// # Errors
+    /// Rejects protected files, an explicit `btrfs.compression` property,
+    /// other inode kinds and stale handles.
+    pub fn set_compression(&mut self, id: InodeId, enabled: bool) -> Result<()> {
+        self.writable_file(id)?;
+        let number = self.number(id)?;
+        if self.catalog.edit_policy(number)?.is_some() {
+            return Err(WriteError::Unsupported);
+        }
+        let mut inode = self.catalog.changed(number, super::now()?)?;
+        let hint = if enabled {
+            InodeFlags::COMPRESS
+        } else {
+            InodeFlags::NO_COMPRESS
+        };
+        inode.flags = hint.bits().into();
+        self.catalog.save(number, inode);
+        Ok(())
+    }
+}
+
 impl Catalog {
     pub(super) fn inode(&self, number: u64) -> Result<InodeItem> {
         InodeItem::read_from_bytes(self.files.get(&inode_key(number)).ok_or(Error::Corrupt)?)
@@ -158,8 +189,8 @@ impl Catalog {
     }
 
     /// Proves a one-to-one correspondence between stored sectors, file extent
-    /// records, and checksums. Partial, compressed and shared extents cannot be
-    /// retired by this writer.
+    /// records, and checksums. A whole compressed extent owns its stored
+    /// sectors but charges the decoded length to the inode.
     pub(super) fn verify_data(
         files: &Records,
         sums: Records,
@@ -237,9 +268,8 @@ impl Catalog {
                     }
                     let len = item.disk_num_bytes.get();
                     if item.extent_type != FileExtentType::Regular
-                        || item.compression != CompressionType::None
                         || item.offset.get() != 0
-                        || item.num_bytes.get() != len
+                        || item.num_bytes.get() != item.ram_bytes.get()
                     {
                         return Err(WriteError::Unsupported);
                     }
@@ -396,6 +426,14 @@ impl Catalog {
         touch(&mut inode, time, generation)?;
         inode.size = edit.size.into();
         inode.nbytes = edit.allocated.into();
+        let compress = inode.flags.get() == InodeFlags::COMPRESS.bits();
+        let codec = match self.edit_policy(number)? {
+            Some(codec) => codec,
+            None if self.compression.contains(IncompatFlags::COMPRESS_ZSTD) => Codec::Zstd,
+            None if self.compression.contains(IncompatFlags::COMPRESS_LZO) => Codec::Lzo,
+            None => Codec::Zlib,
+        };
+        let mut encoder = None;
         for (start, mut bytes) in edit.runs {
             if edit.size <= super::INLINE as u64 {
                 if start != 0 || bytes.len() as u64 != edit.size {
@@ -423,7 +461,24 @@ impl Catalog {
             let mut bytes = Bytes::from(bytes);
             let mut offset = start;
             while !bytes.is_empty() {
-                let data = bytes.split_to(RUN.min(bytes.len()));
+                let mut data = bytes.split_to(RUN.min(bytes.len()));
+                let decoded = data.len() as u64;
+                let mut compression = CompressionType::None;
+                let sector = store.sector as usize;
+                if compress
+                    && data.len() > sector
+                    && let Some(mut encoded) = encoder
+                        .get_or_insert_with(|| Encoder::new(codec))
+                        .encode(&data, sector)
+                {
+                    compression = match codec {
+                        Codec::Zlib => CompressionType::Zlib,
+                        Codec::Zstd => CompressionType::Zstd,
+                        Codec::Lzo => CompressionType::Lzo,
+                    };
+                    encoded.resize(encoded.len().next_multiple_of(sector), 0);
+                    data = encoded.into();
+                }
                 let len = data.len() as u64;
                 let addr = self.allocation.reserve(
                     &store.storage,
@@ -442,18 +497,18 @@ impl Catalog {
                 plan.add(store, addr, AllocationType::DATA, data)?;
                 let item = FileExtentItem {
                     generation: generation.into(),
-                    ram_bytes: len.into(),
-                    compression: CompressionType::None,
+                    ram_bytes: decoded.into(),
+                    compression,
                     encryption: 0,
                     other_encoding: 0.into(),
                     extent_type: FileExtentType::Regular,
                     disk_bytenr: addr.0.into(),
                     disk_num_bytes: len.into(),
                     offset: 0.into(),
-                    num_bytes: len.into(),
+                    num_bytes: decoded.into(),
                 };
                 self.files.insert(extent(offset), item.as_bytes().to_vec());
-                offset += len;
+                offset += decoded;
             }
         }
         self.files

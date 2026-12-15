@@ -69,6 +69,13 @@ if [ "$profile" = fuse-write ]; then
     mount -t btrfs -o nodiscard /dev/vda /busy
     printf 'original' > /busy/file
     ln /busy/file /busy/alias
+    touch /busy/compressed
+    chattr +c /busy/compressed
+    for codec in zstd lzo; do
+        touch "/busy/$codec"
+        btrfs property set "/busy/$codec" compression "$codec"
+        dd if=/dev/zero of="/busy/$codec" bs=131072 count=1 conv=fsync
+    done
     if btrfs-fuse --write /dev/vda /mnt; then exit 1; fi
     umount /busy
     start_fuse /dev/vda
@@ -85,11 +92,22 @@ if [ "$profile" = fuse-write ]; then
     mv /mnt/work/draft /mnt/saved
     rmdir /mnt/work
     ln -s saved /mnt/symlink
+    yes 'compressible' | head -c 262144 > /pattern
+    for file in compressed zstd lzo; do
+        dd if=/pattern of="/mnt/$file" bs=131072 conv=fsync
+    done
     umount /mnt
     wait "$server"
     blockdev --setro /dev/vda
     btrfs check --readonly --check-data-csum /dev/vda
+    btrfs inspect-internal dump-tree -t fs /dev/vda > /tree
+    grep 'extent compression 1 (zlib)' /tree
+    grep 'extent compression 3 (zstd)' /tree
+    grep 'extent compression 2 (lzo)' /tree
     mount -t btrfs -o ro,noatime /dev/vda /mnt
+    cmp /pattern /mnt/compressed
+    cmp /pattern /mnt/zstd
+    cmp /pattern /mnt/lzo
     printf 'updated data' > /expected
     truncate -s 8192 /expected
     printf X >> /expected

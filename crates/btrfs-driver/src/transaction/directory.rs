@@ -1,7 +1,7 @@
 //! Namespace operations prepare every fallible inode update before changing names.
 
 use btrfs_diskformat::{
-    CompressionType, FileExtentItemHeader, FileExtentType, InodeItem, KeyType, Time,
+    CompressionType, FileExtentItemHeader, FileExtentType, InodeFlags, InodeItem, KeyType, Time,
 };
 use zerocopy::{FromZeros, IntoBytes};
 
@@ -19,7 +19,13 @@ impl Catalog {
     /// offline editor cannot preserve.
     pub(super) fn editable(&self, number: u64) -> Result<InodeItem> {
         let inode = self.inode(number)?;
-        if inode.flags.get() != 0 || inode.mode.get() & 0o6000 != 0 || self.protected(number)? {
+        let flags = inode.flags.get();
+        let compression_hint = inode.mode.get() & 0o170000 == 0o100000
+            && (flags == InodeFlags::COMPRESS.bits() || flags == InodeFlags::NO_COMPRESS.bits());
+        if flags != 0 && !compression_hint
+            || inode.mode.get() & 0o6000 != 0
+            || self.edit_policy(number)?.is_some() && flags != InodeFlags::COMPRESS.bits()
+        {
             return Err(WriteError::Unsupported);
         }
         Ok(inode)

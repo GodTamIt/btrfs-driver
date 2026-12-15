@@ -17,6 +17,7 @@ btrfs-priority.workspace = true
 bytes.workspace = true
 rscrypto.workspace = true
 lzo.workspace = true
+rust-lzo1x.workspace = true
 zlib-rs.workspace = true
 moka.workspace = true
 zenzstd.workspace = true

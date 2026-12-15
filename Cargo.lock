@@ -214,6 +214,7 @@ dependencies = [
  "lzo",
  "moka",
  "rscrypto",
+ "rust-lzo1x",
  "sha2",
  "tempfile",
  "tokio",
@@ -1018,6 +1019,12 @@ name = "rscrypto"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d64971473ba58aeb34de2cbeaf46bfeba23c3afadde50d825eca588ebd93da82"
+
+[[package]]
+name = "rust-lzo1x"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fd08cac3694f478b11379ad5e198d839827d6f0d8fa3b5c3a593e95cf6e8522"
 
 [[package]]
 name = "rustc-hash"

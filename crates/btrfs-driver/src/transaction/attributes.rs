@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use btrfs_diskformat::{DirItem, KeyType};
+use btrfs_diskformat::{DirItem, IncompatFlags, KeyType};
 use zerocopy::IntoBytes;
 
 use super::{
@@ -10,7 +10,7 @@ use super::{
     trees::{Catalog, Records, key},
 };
 use crate::{
-    AclKind, Error, InodeId, Kind,
+    AclKind, Codec, Error, InodeId, Kind,
     namespace::{Record, name_hash},
     tree::Order,
 };
@@ -48,19 +48,33 @@ impl Catalog {
         Ok(total)
     }
 
-    /// Preserve access ACLs. Do not modify an inode if doing so could retain
-    /// file capabilities or require unsupported security or inheritance rules.
-    pub(super) fn protected(&self, number: u64) -> Result<bool> {
+    /// Returns an explicit compression property. Reject metadata changes
+    /// that could retain capabilities or require unsupported inheritance.
+    pub(super) fn edit_policy(&self, number: u64) -> Result<Option<Codec>> {
+        let mut compression = None;
         for (key, bytes) in self.files.range(attr(number, 0)..=attr(number, u64::MAX)) {
             let mut rest = bytes.as_slice();
             while !rest.is_empty() {
-                let name = Record::attribute(&mut rest, key.2)?.name;
-                if !name.starts_with(b"user.") && name != AclKind::Access.name() {
-                    return Ok(true);
+                let record = Record::attribute(&mut rest, key.2)?;
+                if record.name == b"btrfs.compression" {
+                    compression = Some(match record.value {
+                        b"zlib" => Codec::Zlib,
+                        b"zstd" if self.compression.contains(IncompatFlags::COMPRESS_ZSTD) => {
+                            Codec::Zstd
+                        }
+                        b"lzo" if self.compression.contains(IncompatFlags::COMPRESS_LZO) => {
+                            Codec::Lzo
+                        }
+                        _ => return Err(WriteError::Unsupported),
+                    });
+                } else if !record.name.starts_with(b"user.")
+                    && record.name != AclKind::Access.name()
+                {
+                    return Err(WriteError::Unsupported);
                 }
             }
         }
-        Ok(false)
+        Ok(compression)
     }
 }
 

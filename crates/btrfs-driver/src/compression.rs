@@ -1,8 +1,8 @@
-//! Bounded decoders for individual streams, independent of extent layout.
+//! Bounded codecs for individual streams, independent of extent layout.
 
 use std::{fmt, sync::Arc};
 
-use zlib_rs::{Inflate, InflateFlush, Status};
+use zlib_rs::{Deflate, DeflateFlush, Inflate, InflateFlush, Status};
 
 use crate::{Error, Result};
 
@@ -145,6 +145,87 @@ fn zstd_frame(input: &[u8], limit: usize) -> Result<&[u8]> {
         rest = rest.get(4..).ok_or(Error::Corrupt)?;
     }
     Ok(&input[..input.len() - rest.len()])
+}
+
+/// One reusable encoder per edited file. The caller limits each input to
+/// 128 KiB and supplies whole sectors.
+pub(crate) enum Encoder {
+    /// A zlib stream with its own header and Adler-32 trailer.
+    Zlib(Deflate, Vec<u8>),
+    /// An independent Zstandard frame with a 128 KiB maximum window.
+    Zstd(Box<zenzstd::Compressor>),
+    /// One independent LZO1X stream per decoded sector.
+    Lzo,
+}
+
+impl Encoder {
+    /// Creates codec state lazily for the first compressible run.
+    pub(crate) fn new(codec: Codec) -> Self {
+        match codec {
+            Codec::Zstd => Self::Zstd(Box::new(
+                zenzstd::Compressor::new(zenzstd::CompressionLevel::Default)
+                    .with_window_log(Some(17)),
+            )),
+            Codec::Zlib => Self::Zlib(Deflate::new(3, true, 15), Vec::new()),
+            Codec::Lzo => Self::Lzo,
+        }
+    }
+
+    /// Returns a complete stream, or `None` to retain the original bytes
+    /// when compression cannot save space. No partial stream is published.
+    pub(crate) fn encode(&mut self, input: &[u8], sector: usize) -> Option<Vec<u8>> {
+        let limit = input.len().checked_sub(sector)?;
+        match self {
+            Self::Zlib(stream, scratch) => {
+                stream.reset();
+                if scratch.len() < limit {
+                    scratch.resize(limit, 0);
+                }
+                if stream
+                    .compress(input, &mut scratch[..limit], DeflateFlush::Finish)
+                    .ok()?
+                    != Status::StreamEnd
+                    || stream.total_in() != input.len() as u64
+                {
+                    return None;
+                }
+                let len = stream.total_out() as usize;
+                let mut output = Vec::with_capacity(len.next_multiple_of(sector));
+                output.extend_from_slice(scratch.get(..len)?);
+                Some(output)
+            }
+            Self::Zstd(stream) => {
+                let frame = stream.compress_to_vec(input, zenzstd::Unstoppable).ok()?;
+                if frame.len() > limit || zstd_frame(&frame, input.len()).ok()?.len() != frame.len()
+                {
+                    return None;
+                }
+                Some(frame)
+            }
+            Self::Lzo => {
+                let mut frame = Vec::with_capacity(sector);
+                frame.extend_from_slice(&[0; 4]);
+                for part in input.chunks_exact(sector) {
+                    // A length word may not straddle a stored sector boundary.
+                    let room = sector - frame.len() % sector;
+                    if room < 4 {
+                        frame.resize(frame.len() + room, 0);
+                    }
+                    let segment = lzo1x::compress(part);
+                    if segment.len() > sector + sector / 16 + 67
+                        || frame.len() + 4 + segment.len() > limit
+                    {
+                        return None;
+                    }
+                    frame.extend_from_slice(&(segment.len() as u32).to_le_bytes());
+                    frame.extend_from_slice(&segment);
+                }
+                let total = frame.len() as u32;
+                frame[..4].copy_from_slice(&total.to_le_bytes());
+                Some(frame)
+            }
+        }
+    }
 }
 
 /// Per-volume overrides. The default path needs no heap allocation.

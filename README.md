@@ -94,7 +94,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Inodes and timestamps          | ✅      | Read Unix UID, GID, mode, link count, allocation and timestamps with nanoseconds. Host precision varies.                                    |
 | Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |
 | Sparse files and preallocation | 🟡     | Read holes and unwritten extents as zeros. Sparse extension and hole punching on `NO_HOLES` images. No preallocation writes.                                    |
-| Compression                    | 🟡     | Replaceable readers for zlib (`zlib-rs`), Zstandard (`zenzstd`) and Btrfs-framed LZO. No compressed writes.                                 |
+| Compression                    | ✅      | Read zlib, Zstandard and Btrfs-framed LZO. [Write whole regular extents](docs/TRANSACTIONS.md#compression) on compression-marked files. |
 | Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links offline and through FUSE.                    |
 | Extended attributes            | 🟡     | Read binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes). Set and remove offline and through FUSE.            |
 | Permissions and ACLs           | 🟡     | Preserve Unix metadata. Read-only mounts support fixed credentials or explicit Windows SID mappings. No ACL editing.                        |
@@ -107,7 +107,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Reflinks and deduplication     | 🟡     | Read shared extents. No cloning, shared-extent edits or duplicate-range merging.                                                            |
 | Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit mirror recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition. |
 | Tree log and replay            | ⬜     | A pending log prevents opening. No automatic repair or log replay.                                                                          |
-| Special files and inode flags  | 🟡     | List FIFO, socket, device and NODATASUM metadata. No device activation, unchecked file reads or flag changes.                               |
+| Special files and inode flags  | 🟡     | List FIFO, socket, device and NODATASUM metadata. Set regular-file compression hints offline. No device activation or unchecked data reads.                               |
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
 | Quotas and replication         | ⬜     | No qgroup or simple-quota accounting, send or receive.                                                                                      |
 | Maintenance                    | ⬜     | No scrub, data repair, balance, relocation, defragmentation, resize, filesystem conversion or label changes.                                     |
