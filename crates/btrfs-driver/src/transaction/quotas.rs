@@ -165,6 +165,16 @@ impl Accounting {
         self.groups.simple_since
     }
 
+    /// A simple-quota space holder reserves its tree ID after root deletion.
+    pub(super) fn last_root(&self) -> Option<u64> {
+        self.groups
+            .groups
+            .keys()
+            .take_while(|id| id.level() == 0)
+            .last()
+            .map(|id| id.number())
+    }
+
     fn new(generation: u64, simple: bool) -> Result<Self> {
         let mut flags = QgroupStatusFlags::ON;
         flags.set(QgroupStatusFlags::SIMPLE_MODE, simple);
@@ -203,7 +213,12 @@ impl Accounting {
             return Err(WriteError::Unsupported);
         }
         let mut counters = Counters::new(&groups)?;
-        if !roots.keys().eq(counters.membership.keys()) {
+        if roots
+            .keys()
+            .any(|root| !counters.membership.contains_key(root))
+            || counters.membership.keys().any(|&id| !filesystem(id))
+            || !is_simple && roots.len() != counters.membership.len()
+        {
             return Err(WriteError::Unsupported);
         }
         let simple = groups
@@ -252,7 +267,10 @@ impl Accounting {
     fn sync_roots(&mut self, roots: &BTreeMap<u64, Order>) -> Result<()> {
         let mut removed = BTreeSet::new();
         for &(_, kind, target) in self.records.keys() {
-            if kind == KeyType::QgroupInfo as u8
+            // Simple accounting must retain a deleted tree's group while
+            // its allocations survive, even through unrelated snapshots.
+            if self.simple.is_none()
+                && kind == KeyType::QgroupInfo as u8
                 && QgroupId(target).level() == 0
                 && !roots.contains_key(&target)
             {
@@ -427,15 +445,13 @@ impl Transaction {
         Ok(())
     }
 
-    /// Removes an empty higher-level group and its limits.
+    /// Removes an empty higher-level group or an uncharged simple-quota
+    /// holder left by a deleted subvolume.
     ///
     /// # Errors
-    /// Rejects disabled accounting, unknown or level-zero groups and groups
-    /// that still have parents or children.
+    /// Rejects disabled accounting, unknown groups, live subvolume groups,
+    /// charged holders and groups that still have parents or children.
     pub fn remove_qgroup(&mut self, id: QgroupId) -> Result<()> {
-        if id.level() == 0 {
-            return Err(WriteError::InvalidInput);
-        }
         let quotas = self
             .catalog
             .quotas
@@ -443,6 +459,20 @@ impl Transaction {
             .ok_or(WriteError::Unsupported)?;
         if !quotas.records.contains_key(&info(id)) {
             return Err(Error::NotFound.into());
+        }
+        if id.level() == 0 {
+            if quotas.simple.is_none() || self.catalog.subvolumes.keys.contains_key(&id.number()) {
+                return Err(WriteError::InvalidInput);
+            }
+            let record = quotas.records.get(&info(id)).ok_or(Error::NotFound)?;
+            if QgroupInfoItem::read_from_bytes(record)
+                .map_err(|_| Error::Corrupt)?
+                .referenced
+                .get()
+                != 0
+            {
+                return Err(WriteError::NotEmpty);
+            }
         }
         // A child subvolume may already have been deleted in this batch.
         quotas.sync_roots(&self.catalog.subvolumes.keys)?;
@@ -482,7 +512,7 @@ impl Transaction {
         if !quotas.records.contains_key(&info(parent)) {
             return Err(Error::NotFound.into());
         }
-        if child.level() == 0 {
+        if child.level() == 0 && (assigned || !quotas.records.contains_key(&info(child))) {
             if !self.catalog.subvolumes.keys.contains_key(&child.number()) {
                 return Err(Error::NotFound.into());
             }

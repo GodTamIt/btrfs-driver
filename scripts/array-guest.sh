@@ -461,6 +461,17 @@ if [ "$quota_mode" = quota ] || [ "$quota_mode" = squota ]; then
             # The deleted source file still owns the shared allocation. Its
             # charge disappears only after Linux removes the last reference.
             [ "$(awk '$1 == "0/256" { print $2 }' /before)" = 278528 ]
+            btrfs subvolume delete /mnt/source
+            btrfs subvolume sync /mnt
+            btrfs filesystem sync /mnt
+            btrfs qgroup show --raw -re /mnt > /holders
+            [ "$(awk '$1 == "0/256" { print $2 }' /holders)" = 262144 ]
+            umount /mnt
+            start_fuse /dev/vda 257
+            printf 'changed' > /mnt/private
+            umount /mnt
+            wait "$server"
+            mount -t btrfs -o nodiscard,noatime /dev/vda /mnt
             rm /mnt/branch/shared
         else
             btrfs quota rescan -w /mnt
@@ -468,7 +479,7 @@ if [ "$quota_mode" = quota ] || [ "$quota_mode" = squota ]; then
         btrfs filesystem sync /mnt
         btrfs qgroup show --raw -re /mnt > /after
         if [ "$quota_mode" = squota ]; then
-            [ "$(awk '$1 == "0/256" { print $2 }' /after)" = 16384 ]
+            [ "$(awk '$1 == "0/256" { print $2 }' /after)" = 0 ]
         else
             cmp /before /after
         fi

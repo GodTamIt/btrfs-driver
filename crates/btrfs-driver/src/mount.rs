@@ -665,7 +665,7 @@ impl Mount {
         self.change(async |tx| tx.create_qgroup(id)).await
     }
 
-    /// Removes an empty higher-level quota group.
+    /// Removes an empty higher-level group or a stale simple quota holder.
     ///
     /// # Errors
     /// See [`Transaction::remove_qgroup`] and [`Transaction::commit`].

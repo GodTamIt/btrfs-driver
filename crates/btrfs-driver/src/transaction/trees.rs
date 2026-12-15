@@ -360,6 +360,7 @@ impl Catalog {
         names.history.last_tree = keys
             .keys()
             .copied()
+            .chain(quotas.as_ref().and_then(|q| q.last_root()))
             .chain(names.roots().map(|(_, _, link)| link.number))
             .chain(
                 others

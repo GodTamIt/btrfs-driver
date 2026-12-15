@@ -285,15 +285,16 @@ For simple quotas, allocations before the enable generation are
 exempt. Later data remains charged to its original owner until the last
 reference disappears, even if a snapshot is now its only user. The driver
 checks each owner record against the quota counters and preserves it across
-clones. It cannot delete an owning subvolume while another tree still uses
-its data. Disable quotas before enabling a different accounting mode.
+clones. Deleting a subvolume leaves its group as a space holder. Once all
+charges have been released, use `remove_qgroup` to remove the stale group.
+Disable quotas before enabling a different accounting mode.
 
 For full quotas, each allocation counts once per referencing group, even with multiple
 reflinks or paths through the hierarchy. It is exclusive to a group if all
 referencing subvolumes belong to that group. Charges include filesystem
 metadata, unwritten reservations and stored compressed data, not extra
 physical replicas. Creating or deleting a subvolume adds or removes its
-level-zero group. Limits can be set in the same transaction as creation.
+level-zero group in full mode. Limits can be set in the same transaction as creation.
 New subvolumes do not inherit higher-level memberships. A writable tree can
 belong to at most 256 distinct groups including itself and all ancestors.
 

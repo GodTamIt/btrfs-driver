@@ -197,10 +197,12 @@ fn simple_quota_ownership_outlives_the_original_file_reference() {
         assert_eq!(held.groups[&id(256)].exclusive, (256 + 16) << 10);
         drop(source);
         let top = Mount::open_path(&path).await.unwrap();
+        top.delete_subvolume(top.root(), b"source").await.unwrap();
         assert_eq!(
-            top.delete_subvolume(top.root(), b"source").await,
-            Err(WriteError::Unsupported)
+            top.quotas().await.unwrap().unwrap().groups[&id(256)].exclusive,
+            256 << 10
         );
+        assert_eq!(top.remove_qgroup(id(256)).await, Err(WriteError::NotEmpty));
         drop(top);
         let branch = OpenOptions::new()
             .subvolume(257)
@@ -224,16 +226,16 @@ fn simple_quota_ownership_outlives_the_original_file_reference() {
             Err(WriteError::QuotaExceeded)
         );
         let updated = branch.quotas().await.unwrap().unwrap();
-        assert_eq!(updated.groups[&id(256)].exclusive, (256 + 16) << 10);
+        assert_eq!(updated.groups[&id(256)].exclusive, 256 << 10);
         assert_eq!(updated.groups[&id(257)].exclusive, used + 4096);
         branch.unlink(branch.root(), b"shared").await.unwrap();
         assert_eq!(
             branch.quotas().await.unwrap().unwrap().groups[&id(256)].exclusive,
-            16 << 10
+            0
         );
         drop(branch);
         let top = Mount::open_path(&path).await.unwrap();
-        top.delete_subvolume(top.root(), b"source").await.unwrap();
+        top.remove_qgroup(id(256)).await.unwrap();
         assert!(
             !top.quotas()
                 .await
