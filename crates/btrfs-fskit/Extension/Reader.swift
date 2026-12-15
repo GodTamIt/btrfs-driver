@@ -1,6 +1,13 @@
 import Foundation
 import FSKit
 
+/// Cached and direct byte ranges cannot change on a resource across remounts.
+final class TransferRanges {
+    let handle = btrfs_fskit_ranges()
+
+    deinit { btrfs_fskit_free_ranges(handle) }
+}
+
 private final class Device {
     let resource: FSBlockDeviceResource
     let released = DispatchGroup()
@@ -150,7 +157,8 @@ final class Reader {
     let uuid: UUID
     let label: String
 
-    init(_ resource: FSBlockDeviceResource, request: MountRequest = MountRequest()) throws {
+    init(_ resource: FSBlockDeviceResource, ranges: TransferRanges, request: MountRequest = MountRequest()) throws {
+        defer { withExtendedLifetime(ranges) {} }
         let policy = request.policy ?? "permissive"
         guard !policy.utf8.contains(0) else { throw POSIXError(.EINVAL) }
         writable = request.writable
@@ -168,12 +176,12 @@ final class Reader {
             device.released.enter()
             let context = Unmanaged.passRetained(device).toOpaque()
             status = btrfs_fskit_open_writable(context, readDevice, writeDevice, flushDevice,
-                                                releaseDevice, size, sector, &info)
+                                                releaseDevice, size, sector, ranges.handle, &info)
             if status != BTRFS_OK { device.released.wait() }
         } else {
             status = withExtendedLifetime(device) {
                 let context = Unmanaged.passUnretained(device).toOpaque()
-                return policy.withCString { btrfs_fskit_open_with_policy(context, readDevice, size, $0, &info) }
+                return policy.withCString { btrfs_fskit_open_with_policy(context, readDevice, size, $0, ranges.handle, &info) }
             }
         }
         // An unrecognized format is distinct from a device I/O error during probing.

@@ -65,6 +65,16 @@ struct BtrfsExtension: UnaryFileSystemExtension {
 final class BtrfsFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
     private let lock = NSLock()
     private var loaded: BtrfsVolume?
+    private let partitions = NSMapTable<FSBlockDeviceResource, TransferRanges>(
+        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+
+    // Called under lock. A BSD device name can be reused for a different resource.
+    private func ranges(for device: FSBlockDeviceResource) -> TransferRanges {
+        if let existing = partitions.object(forKey: device) { return existing }
+        let result = TransferRanges()
+        partitions.setObject(result, forKey: device)
+        return result
+    }
 
     func probeResource(resource: FSResource,
                        replyHandler reply: @escaping @Sendable (FSProbeResult?, Error?) -> Void) {
@@ -72,7 +82,7 @@ final class BtrfsFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
         do {
             let result = try lock.withLock { () -> FSProbeResult in
                 guard loaded == nil else { throw POSIXError(.EBUSY) }
-                let reader = try Reader(device)
+                let reader = try Reader(device, ranges: ranges(for: device))
                 let id = FSContainerIdentifier(uuid: reader.uuid)
                 return .usable(name: reader.label, containerID: id)
             }
@@ -91,7 +101,7 @@ final class BtrfsFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
             let request = try MountRequest().applying(options)
             let volume = try lock.withLock {
                 guard loaded == nil else { throw POSIXError(.EBUSY) }
-                let volume = try BtrfsVolume(device: device, request: request)
+                let volume = try BtrfsVolume(device: device, ranges: ranges(for: device), request: request)
                 loaded = volume
                 containerStatus = .ready
                 return volume

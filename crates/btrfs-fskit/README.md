@@ -335,7 +335,8 @@ and waits for outstanding requests and callback ownership to drain.
 
 [FSKit](https://developer.apple.com/documentation/fskit/fsblockdeviceresource)
 requires disjoint direct and cached ranges. The bridge freezes this partition
-at open. Dedicated data chunks use synchronous `read` and `write` for the
+at first open and reuses it across remounts of the same resource. Dedicated
+data chunks present at first open use synchronous `read` and `write` for the
 whole device request. A short transfer fails without a cached retry. The
 driver still checks sector checksums and decodes compressed extents. Probes,
 superblock stripes, metadata, mixed groups and chunks added during the mount

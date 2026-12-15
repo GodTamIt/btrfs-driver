@@ -8,7 +8,7 @@ use std::{
     io,
     ops::Range,
     ptr, slice,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     thread,
 };
 
@@ -37,7 +37,44 @@ struct Callback {
     context: *mut c_void,
     read: Read,
     writer: Option<Writer>,
-    data: Vec<Range<u64>>,
+    data: Arc<[Range<u64>]>,
+}
+
+/// The kernel buffer cache belongs to the resource, not the mount session.
+/// Do not promote newly appended chunks to direct I/O on reactivation.
+#[derive(Default)]
+struct TransferRanges(OnceLock<Arc<[Range<u64>]>>);
+
+impl TransferRanges {
+    fn select(&self, current: Vec<Range<u64>>) -> Result<Arc<[Range<u64>]>, Error> {
+        let current: Arc<[Range<u64>]> = current.into();
+        let initial = self.0.get_or_init(|| current.clone());
+        if Arc::ptr_eq(initial, &current) {
+            return Ok(current);
+        }
+        for old in initial.iter() {
+            let index = current.partition_point(|range| range.start < old.start);
+            if current.get(index) != Some(old) {
+                return Err(Error::Corrupt);
+            }
+        }
+        Ok(initial.clone())
+    }
+}
+
+// SAFETY: This is the sole definition of the namespaced Bridge.h ranges symbol.
+#[unsafe(no_mangle)]
+extern "C" fn btrfs_fskit_ranges() -> *mut TransferRanges {
+    Box::into_raw(Box::default())
+}
+
+/// # Safety
+/// Return the pointer from `btrfs_fskit_ranges` once, after the final open.
+// SAFETY: This is the sole definition of the namespaced Bridge.h free_ranges symbol.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn btrfs_fskit_free_ranges(ranges: *mut TransferRanges) {
+    // SAFETY: Swift hands back the exclusive allocation after all borrows.
+    drop(unsafe { Box::from_raw(ranges) });
 }
 
 impl Callback {
@@ -454,7 +491,16 @@ unsafe extern "C" fn btrfs_fskit_open(
     out: &mut Info,
 ) -> Status {
     // SAFETY: The callback contract is unchanged and the policy is static.
-    unsafe { btrfs_fskit_open_with_policy(context, read, bytes, c"permissive".as_ptr(), out) }
+    unsafe {
+        btrfs_fskit_open_with_policy(
+            context,
+            read,
+            bytes,
+            c"permissive".as_ptr(),
+            &TransferRanges::default(),
+            out,
+        )
+    }
 }
 
 /// Opens with one immutable access policy for the entire volume.
@@ -470,6 +516,7 @@ unsafe extern "C" fn btrfs_fskit_open_with_policy(
     read: Read,
     bytes: u64,
     policy: *const c_char,
+    ranges: &TransferRanges,
     out: &mut Info,
 ) -> Status {
     // SAFETY: The caller lends a NUL-terminated string for this call.
@@ -496,7 +543,7 @@ unsafe extern "C" fn btrfs_fskit_open_with_policy(
             Callback {
                 context,
                 read,
-                data: Vec::new(),
+                data: Arc::default(),
                 writer: None,
             },
             bytes,
@@ -508,7 +555,7 @@ unsafe extern "C" fn btrfs_fskit_open_with_policy(
     };
     let callback = device.callback.clone();
     match block_on(options.open(device)) {
-        Ok(volume) => install(Mount::from(volume), &callback, out),
+        Ok(volume) => install(Mount::from(volume), &callback, ranges, out),
         Err(error) => error.into(),
     }
 }
@@ -528,12 +575,13 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
     release: Release,
     bytes: u64,
     sector: u32,
+    ranges: &TransferRanges,
     out: &mut Info,
 ) -> Status {
     let callback = Callback {
         context,
         read,
-        data: Vec::new(),
+        data: Arc::default(),
         writer: Some(Writer {
             write,
             flush,
@@ -551,18 +599,24 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
     }
     let callback = device.callback.clone();
     match block_on(Mount::open_device(device)) {
-        Ok(volume) => install(volume, &callback, out),
+        Ok(volume) => install(volume, &callback, ranges, out),
         Err(error) => error.into(),
     }
 }
 
 /// Unary open probes only superblocks and metadata. Freeze the I/O split
 /// before exposing a session. Chunks appended later stay on the cached path.
-fn install(volume: Mount, callback: &Mutex<Callback>, out: &mut Info) -> Status {
-    let data = match block_on(volume.pin()) {
-        Ok(view) => view.dedicated_data_ranges(),
-        Err(error) => return error.into(),
-    };
+fn install(
+    volume: Mount,
+    callback: &Mutex<Callback>,
+    ranges: &TransferRanges,
+    out: &mut Info,
+) -> Status {
+    let data =
+        match block_on(volume.pin()).and_then(|view| ranges.select(view.dedicated_data_ranges())) {
+            Ok(data) => data,
+            Err(error) => return error.into(),
+        };
     let Ok(mut device) = callback.lock() else {
         return Status::Io;
     };
@@ -938,7 +992,7 @@ mod tests {
                 Callback {
                     context,
                     read: paused_read,
-                    data: Vec::new(),
+                    data: Arc::default(),
                     writer: None,
                 },
                 4096,
@@ -993,6 +1047,7 @@ mod tests {
                     fail_read,
                     128 << 20,
                     policy.as_ptr(),
+                    &TransferRanges::default(),
                     &mut out,
                 )
             };
@@ -1047,6 +1102,17 @@ mod tests {
     }
 
     #[test]
+    fn remount_never_changes_the_transfer_class_of_appended_chunks() {
+        let ranges = TransferRanges::default();
+        let original = vec![4096..8192, 16384..32768];
+        let data = ranges.select(original.clone()).unwrap();
+        assert_eq!(&*data, original);
+        let expanded = vec![4096..8192, 8192..16384, 16384..32768, 32768..65536];
+        assert_eq!(ranges.select(expanded).unwrap(), data);
+        assert_eq!(ranges.select(Vec::new()), Err(Error::Corrupt));
+    }
+
+    #[test]
     fn data_transfers_stay_whole_and_never_cross_into_the_buffer_cache() {
         const START: u64 = 65536;
         const LEN: usize = 128 << 10;
@@ -1077,7 +1143,7 @@ mod tests {
         let callback = Callback {
             context: Box::into_raw(Box::new(file)).cast(),
             read: data_read,
-            data: vec![START..START + LEN as u64, 262144..327680],
+            data: Arc::from([START..START + LEN as u64, 262144..327680]),
             writer: Some(Writer {
                 write: data_write,
                 flush: flush_image,
@@ -1104,7 +1170,7 @@ mod tests {
         let callback = Callback {
             context: Box::into_raw(Box::new(file)).cast(),
             read: read_image,
-            data: Vec::new(),
+            data: Arc::default(),
             writer: Some(Writer {
                 write: write_image,
                 flush: flush_image,
@@ -1156,6 +1222,7 @@ mod tests {
                 release,
                 128 << 20,
                 512,
+                &TransferRanges::default(),
                 &mut info,
             )
         };
@@ -1326,6 +1393,7 @@ mod tests {
                 release_image,
                 bytes,
                 4096,
+                &TransferRanges::default(),
                 &mut info,
             )
         };
@@ -1448,6 +1516,7 @@ mod tests {
                 read_image,
                 metadata.len(),
                 policy.as_ptr(),
+                &TransferRanges::default(),
                 &mut info,
             )
         };

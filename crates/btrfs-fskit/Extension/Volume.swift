@@ -94,6 +94,7 @@ private final class Item: FSItem {
 final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperations,
                          FSVolume.ReadWriteOperations, FSVolume.XattrOperations {
     private let device: FSBlockDeviceResource
+    private let ranges: TransferRanges
     private let loadRequest: MountRequest
     private let uuid: UUID
     private let root: UInt64
@@ -106,10 +107,11 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
     private let lock = NSLock()
     private let items = NSMapTable<NSNumber, Item>.strongToWeakObjects()
 
-    init(device: FSBlockDeviceResource, request: MountRequest) throws {
+    init(device: FSBlockDeviceResource, ranges: TransferRanges, request: MountRequest) throws {
         // Probe read-only until all three stages have supplied their options.
-        let probe = try Reader(device)
+        let probe = try Reader(device, ranges: ranges)
         self.device = device
+        self.ranges = ranges
         loadRequest = request
         uuid = probe.uuid
         root = probe.root
@@ -201,7 +203,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
                 guard let activation, !unloaded, reader == nil else { throw POSIXError(.EBUSY) }
                 let request = try activation.applying(options)
                 if request.writable && requiredOptions.contains(.readOnly) { throw POSIXError(.EROFS) }
-                let mount = try Reader(device, request: request)
+                let mount = try Reader(device, ranges: ranges, request: request)
                 guard mount.uuid == uuid, mount.root == root else { throw POSIXError(.EIO) }
                 reader = mount
                 self.activation = nil

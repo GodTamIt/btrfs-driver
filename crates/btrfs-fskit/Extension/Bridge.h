@@ -6,6 +6,12 @@
 
 typedef struct BtrfsVolume BtrfsVolume;
 typedef struct BtrfsDirectory BtrfsDirectory;
+typedef struct BtrfsRanges BtrfsRanges;
+
+// Reuse the same partition for every session on a resource. Opens borrow
+// the partition for the call only. Free it once after the last open.
+BtrfsRanges *_Nonnull btrfs_fskit_ranges(void);
+void btrfs_fskit_free_ranges(BtrfsRanges *_Nonnull ranges);
 
 typedef enum {
     BTRFS_OK, BTRFS_IO, BTRFS_CORRUPT, BTRFS_UNSUPPORTED, BTRFS_NOT_FOUND,
@@ -75,7 +81,7 @@ BtrfsStatus btrfs_fskit_open(void *_Nonnull context, BtrfsRead _Nonnull read,
 // FSKit -P argument for this call only. The policy is immutable until close.
 BtrfsStatus btrfs_fskit_open_with_policy(void *_Nonnull context, BtrfsRead _Nonnull read,
                                          uint64_t bytes, const char *_Nonnull policy,
-                                         BtrfsInfo *_Nonnull out);
+                                         const BtrfsRanges *_Nonnull ranges, BtrfsInfo *_Nonnull out);
 
 // Write exactly length bytes without retaining the buffer. Flush synchronously
 // persists all preceding writes. A failed operation must not report success.
@@ -90,7 +96,8 @@ typedef void (*BtrfsRelease)(void *_Nonnull context);
 BtrfsStatus btrfs_fskit_open_writable(void *_Nonnull context, BtrfsRead _Nonnull read,
                                       BtrfsWrite _Nonnull write, BtrfsFlush _Nonnull flush,
                                       BtrfsRelease _Nonnull release, uint64_t bytes,
-                                      uint32_t sector, BtrfsInfo *_Nonnull out);
+                                      uint32_t sector, const BtrfsRanges *_Nonnull ranges,
+                                      BtrfsInfo *_Nonnull out);
 void btrfs_fskit_close(BtrfsVolume *_Nonnull volume);
 BtrfsStatus btrfs_fskit_check_write(const BtrfsVolume *_Nonnull volume, uint64_t inode);
 // Metadata always contains on-disk Unix ownership and mode, not FSKit attributes.
