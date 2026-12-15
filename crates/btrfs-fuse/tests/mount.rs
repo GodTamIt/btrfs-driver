@@ -187,6 +187,20 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         assert_eq!(parts[4096..8192], [0; 4096]);
         assert_eq!(parts[8192..12288], [0xab; 4096]);
         assert_eq!(parts[12288..], [0x52; 4096]);
+        fallocate(&range, FallocateFlags::ZERO_RANGE, 4094, 8196)?;
+        range.read_exact_at(&mut parts, 0)?;
+        assert_eq!(parts[..4094], [0x52; 4094]);
+        assert_eq!(parts[4094..12290], [0; 8196]);
+        assert_eq!(parts[12290..], [0x52; 4094]);
+        assert_eq!(range.metadata()?.blocks(), 32);
+        fallocate(
+            &range,
+            FallocateFlags::ZERO_RANGE | FallocateFlags::KEEP_SIZE,
+            32768,
+            8192,
+        )?;
+        assert_eq!(range.metadata()?.len(), 16384);
+        assert_eq!(range.metadata()?.blocks(), 48);
         data.read_exact_at(&mut buf, 1 << 30)?;
         assert_eq!(buf, [0xab; 5]);
         data.read_exact_at(&mut buf, (1 << 30) + 4094)?;

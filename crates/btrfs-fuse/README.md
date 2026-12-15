@@ -85,8 +85,9 @@ interrupted publication can leave the array spanning two generations.
 The mounting user can overwrite, append to, extend and truncate existing
 regular files, including with `O_TRUNC`. With or without `NO_HOLES`, extend
 sparsely and use `fallocate --punch-hole` to reclaim whole sectors without
-changing file length. Use `fallocate` with or without `--keep-size` to reserve
-unwritten sectors on these filesystems when data groups do not use parity.
+changing file length. Use `fallocate` to reserve unwritten sectors or
+`fallocate --zero-range` to clear and reserve them. Both accept `--keep-size`
+and require non-parity data groups.
 Set, replace and remove binary `user.*` attributes on
 eligible files and directories. Change ownership, ordinary permission bits,
 access time and modification time. Set and remove Linux POSIX access and

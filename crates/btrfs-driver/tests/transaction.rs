@@ -687,6 +687,52 @@ async fn reservations_survive_reopen_partial_writes_and_eof_changes() {
 }
 
 #[tokio::test]
+async fn zero_range_keeps_partial_edges_and_reserves_full_sectors_after_reopen() {
+    let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.lookup(root, b"large").unwrap();
+    let copy = tx.create_file(root, b"clone", 1, 2, 0o600).await.unwrap();
+    tx.clone_file(file, copy).unwrap();
+    tx.zero_range(file, 4095, 8194, true).await.unwrap();
+    tx.zero_range(file, 65536, 8192, true).await.unwrap();
+    assert_eq!(tx.metadata(file).unwrap().size, 20000);
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let mut expected = vec![7; 20000];
+    expected[4095..12289].fill(0);
+    assert_eq!(
+        tx.base().read_bytes(file, 0, 20000).await.unwrap()[..],
+        expected
+    );
+    assert_eq!(
+        tx.base()
+            .seek(file, 4096, btrfs_driver::SeekKind::Data)
+            .await
+            .unwrap(),
+        Some(12288)
+    );
+    assert_eq!(tx.metadata(file).unwrap().allocated, 7 * 4096);
+    tx.zero_range(file, 16384, 65536, false).await.unwrap();
+    tx.write(file, 65535, b"resume").await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    expected.resize(81920, 0);
+    expected[16384..].fill(0);
+    expected[65535..65541].copy_from_slice(b"resume");
+    assert_eq!(
+        tx.base().read_bytes(file, 0, 81920).await.unwrap()[..],
+        expected
+    );
+    assert_eq!(
+        tx.base().read_bytes(copy, 0, 20000).await.unwrap()[..],
+        [7; 20000]
+    );
+}
+
+#[tokio::test]
 async fn explicit_holes_preserve_large_gaps_reservations_and_partial_clones() {
     let (_dir, image) = fixture(&["-s", "4096", "-O", "^no-holes,^block-group-tree"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

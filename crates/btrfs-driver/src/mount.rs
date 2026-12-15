@@ -463,6 +463,21 @@ impl Mount {
             .await
     }
 
+    /// Clears and reserves a byte range, optionally retaining the current EOF.
+    ///
+    /// # Errors
+    /// See [`Transaction::zero_range`] and [`Transaction::commit`].
+    pub async fn zero_range(
+        &self,
+        id: InodeId,
+        offset: u64,
+        len: u64,
+        keep_size: bool,
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.zero_range(id, offset, len, keep_size).await)
+            .await
+    }
+
     /// Commits a hole without changing the file length.
     ///
     /// # Errors

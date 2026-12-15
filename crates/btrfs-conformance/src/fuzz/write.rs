@@ -31,6 +31,7 @@ enum Edit {
         offset: u64,
         len: u64,
         keep_size: bool,
+        zero: bool,
     },
 }
 
@@ -54,10 +55,11 @@ impl Edit {
                 offset: boundary,
                 len: rng.pick(&[1, 4095, 4096, 8193, 65536]),
             },
-            2 => Self::Reserve {
+            action @ (2 | 3) => Self::Reserve {
                 offset: boundary,
                 len: rng.pick(&[1, 4095, 4096, 8193, 65536]),
                 keep_size: rng.next().is_multiple_of(2),
+                zero: action == 3,
             },
             _ => Self::Write {
                 offset: boundary,
@@ -88,6 +90,13 @@ impl Edit {
                 offset,
                 len,
                 keep_size,
+                zero: true,
+            } => tx.zero_range(id, offset, len, keep_size).await?,
+            Self::Reserve {
+                offset,
+                len,
+                keep_size,
+                zero: false,
             } => tx.preallocate(id, offset, len, keep_size).await?,
         }
         Ok(())
@@ -103,8 +112,10 @@ impl Edit {
                 offset,
                 len,
                 keep_size,
+                zero,
             } => {
                 let mut flags = FallocateFlags::empty();
+                flags.set(FallocateFlags::ZERO_RANGE, zero);
                 flags.set(FallocateFlags::KEEP_SIZE, keep_size);
                 fallocate(file, flags, offset, len)?;
             }

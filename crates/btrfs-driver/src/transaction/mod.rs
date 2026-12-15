@@ -137,7 +137,7 @@ pub struct Transaction {
 enum Change<'a> {
     Write(Cow<'a, [u8]>),
     Resize,
-    Preallocate { keep_size: bool },
+    Preallocate { keep_size: bool, zero: bool },
     Defragment,
     Punch,
 }
@@ -408,7 +408,7 @@ impl Transaction {
             Change::Write(_) => at.end.max(meta.size),
             Change::Resize => at.end,
             Change::Defragment => meta.size,
-            Change::Preallocate { keep_size } => {
+            Change::Preallocate { keep_size, .. } => {
                 if self.base.data.store.storage.has_parity_data() {
                     return Err(WriteError::Unsupported);
                 }
@@ -441,7 +441,13 @@ impl Transaction {
         // KEEP_SIZE never exposes the padding at the old EOF. Rewriting that
         // sector for a distant reservation would pin its old allocation and
         // needlessly consume an extra sector in a new one.
-        let start = if matches!(change, Change::Preallocate { keep_size: true }) {
+        let start = if matches!(
+            change,
+            Change::Preallocate {
+                keep_size: true,
+                ..
+            }
+        ) {
             at.start
         } else {
             at.start.min(meta.size)
@@ -455,8 +461,10 @@ impl Transaction {
         if matches!(change, Change::Defragment) {
             edit.modified = Some(self.catalog.inode(number)?.mtime);
         }
-        let punch = matches!(change, Change::Punch).then_some(at.clone());
-        if let Some(hole) = &punch {
+        let punched = matches!(change, Change::Punch);
+        let clear = (punched || matches!(change, Change::Preallocate { zero: true, .. }))
+            .then_some(at.clone());
+        if let Some(hole) = &clear {
             // Surviving edges are verified when staged. Verify the discarded
             // sectors too, without reading across potentially enormous gaps.
             let gap = files::discarded(hole, size, sector);
@@ -465,7 +473,9 @@ impl Transaction {
                     continue;
                 }
                 let mut pos = run.start.max(gap.start);
-                let end = run.end.min(gap.end);
+                // ZERO_RANGE can extend EOF. Verifying the final visible byte
+                // already checks the full stored sector including its padding.
+                let end = run.end.min(gap.end).min(meta.size);
                 while pos < end {
                     let len = (end - pos).min(128 << 10) as usize;
                     self.catalog
@@ -493,12 +503,12 @@ impl Transaction {
             .map(Vec::capacity)
             .sum();
         let mut available = LIMIT.saturating_sub(other);
-        let regions = files::regions(data, size, sector, punch.clone());
+        let regions = files::regions(data, size, sector, clear.clone());
         edit.reserve(
             &regions,
             sector,
             shrink,
-            punch.as_ref().map(|hole| hole.start..requested_end),
+            punched.then_some(at.start..requested_end),
         )?;
         for range in regions {
             let len = usize::try_from(range.end - range.start).map_err(|_| WriteError::NoSpace)?;
@@ -546,7 +556,7 @@ impl Transaction {
                 bytes.resize(len, 0);
                 bytes
             };
-            if let Some(hole) = &punch {
+            if let Some(hole) = &clear {
                 let from = hole.start.clamp(range.start, range.end) - range.start;
                 let to = hole.end.clamp(range.start, range.end) - range.start;
                 bytes[from as usize..to as usize].fill(0);
@@ -626,11 +636,39 @@ impl Transaction {
         len: u64,
         keep_size: bool,
     ) -> Result<()> {
+        self.allocate_range(id, offset, len, keep_size, false).await
+    }
+
+    /// Zeroes a range while reserving its sectors. Fully cleared sectors
+    /// become unwritten reservations; partial sectors retain adjacent bytes.
+    /// If `keep_size` is false the range can extend the file.
+    ///
+    /// # Errors
+    /// See [`Self::preallocate`]. Existing written sectors must verify before
+    /// they can be replaced, even when all their bytes are discarded.
+    pub async fn zero_range(
+        &mut self,
+        id: InodeId,
+        offset: u64,
+        len: u64,
+        keep_size: bool,
+    ) -> Result<()> {
+        self.allocate_range(id, offset, len, keep_size, true).await
+    }
+
+    async fn allocate_range(
+        &mut self,
+        id: InodeId,
+        offset: u64,
+        len: u64,
+        keep_size: bool,
+        zero: bool,
+    ) -> Result<()> {
         let end = offset
             .checked_add(len)
             .filter(|&end| end > offset && end <= i64::MAX as u64)
             .ok_or(WriteError::InvalidInput)?;
-        self.stage(id, offset..end, Change::Preallocate { keep_size })
+        self.stage(id, offset..end, Change::Preallocate { keep_size, zero })
             .await
     }
 

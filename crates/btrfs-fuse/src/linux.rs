@@ -965,6 +965,11 @@ impl Filesystem for Image {
             0 | libc::FALLOC_FL_KEEP_SIZE => {
                 self.wait(req, self.volume.preallocate(id, offset, length, mode != 0))
             }
+            flags if flags & !libc::FALLOC_FL_KEEP_SIZE == libc::FALLOC_FL_ZERO_RANGE => self.wait(
+                req,
+                self.volume
+                    .zero_range(id, offset, length, flags & libc::FALLOC_FL_KEEP_SIZE != 0),
+            ),
             flags if flags == libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE => {
                 self.wait(req, self.volume.punch_hole(id, offset, length))
             }

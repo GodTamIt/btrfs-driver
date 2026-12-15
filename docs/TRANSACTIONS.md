@@ -187,9 +187,11 @@ past EOF has no effect. Without `NO_HOLES`, a zero-address extent item
 represents each gap without consuming data space. The driver checks coverage
 before editing and fills missing intervals when packing the changed trees.
 
-Use `tx.preallocate(id, offset, len, keep_size)`
-to reserve unwritten sectors. FUSE accepts `fallocate` with no flags or
-`KEEP_SIZE`. A reservation can extend past EOF without changing the visible
+Use `tx.preallocate(id, offset, len, keep_size)` to reserve unwritten
+sectors. To clear existing data as well, use `tx.zero_range` with the same
+arguments. The latter verifies discarded sectors and keeps partial-sector
+neighbors. FUSE accepts `fallocate` with no flags or `ZERO_RANGE`, either
+with or without `KEEP_SIZE`. A reservation can extend past EOF without changing the visible
 length. Unwritten ranges read as zeros and have no data checksums. Outside parity groups, a first write can use the file's private reserved
 sectors without allocating more data space. Metadata, staging and copy-on-write space for existing written
 bytes are still required. A shrinking truncate releases excess reservations. New reservations are
