@@ -98,8 +98,9 @@ fn check_writable(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Measures the open block device, not the containing disk of a partition.
 #[allow(unsafe_code, reason = "Linux exposes block geometry through ioctl")]
-fn geometry(file: &File) -> io::Result<Geometry> {
+pub(super) fn geometry(file: &File) -> io::Result<Geometry> {
     let fd = file.as_raw_fd();
     let mut bytes = 0_u64;
     let mut logical = 0_u32;

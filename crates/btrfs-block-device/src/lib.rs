@@ -4,6 +4,8 @@
 use std::{fs::File, io, path::Path};
 
 #[cfg(target_os = "linux")]
+mod disjoint;
+#[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod host;
 #[cfg(target_os = "windows")]
@@ -12,6 +14,8 @@ mod host;
 #[cfg(target_os = "linux")]
 mod ring;
 
+#[cfg(target_os = "linux")]
+pub use disjoint::check_disjoint;
 #[cfg(target_os = "linux")]
 pub use ring::Ring;
 

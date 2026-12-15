@@ -48,6 +48,8 @@ impl PublicationTarget for Targets<'_> {
 /// An exclusively owned writable member. Keep all other readers and writers
 /// off the device until the last reference is dropped. The device must not
 /// change geometry, return stale reads after a flush or remap its origin.
+/// All members must have disjoint backing storage, including through aliases,
+/// overlapping partitions, virtual disks and nested mappings.
 ///
 /// The driver invokes writes and barriers serially on a blocking worker.
 /// Reads can overlap, including after a calling future is cancelled.
@@ -159,6 +161,22 @@ impl ExclusiveDevice {
         let mut devices = Vec::new();
         for path in paths {
             devices.push(Self::mount_with(path.as_ref(), pool.clone()).await?);
+        }
+        #[cfg(target_os = "linux")]
+        if devices.len() > 1 {
+            return pool
+                .run(move |_| {
+                    let files: Vec<_> = devices
+                        .iter()
+                        .filter_map(|device| match &device.access {
+                            Access::File(image) => Some(&image.file.0),
+                            Access::Callback(_) => None,
+                        })
+                        .collect();
+                    Ok(btrfs_block_device::check_disjoint(&files).map(|()| devices))
+                })
+                .await?
+                .map_err(crate::MountError::Device);
         }
         Ok(devices)
     }
