@@ -494,14 +494,19 @@ impl Transaction {
         }
         catalog.check_root_entry(id)?;
         let branch = catalog.subvolumes.others.get(&id).ok_or(Error::Corrupt)?;
-        if branch.names.links().any(|(_, number, _)| {
-            catalog
-                .names
-                .history
-                .open
-                .contains_key(&branch.names.id(number))
-        }) {
-            return Err(WriteError::Unsupported);
+        let open = &catalog.names.history.open;
+        if open.holds(InodeId::child(id, FIRST_FREE_OBJECTID, false))? {
+            return Err(WriteError::Busy);
+        }
+        for (_, number, _) in branch.names.links() {
+            if open.holds(branch.names.id(number))? {
+                return Err(WriteError::Busy);
+            }
+        }
+        for (_, _, link) in branch.names.roots() {
+            if open.holds(branch.names.target(link))? {
+                return Err(WriteError::Busy);
+            }
         }
         if branch.names.roots().any(|(_, _, link)| !link.stub) {
             return Err(WriteError::NotEmpty);

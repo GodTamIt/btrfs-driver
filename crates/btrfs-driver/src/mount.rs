@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     path::Path,
     sync::{
         Arc,
@@ -92,9 +93,9 @@ impl XattrMode {
 /// Each read holds one committed generation until it returns. A successful
 /// mutation is durable and visible to subsequent reads, including through
 /// handles opened before the mutation. Removing the last name invalidates
-/// the handle; the mount never assigns it to another object. Adapters must
-/// guard open files against last-link removal. An uncertain commit, a failure to load
-/// the published generation or cancellation during publication disables I/O
+/// the handle unless a retained file is still open. Use [`Self::retain_file`]
+/// and [`Self::retain_directory`] to order opens against removal. An uncertain
+/// commit, a failure to load the published generation or cancellation disables I/O
 /// until the mount is dropped. Inspect the device before reopening it.
 ///
 /// # Examples
@@ -125,6 +126,41 @@ struct Writer {
     devices: Vec<ExclusiveDevice>,
     free_data: AtomicU64,
     transaction: Mutex<Option<Box<Transaction>>>,
+    open: Arc<OpenFiles>,
+    /// Order opens against removal and replacement, not data publication.
+    /// Acquire before the transaction lock or a generation lease.
+    removal: RwLock<()>,
+}
+
+/// Counts belong to the mount, not to a committed generation. The editor
+/// consults them synchronously when deciding whether to create an orphan.
+#[derive(Default)]
+pub(crate) struct OpenFiles(std::sync::Mutex<BTreeMap<InodeId, usize>>);
+
+impl OpenFiles {
+    /// Test for a live description while removal excludes new opens.
+    pub(crate) fn holds(&self, id: InodeId) -> Result<bool> {
+        Ok(self.0.lock().map_err(|_| Error::Io)?.contains_key(&id))
+    }
+
+    fn retain(&self, id: InodeId) -> std::result::Result<(), WriteError> {
+        let mut counts = self.0.lock().map_err(|_| Error::Io)?;
+        let count = counts.entry(id).or_default();
+        *count = count.checked_add(1).ok_or(WriteError::NoSpace)?;
+        Ok(())
+    }
+
+    /// Returns true only for the last live description.
+    pub(crate) fn release(&self, id: InodeId) -> std::result::Result<bool, WriteError> {
+        let mut counts = self.0.lock().map_err(|_| Error::Io)?;
+        let count = counts.get_mut(&id).ok_or(WriteError::InvalidInput)?;
+        *count -= 1;
+        if *count != 0 {
+            return Ok(false);
+        }
+        counts.remove(&id);
+        Ok(true)
+    }
 }
 
 /// If publication is cancelled the worker may still own the device. Prevent
@@ -272,7 +308,7 @@ impl Mount {
         options: OpenOptions,
         devices: Vec<ExclusiveDevice>,
     ) -> std::result::Result<Self, WriteError> {
-        let tx = Transaction::begin(options.clone(), devices.clone()).await?;
+        let mut tx = Transaction::begin(options.clone(), devices.clone()).await?;
         // Changing the default affects future mounts, not handles on this one.
         let options = options.subvolume(tx.base().subvolume_id());
         Ok(Self::new(
@@ -281,6 +317,8 @@ impl Mount {
                 options,
                 devices,
                 free_data: AtomicU64::new(tx.free_data()),
+                open: tx.handle_history().open.clone(),
+                removal: RwLock::new(()),
                 transaction: Mutex::new(Some(Box::new(tx))),
             }),
         ))
@@ -622,6 +660,30 @@ impl Mount {
         .await
     }
 
+    /// Creates a file as in [`Self::create_file_masked`] and takes its first
+    /// open reference before another request can unlink or replace it.
+    /// Pair success with [`Self::release_file`].
+    ///
+    /// # Errors
+    /// See [`Self::create_file_masked`].
+    pub async fn create_open_file_masked(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        umask: u32,
+    ) -> std::result::Result<InodeId, WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let _opening = writer.removal.read().await;
+        let id = self
+            .create_file_masked(parent, name, uid, gid, mode, umask)
+            .await?;
+        writer.open.retain(id)?;
+        Ok(id)
+    }
+
     /// Creates and commits an empty directory with the low nine permission bits.
     ///
     /// # Errors
@@ -715,6 +777,7 @@ impl Mount {
         parent: InodeId,
         name: &[u8],
     ) -> std::result::Result<(), WriteError> {
+        let _removal = self.removal().await?;
         self.change(async |tx| tx.delete_subvolume(parent, name))
             .await
     }
@@ -905,14 +968,40 @@ impl Mount {
         .await
     }
 
+    async fn removal(
+        &self,
+    ) -> std::result::Result<async_lock::RwLockWriteGuard<'_, ()>, WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        Ok(writer.removal.write().await)
+    }
+
+    async fn retain(&self, id: InodeId, kind: Kind) -> std::result::Result<(), WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let _opening = writer.removal.read().await;
+        let view = self.pin().await?;
+        let object = view.namespace.object(id)?;
+        if object.kind != kind {
+            return Err(if kind == Kind::Directory {
+                Error::NotDirectory.into()
+            } else {
+                WriteError::InvalidInput
+            });
+        }
+        if object.orphan {
+            return Err(Error::NotFound.into());
+        }
+        writer.open.retain(id)
+    }
+
     /// Keeps a regular file alive across unlink and rename replacement on a
     /// writable mount. Pair each successful call with [`Self::release_file`].
-    /// The caller must serialize opening a name with removing that name.
+    /// If last-link removal wins the race, this fails instead of opening a
+    /// replacement at the same name. Ordinary opens do not wait for file writes.
     ///
     /// # Errors
     /// Rejects stale handles, non-files, read-only mounts and fenced writers.
     pub async fn retain_file(&self, id: InodeId) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.retain_file(id)).await
+        self.retain(id, Kind::File).await
     }
 
     /// Drops an open reference. The final release of a zero-link inode
@@ -922,7 +1011,44 @@ impl Mount {
     /// # Errors
     /// Rejects unmatched releases. See [`Transaction::commit`].
     pub async fn release_file(&self, id: InodeId) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.release_file(id)).await
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let _closing = writer.removal.read().await;
+        let orphan = {
+            let view = self.pin().await?;
+            let object = view.namespace.object(id)?;
+            if object.kind != Kind::File {
+                return Err(WriteError::InvalidInput);
+            }
+            object.orphan
+        };
+        if orphan {
+            self.change(async |tx| tx.release_file(id)).await
+        } else {
+            writer.open.release(id).map(drop)
+        }
+    }
+
+    /// Holds a directory against removal or rename replacement, not moves.
+    /// Pair each successful call with [`Self::release_directory`].
+    ///
+    /// # Errors
+    /// Rejects a stale handle, non-directory, read-only or fenced mount.
+    pub async fn retain_directory(&self, id: InodeId) -> std::result::Result<(), WriteError> {
+        self.retain(id, Kind::Directory).await
+    }
+
+    /// Releases one reference acquired by [`Self::retain_directory`].
+    ///
+    /// # Errors
+    /// Rejects unmatched releases, read-only and fenced mounts.
+    pub async fn release_directory(&self, id: InodeId) -> std::result::Result<(), WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let _closing = writer.removal.read().await;
+        let view = self.pin().await?;
+        if view.namespace.object(id)?.kind != Kind::Directory {
+            return Err(Error::NotDirectory.into());
+        }
+        writer.open.release(id).map(drop)
     }
 
     /// Removes a file or symlink name. The last removal invalidates the handle
@@ -935,6 +1061,7 @@ impl Mount {
         parent: InodeId,
         name: &[u8],
     ) -> std::result::Result<(), WriteError> {
+        let _removal = self.removal().await?;
         self.change(async |tx| tx.unlink(parent, name)).await
     }
 
@@ -947,6 +1074,7 @@ impl Mount {
         parent: InodeId,
         name: &[u8],
     ) -> std::result::Result<(), WriteError> {
+        let _removal = self.removal().await?;
         self.change(async |tx| tx.remove_dir(parent, name)).await
     }
 
@@ -980,6 +1108,7 @@ impl Mount {
         new_name: &[u8],
         replace: bool,
     ) -> std::result::Result<(), WriteError> {
+        let _removal = self.removal().await?;
         self.change(async |tx| {
             if !replace {
                 match tx.lookup(new_parent, new_name) {

@@ -93,8 +93,8 @@ struct Image {
     handles: Mutex<Handles>,
 }
 
-/// Opens and namespace changes share a lock so the last link cannot disappear
-/// between checking the inode and recording an open file or directory.
+/// Only directory cookies and snapshots are local to FUSE. The mount
+/// orders file and directory opens against unlink and replacement.
 #[derive(Default)]
 struct Handles {
     last: u64,
@@ -107,13 +107,6 @@ struct Directory {
 }
 
 impl Handles {
-    fn removable(&self, id: InodeId) -> Result<(), Errno> {
-        if self.open.keys().any(|(_, dir)| *dir == id) {
-            return Err(Errno::EBUSY);
-        }
-        Ok(())
-    }
-
     fn open(&mut self, id: InodeId) -> Result<FileHandle, Errno> {
         self.last = self.last.checked_add(1).ok_or(Errno::EMFILE)?;
         let handle = FileHandle(self.last);
@@ -184,13 +177,12 @@ impl Image {
     fn namespace<T>(
         &self,
         req: &Request,
-        operation: impl AsyncFnOnce(&mut Handles) -> Result<T, Errno>,
+        operation: impl Future<Output = Result<T, Errno>>,
     ) -> Result<T, Errno> {
         if !self.volume.is_writable() {
             return Err(Errno::EROFS);
         }
-        let mut handles = self.handles.lock().map_err(|_| Errno::EIO)?;
-        self.wait(req, operation(&mut handles))
+        self.wait(req, operation)
     }
 
     fn entry(&self, reply: ReplyEntry, result: Result<StatxAttr, Errno>) {
@@ -279,9 +271,7 @@ impl Image {
     ) {
         let parent = self.inode(parent);
         let name = name.as_bytes();
-        let result = self.namespace(req, async |handles| {
-            let id = self.volume.lookup(parent, name).await.map_err(errno)?;
-            handles.removable(id)?;
+        let result = self.namespace(req, async {
             if directory {
                 self.volume.remove_dir(parent, name).await
             } else {
@@ -464,18 +454,28 @@ impl Filesystem for Image {
 
     fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let id = self.inode(ino);
-        let result = if self.volume.is_writable() {
-            self.namespace(req, async |handles| {
-                if self.volume.metadata(id).await.map_err(errno)?.kind != Kind::Directory {
-                    return Err(Errno::ENOTDIR);
-                }
-                handles.open(id)
-            })
-        } else {
-            self.wait(req, self.volume.check_read(id))
-                .map_err(errno)
-                .and_then(|()| self.handles.lock().map_err(|_| Errno::EIO)?.open(id))
-        };
+        let result = self.wait(req, async {
+            if self.volume.is_writable() {
+                self.volume
+                    .retain_directory(id)
+                    .await
+                    .map_err(write_errno)?;
+            } else {
+                self.volume.check_read(id).await.map_err(errno)?;
+            }
+            let result = self
+                .handles
+                .lock()
+                .map_err(|_| Errno::EIO)
+                .and_then(|mut dirs| dirs.open(id));
+            if result.is_err() && self.volume.is_writable() {
+                self.volume
+                    .release_directory(id)
+                    .await
+                    .map_err(write_errno)?;
+            }
+            result
+        });
         match result {
             Ok(handle) => reply.opened(handle, FopenFlags::empty()),
             Err(error) => reply.error(error),
@@ -498,7 +498,7 @@ impl Filesystem for Image {
 
     fn releasedir(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         _flags: OpenFlags,
@@ -509,10 +509,14 @@ impl Filesystem for Image {
             .lock()
             .map_err(|_| Errno::EIO)
             .and_then(|mut dirs| dirs.release(fh, self.inode(ino)));
-        match result {
-            Ok(()) => reply.ok(),
-            Err(error) => reply.error(error),
-        }
+        let result = result.and_then(|()| {
+            if self.volume.is_writable() {
+                self.wait(req, self.volume.release_directory(self.inode(ino)))
+                    .map_err(write_errno)?;
+            }
+            Ok(())
+        });
+        reply_empty(reply, result);
     }
 
     fn create(
@@ -527,12 +531,28 @@ impl Filesystem for Image {
         owner: Owner,
         reply: ReplyCreate,
     ) {
-        let result = self.namespace(req, async |_| {
+        let result = self.namespace(req, async {
             open_access(OpenFlags(flags), true)?;
-            let id = self.new_file(parent, name, mode, umask, owner).await?;
-            let attr = self.attributes(id).await?;
-            self.volume.retain_file(id).await.map_err(write_errno)?;
-            Ok(attr)
+            if mode & libc::S_IFMT != libc::S_IFREG {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            let id = self
+                .volume
+                .create_open_file_masked(
+                    self.inode(parent),
+                    name.as_bytes(),
+                    owner.uid,
+                    owner.gid,
+                    permissions(mode)?,
+                    umask,
+                )
+                .await
+                .map_err(write_errno)?;
+            let attr = self.attributes(id).await;
+            if attr.is_err() {
+                self.volume.release_file(id).await.map_err(write_errno)?;
+            }
+            attr
         });
         match result {
             Ok(attr) => reply.created(
@@ -557,7 +577,7 @@ impl Filesystem for Image {
         owner: Owner,
         reply: ReplyEntry,
     ) {
-        let result = self.namespace(req, async |_| {
+        let result = self.namespace(req, async {
             let id = self.new_file(parent, name, mode, umask, owner).await?;
             self.attributes(id).await
         });
@@ -574,7 +594,7 @@ impl Filesystem for Image {
         owner: Owner,
         reply: ReplyEntry,
     ) {
-        let result = self.namespace(req, async |_| {
+        let result = self.namespace(req, async {
             let id = self
                 .volume
                 .create_dir_masked(
@@ -601,7 +621,7 @@ impl Filesystem for Image {
         owner: Owner,
         reply: ReplyEntry,
     ) {
-        let result = self.namespace(req, async |_| {
+        let result = self.namespace(req, async {
             let id = self
                 .volume
                 .symlink(
@@ -619,7 +639,7 @@ impl Filesystem for Image {
     }
 
     fn link(&self, req: &Request, ino: INodeNo, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let result = self.namespace(req, async |_| {
+        let result = self.namespace(req, async {
             let id = self.inode(ino);
             self.volume
                 .hard_link(id, self.inode(parent), name.as_bytes())
@@ -649,7 +669,7 @@ impl Filesystem for Image {
         _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
-        let result = self.namespace(req, async |handles| {
+        let result = self.namespace(req, async {
             let parent = self.inode(parent);
             let new_parent = self.inode(new_parent);
             let name = name.as_bytes();
@@ -665,17 +685,6 @@ impl Filesystem for Image {
                 return Err(Errno::EINVAL);
             }
             let replace = flags.is_empty();
-            if replace {
-                match self.volume.lookup(new_parent, new_name).await {
-                    Ok(id) => {
-                        if self.volume.lookup(parent, name).await.map_err(errno)? != id {
-                            handles.removable(id)?;
-                        }
-                    }
-                    Err(Error::NotFound) => (),
-                    Err(error) => return Err(errno(error)),
-                }
-            }
             self.volume
                 .rename(parent, name, new_parent, new_name, replace)
                 .await
@@ -801,12 +810,13 @@ impl Filesystem for Image {
         let id = self.inode(ino);
         let result = self
             .wait(req, async {
-                let mut names = self.volume.list_xattrs(id).await?;
-                if self.volume.compression_property(id).await?.is_some() {
+                let view = self.volume.pin().await?;
+                let mut names = view.list_xattrs(id).await?;
+                if view.compression_property(id).await?.is_some() {
                     names.push(CompressionProperty::NAME.to_vec());
                 }
                 for kind in [AclKind::Access, AclKind::Default] {
-                    if self.volume.acl(id, kind).await?.is_some() {
+                    if view.acl(id, kind).await?.is_some() {
                         names.push(kind.name().to_vec());
                     }
                 }
@@ -828,7 +838,7 @@ impl Filesystem for Image {
         let id = self.inode(ino);
         let writable = self.volume.is_writable();
         let result = if writable {
-            self.namespace(req, async |_| {
+            self.namespace(req, async {
                 let mask = open_access(flags, true)?;
                 if mask.contains(AccessFlags::W_OK) {
                     if flags.0 & libc::O_APPEND != 0 && flags.0 & libc::O_TRUNC == 0 {
@@ -836,13 +846,15 @@ impl Filesystem for Image {
                     } else {
                         self.volume.check_write(id).await.map_err(write_errno)?;
                     }
-                } else if self.volume.metadata(id).await.map_err(errno)?.kind != Kind::File {
-                    return Err(Errno::EINVAL);
                 }
-                if flags.0 & libc::O_TRUNC != 0 {
-                    self.volume.set_len(id, 0).await.map_err(write_errno)?;
+                self.volume.retain_file(id).await.map_err(write_errno)?;
+                if flags.0 & libc::O_TRUNC != 0
+                    && let Err(error) = self.volume.set_len(id, 0).await
+                {
+                    self.volume.release_file(id).await.map_err(write_errno)?;
+                    return Err(write_errno(error));
                 }
-                self.volume.retain_file(id).await.map_err(write_errno)
+                Ok(())
             })
         } else {
             self.wait(req, async {
@@ -870,7 +882,7 @@ impl Filesystem for Image {
         if !self.volume.is_writable() {
             return reply.ok();
         }
-        let result = self.namespace(req, async |_| {
+        let result = self.namespace(req, async {
             self.volume
                 .release_file(self.inode(ino))
                 .await
@@ -1249,6 +1261,7 @@ fn write_errno(error: WriteError) -> Errno {
         WriteError::Unsupported => Errno::EOPNOTSUPP,
         WriteError::Exists => Errno::EEXIST,
         WriteError::NotEmpty => Errno::ENOTEMPTY,
+        WriteError::Busy => Errno::EBUSY,
         WriteError::InvalidInput => Errno::EINVAL,
         WriteError::NoSpace => Errno::ENOSPC,
         WriteError::QuotaExceeded => Errno::EDQUOT,

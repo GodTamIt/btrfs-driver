@@ -135,10 +135,15 @@ impl Catalog {
         Ok(())
     }
 
-    fn decrement(&self, entry: Link, time: Time) -> Result<InodeItem> {
-        if entry.kind == Kind::Directory && !self.names.directory(entry.number)?.entries.is_empty()
-        {
-            return Err(WriteError::NotEmpty);
+    fn decrement(&self, entry: Link, time: Time) -> Result<(InodeItem, bool)> {
+        let held = self.names.history.open.holds(self.names.id(entry.number))?;
+        if entry.kind == Kind::Directory {
+            if held {
+                return Err(WriteError::Busy);
+            }
+            if !self.names.directory(entry.number)?.entries.is_empty() {
+                return Err(WriteError::NotEmpty);
+            }
         }
         let mut inode = self.changed(entry.number, time)?;
         inode.nlink = inode
@@ -147,7 +152,7 @@ impl Catalog {
             .checked_sub(1)
             .ok_or(Error::Corrupt)?
             .into();
-        Ok(inode)
+        Ok((inode, held))
     }
 }
 
@@ -509,10 +514,10 @@ impl Transaction {
         Ok(())
     }
 
-    fn drop_link(&mut self, number: u64, inode: InodeItem) {
+    fn drop_link(&mut self, number: u64, (inode, held): (InodeItem, bool)) {
         let names = &mut self.catalog.names;
         if inode.nlink.get() == 0 {
-            if !names.history.open.contains_key(&names.id(number)) {
+            if !held {
                 names.retire(number);
                 self.edits.remove(&number);
                 return;
@@ -522,34 +527,16 @@ impl Transaction {
         self.catalog.save(number, inode);
     }
 
-    /// Retain the inode, not its current name. Read-only opens can also
-    /// refer to a file in a nested, noneditable tree.
-    pub(crate) fn retain_file(&mut self, id: InodeId) -> Result<()> {
-        if self.base.namespace.object(id)?.kind != Kind::File {
-            return Err(WriteError::InvalidInput);
-        }
-        let count = self.catalog.names.history.open.entry(id).or_default();
-        *count = count.checked_add(1).ok_or(WriteError::NoSpace)?;
-        Ok(())
-    }
-
-    /// Consume one open reference and retire an unlinked file on final close.
+    /// Only an orphan's final close needs a publication.
     pub(crate) fn release_file(&mut self, id: InodeId) -> Result<()> {
         let names = &mut self.catalog.names;
-        let count = names
-            .history
-            .open
-            .get_mut(&id)
-            .ok_or(WriteError::InvalidInput)?;
-        *count -= 1;
-        if *count == 0 {
-            names.history.open.remove(&id);
-            if let Ok(number) = names.number(id)
-                && names.orphans.contains(&number)
-            {
-                names.retire(number);
-                self.catalog.dirty = true;
-            }
+        let number = names.number(id)?;
+        if !names.orphans.contains(&number) {
+            return Err(WriteError::InvalidInput);
+        }
+        if names.history.open.release(id)? {
+            names.retire(number);
+            self.catalog.dirty = true;
         }
         Ok(())
     }

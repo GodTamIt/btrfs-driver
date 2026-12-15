@@ -54,11 +54,17 @@ An uncertain publication, cancellation during commit or failed reopen
 fences the mount. Unmount and inspect a copy before proceeding.
 
 Pair each `Mount::retain_file` with `release_file` to keep a regular file
-accessible after its last name disappears. Serialize the initial lookup and
-retain with namespace changes. The file reports zero links. Final release
+accessible after its last name disappears. The mount orders retention against
+last-link removal and rejects a stale handle. Use `create_open_file_masked`
+to take the first reference as part of creation. An unlinked file reports
+zero links. Final release
 retires its inode and data references. If the process exits first, the
 next writable open does not issue a handle for the orphan. The next mutation
 in that tree reclaims it. A snapshot cannot capture a pending orphan.
+
+Pair `Mount::retain_directory` with `release_directory` to block removal and
+replacement while a directory is open. Moving the directory remains possible.
+Deleting a subvolume with an open file or directory returns `WriteError::Busy`.
 
 `Mount::available_data_bytes` reports logical free space in existing data
 chunks after subtracting all reserved superblock stripes. Mirrored data counts

@@ -108,6 +108,7 @@ pub(super) fn write_status(error: WriteError) -> NTSTATUS {
         WriteError::Unsupported => STATUS_NOT_SUPPORTED,
         WriteError::Exists => STATUS_OBJECT_NAME_COLLISION,
         WriteError::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
+        WriteError::Busy => windows::Win32::Foundation::STATUS_SHARING_VIOLATION,
         WriteError::InvalidInput => STATUS_INVALID_PARAMETER,
         WriteError::NoSpace => STATUS_DISK_FULL,
         WriteError::QuotaExceeded => STATUS_QUOTA_EXCEEDED,

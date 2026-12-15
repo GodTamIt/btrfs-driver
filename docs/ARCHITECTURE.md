@@ -380,8 +380,11 @@ but readers can still use the old generation during the device flushes. The
 handoff drains all old readers before the next transaction can reuse blocks.
 Each reopened volume registers the live inode handles, including hard links.
 The mount retains the highest allocated inode number and retired handle hashes
-so a stale handle cannot alias a new inode. FUSE serializes opens with namespace
-changes and pairs each regular file open with a release. Reopen registers
+so a stale handle cannot alias a new inode. The mount orders retention and
+release against unlink, replacement and subvolume removal. File and directory
+counts have their own lock, independent of the writer. Only an orphan close
+needs the transaction lock. FUSE stores directory cookies and snapshots,
+not open counts. Reopen registers
 an orphan only when the mount still owns an open reference. A fresh mount
 hides abandoned orphans and retires them with the next mutation. Open
 directories cannot be removed or replaced. Directory streams retain

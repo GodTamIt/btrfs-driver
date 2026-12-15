@@ -272,6 +272,7 @@ impl From<WriteError> for Status {
             WriteError::Io | WriteError::Indeterminate => Self::Io,
             WriteError::Exists => Self::Exists,
             WriteError::NotEmpty => Self::NotEmpty,
+            WriteError::Busy => Self::Busy,
         }
     }
 }

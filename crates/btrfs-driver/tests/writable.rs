@@ -171,6 +171,44 @@ async fn owned_writes_preserve_partial_runs_and_clip_at_eof() {
 }
 
 #[tokio::test]
+async fn retained_directories_can_move_but_cannot_be_removed_or_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = Mount::open_path(fixture(dir.path())).await.unwrap();
+    let root = mount.root();
+    let opened = mount.create_dir(root, b"open", 1, 1, 0o755).await.unwrap();
+    let other = mount
+        .create_dir(root, b"other-dir", 1, 1, 0o755)
+        .await
+        .unwrap();
+    mount.retain_directory(opened).await.unwrap();
+    mount.retain_directory(opened).await.unwrap();
+    mount
+        .rename(root, b"open", root, b"moved", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        mount.remove_dir(root, b"moved").await,
+        Err(WriteError::Busy)
+    );
+    mount.release_directory(opened).await.unwrap();
+    assert_eq!(
+        mount.rename(root, b"other-dir", root, b"moved", true).await,
+        Err(WriteError::Busy)
+    );
+    assert_eq!(mount.lookup(root, b"moved").await, Ok(opened));
+    mount.release_directory(opened).await.unwrap();
+    mount
+        .rename(root, b"other-dir", root, b"moved", true)
+        .await
+        .unwrap();
+    assert_eq!(mount.lookup(root, b"moved").await, Ok(other));
+    assert_eq!(
+        mount.retain_directory(opened).await,
+        Err(WriteError::Base(Error::NotFound))
+    );
+}
+
+#[tokio::test]
 async fn last_close_reaps_an_orphan_without_retargeting_a_recreated_name() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());
@@ -476,6 +514,11 @@ async fn cancellation_during_publication_fences_readers_until_remount() {
                 paused.recv().await.unwrap();
                 // Even after the primary write, the mount exposes the old
                 // generation until the whole publication has finished.
+                // Open counts must not wait on the blocked publisher's writer lock.
+                mount.retain_file(id).await.unwrap();
+                mount.release_file(id).await.unwrap();
+                mount.retain_directory(mount.root()).await.unwrap();
+                mount.release_directory(mount.root()).await.unwrap();
                 let view = mount.pin().await.unwrap();
                 let alias = view.lookup(view.root(), b"other").await.unwrap();
                 assert_eq!(alias, id);

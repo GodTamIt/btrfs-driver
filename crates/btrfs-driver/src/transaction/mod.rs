@@ -54,6 +54,8 @@ pub enum WriteError {
     Exists,
     /// A directory must be empty before removal or replacement.
     NotEmpty,
+    /// An open directory or subvolume cannot be removed or replaced.
+    Busy,
     /// A byte offset, file size, name or mode is invalid.
     InvalidInput,
     /// The transaction exceeds a staging, tree or free space limit.
@@ -80,6 +82,7 @@ impl fmt::Display for WriteError {
             Self::Unsupported => "unsupported Btrfs write operation or image layout",
             Self::Exists => "file already exists",
             Self::NotEmpty => "directory not empty",
+            Self::Busy => "directory or subvolume in use",
             Self::InvalidInput => "invalid file name, range or metadata",
             Self::NoSpace => "insufficient transaction space",
             Self::QuotaExceeded => "quota group limit exceeded",
@@ -101,7 +104,7 @@ const INLINE: usize = 2048;
 pub(crate) struct HandleHistory {
     last: u64,
     last_tree: u64,
-    open: BTreeMap<InodeId, usize>,
+    pub(crate) open: std::sync::Arc<crate::mount::OpenFiles>,
     retired: BTreeSet<InodeId>,
 }
 
@@ -225,7 +228,7 @@ impl Transaction {
         // After a crash there are no surviving open descriptions. Reap those
         // orphans on the next mutation, never as a side effect of opening.
         for number in std::mem::take(&mut names.orphans) {
-            if names.history.open.contains_key(&names.id(number)) {
+            if names.history.open.holds(names.id(number))? {
                 base.namespace.register_orphan(number)?;
                 names.orphans.insert(number);
             } else {

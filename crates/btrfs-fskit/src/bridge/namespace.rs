@@ -213,8 +213,10 @@ impl Session {
         if !writable || self.lock()?.open.contains_key(&id) {
             return Ok(());
         }
-        if kind == Kind::File {
-            block_on(self.mount.retain_file(id))?;
+        match kind {
+            Kind::File => block_on(self.mount.retain_file(id))?,
+            Kind::Directory => block_on(self.mount.retain_directory(id))?,
+            _ => (),
         }
         self.lock()?.open.insert(id, kind);
         Ok(())
@@ -226,8 +228,10 @@ impl Session {
         }
         let _access = self.reserve([Access(id)])?;
         let opened = self.lock()?.open.remove(&id);
-        if opened == Some(Kind::File) {
-            block_on(self.mount.release_file(id))?;
+        match opened {
+            Some(Kind::File) => block_on(self.mount.release_file(id))?,
+            Some(Kind::Directory) => block_on(self.mount.release_directory(id))?,
+            _ => (),
         }
         Ok(())
     }
@@ -329,7 +333,10 @@ impl Session {
         let metadata = block_on(view.metadata(id))?;
         let directory = metadata.kind == Kind::Directory;
         let last = directory || metadata.nlink == 1;
-        if last && metadata.kind != Kind::File && self.lock()?.open.contains_key(&id) {
+        if last
+            && !matches!(metadata.kind, Kind::File | Kind::Directory)
+            && self.lock()?.open.contains_key(&id)
+        {
             return Err(Status::Busy);
         }
         Ok(Victim { directory, last })

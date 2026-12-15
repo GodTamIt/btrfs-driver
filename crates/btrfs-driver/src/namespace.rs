@@ -364,7 +364,7 @@ pub(crate) struct Object {
     /// A snapshot preserves the name, but not the contents, of a nested root.
     stub: bool,
     /// Only a validated orphan held open across a mounted commit may have no links.
-    orphan: bool,
+    pub(crate) orphan: bool,
     /// Whether the complete, immutable extent list agrees with the inode.
     pub(crate) verified_extents: AtomicBool,
 }
