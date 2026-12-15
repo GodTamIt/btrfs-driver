@@ -37,6 +37,7 @@ pub(super) struct Catalog {
     generation: u64,
     pub(super) roots: Records,
     pub(super) physical: super::growth::Index,
+    pub(super) metadata_format: super::metadata::MetadataFormat,
     pub(super) subvolumes: Subvolumes,
     pub(super) files: Records,
     pub(super) original: BTreeMap<u64, Vec<OriginalLeaf>>,
@@ -81,7 +82,6 @@ impl Catalog {
         if sb.flags.get() != 1
             || sb.compat_flags.get() != 0
             || (flags - CompatRoFlags::BLOCK_GROUP_TREE).bits() != required.bits()
-            || sb.incompat_flags.get() & IncompatFlags::SKINNY_METADATA.bits() == 0
             || sb.dev_item.total_bytes.get() != device.len_bytes()
             || sb.generation.get() == u64::MAX
         {
@@ -280,6 +280,9 @@ impl Catalog {
         let mut take = |id| trees.remove(&id).ok_or(Error::Corrupt);
         let uuids = take(UUID_TREE_OBJECTID)?;
         let mut extents = take(EXTENT_TREE_OBJECTID)?;
+        let skinny = sb.incompat_flags.get() & IncompatFlags::SKINNY_METADATA.bits() != 0;
+        let metadata_format =
+            super::metadata::MetadataFormat::normalize(&live.extents, &mut extents, node, skinny)?;
         let sums = take(CSUM_TREE_OBJECTID)?;
         let space = take(FREE_SPACE_TREE_OBJECTID)?;
         let group_records = if separate_groups {
@@ -386,6 +389,7 @@ impl Catalog {
             generation: sb.generation.get(),
             roots,
             physical,
+            metadata_format,
             subvolumes,
             files,
             original,

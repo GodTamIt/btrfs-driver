@@ -292,8 +292,9 @@ applies the caller's umask only when there is no template.
 - Supply a device or image exactly the size of the formatted member, with at
   least two matching valid superblocks. A pending log prevents opening.
 - Use clean filesystem trees without quotas, shared internal nodes,
-  received roots or relocation in progress. Require skinny
-  metadata and a valid free space tree. Each block group may use extents or
+  received roots or relocation in progress. Both legacy and skinny metadata
+  extents are supported, including retained legacy records after an upgrade.
+  Require a valid free space tree. Each block group may use extents or
   bitmaps. The driver reconstructs the free intervals from live allocations
   and checks all bitmap bits before admitting edits. It publishes the smaller
   representation for each group. Use SINGLE,

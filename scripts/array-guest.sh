@@ -127,7 +127,7 @@ case $profile in
 esac
 if [ "$profile" = fuse-subvolume ]; then
     [ "$count" = 1 ] && [ -c /dev/fuse ] || exit 1
-    mkfs.btrfs -K -s 4096 -n 4096 -d single -m dup /dev/vda
+    mkfs.btrfs -K -s 4096 -n 4096 -O ^skinny-metadata -d single -m dup /dev/vda
     mount -t btrfs -o nodiscard /dev/vda /mnt
     mkdir /mnt/deep
     for i in $(seq 1 320); do

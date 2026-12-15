@@ -7,6 +7,7 @@ mod commit;
 mod directory;
 mod files;
 mod growth;
+mod metadata;
 mod names;
 mod reflink;
 mod scrub;
@@ -102,7 +103,7 @@ pub(crate) struct HandleHistory {
 /// Use a clean, unmounted filesystem without shared internal nodes or
 /// shared or sliced preallocation. The selected root must be writable. Other
 /// subvolumes are validated but not selected for edits. The writer requires
-/// skinny metadata and a valid free space tree. Each commit may add
+/// a valid free space tree. Each commit may add
 /// one data, metadata or mixed chunk, preserving profile and stripe order.
 /// Parity allocations require complete free rows.
 /// Staged contents are limited to 8 MiB in total. Space and tree capacity

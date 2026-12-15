@@ -1285,6 +1285,67 @@ async fn filesystem_tree_grows_past_one_pointer_block_and_collapses_after_deleti
 }
 
 #[tokio::test]
+async fn non_skinny_metadata_survives_tree_splits_reflinks_and_growth() {
+    let (_dir, image) = fixture(&[
+        "-s",
+        "4096",
+        "-n",
+        "4096",
+        "-O",
+        "^skinny-metadata,no-holes",
+    ]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let data = tx.lookup(root, b"large").unwrap();
+    let other = tx.create_file(root, b"clone", 1, 2, 0o600).await.unwrap();
+    tx.clone_file(data, other).unwrap();
+    for n in 0..160 {
+        let file = tx
+            .create_file(root, format!("test{n}").as_bytes(), 1, 2, 0o600)
+            .await
+            .unwrap();
+        tx.set_xattr(file, b"user.tag", &[n as u8; 2150]).unwrap();
+    }
+    tx.preallocate(data, 1 << 20, 10 << 20, true).await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.write(other, 4094, b"private").await.unwrap();
+    tx.unlink(root, b"test100").unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(
+        tx.base().read_bytes(other, 4094, 7).await.unwrap(),
+        &b"private"[..]
+    );
+    assert_eq!(
+        tx.base().read_bytes(data, 4094, 7).await.unwrap()[..],
+        [7; 7]
+    );
+    let dump = Command::new("btrfs")
+        .args(["inspect-internal", "dump-tree", "-t", "extent"])
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(dump.status.success());
+    let text = String::from_utf8(dump.stdout).unwrap();
+    assert!(text.contains("tree block key (256 INODE_ITEM 0) level 2"));
+    assert!(!text.contains("METADATA_ITEM"));
+    tx.abort();
+    run(Command::new("btrfstune").arg("-x").arg(&image));
+    let mut upgraded = Transaction::open_image(&image).await.unwrap();
+    upgraded.unlink(root, b"test101").unwrap();
+    upgraded.commit().await.unwrap();
+    check(&image);
+    let reopened = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(
+        reopened.base().read_bytes(other, 4094, 7).await.unwrap(),
+        &b"private"[..]
+    );
+}
+
+#[tokio::test]
 async fn fragmented_groups_switch_to_bitmaps_and_back_after_coalescing() {
     let (_dir, image) = fixture(&["-s", "4096", "-d", "dup"]);
     let bitmap_count = || {

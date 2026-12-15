@@ -101,6 +101,7 @@ impl Layout {
     /// cannot fix a cycle, an oversized item or a missing SYSTEM reservation.
     fn solve(
         base: &Allocation,
+        format: &super::metadata::MetadataFormat,
         store: &Store,
         generation: u64,
         trees: &mut BTreeMap<u64, Vec<Leaf>>,
@@ -159,11 +160,12 @@ impl Layout {
             }
             trees.insert(
                 EXTENT_TREE_OBJECTID,
-                TreeImage::pack(allocation.extents, node)?,
+                TreeImage::pack(format.encode(allocation.extents, node)?, node)?,
             );
             let space = super::space::encode(free, store.sector, None)?;
             trees.insert(FREE_SPACE_TREE_OBJECTID, TreeImage::pack(space, node)?);
             if trees.values().map(Vec::len).eq(shape) {
+                format.finish(trees, &reservations, node)?;
                 return Ok(Some(Self { reservations, used }));
             }
         }
@@ -251,7 +253,13 @@ impl Catalog {
         let layout = if self.physical.expanded.is_some() {
             None
         } else {
-            Layout::solve(&self.allocation, store, generation, &mut trees)?
+            Layout::solve(
+                &self.allocation,
+                &self.metadata_format,
+                store,
+                generation,
+                &mut trees,
+            )?
         };
         if layout.is_none() && self.physical.expanded.is_none() {
             self.physical.grow(
@@ -276,8 +284,14 @@ impl Catalog {
                 DEV_TREE_OBJECTID,
                 TreeImage::pack(self.physical.devices, node)?,
             );
-            Layout::solve(&self.allocation, store, generation, &mut trees)?
-                .ok_or(WriteError::NoSpace)?
+            Layout::solve(
+                &self.allocation,
+                &self.metadata_format,
+                store,
+                generation,
+                &mut trees,
+            )?
+            .ok_or(WriteError::NoSpace)?
         };
         let parity_space = self.allocation.parity_space;
         for (owner, blocks) in &reservations {
