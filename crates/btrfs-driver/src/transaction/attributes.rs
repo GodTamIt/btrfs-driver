@@ -10,7 +10,7 @@ use super::{
     trees::{Catalog, Records, key},
 };
 use crate::{
-    AclKind, Codec, Error, InodeId, Kind, Timestamp,
+    AclKind, Codec, CompressionProperty, Error, InodeId, Kind, Timestamp,
     acl::AccessAcl,
     namespace::{Record, name_hash},
     tree::Order,
@@ -105,25 +105,31 @@ impl Catalog {
         Ok(total)
     }
 
+    fn check_property(&self, property: CompressionProperty) -> Result<()> {
+        let required = match property {
+            CompressionProperty::Codec(Codec::Zstd) => IncompatFlags::COMPRESS_ZSTD,
+            CompressionProperty::Codec(Codec::Lzo) => IncompatFlags::COMPRESS_LZO,
+            _ => return Ok(()),
+        };
+        if !self.compression.contains(required) {
+            return Err(WriteError::Unsupported);
+        }
+        Ok(())
+    }
+
     /// Returns an explicit compression property. Reject metadata changes
     /// that could retain capabilities or require unsupported inheritance.
-    pub(super) fn edit_policy(&self, number: u64) -> Result<Option<Codec>> {
+    pub(super) fn edit_policy(&self, number: u64) -> Result<Option<CompressionProperty>> {
         let mut compression = None;
         for (key, bytes) in self.files.range(attr(number, 0)..=attr(number, u64::MAX)) {
             let mut rest = bytes.as_slice();
             while !rest.is_empty() {
                 let record = Record::attribute(&mut rest, key.2)?;
-                if record.name == b"btrfs.compression" {
-                    compression = Some(match record.value {
-                        b"zlib" => Codec::Zlib,
-                        b"zstd" if self.compression.contains(IncompatFlags::COMPRESS_ZSTD) => {
-                            Codec::Zstd
-                        }
-                        b"lzo" if self.compression.contains(IncompatFlags::COMPRESS_LZO) => {
-                            Codec::Lzo
-                        }
-                        _ => return Err(WriteError::Unsupported),
-                    });
+                if record.name == CompressionProperty::NAME {
+                    let property = CompressionProperty::try_from(record.value)
+                        .map_err(|_| WriteError::Unsupported)?;
+                    self.check_property(property)?;
+                    compression = Some(property);
                 } else if record.name == AclKind::Default.name() {
                     if self.inode(number)?.mode.get() & 0o170000 != 0o040000 {
                         return Err(Error::Corrupt.into());
@@ -296,7 +302,7 @@ impl Transaction {
         Ok(mode)
     }
 
-    /// Builds a child's ACLs before inserting the inode or any of its links.
+    /// Prepares the child's attributes together before inserting its first link.
     pub(super) fn inherit(
         &self,
         parent: InodeId,
@@ -308,25 +314,40 @@ impl Transaction {
         if self.receiving || kind == 0o120000 {
             return Ok((mode, buckets));
         }
-        let Some(bytes) = self.default_acl(parent)? else {
-            return Ok((mode, buckets));
-        };
-        let acl = AccessAcl::parse(bytes)?;
-        let mode = kind | (mode & acl.mode());
-        if acl.extended() {
-            buckets.push(self.bucket(number, AclKind::Access.name(), Some(&acl.chmod(mode)))?);
-        }
-        if kind == 0o040000 {
-            let mut default = self.bucket(number, AclKind::Default.name(), Some(bytes))?;
-            if let Some(access) = buckets.first() {
-                // Both buckets are new. Charge their combined size before
-                // either becomes visible to a subsequent staged operation.
-                default.total += access.bytes.len();
-                if default.total > self.catalog.attr_limit {
-                    return Err(WriteError::NoSpace);
-                }
+        let mut mode = mode;
+        if let Some(bytes) = self.default_acl(parent)? {
+            let acl = AccessAcl::parse(bytes)?;
+            mode = kind | (mode & acl.mode());
+            if acl.extended() {
+                buckets.push(self.bucket(
+                    number,
+                    AclKind::Access.name(),
+                    Some(&acl.chmod(mode)),
+                )?);
             }
-            buckets.push(default);
+            if kind == 0o040000 {
+                buckets.push(self.bucket(number, AclKind::Default.name(), Some(bytes))?);
+            }
+        }
+        // Linux propagates an explicit codec to regular files and directories.
+        // A disabled property passes on only the NO_COMPRESS inode flag.
+        if matches!(kind, 0o040000 | 0o100000)
+            && let Some(property @ CompressionProperty::Codec(_)) =
+                self.compression_property(parent)?
+        {
+            buckets.push(self.bucket(
+                number,
+                CompressionProperty::NAME,
+                Some(property.as_bytes()),
+            )?);
+        }
+        let mut total = self.catalog.attr_bytes;
+        for bucket in &mut buckets {
+            total += bucket.bytes.len();
+            if total > self.catalog.attr_limit {
+                return Err(WriteError::NoSpace);
+            }
+            bucket.total = total;
         }
         Ok((mode, buckets))
     }
@@ -449,7 +470,16 @@ impl Transaction {
         self.attribute(id, name, None, None)
     }
 
-    /// Sets a regular file's explicit compression property for future writes.
+    /// Returns the explicit staged property, independent of inode hints and
+    /// existing data. Rejects unknown values and stale handles.
+    pub fn compression_property(&self, id: InodeId) -> Result<Option<CompressionProperty>> {
+        self.value(id, CompressionProperty::NAME)?
+            .map(CompressionProperty::try_from)
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    /// Sets a file or directory's explicit compression codec for future writes.
     /// `None` removes the property and clears the compression hint. Existing
     /// data is not rewritten.
     ///
@@ -457,36 +487,46 @@ impl Transaction {
     /// Rejects protected inodes and codecs not enabled on this filesystem.
     /// Removing a missing property returns a base [`Error::NotFound`].
     pub fn set_compression_codec(&mut self, id: InodeId, codec: Option<Codec>) -> Result<()> {
-        self.writable_file(id)?;
+        self.set_compression_property(id, codec.map(CompressionProperty::Codec))
+    }
+
+    /// Sets or removes the explicit property and matching compression hint.
+    /// New files and directories inherit a directory's codec. Disabling
+    /// compression passes on only the hint. Existing children are unchanged.
+    ///
+    /// # Errors
+    /// Rejects unsupported codecs, protected inodes and kinds other than
+    /// regular files or directories. Removing a missing property fails with
+    /// a base [`Error::NotFound`].
+    pub fn set_compression_property(
+        &mut self,
+        id: InodeId,
+        property: Option<CompressionProperty>,
+    ) -> Result<()> {
+        if !matches!(self.metadata(id)?.kind, Kind::File | Kind::Directory) {
+            return Err(WriteError::Unsupported);
+        }
+        if let Some(property) = property {
+            self.catalog.check_property(property)?;
+        }
         let number = self.number(id)?;
-        let value: Option<&[u8]> = match codec {
-            Some(Codec::Zlib) => Some(b"zlib"),
-            Some(Codec::Zstd)
-                if self
-                    .catalog
-                    .compression
-                    .contains(IncompatFlags::COMPRESS_ZSTD) =>
-            {
-                Some(b"zstd")
-            }
-            Some(Codec::Lzo)
-                if self
-                    .catalog
-                    .compression
-                    .contains(IncompatFlags::COMPRESS_LZO) =>
-            {
-                Some(b"lzo")
-            }
-            None => None,
-            _ => return Err(WriteError::Unsupported),
-        };
         let mut inode = self.catalog.changed(number, now()?)?;
         let mut flags = InodeFlags::from_bits_retain(inode.flags.get());
-        flags.set(InodeFlags::COMPRESS, codec.is_some());
-        flags.remove(InodeFlags::NO_COMPRESS);
+        flags.set(
+            InodeFlags::COMPRESS,
+            matches!(property, Some(CompressionProperty::Codec(_))),
+        );
+        flags.set(
+            InodeFlags::NO_COMPRESS,
+            property == Some(CompressionProperty::Disabled),
+        );
         inode.flags = flags.bits().into();
-        self.bucket(number, b"btrfs.compression", value)?
-            .apply(&mut self.catalog);
+        self.bucket(
+            number,
+            CompressionProperty::NAME,
+            property.map(CompressionProperty::as_bytes),
+        )?
+        .apply(&mut self.catalog);
         self.catalog.save(number, inode);
         Ok(())
     }

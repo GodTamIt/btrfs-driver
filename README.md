@@ -101,7 +101,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Inodes and timestamps          | ✅      | Edit access and modification times through all adapters; owner and mode via FUSE, FSKit and Rust. Host precision varies.                                    |
 | Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |
 | Sparse files and preallocation | ✅      | Seek data and holes. Sparse extension and punching with explicit or implicit holes. Preallocate or zero ranges with optional `KEEP_SIZE` on non-parity data. |
-| Compression                    | ✅      | Read zlib, Zstandard and Btrfs-framed LZO. [Write whole regular extents](docs/TRANSACTIONS.md#compression) on compression-marked files. |
+| Compression                    | ✅      | Read and write zlib, Zstandard and Btrfs-framed LZO. [Inherit directory compression properties](docs/TRANSACTIONS.md#compression). |
 | Hard links and symbolic links  | 🟡     | Shared identity, extended inode references, raw inline targets and confined Windows reparse points. Create links offline, via FUSE or via FSKit.                    |
 | Extended attributes            | 🟡     | Read, set and remove binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes).            |
 | Permissions and ACLs           | 🟡     | Edit and inherit POSIX ACLs. Linux FUSE can enforce caller permissions. Fixed credentials and SID mapping are read-only.                        |
@@ -114,7 +114,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Reflinks and deduplication     | 🟡     | Clone aligned ranges via Rust or FUSE `copy_file_range`. Verify and deduplicate ranges via Rust. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |
 | Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition across all members. |
 | Tree log and replay            | ⬜     | A pending log prevents opening. No automatic repair or log replay.                                                                          |
-| Special files and inode flags  | 🟡     | Create inert FIFOs, sockets and device nodes via Rust. Read device numbers and set file compression hints. No device activation or unchecked reads.                               |
+| Special files and inode flags  | 🟡     | Create inert FIFOs, sockets and device nodes via Rust. Preserve sync, no-dump and no-atime flags and set compression hints. No device activation or unchecked reads.                               |
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
 | Quotas                         | 🟡     | [Enable and enforce full or simple quotas](docs/TRANSACTIONS.md#quota-groups). Manage parent groups and limits. No repair of inconsistent counters. |
 | Replication                    | 🟡     | [Full and incremental v1/v2 streams](docs/REPLICATION.md), including encoded writes. Bounded receive; no encrypted streams.                                                                                      |

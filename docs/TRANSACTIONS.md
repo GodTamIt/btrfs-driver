@@ -205,7 +205,7 @@ calling `commit`. Reopen the image after commit and obtain new handles.
 
 ## Compression
 
-Use `tx.set_compression(id, true)` to mark a regular file for compression or
+Use `tx.set_compression(id, true)` to mark a file or directory for compression or
 `false` to request uncompressed data. The hint at commit applies to staged
 runs. Changing it alone does not rewrite existing data. Files with explicit
 `btrfs.compression` properties retain those properties; the hint setter
@@ -215,9 +215,18 @@ Mounted and offline edits honor `COMPRESS` on regular files. An explicit
 `zlib`, `zstd` or `lzo` property selects the encoder. Without a property,
 the writer prefers Zstandard, then LZO, then zlib. Zstandard and LZO require
 the corresponding filesystem feature to be enabled already. Use
-`tx.set_compression_codec(id, Some(codec))` to install an explicit regular-file
-property or `None` to remove one. Runs that cannot
-save a full sector stay uncompressed. New inline items are uncompressed.
+`tx.set_compression_codec(id, Some(codec))` to install a property on a
+regular file or directory, or `None` to remove it. Use
+`tx.set_compression_property(id, Some(CompressionProperty::Disabled))` to
+store `none`. Query the explicit property with `compression_property` on
+the transaction, mount or volume. A bare inode hint has no property.
+
+New files and directories inherit an explicit codec. A disabled property
+passes down only the no-compression hint. Neither setting affects existing
+children or crosses a new subvolume boundary. The driver prepares inherited
+properties and ACLs together before inserting the child.
+
+Runs that cannot save a full sector stay uncompressed. New inline items are uncompressed.
 Edits to compressed slices verify the full stored stream and rewrite the
 intersected file extent, not the other slices of the same allocation.
 

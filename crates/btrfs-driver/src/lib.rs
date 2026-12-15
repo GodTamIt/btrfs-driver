@@ -46,7 +46,7 @@ mod tree;
 mod volume;
 
 pub use acl::{AclKind, Credentials, Permissions};
-pub use compression::{Codec, Compression, Decoded};
+pub use compression::{Codec, Compression, CompressionProperty, Decoded};
 pub use device::{ReadDevice, WriteDevice};
 pub use mount::{Mount, MountError, WritePosition, XattrMode};
 pub use namespace::{DeviceNumber, Entry, InodeId, Kind, Metadata, Special, Timestamp};

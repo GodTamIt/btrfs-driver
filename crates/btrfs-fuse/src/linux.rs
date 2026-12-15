@@ -8,8 +8,8 @@ use std::{
 };
 
 use btrfs_driver::{
-    AclKind, Entry, Error, InodeId, Kind, Metadata, Mount, OpenOptions, SeekKind, SetAttributes,
-    Timestamp, WriteError, WritePosition, XattrMode,
+    AclKind, CompressionProperty, Entry, Error, InodeId, Kind, Metadata, Mount, OpenOptions,
+    SeekKind, SetAttributes, Timestamp, WriteError, WritePosition, XattrMode,
     priority::{self, Priority},
 };
 use fuser::{
@@ -219,6 +219,24 @@ impl Image {
             self.volume.check_search(id).await.map_err(errno)?;
         }
         Ok(())
+    }
+
+    fn compression_property(
+        &self,
+        req: &Request,
+        id: InodeId,
+        value: Option<CompressionProperty>,
+        mode: XattrMode,
+    ) -> Result<(), WriteError> {
+        let owner = if self.permissions {
+            Some(req.uid().ok_or(Error::PermissionDenied)?)
+        } else {
+            None
+        };
+        self.wait(
+            req,
+            self.volume.set_compression_property(id, value, mode, owner),
+        )
     }
 
     async fn new_file(
@@ -692,6 +710,11 @@ impl Filesystem for Image {
             self.wait(req, self.volume.set_access_acl(id, Some(value), mode))
         } else if name.as_bytes() == AclKind::Default.name() {
             self.wait(req, self.volume.set_default_acl(id, Some(value), mode))
+        } else if name.as_bytes() == CompressionProperty::NAME {
+            let Ok(property) = CompressionProperty::try_from(value) else {
+                return reply.error(Errno::EINVAL);
+            };
+            self.compression_property(req, id, Some(property), mode)
         } else if name.as_bytes().starts_with(b"user.") {
             self.wait(req, self.volume.set_xattr(id, name.as_bytes(), value, mode))
         } else {
@@ -715,6 +738,8 @@ impl Filesystem for Image {
                 req,
                 self.volume.set_default_acl(id, None, XattrMode::Replace),
             )
+        } else if name.as_bytes() == CompressionProperty::NAME {
+            self.compression_property(req, id, None, XattrMode::Replace)
         } else if name.as_bytes().starts_with(b"user.") {
             self.wait(req, self.volume.remove_xattr(id, name.as_bytes()))
         } else {
@@ -735,6 +760,13 @@ impl Filesystem for Image {
                     };
                 }
             }
+            if name.as_bytes() == CompressionProperty::NAME {
+                return Ok(self
+                    .volume
+                    .compression_property(id)
+                    .await?
+                    .map(|property| property.as_bytes().to_vec()));
+            }
             self.volume.get_xattr(id, name.as_bytes()).await
         });
         reply_xattr(reply, size, xattr_value(result));
@@ -745,6 +777,9 @@ impl Filesystem for Image {
         let result = self
             .wait(req, async {
                 let mut names = self.volume.list_xattrs(id).await?;
+                if self.volume.compression_property(id).await?.is_some() {
+                    names.push(CompressionProperty::NAME.to_vec());
+                }
                 for kind in [AclKind::Access, AclKind::Default] {
                     if self.volume.acl(id, kind).await?.is_some() {
                         names.push(kind.name().to_vec());

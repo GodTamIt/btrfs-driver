@@ -222,6 +222,23 @@ fn write_files_and_names_then_reopen() -> Result<()> {
             );
         }
 
+        let policy = root.join("policy");
+        fs::create_dir(&policy)?;
+        assert!(
+            Command::new("setfattr")
+                .args(["-n", "btrfs.compression", "-v", "zlib"])
+                .arg(&policy)
+                .status()?
+                .success()
+        );
+        fs::write(policy.join("child"), vec![0x41; 131072])?;
+        assert!(
+            Command::new("setfattr")
+                .args(["-x", "btrfs.compression"])
+                .arg(&policy)
+                .status()?
+                .success()
+        );
         let dir = root.join("work");
         fs::create_dir(&dir)?;
         let moved = root.join("exchanged");
@@ -349,6 +366,14 @@ fn write_files_and_names_then_reopen() -> Result<()> {
             .output()?;
         assert!(value.status.success());
         assert_eq!(value.stdout, [0, 0xff]);
+        let child = root.join("policy/child");
+        let property = Command::new("getfattr")
+            .args(["--only-values", "-n", "btrfs.compression"])
+            .arg(&child)
+            .output()?;
+        assert!(property.status.success());
+        assert_eq!(property.stdout, b"zlib");
+        assert_eq!(fs::read(child)?, vec![0x41; 131072]);
         Ok(())
     })?;
     let status = Command::new("btrfs")
@@ -575,6 +600,13 @@ fn kernel_permissions_use_named_acls_for_writes_and_search() -> Result<()> {
         );
         let own = root.join("own");
         fs::write(&own, b"allowed")?;
+        for (path, allowed) in [(&file, false), (&own, true)] {
+            let output = Command::new("setfattr")
+                .args(["-n", "btrfs.compression", "-v", "zlib"])
+                .arg(path)
+                .output()?;
+            assert_eq!(output.status.success(), allowed);
+        }
         fs::set_permissions(&own, fs::Permissions::from_mode(0o400))?;
         assert_eq!(
             fs::write(&own, b"not allowed").unwrap_err().raw_os_error(),

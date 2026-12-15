@@ -608,15 +608,12 @@ impl Transaction {
                     self.set_access_acl(id, data)?;
                 } else if name == AclKind::Default.name() {
                     self.set_default_acl(id, data)?;
-                } else if name == b"btrfs.compression" {
-                    let codec = match data {
-                        Some(b"zlib") => Some(crate::Codec::Zlib),
-                        Some(b"zstd") => Some(crate::Codec::Zstd),
-                        Some(b"lzo") => Some(crate::Codec::Lzo),
-                        None => None,
-                        _ => return Err(Unsupported),
-                    };
-                    self.set_compression_codec(id, codec)?;
+                } else if name == crate::CompressionProperty::NAME {
+                    let property = data
+                        .map(crate::CompressionProperty::try_from)
+                        .transpose()
+                        .map_err(|_| Unsupported)?;
+                    self.set_compression_property(id, property)?;
                 } else if !name.starts_with(b"user.") {
                     return Err(Unsupported);
                 } else if let Some(value) = data {

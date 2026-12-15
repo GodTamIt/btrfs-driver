@@ -39,6 +39,7 @@ if [ "$profile" = send ]; then
     mount -t btrfs -o nodiscard,nodev,noatime,compress-force=zstd /dev/vda /mnt
     btrfs subvolume create /mnt/source
     mkdir /mnt/source/dir
+    btrfs property set /mnt/source/dir compression zlib
     yes 'sparse compressed payload' | head -c 262144 > /data
     dd if=/data of=/mnt/source/dir/file bs=65536 seek=8
     truncate -s 1048577 /mnt/source/dir/file
@@ -65,6 +66,8 @@ if [ "$profile" = send ]; then
     btrfs send --proto 1 -f /tmp/linux.stream /mnt/backup
     printf 'delta' | dd of=/mnt/source/alias bs=1 seek=532479 conv=notrunc,fsync
     mv /mnt/source/dir/file /mnt/source/dir/new
+    printf 'plain' > /mnt/source/dir/plain
+    btrfs property set /mnt/source/dir/plain compression ''
     rm /mnt/source/link /mnt/source/fifo
     ln -s dir/new /mnt/source/link
     setfattr -x user.binary /mnt/source/alias
@@ -118,6 +121,9 @@ if [ "$profile" = send ]; then
         getfacl -cnE /mnt/backup/dir > /received-default
         cmp /acl /received-acl
         cmp /default /received-default
+        btrfs property get /mnt/backup/dir compression | grep -q '^compression=zlib$'
+        btrfs property get /mnt/delta/dir/new compression | grep -q '^compression=zlib$'
+        [ -z "$(btrfs property get /mnt/delta/dir/plain compression)" ]
         printf '\377\000\177' > /binary
         getfattr --only-values -n user.binary /mnt/backup/dir/file > /received-binary
         cmp /binary /received-binary
@@ -366,6 +372,9 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     dd if=/slices of=/busy/sliced bs=131072 conv=fsync
     printf 'Linux' | dd of=/busy/sliced bs=1 seek=40960 conv=notrunc,fsync
     printf 'Linux' | dd of=/slices bs=1 seek=40960 conv=notrunc
+    mkdir /busy/inherit
+    chattr +dASD /busy/inherit
+    btrfs property set /busy/inherit compression zlib
     touch /busy/compressed
     chattr +c /busy/compressed
     for codec in zstd lzo; do
@@ -414,13 +423,13 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     setfacl -m u:122:rw- /mnt/saved
     chmod 640 /mnt/saved
     rmdir /mnt/work
-    mkdir /mnt/inherit
     setfacl -m d:u::rwx,d:g::---,d:o::---,d:m::rwx,d:u:123:rw- /mnt/inherit
     (
         umask 077
         mkdir /mnt/inherit/sub
         printf inherited > /mnt/inherit/sub/file
         setfacl -k /mnt/inherit
+        setfattr -n btrfs.compression -v none /mnt/inherit
         printf masked > /mnt/inherit/regular
     )
     ln -s saved /mnt/symlink
@@ -490,6 +499,11 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     getfacl -cnE /mnt/saved > /access
     grep '^user:122:rw-$' /access
     grep '^mask::r--$' /access
+    lsattr -d /mnt/inherit | grep -q 'SD.*dA'
+    btrfs property get /mnt/inherit compression | grep -q '^compression=none$'
+    btrfs property get /mnt/inherit/sub compression | grep -q '^compression=zlib$'
+    btrfs property get /mnt/inherit/sub/file compression | grep -q '^compression=zlib$'
+    [ -z "$(btrfs property get /mnt/inherit/regular compression)" ]
     [ "$(stat -c %a /mnt/inherit/sub/file)" = 660 ]
     [ "$(stat -c %a /mnt/inherit/regular)" = 600 ]
     getfacl -cnE /mnt/inherit/sub > /access

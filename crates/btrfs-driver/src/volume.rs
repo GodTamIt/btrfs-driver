@@ -424,6 +424,23 @@ impl Volume {
         Extents::link(&bytes, metadata.size, store.sector, &store.codecs)
     }
 
+    /// Returns the explicit compression property, not a bare inode hint or
+    /// the actual encoding of existing extents. Unknown values are unsupported.
+    pub async fn compression_property(
+        &self,
+        id: InodeId,
+    ) -> Result<Option<crate::CompressionProperty>> {
+        use crate::CompressionProperty;
+        self.check_read(id).await?;
+        self.namespace
+            .object(id)?
+            .attributes(&self.data.store, Some(CompressionProperty::NAME))
+            .await?
+            .get(CompressionProperty::NAME)
+            .map(|value| CompressionProperty::try_from(value.as_slice()))
+            .transpose()
+    }
+
     /// Lists `user.*` attribute names in bytewise order, without trailing NULs.
     pub async fn list_xattrs(&self, id: InodeId) -> Result<Vec<Vec<u8>>> {
         self.check_read(id).await?;

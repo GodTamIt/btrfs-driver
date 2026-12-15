@@ -118,9 +118,8 @@ async fn remove_attributes<W: AsyncWrite + Unpin + ?Sized>(
     stream: &mut Stream<'_, W>,
     path: &[u8],
 ) -> Result<()> {
-    let previous = parent
-        .send_xattrs(old, &parent.metadata(old).await?)
-        .await?;
+    let old_meta = parent.metadata(old).await?;
+    let previous = parent.send_xattrs(old, &old_meta).await?;
     if previous.is_empty() {
         return Ok(());
     }
@@ -130,7 +129,10 @@ async fn remove_attributes<W: AsyncWrite + Unpin + ?Sized>(
     for name in previous.keys() {
         // Otherwise the inherited template can leak into newly created files
         // before the directory's final attributes are applied.
-        if name == AclKind::Default.name() || !new.contains_key(name) {
+        if name == AclKind::Default.name()
+            || name == crate::CompressionProperty::NAME && old_meta.kind == Kind::Directory
+            || !new.contains_key(name)
+        {
             stream
                 .command(C::RemoveXattr, &[(A::Path, path), (A::XattrName, name)])
                 .await?;

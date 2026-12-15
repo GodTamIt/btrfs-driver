@@ -218,7 +218,8 @@ pub(super) fn touch(inode: &mut InodeItem, time: Time, generation: u64) -> Resul
 }
 
 impl super::Transaction {
-    /// Sets the compression hint on a regular file. When enabled, newly
+    /// Sets the compression hint on a regular file or directory. New children
+    /// inherit a directory's hint at creation. When enabled, newly
     /// written non-inline data prefers Zstandard, then LZO when enabled
     /// on disk, otherwise zlib. A run must save at least one sector. Disabling
     /// compression sets the no-compression hint. Existing extents are not
@@ -228,9 +229,10 @@ impl super::Transaction {
     /// Rejects protected files, an explicit `btrfs.compression` property,
     /// other inode kinds and stale handles.
     pub fn set_compression(&mut self, id: InodeId, enabled: bool) -> Result<()> {
-        self.writable_file(id)?;
         let number = self.number(id)?;
-        if self.catalog.edit_policy(number)?.is_some() {
+        if !matches!(self.metadata(id)?.kind, Kind::File | Kind::Directory)
+            || self.catalog.edit_policy(number)?.is_some()
+        {
             return Err(WriteError::Unsupported);
         }
         let mut inode = self.catalog.changed(number, super::now()?)?;
@@ -239,7 +241,8 @@ impl super::Transaction {
         } else {
             InodeFlags::NO_COMPRESS
         };
-        inode.flags = (inode.flags.get() & InodeFlags::PREALLOC.bits() | hint.bits()).into();
+        let mask = (InodeFlags::COMPRESS | InodeFlags::NO_COMPRESS).bits();
+        inode.flags = (inode.flags.get() & !mask | hint.bits()).into();
         self.catalog.save(number, inode);
         Ok(())
     }
@@ -817,11 +820,16 @@ impl Catalog {
                 offset += len;
             }
         }
-        let codec = match self.edit_policy(number)? {
-            Some(codec) => codec,
-            None if self.compression.contains(IncompatFlags::COMPRESS_ZSTD) => Codec::Zstd,
-            None if self.compression.contains(IncompatFlags::COMPRESS_LZO) => Codec::Lzo,
-            None => Codec::Zlib,
+        let codec = if compress {
+            Some(match self.edit_policy(number)? {
+                Some(crate::CompressionProperty::Codec(codec)) => codec,
+                Some(crate::CompressionProperty::Disabled) => return Err(Error::Corrupt.into()),
+                None if self.compression.contains(IncompatFlags::COMPRESS_ZSTD) => Codec::Zstd,
+                None if self.compression.contains(IncompatFlags::COMPRESS_LZO) => Codec::Lzo,
+                None => Codec::Zlib,
+            })
+        } else {
+            None
         };
         let mut encoder = None;
         for (start, mut bytes) in edit.runs {
@@ -855,7 +863,7 @@ impl Catalog {
                 let mut data = bytes.split_to(decoded as usize);
                 let mut compression = CompressionType::None;
                 let sector = store.sector as usize;
-                if compress
+                if let Some(codec) = codec
                     && data.len() > sector
                     && let Some(mut encoded) = encoder
                         .get_or_insert_with(|| Encoder::new(codec))

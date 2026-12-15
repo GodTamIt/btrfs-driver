@@ -322,6 +322,7 @@ impl Mount {
         read_bytes(id: InodeId, offset: u64, len: usize) -> bytes::Bytes;
         seek(id: InodeId, offset: u64, kind: SeekKind) -> Option<u64>;
         read_link(id: InodeId) -> Vec<u8>;
+        compression_property(id: InodeId) -> Option<crate::CompressionProperty>;
         get_xattr(id: InodeId, name: &[u8]) -> Option<Vec<u8>>;
         list_xattrs(id: InodeId) -> Vec<Vec<u8>>;
         acl(id: InodeId, kind: AclKind) -> Option<Vec<u8>>;
@@ -959,6 +960,31 @@ impl Mount {
         self.change(async |tx| {
             mode.check(tx.default_acl(id)?.is_some())?;
             tx.set_default_acl(id, value)
+        })
+        .await
+    }
+
+    /// Changes a compression property under the writer lock. The existence
+    /// condition refers to the property, not to an inode compression hint.
+    /// When `owner` is supplied the current UID must match it.
+    ///
+    /// # Errors
+    /// See [`Transaction::set_compression_property`] and [`Self::set_xattr`].
+    pub async fn set_compression_property(
+        &self,
+        id: InodeId,
+        property: Option<crate::CompressionProperty>,
+        mode: XattrMode,
+        owner: Option<u32>,
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| {
+            if let Some(uid) = owner
+                && tx.metadata(id)?.uid != uid
+            {
+                return Err(Error::PermissionDenied.into());
+            }
+            mode.check(tx.compression_property(id)?.is_some())?;
+            tx.set_compression_property(id, property)
         })
         .await
     }

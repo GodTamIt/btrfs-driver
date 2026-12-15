@@ -505,6 +505,59 @@ async fn compound_metadata_updates_preserve_acl_entries_and_explicit_mtime() {
 }
 
 #[tokio::test]
+async fn compression_inheritance_stops_at_subvolumes_and_does_not_retarget_existing_children() {
+    use btrfs_driver::{Codec, CompressionProperty};
+    let (_dir, image) = fixture(&[]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let zlib = Some(CompressionProperty::Codec(Codec::Zlib));
+    tx.set_compression_property(root, zlib).unwrap();
+    let dir = tx.create_dir(root, b"dir", 1, 2, 0o755).unwrap();
+    let link = tx.symlink(root, b"symlink", b"dir", 1, 2).unwrap();
+    tx.create_subvolume(root, b"nested", 1, 2, 0o755).unwrap();
+    assert_eq!(tx.compression_property(link).unwrap(), None);
+    tx.set_compression_property(root, Some(CompressionProperty::Disabled))
+        .unwrap();
+    let plain = tx.create_file(root, b"plain", 1, 2, 0o600).await.unwrap();
+    let child = tx.create_file(dir, b"child", 1, 2, 0o600).await.unwrap();
+    assert_eq!(tx.compression_property(plain).unwrap(), None);
+    assert_eq!(tx.compression_property(child).unwrap(), zlib);
+    assert_eq!(
+        tx.set_compression(child, false),
+        Err(WriteError::Unsupported)
+    );
+    let data = vec![0x36; 131072];
+    for id in [plain, child] {
+        tx.write(id, 0, &data).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let volume = Volume::open_image(&image).await.unwrap();
+    let nested = volume.lookup(root, b"nested").await.unwrap();
+    assert_eq!(volume.compression_property(nested).await.unwrap(), None);
+    assert_eq!(
+        volume.compression_property(root).await.unwrap(),
+        Some(CompressionProperty::Disabled)
+    );
+    let dir = volume.lookup(root, b"dir").await.unwrap();
+    let child = volume.lookup(dir, b"child").await.unwrap();
+    assert_eq!(volume.compression_property(child).await.unwrap(), zlib);
+    assert_eq!(
+        volume.read_bytes(child, 0, data.len()).await.unwrap()[..],
+        data
+    );
+    let tree = Command::new("btrfs")
+        .args(["inspect-internal", "dump-tree", "-t", "fs"])
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(tree.status.success());
+    let tree = String::from_utf8_lossy(&tree.stdout);
+    assert_eq!(tree.matches("extent compression 1 (zlib)").count(), 1);
+    assert_eq!(tree.matches("(NOCOMPRESS)").count(), 2);
+    check(&image);
+}
+
+#[tokio::test]
 async fn compression_hint_only_rewrites_touched_runs() {
     let (dir, image) = fixture(&[]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

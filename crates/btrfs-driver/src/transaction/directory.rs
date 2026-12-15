@@ -12,7 +12,9 @@ use super::{
     now,
     trees::Catalog,
 };
-use crate::{Entry, Error, InodeId, Kind, Metadata, extent::Extents};
+use crate::{CompressionProperty, Entry, Error, InodeId, Kind, Metadata, extent::Extents};
+
+const HINTS: u64 = InodeFlags::COMPRESS.bits() | InodeFlags::NO_COMPRESS.bits();
 
 impl Catalog {
     /// Refuse metadata changes whose security or inheritance rules the
@@ -20,14 +22,25 @@ impl Catalog {
     pub(super) fn editable(&self, number: u64) -> Result<InodeItem> {
         let inode = self.inode(number)?;
         let flags = inode.flags.get();
-        let hint = flags & !InodeFlags::PREALLOC.bits();
-        let supported = inode.mode.get() & 0o170000 == 0o100000
-            && (hint == 0
-                || hint == InodeFlags::COMPRESS.bits()
-                || hint == InodeFlags::NO_COMPRESS.bits());
-        if flags != 0 && !supported
-            || inode.mode.get() & 0o6000 != 0
-            || self.edit_policy(number)?.is_some() && hint != InodeFlags::COMPRESS.bits()
+        let hint = flags & HINTS;
+        let kind = inode.mode.get() & 0o170000;
+        let mut allowed =
+            HINTS | (InodeFlags::SYNC | InodeFlags::NO_ATIME | InodeFlags::NO_DUMP).bits();
+        match kind {
+            0o100000 => allowed |= InodeFlags::PREALLOC.bits(),
+            0o040000 => allowed |= InodeFlags::DIR_SYNC.bits(),
+            _ => (),
+        }
+        if flags & !allowed != 0 || hint == HINTS || inode.mode.get() & 0o6000 != 0 {
+            return Err(WriteError::Unsupported);
+        }
+        if let Some(property) = self.edit_policy(number)?
+            && (!matches!(kind, 0o100000 | 0o040000)
+                || hint
+                    != match property {
+                        CompressionProperty::Disabled => InodeFlags::NO_COMPRESS.bits(),
+                        CompressionProperty::Codec(_) => InodeFlags::COMPRESS.bits(),
+                    })
         {
             return Err(WriteError::Unsupported);
         }
@@ -295,6 +308,9 @@ impl Transaction {
         inode.uid = uid.into();
         inode.gid = gid.into();
         inode.mode = mode.into();
+        if !self.receiving {
+            inode.flags = (directory.flags.get() & HINTS).into();
+        }
         inode.rdev = u64::from(rdev).into();
         inode.generation = generation.into();
         inode.nlink = 1.into();

@@ -25,7 +25,7 @@ target/debug/btrfs-fuse raid1-1.img mnt --member raid1-2.img --act-as uid=1000,g
 
 Symbolic link targets retain their original bytes, including dangling links.
 Linux resolves links, so following a link can leave the mount. The adapter
-serves `user.*` attributes and raw `system.posix_acl_access` and
+serves `user.*` attributes, `btrfs.compression` and raw `system.posix_acl_access` and
 `system.posix_acl_default` records. It does not enforce security labels.
 
 Access, modification, and change times retain nanosecond precision. Creation
@@ -89,7 +89,11 @@ changing file length. Use `fallocate` to reserve unwritten sectors or
 `fallocate --zero-range` to clear and reserve them. Both accept `--keep-size`
 and require non-parity data groups.
 Set, replace and remove binary `user.*` attributes on
-eligible files and directories. Change ownership, ordinary permission bits,
+eligible files and directories. Set `btrfs.compression` with `setfattr` to
+`zlib`, `zstd`, `lzo` or `none`, or remove the property with `setfattr -x`.
+New files and directories [inherit the compression policy](../../docs/TRANSACTIONS.md#compression).
+With `--permissions`, only the inode owner can change this property.
+Change ownership, ordinary permission bits,
 access time and modification time. Set and remove Linux POSIX access and
 default ACLs. `chmod` updates the mask on an extended ACL. Writable mounts
 require `FUSE_DONT_MASK` so new files and directories inherit a default ACL

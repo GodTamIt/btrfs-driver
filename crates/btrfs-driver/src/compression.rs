@@ -17,6 +17,44 @@ pub enum Codec {
     Lzo,
 }
 
+/// An explicit `btrfs.compression` property, distinct from a bare inode hint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompressionProperty {
+    /// Suppress compression even when the default policy would enable it.
+    Disabled,
+    /// Prefer this format for new data that compresses sufficiently.
+    Codec(Codec),
+}
+
+impl CompressionProperty {
+    /// Raw extended attribute name, without a trailing NUL.
+    pub const NAME: &'static [u8] = b"btrfs.compression";
+
+    /// Returns the on-disk property value, without a trailing NUL.
+    pub fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Disabled => b"none",
+            Self::Codec(Codec::Zlib) => b"zlib",
+            Self::Codec(Codec::Zstd) => b"zstd",
+            Self::Codec(Codec::Lzo) => b"lzo",
+        }
+    }
+}
+
+impl TryFrom<&[u8]> for CompressionProperty {
+    type Error = Error;
+
+    fn try_from(value: &[u8]) -> Result<Self> {
+        match value {
+            b"none" => Ok(Self::Disabled),
+            b"zlib" => Ok(Self::Codec(Codec::Zlib)),
+            b"zstd" => Ok(Self::Codec(Codec::Zstd)),
+            b"lzo" => Ok(Self::Codec(Codec::Lzo)),
+            _ => Err(Error::Unsupported),
+        }
+    }
+}
+
 /// Byte counts for one complete stream, excluding sector padding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Decoded {

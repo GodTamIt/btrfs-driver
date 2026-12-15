@@ -90,7 +90,8 @@ async fn import(input: &mut (impl AsyncRead + Unpin)) -> Result<u64, ReceiveErro
 ```
 
 The receiver verifies each command's CRC and field layout. It restores
-source permissions independently of the parent directory's default ACL.
+source permissions and compression properties without inheriting directory
+defaults from the receiving side.
 The entire subvolume, received UUID index, source transaction ID and
 read-only flag become visible in one commit after `END` and EOF. The
 return value is the new local tree ID. Cancellation before publication
@@ -115,8 +116,8 @@ rules](TRANSACTIONS.md#publication-and-failures) apply.
   for LZO segment decoding.
 - Other external clone sources, file attribute commands, set-ID modes, security
   attributes and quotas carried by the sender are not supported. An explicit
-  compression property requires a regular file and a codec enabled on the
-  receiving filesystem. The destination's own quotas still apply.
+  compression property requires a regular file or directory and either
+  `none` or a codec enabled on the receiving filesystem. The destination's own quotas still apply.
 
 ## Linux interoperability
 
@@ -124,11 +125,11 @@ Run `nix develop path:./nix -c just test-send NEW_DIRECTORY` with the
 [guest prerequisites](ARRAY_FIXTURES.md). Linux creates a compressed sparse
 file, hard and symbolic links, binary attributes, ACLs and special files in a
 read-only snapshot. The driver emits a stream from the unmounted virtual
-disk, followed by an encoded version 2 incremental update. `btrfs receive` applies both to a
-second disposable filesystem mounted
-`nodev`. In the opposite direction, Linux emits a stream with `btrfs send
---proto 1` and an incremental update with `--proto 2 --compressed-data -p`. Rust imports both into a
-new image on a third virtual disk.
+disk, followed by an encoded version 2 incremental update. `btrfs receive`
+applies both to a second disposable filesystem mounted `nodev`. In the
+opposite direction, Linux emits a stream with `btrfs send --proto 1` and
+an incremental update with `--proto 2 --compressed-data -p`. Rust imports
+both into a new image on a third virtual disk.
 The guest checks both destinations with `btrfs check --readonly
 --check-data-csum`, remounts them read-only and compares identities, contents,
 link counts, permissions, attributes and special inode types.
