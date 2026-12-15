@@ -15,6 +15,28 @@ fn main() -> Result<()> {
         return btrfs_conformance::check_members(&args.collect::<Vec<_>>());
     }
     #[cfg(target_os = "linux")]
+    if action == "send-stream" {
+        let (Some(source), Some(id), Some(name), None) =
+            (args.next(), args.next(), args.next(), args.next())
+        else {
+            return Err(
+                "usage: btrfs-conformance send-stream SOURCE SUBVOLUME_ID NAME > STREAM".into(),
+            );
+        };
+        let id = id.to_str().ok_or("invalid subvolume ID")?.parse()?;
+        return futures_lite::future::block_on(async {
+            let volume = btrfs_driver::OpenOptions::new()
+                .subvolume(id)
+                .open_paths([source])
+                .await?;
+            // This process has one task; blocking on the external sink cannot
+            // stall another filesystem operation on the same executor.
+            let mut sink = futures_lite::io::AssertAsync::new(std::io::stdout().lock());
+            volume.send(name.as_encoded_bytes(), &mut sink).await?;
+            Ok(())
+        });
+    }
+    #[cfg(target_os = "linux")]
     if action == "guest-simple-quotas" && args.len() == 0 {
         return futures_lite::future::block_on(guest_simple_quotas());
     }

@@ -348,6 +348,11 @@ impl Object {
         self.root.tree.clone()
     }
 
+    /// A standalone send excludes nested subvolumes and snapshot stubs.
+    pub(crate) fn in_tree(&self, id: u64) -> bool {
+        !self.stub && self.root.id == id
+    }
+
     /// UUID of this object's snapshot source, if its tree is a snapshot.
     pub(crate) fn source(&self) -> Option<[u8; 16]> {
         self.root.source

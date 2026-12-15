@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY bench\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY send | NEW_DIRECTORY bench\n' "$0" >&2
     exit 1
 fi
 
@@ -37,6 +37,10 @@ if [[ ${2:-} == fuse-* || ( $# == 2 && $2 == bench ) ]]; then
     if [[ $2 == bench ]]; then
         bench=$(realpath "${BTRFS_GUEST_BENCH:?Set BTRFS_GUEST_BENCH to the mount-bench binary}")
     fi
+fi
+if [[ $# == 2 && $2 == send ]]; then
+    [[ -n $reader ]] || { printf 'Set BTRFS_GUEST_READER to the conformance binary\n' >&2; exit 1; }
+    tools+=(setfattr getfattr)
 fi
 fuzz_args=
 if [[ $# == 2 && ( $2 == fuzz || $2 == fuzz-zstd || $2 == fuzz-zlib || $2 == fuzz-write || $2 == fuzz-mixed || $2 == fuzz-explicit || $2 == fuzz-namespace ) ]]; then
@@ -121,6 +125,9 @@ for profile in "$@"; do
         fuse-write|fuse-mixed|fuse-nocache|fuse-subvolume|fuse-quota|fuse-squota)
             [[ -n $fuse ]] || { printf 'Run fuse-write separately\n' >&2; exit 1; }
             images=("$profile.img") ;;
+        send)
+            [[ -n $reader && $# == 1 ]] || { printf 'Run send separately\n' >&2; exit 1; }
+            images=(source.img receiver.img) ;;
         bench)
             [[ -n $bench ]] || { printf 'Run bench separately\n' >&2; exit 1; }
             images=(kernel.img fuse.img)

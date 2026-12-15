@@ -32,6 +32,66 @@ start_fuse() {
     until grep -q ' /mnt fuse' /proc/mounts; do kill -0 "$server"; sleep 0.1; done
 }
 
+if [ "$profile" = send ]; then
+    [ "$count" = 2 ] && [ -b /dev/vdb ] || exit 1
+    mkfs.btrfs -K /dev/vda
+    mkfs.btrfs -K /dev/vdb
+    mount -t btrfs -o nodiscard,nodev,noatime,compress-force=zstd /dev/vda /mnt
+    btrfs subvolume create /mnt/source
+    mkdir /mnt/source/dir
+    yes 'sparse compressed payload' | head -c 262144 > /data
+    dd if=/data of=/mnt/source/dir/file bs=65536 seek=8
+    truncate -s 1048577 /mnt/source/dir/file
+    ln /mnt/source/dir/file /mnt/source/alias
+    ln -s dir/file /mnt/source/link
+    mkfifo /mnt/source/fifo
+    mknod /mnt/source/char c 511 4097
+    setfattr -n user.binary -v 0xff007f /mnt/source/alias
+    setfacl -m u:121:r-- /mnt/source/alias
+    setfacl -m d:u:121:rwx /mnt/source/dir
+    chown 123:124 /mnt/source/alias
+    getfacl -cnE /mnt/source/alias > /acl
+    getfacl -cnE /mnt/source/dir > /default
+    cp /mnt/source/alias /expected
+    btrfs subvolume create /mnt/source/nested
+    printf ignored > /mnt/source/nested/file
+    btrfs subvolume snapshot -r /mnt/source /mnt/frozen
+    frozen=$(btrfs inspect-internal rootid /mnt/frozen)
+    btrfs subvolume show /mnt/frozen > /source-info
+    umount /mnt
+    blockdev --setro /dev/vda
+    btrfs-conformance send-stream /dev/vda "$frozen" backup > /tmp/stream
+    btrfs receive --dump -f /tmp/stream
+    mount -t btrfs -o nodiscard,nodev,noatime /dev/vdb /mnt
+    btrfs receive -f /tmp/stream /mnt
+    umount /mnt
+    blockdev --setro /dev/vdb
+    btrfs check --readonly --check-data-csum /dev/vdb
+    mount -t btrfs -o ro,nodev,noatime /dev/vdb /mnt
+    btrfs subvolume show /mnt/backup > /received-info
+    [ "$(awk '$1 == "UUID:" { print $2 }' /source-info)" = "$(awk '$1 == "Received" && $2 == "UUID:" {print $3}' /received-info)" ]
+    btrfs property get /mnt/backup ro | grep -q '^ro=true$'
+    cmp /expected /mnt/backup/alias
+    cmp /expected /mnt/backup/link
+    [ "$(readlink /mnt/backup/link)" = dir/file ]
+    [ "$(stat -c %i /mnt/backup/alias)" = "$(stat -c %i /mnt/backup/dir/file)" ]
+    [ "$(stat -c %u:%g:%h /mnt/backup/alias)" = 123:124:2 ]
+    [ "$(stat -c %b /mnt/backup/alias)" -lt 1024 ]
+    [ -p /mnt/backup/fifo ] && [ -c /mnt/backup/char ] || exit 1
+    [ "$(stat -c %t:%T /mnt/backup/char)" = 1ff:1001 ]
+    [ ! -e /mnt/backup/nested ]
+    getfacl -cnE /mnt/backup/alias > /received-acl
+    getfacl -cnE /mnt/backup/dir > /received-default
+    cmp /acl /received-acl
+    cmp /default /received-default
+    printf '\377\000\177' > /binary
+    getfattr --only-values -n user.binary /mnt/backup/dir/file > /received-binary
+    cmp /binary /received-binary
+    umount /mnt
+    printf 'VERIFIED %s\n' "$profile"
+    exit 0
+fi
+
 if [ "$profile" = bench ]; then
     [ "$count" = 2 ] && [ -b /dev/vdb ] && [ -c /dev/fuse ] || exit 1
     printf 'BENCH kernel=%s\n' "$(uname -r)"
