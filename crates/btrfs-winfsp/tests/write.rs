@@ -342,7 +342,12 @@ fn ea_size(reader: &fs::File) -> u32 {
 }
 
 fn check_ea(reader: &fs::File, value: &[u8]) {
-    assert_eq!(ea_size(reader), 17 + value.len() as u32);
+    // FileEaInformation adds one ULONG to the nonempty packed size that
+    // WinFsp requests from callbacks, even for a single entry.
+    assert_eq!(
+        ea_size(reader),
+        (9 + b"user.fixture".len() + value.len()) as u32
+    );
     #[repr(align(4))]
     struct Record([u8; 64]);
     let mut ea = Record([0; 64]);
