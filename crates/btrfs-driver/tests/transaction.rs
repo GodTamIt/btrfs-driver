@@ -558,6 +558,48 @@ async fn compression_inheritance_stops_at_subvolumes_and_does_not_retarget_exist
 }
 
 #[tokio::test]
+async fn flag_updates_preserve_reservations_and_reject_protected_bits_atomically() {
+    use btrfs_driver::{Codec, CompressionProperty, FileFlags};
+    let (_dir, image) = fixture(&[]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let id = tx
+        .create_file(tx.base().root(), b"flags", 1, 2, 0o600)
+        .await
+        .unwrap();
+    tx.preallocate(id, 0, 65536, false).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let id = tx.lookup(tx.base().root(), b"flags").unwrap();
+    let flags = FileFlags::NO_ATIME | FileFlags::SYNC | FileFlags::NO_DUMP;
+    tx.set_file_flags(id, flags | FileFlags::COMPRESS).unwrap();
+    let before = tx.metadata(id).unwrap();
+    for denied in [
+        FileFlags::IMMUTABLE,
+        FileFlags::APPEND,
+        FileFlags::NO_COW,
+        FileFlags::DIR_SYNC,
+        FileFlags::from_bits_retain(u64::MAX),
+    ] {
+        assert!(tx.set_file_flags(id, denied).is_err());
+        assert_eq!(tx.metadata(id).unwrap(), before);
+        assert_eq!(
+            tx.compression_property(id).unwrap(),
+            Some(CompressionProperty::Codec(Codec::Zlib))
+        );
+    }
+    tx.set_file_flags(id, flags).unwrap();
+    assert_eq!(tx.compression_property(id).unwrap(), None);
+    tx.write(id, 4096, b"a").await.unwrap();
+    tx.commit().await.unwrap();
+    let volume = Volume::open_image(&image).await.unwrap();
+    let file = volume.lookup(volume.root(), b"flags").await.unwrap();
+    let meta = volume.metadata(file).await.unwrap();
+    assert_eq!(meta.flags, flags);
+    assert_eq!(meta.allocated, 65536);
+    check(&image);
+}
+
+#[tokio::test]
 async fn compression_hint_only_rewrites_touched_runs() {
     let (dir, image) = fixture(&[]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

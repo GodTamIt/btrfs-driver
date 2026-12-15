@@ -211,6 +211,19 @@ A failed staging operation does not discard earlier successful operations.
 To require a whole batch to succeed, propagate each staging error before
 calling `commit`. Reopen the image after commit and obtain new handles.
 
+## Inode flags
+
+`Metadata::flags` reports user-visible Btrfs flags. Use `set_file_flags` on
+a transaction or writable mount to change `SYNC`, `DIR_SYNC`, `NO_DUMP`,
+`NO_ATIME` and `COMPRESS`. `DIR_SYNC` requires a directory. Mounts already
+commit each mutation synchronously and do not update access times on reads.
+An explicit transaction still becomes durable only at `commit`.
+
+Turning `COMPRESS` on selects zlib. Turning it off removes the explicit
+codec. Unrelated flag changes preserve an existing compression property
+and all preallocation hints. Immutable, append-only and no-COW flags are
+reported but cannot be changed.
+
 ## Compression
 
 Use `tx.set_compression(id, true)` to mark a file or directory for compression or

@@ -15,6 +15,7 @@ futures-lite.workspace = true
 getrandom.workspace = true
 btrfs-diskformat.workspace = true
 btrfs-priority.workspace = true
+bitflags.workspace = true
 bytes.workspace = true
 rscrypto.workspace = true
 lzo.workspace = true

@@ -1,3 +1,5 @@
+mod flags;
+
 use std::{
     collections::HashMap,
     ffi::OsStr,
@@ -14,10 +16,10 @@ use btrfs_driver::{
 };
 use fuser::{
     AccessFlags, BsdFileFlags, Config, CopyFileRangeFlags, Errno, FileAttr, FileHandle, FileType,
-    Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption,
-    OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyLseek, ReplyOpen, ReplyStatfs, ReplyStatx, ReplyWrite, ReplyXattr, Request,
-    StatxAttr, StatxMask, TimeOrNow, WriteFlags,
+    Filesystem, FopenFlags, Generation, INodeNo, InitFlags, IoctlFlags, KernelConfig, LockOwner,
+    MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
+    ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyLseek, ReplyOpen, ReplyStatfs, ReplyStatx, ReplyWrite,
+    ReplyXattr, Request, StatxAttr, StatxMask, TimeOrNow, WriteFlags,
 };
 use tokio::{
     runtime::{Handle, Runtime},
@@ -221,6 +223,14 @@ impl Image {
         Ok(())
     }
 
+    fn property_owner(&self, req: &Request) -> Result<Option<u32>, WriteError> {
+        if self.permissions {
+            Ok(Some(req.uid().ok_or(Error::PermissionDenied)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn compression_property(
         &self,
         req: &Request,
@@ -228,11 +238,7 @@ impl Image {
         value: Option<CompressionProperty>,
         mode: XattrMode,
     ) -> Result<(), WriteError> {
-        let owner = if self.permissions {
-            Some(req.uid().ok_or(Error::PermissionDenied)?)
-        } else {
-            None
-        };
+        let owner = self.property_owner(req)?;
         self.wait(
             req,
             self.volume.set_compression_property(id, value, mode, owner),
@@ -337,6 +343,7 @@ impl Image {
 
 impl Filesystem for Image {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
+        let _ = config.add_capabilities(InitFlags::FUSE_HAS_IOCTL_DIR);
         if self.permissions {
             // Mode bits alone can grant access denied by a named ACL entry.
             config
@@ -680,6 +687,23 @@ impl Filesystem for Image {
         match self.wait(req, self.volume.read_link(self.inode(ino))) {
             Ok(target) => reply.data(&target),
             Err(error) => reply.error(errno(error)),
+        }
+    }
+
+    fn ioctl(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        flags: IoctlFlags,
+        cmd: u32,
+        in_data: &[u8],
+        out_size: u32,
+        reply: ReplyIoctl,
+    ) {
+        match self.file_flags(req, ino, flags, cmd, in_data, out_size) {
+            Ok(data) => reply.ioctl(0, &data),
+            Err(error) => reply.error(error),
         }
     }
 
@@ -1289,6 +1313,7 @@ mod tests {
     fn stat_keeps_mode_bits_and_pre_epoch_time() {
         let file = Metadata {
             kind: Kind::File,
+            flags: btrfs_driver::FileFlags::empty(),
             size: 8192,
             allocated: 4096,
             mode: libc::S_IFREG | 0o6754,

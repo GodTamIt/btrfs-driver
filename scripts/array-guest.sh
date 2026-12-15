@@ -451,6 +451,11 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     setfacl -m u:122:rw- /mnt/saved
     chmod 640 /mnt/saved
     rmdir /mnt/work
+    lsattr -d /mnt/inherit | grep -q 'SD.*dAc'
+    chattr +dAS /mnt/reserved
+    mkdir /mnt/flags
+    chattr +Dc /mnt/flags
+    printf 'child' > /mnt/flags/child
     setfacl -m d:u::rwx,d:g::---,d:o::---,d:m::rwx,d:u:123:rw- /mnt/inherit
     (
         umask 077
@@ -534,6 +539,9 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     getfacl -cnE /mnt/saved > /access
     grep '^user:122:rw-$' /access
     grep '^mask::r--$' /access
+    lsattr -d /mnt/reserved | grep -q 'S.*dA'
+    lsattr -d /mnt/flags | grep -q 'D.*c'
+    btrfs property get /mnt/flags/child compression | grep -q '^compression=zlib$'
     lsattr -d /mnt/inherit | grep -q 'SD.*dA'
     btrfs property get /mnt/inherit compression | grep -q '^compression=none$'
     btrfs property get /mnt/inherit/sub compression | grep -q '^compression=zlib$'

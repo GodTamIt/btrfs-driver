@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use bitflags::Flags;
 use btrfs_diskformat::{DirItem, IncompatFlags, InodeFlags, KeyType, Time};
 use zerocopy::IntoBytes;
 
@@ -10,7 +11,7 @@ use super::{
     trees::{Catalog, Records, key},
 };
 use crate::{
-    AclKind, Codec, CompressionProperty, Error, InodeId, Kind, Timestamp,
+    AclKind, Codec, CompressionProperty, Error, FileFlags, InodeId, Kind, Timestamp,
     acl::AccessAcl,
     namespace::{Record, name_hash},
     tree::Order,
@@ -468,6 +469,47 @@ impl Transaction {
     pub fn remove_xattr(&mut self, id: InodeId, name: &[u8]) -> Result<()> {
         user(name)?;
         self.attribute(id, name, None, None)
+    }
+
+    /// Replaces user-visible flags on a regular file or directory. Enabling
+    /// compression selects zlib; changing unrelated bits preserves any existing
+    /// codec. Disabling compression removes the property. This never rewrites
+    /// existing data or changes an internal reservation hint.
+    ///
+    /// # Errors
+    /// Rejects protected inodes, unknown flags, directory sync on files and
+    /// changes to append-only, immutable or no-COW state.
+    pub fn set_file_flags(&mut self, id: InodeId, flags: FileFlags) -> Result<()> {
+        let meta = self.metadata(id)?;
+        if !matches!(meta.kind, Kind::File | Kind::Directory)
+            || flags.contains_unknown_bits()
+            || flags.contains(FileFlags::DIR_SYNC) && meta.kind != Kind::Directory
+        {
+            return Err(WriteError::InvalidInput);
+        }
+        let changed = meta.flags ^ flags;
+        if changed.intersects(FileFlags::IMMUTABLE | FileFlags::APPEND | FileFlags::NO_COW) {
+            return Err(Error::PermissionDenied.into());
+        }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let number = self.number(id)?;
+        let mut inode = self.catalog.changed(number, now()?)?;
+        let mut bits = inode.flags.get() ^ changed.bits();
+        if changed.contains(FileFlags::COMPRESS) {
+            bits &= !InodeFlags::NO_COMPRESS.bits();
+            let value = flags
+                .contains(FileFlags::COMPRESS)
+                .then_some(CompressionProperty::Codec(Codec::Zlib).as_bytes());
+            if value.is_some() || self.compression_property(id)?.is_some() {
+                self.bucket(number, CompressionProperty::NAME, value)?
+                    .apply(&mut self.catalog);
+            }
+        }
+        inode.flags = bits.into();
+        self.catalog.save(number, inode);
+        Ok(())
     }
 
     /// Returns the explicit staged property, independent of inode hints and

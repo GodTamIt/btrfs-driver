@@ -224,6 +224,13 @@ fn write_files_and_names_then_reopen() -> Result<()> {
 
         let policy = root.join("policy");
         fs::create_dir(&policy)?;
+        let directory = File::open(&policy)?;
+        use rustix::fs::{IFlags, ioctl_getflags, ioctl_setflags};
+        ioctl_setflags(&directory, IFlags::DIRSYNC | IFlags::NODUMP)?;
+        assert_eq!(
+            ioctl_getflags(&directory)?,
+            IFlags::DIRSYNC | IFlags::NODUMP
+        );
         assert!(
             Command::new("setfattr")
                 .args(["-n", "btrfs.compression", "-v", "zlib"])
@@ -232,6 +239,10 @@ fn write_files_and_names_then_reopen() -> Result<()> {
                 .success()
         );
         fs::write(policy.join("child"), vec![0x41; 131072])?;
+        let child = File::open(policy.join("child"))?;
+        assert_eq!(ioctl_getflags(&child)?, IFlags::COMPRESSED);
+        ioctl_setflags(&child, IFlags::SYNC | IFlags::NOATIME | IFlags::COMPRESSED)?;
+        assert!(ioctl_setflags(&child, IFlags::IMMUTABLE).is_err());
         assert!(
             Command::new("setfattr")
                 .args(["-x", "btrfs.compression"])
@@ -367,6 +378,13 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         assert!(value.status.success());
         assert_eq!(value.stdout, [0, 0xff]);
         let child = root.join("policy/child");
+        use rustix::fs::{IFlags, ioctl_getflags, ioctl_setflags};
+        let file = File::open(&child)?;
+        assert_eq!(
+            ioctl_getflags(&file)?,
+            IFlags::SYNC | IFlags::NOATIME | IFlags::COMPRESSED
+        );
+        assert!(ioctl_setflags(&file, IFlags::empty()).is_err());
         let property = Command::new("getfattr")
             .args(["--only-values", "-n", "btrfs.compression"])
             .arg(&child)

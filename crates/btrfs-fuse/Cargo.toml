@@ -12,6 +12,7 @@ btrfs-driver.workspace = true
 clap.workspace = true
 fuser.workspace = true
 libc.workspace = true
+linux-raw-sys.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

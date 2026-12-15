@@ -30,6 +30,7 @@ async-trait = "0.1"
 futures-lite = "2"
 getrandom = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
+bitflags = "2"
 bytes = "1.12"
 crc = "3"
 rscrypto = { version = "0.14", features = ["crc32", "xxh64", "blake2b"] }
@@ -45,6 +46,7 @@ sha2 = "0.10"
 plist = { version = "1.10", default-features = false }
 fuser = "0.20"
 libc = "0.2"
+linux-raw-sys = { version = "0.12", features = ["general", "ioctl"] }
 rustix = { version = "1.1", features = ["fs"] }
 io-uring = "0.7.17"
 winfsp = { version = "0.13.2", default-features = false }

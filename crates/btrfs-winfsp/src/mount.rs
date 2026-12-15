@@ -827,6 +827,7 @@ mod tests {
     use super::*;
 
     const FILE: Metadata = Metadata {
+        flags: btrfs_driver::FileFlags::empty(),
         kind: Kind::File,
         size: 4097,
         allocated: 8192,

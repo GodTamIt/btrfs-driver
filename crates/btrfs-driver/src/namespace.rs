@@ -109,6 +109,30 @@ impl TryFrom<Time> for Timestamp {
     }
 }
 
+bitflags::bitflags! {
+    /// User-visible inode flags. These are Btrfs bits, not host ioctl values.
+    /// Internal hints such as preallocation are not part of this set.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct FileFlags: u64 {
+        /// Do not copy file data on write. Reported only.
+        const NO_COW = InodeFlags::NO_DATA_COW.bits();
+        /// Complete updates synchronously.
+        const SYNC = InodeFlags::SYNC.bits();
+        /// Reject modifications, including link changes. Reported only.
+        const IMMUTABLE = InodeFlags::IMMUTABLE.bits();
+        /// Restrict writes to appends. The editor rejects changes to such inodes.
+        const APPEND = InodeFlags::APPEND.bits();
+        /// Exclude this inode from dumps that honor the flag.
+        const NO_DUMP = InodeFlags::NO_DUMP.bits();
+        /// Suppress automatic access time updates.
+        const NO_ATIME = InodeFlags::NO_ATIME.bits();
+        /// Complete directory updates synchronously.
+        const DIR_SYNC = InodeFlags::DIR_SYNC.bits();
+        /// Prefer compression for new writes or new children.
+        const COMPRESS = InodeFlags::COMPRESS.bits();
+    }
+}
+
 /// Attributes read from an inode rather than its directory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Metadata {
@@ -120,6 +144,8 @@ pub struct Metadata {
     pub allocated: u64,
     /// Unix mode bits, including the file type.
     pub mode: u32,
+    /// User-visible flags, independent of the encoding of any one extent.
+    pub flags: FileFlags,
     /// Numeric owner ID recorded on disk.
     pub uid: u32,
     /// Numeric group ID recorded on disk.
@@ -162,6 +188,7 @@ impl Metadata {
             mode,
             size: item.size.get(),
             allocated: item.nbytes.get(),
+            flags: FileFlags::from_bits_truncate(item.flags.get()),
             uid: item.uid.get(),
             gid: item.gid.get(),
             nlink: item.nlink.get(),
@@ -373,6 +400,7 @@ impl Object {
             return Ok(Metadata {
                 kind: Kind::Directory,
                 mode: 0o40555,
+                flags: FileFlags::empty(),
                 size: 0,
                 allocated: 0,
                 nlink: 1,

@@ -964,6 +964,28 @@ impl Mount {
         .await
     }
 
+    /// Replaces user-visible flags. When `owner` is supplied, the current
+    /// UID must match it under the same lock used to stage the update.
+    ///
+    /// # Errors
+    /// See [`Transaction::set_file_flags`] and [`Transaction::commit`].
+    pub async fn set_file_flags(
+        &self,
+        id: InodeId,
+        flags: crate::FileFlags,
+        owner: Option<u32>,
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| {
+            if let Some(uid) = owner
+                && tx.metadata(id)?.uid != uid
+            {
+                return Err(Error::PermissionDenied.into());
+            }
+            tx.set_file_flags(id, flags)
+        })
+        .await
+    }
+
     /// Changes a compression property under the writer lock. The existence
     /// condition refers to the property, not to an inode compression hint.
     /// When `owner` is supplied the current UID must match it.
