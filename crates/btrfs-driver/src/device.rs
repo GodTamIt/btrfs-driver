@@ -423,11 +423,28 @@ impl Volume {
     /// # }).unwrap();
     /// ```
     pub async fn scrub_image(path: impl AsRef<Path>) -> Result<crate::ScrubReport> {
-        let path = path.as_ref().to_owned();
+        Self::scrub_paths([path]).await
+    }
+
+    /// Scrubs a complete set supplied in any order. Verifies each direct
+    /// replica independently and checks P/Q for positions protecting live
+    /// metadata and checksummed data. A parity mismatch alone does not
+    /// identify the damaged member. No device is written.
+    ///
+    /// # Errors
+    /// See [`Self::scrub_image`]. All members and the transaction-compatible
+    /// metadata layout are required even if the read-only reader could recover.
+    pub async fn scrub_paths(
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> Result<crate::ScrubReport> {
         let pool = FilePool::new()?;
-        let shared = pool.clone();
-        let image = pool.run(move |_| Image::open(&path, shared)).await?;
-        crate::ScrubReport::scan(image).await
+        let mut images = Vec::new();
+        for path in paths {
+            let path = path.as_ref().to_owned();
+            let shared = pool.clone();
+            images.push(pool.run(move |_| Image::open(&path, shared)).await?);
+        }
+        crate::ScrubReport::scan(&images).await
     }
 
     /// Opens one image or device without requesting write access.

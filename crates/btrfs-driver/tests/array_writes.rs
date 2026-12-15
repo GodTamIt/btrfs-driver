@@ -11,7 +11,7 @@ use std::{
 };
 
 use btrfs_driver::{
-    Error, Mount, OpenOptions, ReadDevice, SuperblockLocation, Transaction, WriteDevice,
+    Error, Mount, OpenOptions, ReadDevice, SuperblockLocation, Transaction, Volume, WriteDevice,
     WriteError, WritePosition,
 };
 
@@ -96,6 +96,12 @@ async fn striped_and_mirrored_publication_preserves_every_device_identity() {
         let volume = OpenOptions::new().open_paths(&paths).await.unwrap();
         let id = volume.lookup(volume.root(), b"striped").await.unwrap();
         assert!(volume.read_bytes(id, 0, data.len()).await.unwrap()[..] == data);
+        let report = Volume::scrub_paths(paths.iter().rev()).await.unwrap();
+        assert!(report.is_clean(), "{profile}: {report:?}");
+        assert_eq!(
+            report.parity_sectors != 0,
+            matches!(profile, "raid5" | "raid6")
+        );
     }
 }
 
@@ -149,6 +155,15 @@ async fn a_data_only_member_cannot_silently_join_a_different_history() {
         Err(WriteError::Base(Error::Corrupt))
     ));
     assert_eq!(mirrors(&paths), before);
+    let report = Volume::scrub_paths(&paths).await.unwrap();
+    assert_eq!((report.physical_sectors, report.checksum_errors), (6, 1));
+    assert_eq!(
+        Transaction::repair_data_images(paths.iter().rev()).await,
+        Ok(1)
+    );
+    assert!(Volume::scrub_paths(&paths).await.unwrap().is_clean());
+    assert_eq!(mirrors(&paths), before);
+    Transaction::open_images(&paths).await.unwrap().abort();
 }
 
 #[tokio::test]
@@ -425,6 +440,87 @@ async fn failed_hole_fill_does_not_change_parity_covering_live_data() {
             recovered |= volume.recovered_reads() != 0;
         }
         assert!(recovered);
+    }
+}
+
+fn lane(paths: &[PathBuf], marker: u8) -> (File, u64) {
+    let mut bytes = vec![0; 1 << 20];
+    for path in paths {
+        let file = File::options().read(true).write(true).open(path).unwrap();
+        for offset in (0..file.metadata().unwrap().len()).step_by(bytes.len()) {
+            file.read_exact_at(&mut bytes, offset).unwrap();
+            if let Some(index) = bytes
+                .as_chunks::<65536>()
+                .0
+                .iter()
+                .position(|chunk| chunk.iter().all(|&b| b == marker))
+            {
+                return (file, offset + (index * 65536) as u64);
+            }
+        }
+    }
+    panic!("missing {marker:#x} lane");
+}
+
+#[tokio::test]
+async fn scrub_repairs_verified_data_or_parity_but_never_guesses_both() {
+    for (profile, count) in [("raid5", 3), ("raid6", 4)] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = format(dir.path(), profile, count);
+        let mut tx = Transaction::open_images(&paths).await.unwrap();
+        let id = tx
+            .create_file(tx.base().root(), b"data", 0, 0, 0o600)
+            .await
+            .unwrap();
+        let bytes = [vec![0x11; 65536], vec![0x22; 65536]].concat();
+        tx.write(id, 0, &bytes).await.unwrap();
+        tx.commit().await.unwrap();
+        let before = mirrors(&paths);
+        let clean = Volume::scrub_paths(&paths).await.unwrap();
+        assert!(clean.is_clean());
+        let (data, offset) = lane(&paths, 0x11);
+        let (p, parity) = lane(&paths, 0x33);
+        data.write_all_at(&[0x91], offset + 17).unwrap();
+        let report = Volume::scrub_paths(&paths).await.unwrap();
+        assert_eq!(
+            (report.checksum_errors, report.reconstructed_sectors),
+            (1, 1)
+        );
+        assert_eq!(
+            report.parity_mismatches,
+            if profile == "raid6" { 2 } else { 1 }
+        );
+        assert_eq!(report.uncorrectable_sectors, 0);
+        // An unrelated parity fault must survive an unsuccessful preview.
+        p.write_all_at(&[0xee], parity + 4096).unwrap();
+        assert!(Transaction::repair_data_images(&paths).await.is_err());
+        let mut byte = [0];
+        data.read_exact_at(&mut byte, offset + 17).unwrap();
+        assert_eq!(byte, [0x91]);
+        p.write_all_at(&[0x33], parity + 4096).unwrap();
+        assert_eq!(Transaction::repair_data_images(&paths).await, Ok(1));
+        assert_eq!(Volume::scrub_paths(&paths).await.unwrap(), clean);
+        p.write_all_at(&[0xee], parity + 4096).unwrap();
+        if profile == "raid6" {
+            let (q, at) = lane(&paths, 0x55);
+            q.write_all_at(&[0x73], at + 8192).unwrap();
+        }
+        let bad = Volume::scrub_paths(&paths).await.unwrap();
+        assert_eq!(bad.checksum_errors, 0);
+        assert!(matches!(
+            Transaction::open_images(&paths).await,
+            Err(WriteError::Base(Error::Corrupt))
+        ));
+        assert_eq!(
+            bad.parity_mismatches,
+            if profile == "raid6" { 2 } else { 1 }
+        );
+        assert_eq!(
+            Transaction::repair_data_images(paths.iter().rev()).await,
+            Ok(bad.parity_mismatches)
+        );
+        assert_eq!(Volume::scrub_paths(&paths).await.unwrap(), clean);
+        assert_eq!(mirrors(&paths), before);
     }
 }
 

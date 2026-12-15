@@ -220,8 +220,10 @@ reconstruct one damaged stripe from P. For two bad stripes, RAID6 uses the
 P and Q residuals to recover a single requested stripe unit, checking each
 candidate against its checksum. A failed multi-sector batch falls back to
 individual sectors. The same validation applies to every reconstructed block.
-No retry changes a device. Missing-member assembly and parity scrubbing are
-not supported.
+No retry changes a device. A [scrub](TRANSACTIONS.md#scrub-and-repair)
+checks every direct copy and P/Q equation covering a live metadata or
+checksummed data sector. Ordinary reads do not perform a scrub. Missing-member
+assembly is unsupported.
 
 ## Offline transactions
 

@@ -32,6 +32,8 @@ pub(super) struct Catalog {
     pub(super) attr_limit: usize,
     pub(super) attr_bytes: usize,
     pub(super) checksums: super::checksums::Checksums,
+    /// Covers live tree blocks, including those about to be retired.
+    pub(super) parity_metadata: crate::storage::ParityRows,
     pub(super) allocation: Allocation,
     pub(super) separate_groups: bool,
     /// Whether gaps need no explicit extent record.
@@ -247,6 +249,12 @@ impl Catalog {
             return Err(Error::Corrupt.into());
         }
         live.initialize(&store.storage, &free)?;
+        let mut parity_metadata = crate::storage::ParityRows::default();
+        for &(address, kind, _) in live.extents.keys() {
+            if kind == KeyType::MetadataItem as u8 {
+                parity_metadata.include(&store.storage, Logical(address), node, store.sector)?;
+            }
+        }
         for key in retired {
             live.extents.remove(&key).ok_or(Error::Corrupt)?;
         }
@@ -262,6 +270,7 @@ impl Catalog {
             attr_limit: attr_bytes + super::LIMIT,
             attr_bytes,
             checksums,
+            parity_metadata,
             allocation: live,
             separate_groups,
             no_holes,

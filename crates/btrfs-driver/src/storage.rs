@@ -9,7 +9,7 @@ use btrfs_diskformat::{
     AllocationType, Chunk, IncompatFlags, Key, KeyType, ReplicationPolicy, Stripe, SuperBlock,
     constants::FIRST_CHUNK_TREE_OBJECTID,
 };
-pub(crate) use parity::StripeWrites;
+pub(crate) use parity::{ParityCheck, ParityRows, StripeWrites};
 use zerocopy::FromBytes;
 
 use crate::{
@@ -407,30 +407,34 @@ impl Storage {
         Ok(())
     }
 
-    /// Translates a reservation to all physical replicas on the sole member.
-    pub(crate) fn replicas(
-        &self,
-        addr: Logical,
-        len: u64,
-        class: &AllocationType,
-    ) -> Result<Vec<u64>> {
+    /// Returns the maximal prefix contained in a single data stripe and
+    /// all its direct physical copies. Parity is checked independently.
+    pub(crate) fn data_window(&self, addr: Logical, len: u64) -> Result<(u64, Vec<Physical>)> {
         let (&start, mapping) = self
             .chunks
             .ranges
             .range(..=addr)
             .next_back()
             .ok_or(Error::Corrupt)?;
-        if self.members.len() != 1 || mapping.layout.data != 1 || mapping.layout.parity != 0 {
-            return Err(Error::Unsupported);
-        }
-        if !mapping.supports(class) || addr.0.checked_add(len).is_none_or(|end| end > mapping.end) {
+        if addr.0 >= mapping.end || !mapping.supports(&AllocationType::DATA) || len == 0 {
             return Err(Error::Corrupt);
         }
-        Ok(mapping
-            .stripes
-            .iter()
-            .map(|stripe| stripe.offset + (addr.0 - start.0))
-            .collect())
+        let layout = &mapping.layout;
+        let at = addr.0 - start.0;
+        let within = at % layout.unit;
+        let mut size = len.min(mapping.end - addr.0);
+        if layout.data != 1 || layout.parity != 0 {
+            size = size.min(layout.unit - within);
+        }
+        let copies = (0..layout.copies)
+            .map(|copy| {
+                let (row, column) = layout.position(at / layout.unit, copy);
+                let mut physical = mapping.stripes[column];
+                physical.offset += row * layout.unit + within;
+                physical
+            })
+            .collect();
+        Ok((size, copies))
     }
 
     /// Returns a device-owned range only when there is one physical source.
@@ -537,6 +541,38 @@ impl Storage {
             return Ok(value);
         }
         Err(failure)
+    }
+
+    /// Attempts parity recovery for a scrubbed sector, without allowing a
+    /// successful direct retry to hide the detected physical error.
+    pub(crate) async fn reconstruct(
+        &self,
+        addr: Logical,
+        buf: &mut [u8],
+        verify: impl Fn(&[u8]) -> bool,
+    ) -> Result<bool> {
+        let (&start, map) = self
+            .chunks
+            .ranges
+            .range(..=addr)
+            .next_back()
+            .ok_or(Error::Corrupt)?;
+        let layout = &map.layout;
+        if layout.parity == 0 {
+            return Ok(false);
+        }
+        let at = addr.0 - start.0;
+        if addr.0 >= map.end || buf.len() as u64 > layout.unit - at % layout.unit {
+            return Err(Error::Corrupt);
+        }
+        if self.transfer(map, at, layout.copies, buf).await.is_ok() && verify(buf) {
+            return Ok(true);
+        }
+        Ok(layout.parity == 2
+            && self
+                .recover_two(map, at, buf, |bytes| verify(bytes).then_some(()))
+                .await
+                .is_ok())
     }
 
     /// The requested data stripe is corrupt or unreadable. Accumulate P and Q

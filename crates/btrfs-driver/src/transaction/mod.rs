@@ -164,11 +164,11 @@ impl Transaction {
 
     /// Establishes a common generation before admitting any array mutation.
     pub(crate) async fn begin(options: OpenOptions, images: Vec<ExclusiveDevice>) -> Result<Self> {
-        let tx = Self::reopen(options, images).await?;
+        let mut tx = Self::reopen(options, images).await?;
         if tx.devices.len() > 1 {
             // Identical roots and allocation maps can occur in two forks of
             // one image. A member holding only data could belong to either.
-            tx.catalog.checksums.verify(&tx.base.data).await?;
+            ScrubReport::verify(&tx.base, &mut tx.catalog).await?;
         }
         Ok(tx)
     }

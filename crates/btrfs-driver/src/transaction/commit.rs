@@ -476,7 +476,7 @@ impl super::Transaction {
             .assemble(members, sb, ReadMode::RequireAgreement)
             .await?;
         let store = &volume.data.store;
-        let catalog = Box::pin(Catalog::load(primary, &sb, store)).await?;
+        let mut catalog = Box::pin(Catalog::load(primary, &sb, store)).await?;
         let Some((_, previous)) = history.generations.pop_last() else {
             return Ok(generation);
         };
@@ -498,7 +498,7 @@ impl super::Transaction {
         // The old roots must still be valid: no later transaction could have
         // reused their blocks between two superblock writes in this commit.
         Box::pin(Catalog::load(previous, &old, store)).await?;
-        catalog.checksums.verify(&volume.data).await?;
+        super::ScrubReport::verify(&volume, &mut catalog).await?;
         let mut plan = Plan {
             members: leases.keys().copied().collect(),
             generation,

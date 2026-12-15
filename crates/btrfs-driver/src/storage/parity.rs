@@ -12,6 +12,144 @@ use bytes::Bytes;
 use super::{Logical, Mapping, Physical, Storage, multiply};
 use crate::{Error, Result};
 
+/// One parity equation over the observed data lanes, not a determination
+/// that parity itself is at fault.
+pub(crate) enum ParityCheck<'a> {
+    /// All contributing sectors were readable and the equation holds.
+    Match,
+    /// A transfer failed, so no replacement can be inferred.
+    Unreadable,
+    /// The stored parity sector differs from the computed bytes.
+    Mismatch(Physical, &'a [u8]),
+}
+
+/// Sector positions protected by parity in each live row. A position can
+/// protect several allocations; check its parity only once per equation.
+#[derive(Default)]
+pub(crate) struct ParityRows(BTreeMap<Logical, u16>);
+
+impl ParityRows {
+    /// Includes one whole-sector range within a single chunk. Completely
+    /// unused positions have no defined parity and must not be checked.
+    pub(crate) fn include(
+        &mut self,
+        storage: &Storage,
+        addr: Logical,
+        len: u64,
+        sector: u64,
+    ) -> Result<()> {
+        let Some((start, width)) = storage.parity_row(addr)? else {
+            return Ok(());
+        };
+        let map = storage.chunks.ranges.get(&start).ok_or(Error::Corrupt)?;
+        if addr.0.checked_add(len).is_none_or(|end| end > map.end)
+            || !len.is_multiple_of(sector)
+            || !addr.0.is_multiple_of(sector)
+        {
+            return Err(Error::Corrupt);
+        }
+        let mut at = addr.0;
+        while at < addr.0 + len {
+            let within = (at - start.0) % width;
+            let bit = within % map.layout.unit / sector;
+            *self.0.entry(Logical(at - within)).or_default() |= 1 << bit;
+            at += sector;
+        }
+        Ok(())
+    }
+
+    /// Reports each P/Q equation as matching, mismatched or unreadable. A
+    /// mismatch alone cannot identify which contributing stripe is corrupt.
+    pub(crate) async fn check(
+        &self,
+        storage: &Storage,
+        sector: u64,
+        mut visit: impl FnMut(Logical, ParityCheck<'_>),
+    ) -> Result<()> {
+        let mut p = Vec::<u8>::new();
+        let mut q = Vec::<u8>::new();
+        for (&addr, &mask) in &self.0 {
+            let (origin, width) = storage.parity_row(addr)?.ok_or(Error::Corrupt)?;
+            let map = storage.chunks.ranges.get(&origin).ok_or(Error::Corrupt)?;
+            let layout = &map.layout;
+            let row = (addr.0 - origin.0) / width;
+            let unit = layout.unit as usize;
+            p.clear();
+            q.clear();
+            let mut coefficient = 1;
+            let mut readable = true;
+            for lane in 0..map.stripes.len() {
+                let at = map.lane(row, lane);
+                let bytes = storage.members.read_bytes(at.device, at.offset, unit).await;
+                if lane < layout.data {
+                    let Ok(bytes) = bytes else {
+                        readable = false;
+                        continue;
+                    };
+                    if !readable {
+                        continue;
+                    }
+                    if lane == 0 {
+                        p.extend_from_slice(&bytes);
+                        if layout.parity == 2 {
+                            q.extend_from_slice(&bytes);
+                        }
+                    } else {
+                        for (out, &byte) in p.iter_mut().zip(&bytes) {
+                            *out ^= byte;
+                        }
+                        if layout.parity == 2 {
+                            let table = std::array::from_fn::<_, 256, _>(|i| {
+                                multiply(coefficient, i as u8)
+                            });
+                            for (out, &byte) in q.iter_mut().zip(&bytes) {
+                                *out ^= table[usize::from(byte)];
+                            }
+                        }
+                    }
+                    coefficient = multiply(coefficient, 2);
+                } else {
+                    let expected = if lane == layout.data { &p } else { &q };
+                    for index in 0..layout.unit / sector {
+                        if mask & (1 << index) == 0 {
+                            continue;
+                        }
+                        let offset = (index * sector) as usize;
+                        let range = offset..offset + sector as usize;
+                        let status = match &bytes {
+                            Ok(bytes) if readable => {
+                                let expected = &expected[range.clone()];
+                                if &bytes[range] == expected {
+                                    ParityCheck::Match
+                                } else {
+                                    let sector = Physical {
+                                        offset: at.offset + offset as u64,
+                                        ..at
+                                    };
+                                    ParityCheck::Mismatch(sector, expected)
+                                }
+                            }
+                            _ => ParityCheck::Unreadable,
+                        };
+                        visit(Logical(addr.0 + offset as u64), status);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Mapping {
+    /// Physical origin of a logical data, P or Q lane in a rotating row.
+    fn lane(&self, row: u64, lane: usize) -> Physical {
+        let width = self.stripes.len();
+        let mut at = self.stripes[(lane + (row % width as u64) as usize) % width];
+        at.offset += row * self.layout.unit;
+        at
+    }
+}
+
 /// Payload slices indexed by logical row base and byte offset within the row.
 #[derive(Default)]
 pub(crate) struct StripeWrites {
@@ -99,9 +237,8 @@ fn encode(
     let mut coefficient = 1;
     let mut pieces = pieces.into_iter().peekable();
     let location = |lane: usize, offset: usize| {
-        let width = map.stripes.len();
-        let mut at = map.stripes[(lane + (row % width as u64) as usize) % width];
-        at.offset += row * layout.unit + offset as u64;
+        let mut at = map.lane(row, lane);
+        at.offset += offset as u64;
         at
     };
     for lane in 0..layout.data {

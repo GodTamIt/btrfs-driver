@@ -223,19 +223,4 @@ impl ExclusiveDevice {
         pool.run(move |worker| Ok(job(&mut Targets { worker, devices })))
             .await
     }
-
-    /// Once started, a commit runs to completion even if its waiter disappears.
-    pub(crate) async fn commit<T: Send + 'static>(
-        self,
-        job: impl FnOnce(&mut dyn CommitTarget) -> T + Send + 'static,
-    ) -> Result<T> {
-        self.pool
-            .run(move |worker| {
-                Ok(match self.access {
-                    Access::File(image) => job(&mut worker.target(&image)),
-                    Access::Callback(device) => job(&mut device.as_ref()),
-                })
-            })
-            .await
-    }
 }

@@ -108,16 +108,6 @@ impl Checksums {
         })
     }
 
-    /// Checks all live stored bytes with the writer's replica agreement policy.
-    pub(super) async fn verify(&self, data: &crate::file::Data) -> Result<()> {
-        let mut window = vec![0; 128 << 10];
-        for (addr, sums) in self.windows() {
-            let len = sums.len() / self.algorithm.width() * self.sector as usize;
-            data.read(addr, &mut window[..len]).await?;
-        }
-        Ok(())
-    }
-
     /// Merges adjacent runs up to the leaf payload limit, splitting only at
     /// digest boundaries. Unchanged standalone runs can move into the tree.
     pub(super) fn records(self, max_bytes: usize) -> Records {
