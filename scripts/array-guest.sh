@@ -395,10 +395,15 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     printf 'VERIFIED %s\n' "$profile"
     exit 0
 fi
-if [ "$profile" = quota ] || [ "$profile" = squota ] || [ "$profile" = fuse-quota ]; then
+quota_mode=${profile#fuse-}
+if [ "$quota_mode" = quota ] || [ "$quota_mode" = squota ]; then
     mkfs.btrfs -K -L "$profile" -d single -m dup /dev/vda
     mount -t btrfs -o nodiscard,noatime /dev/vda /mnt
-    if [ "$profile" = squota ]; then
+    if [ "$quota_mode" = squota ]; then
+        if [ "$profile" = fuse-squota ]; then
+            dd if=/dev/zero of=/mnt/before bs=65536 count=1 conv=fsync
+            btrfs filesystem sync /mnt
+        fi
         btrfs quota enable --simple /mnt
     else
         btrfs quota enable /mnt
@@ -411,11 +416,11 @@ if [ "$profile" = quota ] || [ "$profile" = squota ] || [ "$profile" = fuse-quot
     btrfs subvolume create /mnt/limited
     btrfs qgroup limit 1M /mnt/limited
     btrfs qgroup limit -e 512K /mnt/limited
-    if [ "$profile" = fuse-quota ]; then
+    if [ "$profile" != "$quota_mode" ]; then
         touch /mnt/branch/compressed
         chattr +c /mnt/branch/compressed
     fi
-    if [ "$profile" != squota ]; then
+    if [ "$quota_mode" != squota ]; then
         btrfs qgroup create 1/7 /mnt
         btrfs qgroup assign --no-rescan 0/256 1/7 /mnt
         btrfs qgroup assign --no-rescan 0/257 1/7 /mnt
@@ -427,7 +432,7 @@ if [ "$profile" = quota ] || [ "$profile" = squota ] || [ "$profile" = fuse-quot
     umount /mnt
     btrfs check --readonly --check-data-csum /dev/vda
     btrfs inspect-internal dump-tree -t quota /dev/vda
-    if [ "$profile" = fuse-quota ]; then
+    if [ "$profile" != "$quota_mode" ]; then
         start_fuse /dev/vda 258
         touch /mnt/reserved
         if fallocate -l 524288 /mnt/reserved; then exit 1; fi
@@ -440,17 +445,35 @@ if [ "$profile" = quota ] || [ "$profile" = squota ] || [ "$profile" = fuse-quot
         dd if=/dev/zero of=/mnt/compressed bs=131072 count=1 conv=fsync
         umount /mnt
         wait "$server"
+        if [ "$quota_mode" = squota ]; then
+            start_fuse /dev/vda 256
+            rm /mnt/shared
+            umount /mnt
+            wait "$server"
+        fi
         btrfs check --readonly --check-data-csum /dev/vda
         mount -t btrfs -o nodiscard,noatime /dev/vda /mnt
         btrfs qgroup show --raw -re /mnt > /before
         cat /before
-        btrfs quota rescan -w /mnt
-        btrfs filesystem sync /mnt
-        btrfs qgroup show --raw -re /mnt > /after
-        cmp /before /after
         [ "$(stat -c %s /mnt/limited/reserved)" = 131072 ]
         [ "$(dd if=/mnt/branch/shared bs=1 skip=4096 count=8 2>/dev/null)" = diverged ]
+        if [ "$quota_mode" = squota ]; then
+            # The deleted source file still owns the shared allocation. Its
+            # charge disappears only after Linux removes the last reference.
+            [ "$(awk '$1 == "0/256" { print $2 }' /before)" = 278528 ]
+            rm /mnt/branch/shared
+        else
+            btrfs quota rescan -w /mnt
+        fi
+        btrfs filesystem sync /mnt
+        btrfs qgroup show --raw -re /mnt > /after
+        if [ "$quota_mode" = squota ]; then
+            [ "$(awk '$1 == "0/256" { print $2 }' /after)" = 16384 ]
+        else
+            cmp /before /after
+        fi
         umount /mnt
+        btrfs check --readonly --check-data-csum /dev/vda
     fi
     printf 'VERIFIED %s\n' "$profile"
     exit 0

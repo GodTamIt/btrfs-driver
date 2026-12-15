@@ -1,12 +1,14 @@
-//! Recompute full qgroup accounting from the same verified references used
+//! Recompute quota accounting from the same verified references used
 //! for allocation. No delayed reservation or rescan survives a publication.
+
+mod simple;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use btrfs_diskformat::{
-    ExtentInlineRefHeader, ExtentItem, KeyType, QgroupInfoItem, QgroupLimitFlags, QgroupLimitItem,
-    QgroupStatusFlags, QgroupStatusItem, QgroupStatusItemHeader, RootItem,
-    constants::QUOTA_TREE_OBJECTID,
+    ExtentInlineRefHeader, ExtentItem, IncompatFlags, KeyType, QgroupInfoItem, QgroupLimitFlags,
+    QgroupLimitItem, QgroupStatusFlags, QgroupStatusItem, QgroupStatusItemHeader, RootItem,
+    SuperBlock, constants::QUOTA_TREE_OBJECTID,
 };
 use zerocopy::{FromBytes, FromZeros, IntoBytes, TryFromBytes};
 
@@ -91,9 +93,22 @@ impl Counters {
         Ok(())
     }
 
-    fn account(&mut self, live: &Allocation, node: u64, shared: Option<&Leaves>) -> Result<()> {
+    fn account(
+        &mut self,
+        live: &Allocation,
+        node: u64,
+        shared: Option<&Leaves>,
+        simple: Option<&simple::Owners>,
+    ) -> Result<()> {
         let mut roots = BTreeSet::new();
-        for (&(addr, kind, len), bytes) in &live.extents {
+        for (&key, bytes) in &live.extents {
+            let (addr, kind, len) = key;
+            if let Some(owners) = simple {
+                let (item, _) = ExtentItem::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+                if item.generation.get() < owners.since {
+                    continue;
+                }
+            }
             if kind == KeyType::MetadataItem as u8 {
                 let reference =
                     ExtentInlineRefHeader::try_read_from_bytes(&bytes[size_of::<ExtentItem>()..])
@@ -102,15 +117,28 @@ impl Counters {
                 if !filesystem(owner) {
                     continue;
                 }
-                if let Some(owners) = shared.and_then(|map| map.owners(Logical(addr))) {
+                if simple.is_some() {
+                    let creator = shared
+                        .and_then(|map| map.header_owner(Logical(addr)))
+                        .unwrap_or(owner);
+                    self.add(creator, node)?;
+                } else if let Some(owners) = shared.and_then(|map| map.owners(Logical(addr))) {
                     self.shared(owners, node)?;
                 } else {
                     self.add(owner, node)?;
                 }
             } else if kind == KeyType::ExtentItem as u8 {
-                roots.clear();
-                reflink::owners(bytes, &mut roots)?;
-                self.shared(&roots, len)?;
+                if let Some(owners) = simple {
+                    let owner = owners.owner(key)?;
+                    if !self.membership.contains_key(&owner) {
+                        return Err(WriteError::Unsupported);
+                    }
+                    self.add(owner, len)?;
+                } else {
+                    roots.clear();
+                    reflink::owners(bytes, &mut roots)?;
+                    self.shared(&roots, len)?;
+                }
             } else {
                 return Err(Error::Corrupt.into());
             }
@@ -122,6 +150,7 @@ impl Counters {
 pub(super) struct Accounting {
     records: Records,
     groups: Quotas,
+    simple: Option<simple::Owners>,
 }
 
 fn info(id: QgroupId) -> Order {
@@ -145,19 +174,25 @@ impl Accounting {
             status.as_bytes().to_vec(),
         )]);
         let groups = Quotas::decode(&records, generation, false)?;
-        Ok(Self { records, groups })
+        Ok(Self {
+            records,
+            groups,
+            simple: None,
+        })
     }
 
     /// Require an exact accounting baseline before enforcing any limits.
     pub(super) fn load(
         records: Records,
-        generation: u64,
+        sb: &SuperBlock,
         roots: &BTreeMap<u64, Order>,
         live: &Allocation,
-        node: u64,
+        disk: &mut Records,
         shared: &Leaves,
     ) -> Result<Self> {
-        let groups = Quotas::decode(&records, generation, false)?;
+        let generation = sb.generation.get();
+        let is_simple = sb.incompat_flags.get() & IncompatFlags::SIMPLE_QUOTA.bits() != 0;
+        let groups = Quotas::decode(&records, generation, is_simple)?;
         if !groups.consistent {
             return Err(WriteError::Unsupported);
         }
@@ -165,7 +200,16 @@ impl Accounting {
         if !roots.keys().eq(counters.membership.keys()) {
             return Err(WriteError::Unsupported);
         }
-        counters.account(live, node, Some(shared))?;
+        let simple = groups
+            .simple_since
+            .map(|since| simple::Owners::load(since, generation, live, disk))
+            .transpose()?;
+        counters.account(
+            live,
+            u64::from(sb.nodesize.get()),
+            Some(shared),
+            simple.as_ref(),
+        )?;
         let supported = QgroupLimitFlags::MAX_RFER
             | QgroupLimitFlags::MAX_EXCL
             | QgroupLimitFlags::RFER_CMPR
@@ -177,13 +221,17 @@ impl Accounting {
             }
             if group.referenced != usage.referenced
                 || group.exclusive != usage.exclusive
-                || group.referenced_compressed != usage.referenced
-                || group.exclusive_compressed != usage.exclusive
+                || group.referenced_compressed != if is_simple { 0 } else { usage.referenced }
+                || group.exclusive_compressed != if is_simple { 0 } else { usage.exclusive }
             {
                 return Err(Error::Corrupt.into());
             }
         }
-        Ok(Self { records, groups })
+        Ok(Self {
+            records,
+            groups,
+            simple,
+        })
     }
 
     fn ensure_group(&mut self, id: QgroupId) {
@@ -218,7 +266,7 @@ impl Accounting {
             let id = QgroupId::new(0, root).ok_or(WriteError::Unsupported)?;
             self.ensure_group(id);
         }
-        self.groups = Quotas::decode(&self.records, self.groups.generation, false)?;
+        self.groups = Quotas::decode(&self.records, self.groups.generation, self.simple.is_some())?;
         Ok(())
     }
 
@@ -229,17 +277,24 @@ impl Accounting {
     pub(super) fn finish(
         mut self,
         roots: &BTreeMap<u64, Order>,
-        live: &Allocation,
+        live: &mut Allocation,
         trees: &BTreeMap<u64, Vec<Leaf>>,
         node: usize,
         generation: u64,
+        selected: u64,
     ) -> Result<Records> {
         self.sync_roots(roots)?;
+        if let Some(owners) = &mut self.simple {
+            owners.publish(live, generation, selected)?;
+        }
         let mut counters = Counters::new(&self.groups)?;
-        counters.account(live, node as u64, None)?;
+        counters.account(live, node as u64, None, self.simple.as_ref())?;
         for (&owner, leaves) in trees {
             if filesystem(owner) {
-                let blocks: usize = TreeImage::levels(leaves.len(), node)?.iter().sum();
+                let mut blocks: usize = TreeImage::levels(leaves.len(), node)?.iter().sum();
+                if let Some(owners) = &self.simple {
+                    blocks -= leaves.iter().filter(|leaf| matches!(leaf,Leaf::Retained(pointer) if pointer.generation.get() < owners.since)).count();
+                }
                 counters.add(owner, (blocks * node) as u64)?;
             }
         }
@@ -257,8 +312,18 @@ impl Accounting {
                 generation: generation.into(),
                 referenced: usage.referenced.into(),
                 exclusive: usage.exclusive.into(),
-                referenced_compressed: usage.referenced.into(),
-                exclusive_compressed: usage.exclusive.into(),
+                referenced_compressed: if self.simple.is_some() {
+                    0
+                } else {
+                    usage.referenced
+                }
+                .into(),
+                exclusive_compressed: if self.simple.is_some() {
+                    0
+                } else {
+                    usage.exclusive
+                }
+                .into(),
             };
             self.records.insert(info(id), record.as_bytes().to_vec());
         }
@@ -283,6 +348,14 @@ impl Transaction {
     /// See [`Self::commit`] for placement and accounting limits. This does
     /// not convert simple quotas or repair an inconsistent hierarchy.
     pub fn set_quotas_enabled(&mut self, enabled: bool) -> Result<()> {
+        if self
+            .catalog
+            .quotas
+            .as_ref()
+            .is_some_and(|q| q.simple.is_some())
+        {
+            return Err(WriteError::Unsupported);
+        }
         if self.catalog.quotas.is_some() == enabled {
             return Ok(());
         }
@@ -410,12 +483,12 @@ impl Transaction {
         Ok(())
     }
 
-    /// Changes both byte limits for an existing full quota group. Use `None`
+    /// Changes both byte limits for an existing quota group. Use `None`
     /// to remove a limit. A limit below current usage blocks further growth
     /// but does not prevent operations that reduce usage.
     ///
     /// # Errors
-    /// Rejects missing groups and filesystems without full quota accounting.
+    /// Rejects missing groups and filesystems without quota accounting.
     /// [`Self::commit`] checks all affected groups before any device write.
     pub fn set_quota_limits(
         &mut self,

@@ -62,7 +62,7 @@ fn linux_quota_counters_distinguish_shared_space_from_simple_ownership() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires quota and squota images from scripts/array-fixtures.sh"]
+#[ignore = "requires the quota image from scripts/array-fixtures.sh"]
 fn full_quota_limits_cover_ancestors_cow_and_subvolume_lifetimes() {
     use btrfs_driver::{Mount, QgroupId, Transaction, WriteError, WritePosition};
     block_on(async {
@@ -174,11 +174,86 @@ fn full_quota_limits_cover_ancestors_cow_and_subvolume_lifetimes() {
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the squota image from scripts/array-fixtures.sh"]
+fn simple_quota_ownership_outlives_the_original_file_reference() {
+    use btrfs_driver::{Mount, QgroupId, WriteError, WritePosition};
+    block_on(async {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("simple.img");
         std::fs::copy(image("squota"), &path).unwrap();
-        assert!(matches!(
-            Transaction::open_image(&path).await,
+        let id = |number| QgroupId::new(0, number).unwrap();
+        let source = OpenOptions::new()
+            .subvolume(256)
+            .open_writable_paths([&path])
+            .await
+            .unwrap();
+        source.unlink(source.root(), b"shared").await.unwrap();
+        let held = source.quotas().await.unwrap().unwrap();
+        assert_eq!(held.groups[&id(256)].exclusive, (256 + 16) << 10);
+        drop(source);
+        let top = Mount::open_path(&path).await.unwrap();
+        assert_eq!(
+            top.delete_subvolume(top.root(), b"source").await,
             Err(WriteError::Unsupported)
-        ));
+        );
+        drop(top);
+        let branch = OpenOptions::new()
+            .subvolume(257)
+            .open_writable_paths([&path])
+            .await
+            .unwrap();
+        let file = branch.lookup(branch.root(), b"shared").await.unwrap();
+        let used = held.groups[&id(257)].exclusive;
+        branch
+            .set_quota_limits(id(257), Some(used + 4096), None)
+            .await
+            .unwrap();
+        branch
+            .write(file, WritePosition::Offset(0), b"own")
+            .await
+            .unwrap();
+        assert_eq!(
+            branch
+                .write(file, WritePosition::Offset(4096), b"denied")
+                .await,
+            Err(WriteError::QuotaExceeded)
+        );
+        let updated = branch.quotas().await.unwrap().unwrap();
+        assert_eq!(updated.groups[&id(256)].exclusive, (256 + 16) << 10);
+        assert_eq!(updated.groups[&id(257)].exclusive, used + 4096);
+        branch.unlink(branch.root(), b"shared").await.unwrap();
+        assert_eq!(
+            branch.quotas().await.unwrap().unwrap().groups[&id(256)].exclusive,
+            16 << 10
+        );
+        drop(branch);
+        let top = Mount::open_path(&path).await.unwrap();
+        top.delete_subvolume(top.root(), b"source").await.unwrap();
+        assert!(
+            !top.quotas()
+                .await
+                .unwrap()
+                .unwrap()
+                .groups
+                .contains_key(&id(256))
+        );
+        drop(top);
+        let check = std::process::Command::new("btrfs")
+            .args(["check", "--readonly", "--check-data-csum"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr)
+        );
     });
 }
 

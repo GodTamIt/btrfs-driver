@@ -261,8 +261,8 @@ direct parents in both full and simple mode. A fixed-credential reader cannot
 inspect the filesystem-wide quota tree. A missing tree returns `None`.
 Check `consistent` before relying on a report. A writable open also recomputes
 the full accounting from the verified extent graph, including shared leaves,
-and requires exact agreement. Simple quotas, active rescans, inconsistent
-counters and unsupported limit flags prevent a writable open.
+and requires exact agreement. Active rescans, inconsistent counters and
+unsupported limit flags prevent a writable open.
 
 Use `set_quotas_enabled(true)` on `Transaction` or `Mount` to enable full
 accounting, including existing allocations. `set_quotas_enabled(false)`
@@ -278,7 +278,14 @@ clears the corresponding limit. Lowering a limit below existing usage does
 not remove data. A commit that increases usage above the limit fails with
 `WriteError::QuotaExceeded` before writing. FUSE reports `EDQUOT`.
 
-Each allocation counts once per referencing group, even with multiple
+For existing simple quotas, allocations before the enable generation are
+exempt. Later data remains charged to its original owner until the last
+reference disappears, even if a snapshot is now its only user. The driver
+checks each owner record against the quota counters and preserves it across
+clones. It cannot delete an owning subvolume while another tree still uses
+its data, or change the accounting mode of a simple-quota volume.
+
+For full quotas, each allocation counts once per referencing group, even with multiple
 reflinks or paths through the hierarchy. It is exclusive to a group if all
 referencing subvolumes belong to that group. Charges include filesystem
 metadata, unwritten reservations and stored compressed data, not extra

@@ -167,6 +167,30 @@ impl Image {
 }
 
 #[tokio::test]
+#[ignore = "requires the Linux squota image in BTRFS_ARRAYS"]
+async fn altered_simple_quota_ownership_cannot_transfer_a_charge() {
+    let dir = std::path::PathBuf::from(std::env::var_os("BTRFS_ARRAYS").unwrap());
+    let file = NamedTempFile::new().unwrap();
+    std::fs::copy(dir.join("squota.img"), file.path()).unwrap();
+    let image = Image::load(file).await;
+    image
+        .reject(&image.tree_leaves(EXTENT_TREE_OBJECTID), |leaf| {
+            let (_, bytes) = item(leaf, |key, _| {
+                key.key_type == KeyType::ExtentItem as u8 && key.offset.get() == 262144
+            });
+            let (_, tail) = ExtentItem::mut_from_prefix(bytes).unwrap();
+            let (owner, _) = ExtentInlineRefHeader::try_mut_from_prefix(tail).unwrap();
+            assert!(matches!(
+                owner.ref_type,
+                ExtentInlineRefType::ExtentOwnerRef
+            ));
+            assert_eq!(owner.offset.get(), 256);
+            owner.offset = 257.into();
+        })
+        .await;
+}
+
+#[tokio::test]
 #[ignore = "requires the Linux quota image in BTRFS_ARRAYS"]
 async fn quota_writes_require_correct_counters_and_a_completed_rescan() {
     use btrfs_diskformat::{

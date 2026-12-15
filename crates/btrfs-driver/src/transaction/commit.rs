@@ -266,10 +266,11 @@ impl Catalog {
         if let Some(quotas) = self.quotas {
             let records = quotas.finish(
                 &self.subvolumes.keys,
-                &self.allocation,
+                &mut self.allocation,
                 &trees,
                 node,
                 generation,
+                selected,
             )?;
             trees.insert(QUOTA_TREE_OBJECTID, TreeImage::pack(records, node)?);
         }

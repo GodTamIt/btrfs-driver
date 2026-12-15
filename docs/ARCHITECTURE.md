@@ -276,6 +276,12 @@ are known before the allocation indexes are packed, so limits can reject a
 transaction before any physical write. Global indexes do not charge themselves
 to a subvolume.
 
+Simple quotas charge allocation lifetime instead. The owner record does not
+increment the data reference count. The editor separates that prefix for
+ordinary backreference validation, checks the charged owner and restores
+it before packing. Retained tree blocks from before the enable generation
+remain exempt.
+
 Allocation indexes describe their own blocks. The planner reserves a candidate
 layout from the original free pool, regenerates the extent, group and free-space
 trees, and compares the resulting block counts with the reservations. A cycle

@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY bench\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY bench\n' "$0" >&2
     exit 1
 fi
 
@@ -118,7 +118,7 @@ for profile in "$@"; do
         fuzz|fuzz-zstd|fuzz-zlib|fuzz-write|fuzz-mixed|fuzz-explicit|fuzz-namespace)
             [[ -n $fuzz_args ]] || { printf 'Run fuzz separately\n' >&2; exit 1; }
             images=("$profile.img") ;;
-        fuse-write|fuse-mixed|fuse-nocache|fuse-subvolume|fuse-quota)
+        fuse-write|fuse-mixed|fuse-nocache|fuse-subvolume|fuse-quota|fuse-squota)
             [[ -n $fuse ]] || { printf 'Run fuse-write separately\n' >&2; exit 1; }
             images=("$profile.img") ;;
         bench)

@@ -85,7 +85,6 @@ impl Catalog {
         let uncached = flags.is_empty() && matches!(sb.cache_generation.get(), 0 | u64::MAX);
         if sb.flags.get() != 1
             || sb.compat_flags.get() != 0
-            || sb.incompat_flags.get() & IncompatFlags::SIMPLE_QUOTA.bits() != 0
             || !uncached && (flags - CompatRoFlags::BLOCK_GROUP_TREE).bits() != required.bits()
             || sb.dev_item.total_bytes.get() != device.len_bytes()
             || sb.generation.get() == u64::MAX
@@ -318,16 +317,12 @@ impl Catalog {
         let quotas = trees
             .remove(&QUOTA_TREE_OBJECTID)
             .map(|records| {
-                super::quotas::Accounting::load(
-                    records,
-                    sb.generation.get(),
-                    &keys,
-                    &live,
-                    node,
-                    &uses,
-                )
+                super::quotas::Accounting::load(records, sb, &keys, &live, &mut extents, &uses)
             })
             .transpose()?;
+        if quotas.is_none() && sb.incompat_flags.get() & IncompatFlags::SIMPLE_QUOTA.bits() != 0 {
+            return Err(WriteError::Unsupported);
+        }
         let rewrite = uses.verify(&filesystems, &live, &mut extents)?;
         if rewrite.contains(&selected) {
             original.insert(selected, Vec::new());

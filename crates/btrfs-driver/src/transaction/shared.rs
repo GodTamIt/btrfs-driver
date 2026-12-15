@@ -62,6 +62,10 @@ impl Leaves {
         Ok(())
     }
 
+    pub(super) fn header_owner(&self, address: Logical) -> Option<u64> {
+        self.0.get(&address).map(|owners| owners.header_owner)
+    }
+
     pub(super) fn owners(&self, address: Logical) -> Option<&BTreeSet<u64>> {
         self.0.get(&address).map(|owners| &owners.trees)
     }
