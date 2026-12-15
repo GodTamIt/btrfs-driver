@@ -137,6 +137,7 @@ enum Change<'a> {
     Write(Cow<'a, [u8]>),
     Resize,
     Preallocate { keep_size: bool },
+    Defragment,
     Punch,
 }
 
@@ -405,6 +406,7 @@ impl Transaction {
         let size = match change {
             Change::Write(_) => at.end.max(meta.size),
             Change::Resize => at.end,
+            Change::Defragment => meta.size,
             Change::Preallocate { keep_size } => {
                 if !self.catalog.no_holes || self.base.data.store.storage.has_parity_data() {
                     return Err(WriteError::Unsupported);
@@ -451,6 +453,9 @@ impl Transaction {
                 .replacement(number, start..end, size, sector, previous)?;
         if matches!(change, Change::Preallocate { .. }) {
             edit.unwritten.push(at.clone());
+        }
+        if matches!(change, Change::Defragment) {
+            edit.modified = Some(self.catalog.inode(number)?.mtime);
         }
         let punch = matches!(change, Change::Punch).then_some(at.clone());
         if let Some(hole) = &punch {
@@ -644,6 +649,38 @@ impl Transaction {
             .filter(|&end| end > offset)
             .ok_or(WriteError::InvalidInput)?;
         self.stage(id, offset..end, Change::Punch).await
+    }
+
+    /// Stages the first run of adjacent small written extents that can be
+    /// represented by fewer items. Returns the selected byte range, or `None`
+    /// when there is nothing to compact. Resume at the returned end after
+    /// committing. Only complete file extent items in `range` participate.
+    ///
+    /// The replacement preserves contents, holes, reservations, length and
+    /// modification time. It uses the file's compression policy and breaks
+    /// sharing within the selected range; other reflinks keep their data.
+    ///
+    /// # Errors
+    /// Rejects empty ranges, protected files and pending data edits to this
+    /// inode. Verification or staging failure leaves earlier edits unchanged.
+    pub async fn defragment_range(
+        &mut self,
+        id: InodeId,
+        range: Range<u64>,
+    ) -> Result<Option<Range<u64>>> {
+        if range.is_empty() {
+            return Err(WriteError::InvalidInput);
+        }
+        let meta = self.writable_file(id)?;
+        let number = self.number(id)?;
+        if self.edits.contains_key(&number) {
+            return Err(WriteError::Unsupported);
+        }
+        let Some(span) = self.catalog.fragmented(number, meta.size, range)? else {
+            return Ok(None);
+        };
+        self.stage(id, span.clone(), Change::Defragment).await?;
+        Ok(Some(span))
     }
 
     /// Discards every reservation and staged edit without writing to the image.

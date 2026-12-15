@@ -115,6 +115,9 @@ async fn guest_snapshots() -> Result<()> {
     let file = work.lookup(work.root(), b"data").await?;
     work.write(file, WritePosition::Offset(4094), b"edited")
         .await?;
+    if work.defragment_range(file, 0..u64::MAX).await? != Some(0..131072) {
+        return Err("expected one fragmented snapshot run".into());
+    }
     // Simulate losing an open description without its final release. Linux
     // must recognize and reclaim the zero-link inode on its next mount.
     let orphan = work

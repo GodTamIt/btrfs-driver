@@ -477,6 +477,20 @@ impl Mount {
             .await
     }
 
+    /// Compacts one run of adjacent small extents. Resume at the returned
+    /// end to make further progress. A `None` result publishes nothing.
+    ///
+    /// # Errors
+    /// See [`Transaction::defragment_range`] and [`Transaction::commit`].
+    pub async fn defragment_range(
+        &self,
+        id: InodeId,
+        range: std::ops::Range<u64>,
+    ) -> std::result::Result<Option<std::ops::Range<u64>>, WriteError> {
+        self.change(async |tx| tx.defragment_range(id, range).await)
+            .await
+    }
+
     /// Creates and commits an empty regular file with the low nine permission bits.
     ///
     /// # Errors

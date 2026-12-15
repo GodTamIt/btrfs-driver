@@ -465,6 +465,47 @@ impl Catalog {
         Ok(sectors)
     }
 
+    /// Skip holes, inline prefixes and runs already at the encoder's maximum
+    /// size. Rewriting a run is worthwhile only if it removes a boundary.
+    pub(super) fn fragmented(
+        &self,
+        number: u64,
+        size: u64,
+        range: Range<u64>,
+    ) -> Result<Option<Range<u64>>> {
+        let key = |offset| (number, KeyType::ExtentData as u8, offset);
+        let mut run = 0..0;
+        let mut count = 0;
+        let smaller =
+            |run: &Range<u64>, count: u64| (run.end - run.start).div_ceil(RUN as u64) < count;
+        for (&(_, _, start), bytes) in self.files.range(key(range.start)..key(range.end)) {
+            let (header, _) =
+                FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+            if header.extent_type != FileExtentType::Regular {
+                continue;
+            }
+            let item = FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+            let len = item.num_bytes.get();
+            if item.disk_bytenr.get() == 0 || len >= RUN as u64 {
+                continue;
+            }
+            let end = start.checked_add(len).ok_or(Error::Corrupt)?.min(size);
+            if end > range.end {
+                break;
+            }
+            if run.end != start || end - run.start > super::LIMIT as u64 {
+                if smaller(&run, count) {
+                    return Ok(Some(run));
+                }
+                run.start = start;
+                count = 0;
+            }
+            run.end = end;
+            count += 1;
+        }
+        Ok(smaller(&run, count).then_some(run))
+    }
+
     /// Keep sector-aligned edges of written data in place. Reservations and
     /// compressed streams still move as units, as do explicit hole records.
     pub(super) fn replacement(

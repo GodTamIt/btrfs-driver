@@ -188,6 +188,79 @@ async fn dedup_skips_common_holes_but_checks_data_opposite_a_hole() {
 }
 
 #[tokio::test]
+async fn defragmentation_resumes_across_a_reserved_gap_and_keeps_reflinks_private() {
+    let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let file = tx
+        .create_file(root, b"fragmented", 1, 2, 0o600)
+        .await
+        .unwrap();
+    let mut expected = vec![0; 155555];
+    expected[..65536].fill(1);
+    expected[131072..].fill(2);
+    tx.write(file, 0, &expected[..65536]).await.unwrap();
+    tx.write(file, 131072, &expected[131072..]).await.unwrap();
+    tx.commit().await.unwrap();
+    for at in [8192, 139264] {
+        let mut tx = Transaction::open_image(&image).await.unwrap();
+        tx.write(file, at, b"split").await.unwrap();
+        expected[at as usize..at as usize + 5].copy_from_slice(b"split");
+        tx.commit().await.unwrap();
+    }
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let copy = tx.create_file(root, b"copy", 1, 2, 0o600).await.unwrap();
+    tx.clone_file(file, copy).unwrap();
+    tx.preallocate(file, 81920, 16384, true).await.unwrap();
+    tx.commit().await.unwrap();
+    let extents = || {
+        let result = Command::new("btrfs")
+            .args(["inspect-internal", "dump-tree", "-t", "5"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        String::from_utf8_lossy(&result.stdout)
+            .lines()
+            .filter(|line| line.contains(" EXTENT_DATA ") && line.contains("itemsize"))
+            .count()
+    };
+    let before = extents();
+    let mount = btrfs_driver::Mount::open_path(&image).await.unwrap();
+    let old = mount.metadata(file).await.unwrap();
+    assert_eq!(
+        mount.defragment_range(file, 0..u64::MAX).await.unwrap(),
+        Some(0..65536)
+    );
+    assert_eq!(
+        mount.defragment_range(file, 65536..u64::MAX).await.unwrap(),
+        Some(131072..155555)
+    );
+    assert_eq!(
+        mount.defragment_range(file, 0..u64::MAX).await.unwrap(),
+        None
+    );
+    let new = mount.metadata(file).await.unwrap();
+    assert_eq!(
+        (old.size, old.allocated, old.modified),
+        (new.size, new.allocated, new.modified)
+    );
+    assert_eq!(
+        mount
+            .seek(file, 65536, btrfs_driver::SeekKind::Data)
+            .await
+            .unwrap(),
+        Some(131072)
+    );
+    for id in [file, copy] {
+        assert!(mount.read_bytes(id, 0, expected.len()).await.unwrap()[..] == expected);
+    }
+    drop(mount);
+    assert_eq!(extents(), before - 4);
+    check(&image);
+}
+
+#[tokio::test]
 async fn range_clones_and_dedup_preserve_disjoint_edges_across_mismatched_boundaries() {
     let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

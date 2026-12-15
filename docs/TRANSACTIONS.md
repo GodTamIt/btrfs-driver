@@ -251,6 +251,31 @@ EOFs. Extent boundaries, stored lengths and codecs may differ. Common sparse
 gaps require no I/O. `Mount::deduplicate_range` holds the writer lock through
 comparison and publication. FUSE does not implement `FIDEDUPERANGE`.
 
+## File defragmentation
+
+`Transaction::defragment_range(id, start..end)` stages one run of adjacent
+written extents smaller than 128 KiB when repacking can reduce the item
+count. Only complete items within the requested range participate. Holes,
+inline prefixes and preallocated ranges are left in place. A batch covers
+at most 8 MiB. It verifies the original bytes, preserves EOF and modification
+time, and applies the file's compression policy. Rewriting a shared range
+can increase physical space usage because the other references survive.
+
+`Mount::defragment_range` publishes each batch separately. Resume at the
+returned end. Concurrent writers may change a range between batches.
+
+```rust
+use btrfs_driver::{InodeId, Mount, WriteError};
+
+async fn compact(mount: &Mount, file: InodeId) -> Result<(), WriteError> {
+    let mut start = 0;
+    while let Some(done) = mount.defragment_range(file, start..u64::MAX).await? {
+        start = done.end;
+    }
+    Ok(())
+}
+```
+
 ## Stage namespace changes
 
 Create directories with `create_dir` and regular files with `create_file`.
