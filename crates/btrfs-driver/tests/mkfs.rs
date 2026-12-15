@@ -410,6 +410,13 @@ async fn metadata_does_not_require_a_readable_stream() {
     );
     let _socket = std::os::unix::net::UnixListener::bind(seed.join("sock")).unwrap();
     format(&image, &[], Some(&seed));
+    let mut tx = btrfs_driver::Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let pipe = tx.lookup(root, b"pipe").unwrap();
+    tx.hard_link(pipe, root, b"alias").unwrap();
+    tx.unlink(root, b"pipe").unwrap();
+    tx.rename(root, b"alias", root, b"pipe").unwrap();
+    tx.commit().await.unwrap();
     let volume = Volume::open(Fault(File::open(&image).unwrap(), |_, block| {
         change_leaf(block, KeyType::InodeItem, |bytes| {
             let inode = InodeItem::mut_from_bytes(bytes).unwrap();

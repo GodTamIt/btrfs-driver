@@ -172,7 +172,12 @@ if [ "$profile" = fuse-subvolume ]; then
     btrfs check --readonly --check-data-csum /dev/vda
     btrfs inspect-internal dump-tree -t 5 /dev/vda > /tree
     grep '^node .* level 2 ' /tree
-    mount -t btrfs -o nodiscard,noatime,subvolid=5 /dev/vda /mnt
+    mount -t btrfs -o nodiscard,noatime,subvolid=5,nodev /dev/vda /mnt
+    stat -c '%n %F %t:%T' /mnt/fifo /mnt/socket /mnt/character /mnt/block
+    [ -p /mnt/fifo ] && [ -S /mnt/socket ] || exit 1
+    [ -c /mnt/character ] && [ -b /mnt/block ] || exit 1
+    [ "$(stat -c %t:%T /mnt/character)" = 1ff:1001 ]
+    [ "$(stat -c %t:%T /mnt/block)" = 1ff:1002 ]
     cmp /original /mnt/protected/other
     cmp /original /mnt/branch/other
     cmp /original /mnt/source/other

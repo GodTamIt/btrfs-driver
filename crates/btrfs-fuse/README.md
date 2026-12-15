@@ -95,8 +95,8 @@ require `FUSE_DONT_MASK` so new files and directories inherit a default ACL
 instead of applying the process umask twice. Security labels and set-ID bits
 cannot be changed.
 
-Create files, directories, hard links to regular files and Unix symbolic
-links. `copy_file_range` can [clone sector-aligned ranges](../../docs/TRANSACTIONS.md#reflinks)
+Create files, directories, Unix symbolic links and hard links to
+non-directories. A hard link to a symlink shares the link, not its target. `copy_file_range` can [clone sector-aligned ranges](../../docs/TRANSACTIONS.md#reflinks)
 between distinct files, including into a nonempty destination. A partial
 final sector must end at source EOF and reach or extend destination EOF.
 `FICLONE` and `FIDEDUPERANGE` are unsupported.

@@ -80,6 +80,14 @@ async fn guest_snapshots() -> Result<()> {
         .open_writable_paths(["/dev/vda"])
         .await?;
     let root = top.root();
+    // The Linux verifier mounts nodev and only inspects the inode types.
+    let device = |minor| Some(btrfs_driver::DeviceNumber { major: 511, minor });
+    top.mknod(root, b"fifo", 0, 0, 0o010600, None).await?;
+    top.mknod(root, b"socket", 0, 0, 0o140600, None).await?;
+    top.mknod(root, b"character", 0, 0, 0o020000, device(4097))
+        .await?;
+    top.mknod(root, b"block", 0, 0, 0o060000, device(4098))
+        .await?;
     let source = top.create_subvolume(root, b"rust", 0, 0, 0o750).await?;
     drop(top);
     let tree = OpenOptions::new()

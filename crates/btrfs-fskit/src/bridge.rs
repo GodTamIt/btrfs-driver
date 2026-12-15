@@ -802,6 +802,7 @@ mod tests {
             uid: 1234,
             gid: 5678,
             nlink: 1,
+            device: None,
             accessed: stamp(-2, 999_999_999),
             modified: stamp(1, 2),
             changed: stamp(3, 4),

@@ -272,6 +272,11 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         fs::remove_dir(&dir)?;
         symlink("saved", &alias)?;
         assert_eq!(fs::read(&alias)?, b"draft done");
+        let second = root.join("second-symlink");
+        fs::hard_link(&alias, &second)?;
+        assert_eq!(fs::read_link(&second)?, Path::new("saved"));
+        assert_eq!(fs::symlink_metadata(&alias)?.nlink(), 2);
+        fs::remove_file(second)?;
         assert_eq!(fs::read(&path)?, b"new data");
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         assert_eq!(reader.metadata()?.mode() & 0o777, 0o600);

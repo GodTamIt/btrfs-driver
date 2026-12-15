@@ -67,6 +67,58 @@ fn shared_allocations(image: &Path, references: u64) -> usize {
 }
 
 #[tokio::test]
+async fn special_nodes_and_symlink_aliases_preserve_identity_without_opening_streams() {
+    use btrfs_driver::{Kind, Special};
+    let (_dir, image) = fixture(&[]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    assert_eq!(
+        tx.mknod(
+            root,
+            b"pipe",
+            1,
+            2,
+            0o010600,
+            Some(btrfs_driver::DeviceNumber { major: 1, minor: 1 })
+        ),
+        Err(WriteError::InvalidInput)
+    );
+    let pipe = tx.mknod(root, b"pipe", 1, 2, 0o010600, None).unwrap();
+    let socket = tx.mknod(root, b"sock", 1, 2, 0o140600, None).unwrap();
+    let number = Some(btrfs_driver::DeviceNumber {
+        major: 511,
+        minor: 4097,
+    });
+    let dev = tx.mknod(root, b"device", 1, 2, 0o020000, number).unwrap();
+    let link = tx.lookup(root, b"link").unwrap();
+    tx.hard_link(link, root, b"second-link").unwrap();
+    tx.hard_link(dev, root, b"second-device").unwrap();
+    tx.unlink(root, b"device").unwrap();
+    tx.exchange(root, b"sock", root, b"pipe").unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(tx.lookup(root, b"pipe"), Ok(socket));
+    assert_eq!(tx.lookup(root, b"sock"), Ok(pipe));
+    assert_eq!(tx.lookup(root, b"second-link"), Ok(link));
+    assert_eq!(tx.read_link(link).unwrap(), b"hello");
+    assert_eq!(tx.metadata(link).unwrap().nlink, 2);
+    assert_eq!(tx.lookup(root, b"second-device"), Ok(dev));
+    assert_eq!(
+        tx.metadata(dev).unwrap().kind,
+        Kind::Special(Special::Character)
+    );
+    assert_eq!(tx.metadata(dev).unwrap().device, number);
+    for id in [pipe, socket, dev] {
+        assert_eq!(
+            tx.base().read(id, 0, &mut [0]).await,
+            Err(Error::Unsupported)
+        );
+        assert!(tx.write(id, 0, b"x").await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn split_reflinks_preserve_edges_and_never_restore_a_staged_hole() {
     let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

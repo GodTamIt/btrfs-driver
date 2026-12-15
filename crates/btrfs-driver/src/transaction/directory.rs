@@ -180,7 +180,35 @@ impl Transaction {
         if mode > 0o777 {
             return Err(WriteError::InvalidInput);
         }
-        self.create(parent, name, uid, gid, 0o040000 | mode, None)
+        self.create(parent, name, (uid, gid), 0o040000 | mode, 0, None)
+    }
+
+    /// Creates an inert Unix special inode. `mode` includes the file type and
+    /// low nine permission bits. Pass `None` for a FIFO or socket and a
+    /// device number for a character or block device. No host device
+    /// is accessed. A later native Linux mount may interpret the inode.
+    ///
+    /// # Errors
+    /// Rejects invalid types, modes and device numbers. Directory and
+    /// ownership restrictions match [`Self::create_file`].
+    pub fn mknod(
+        &mut self,
+        parent: InodeId,
+        name: &[u8],
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        device: Option<crate::DeviceNumber>,
+    ) -> Result<InodeId> {
+        if mode & !0o170777 != 0 {
+            return Err(WriteError::InvalidInput);
+        }
+        let rdev = match (mode & 0o170000, device) {
+            (0o010000 | 0o140000, None) => 0,
+            (0o020000 | 0o060000, Some(n)) => n.packed().ok_or(WriteError::InvalidInput)?,
+            _ => return Err(WriteError::InvalidInput),
+        };
+        self.create(parent, name, (uid, gid), mode, rdev, None)
     }
 
     /// Creates an inline Unix symbolic link with mode `0777`. The target is
@@ -200,7 +228,7 @@ impl Transaction {
         if target.is_empty() || target.contains(&0) || target.len() > super::INLINE {
             return Err(WriteError::InvalidInput);
         }
-        self.create(parent, name, uid, gid, 0o120777, Some(target))
+        self.create(parent, name, (uid, gid), 0o120777, 0, Some(target))
     }
 
     /// Returns the raw target of an existing or newly staged symbolic link.
@@ -231,9 +259,9 @@ impl Transaction {
         &mut self,
         parent: InodeId,
         name: &[u8],
-        uid: u32,
-        gid: u32,
+        (uid, gid): (u32, u32),
         mode: u32,
+        rdev: u32,
         target: Option<&[u8]>,
     ) -> Result<InodeId> {
         if uid == u32::MAX || gid == u32::MAX {
@@ -267,6 +295,7 @@ impl Transaction {
         inode.uid = uid.into();
         inode.gid = gid.into();
         inode.mode = mode.into();
+        inode.rdev = u64::from(rdev).into();
         inode.generation = generation.into();
         inode.nlink = 1.into();
         inode.otime = time;
@@ -310,16 +339,16 @@ impl Transaction {
         Ok(catalog.names.id(number))
     }
 
-    /// Adds a name for a regular file. All aliases observe the same staged
-    /// data, user attributes and link count.
+    /// Adds a name for a non-directory inode without following a symlink.
+    /// All aliases observe the same staged data, attributes and link count.
     ///
     /// # Errors
-    /// Rejects non-files, existing names, protected inodes, invalid components
+    /// Rejects directories, existing names, protected inodes, invalid components
     /// and exhausted link counts or directory indexes.
     pub fn hard_link(&mut self, source: InodeId, parent: InodeId, name: &[u8]) -> Result<()> {
         let number = self.number(source)?;
-        if self.metadata(source)?.kind != Kind::File || self.catalog.names.orphans.contains(&number)
-        {
+        let kind = self.metadata(source)?.kind;
+        if kind == Kind::Directory || self.catalog.names.orphans.contains(&number) {
             return Err(WriteError::Unsupported);
         }
         let parent = self.number(parent)?;
@@ -349,7 +378,7 @@ impl Transaction {
             name,
             Link {
                 number,
-                kind: Kind::File,
+                kind,
                 generation,
                 index,
                 extended,
@@ -360,7 +389,7 @@ impl Transaction {
         Ok(())
     }
 
-    /// Removes one regular file or symlink name without following the link.
+    /// Removes one non-directory name without following a symbolic link.
     /// Removing the last link invalidates its handle in this transaction.
     ///
     /// # Errors

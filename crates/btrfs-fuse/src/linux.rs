@@ -1254,6 +1254,7 @@ mod tests {
             uid: 1000,
             gid: 1001,
             nlink: 2,
+            device: None,
             modified: Timestamp {
                 seconds: -1,
                 nanos: 123_456_789,

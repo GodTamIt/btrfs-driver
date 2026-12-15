@@ -348,6 +348,17 @@ impl Catalog {
                         // without owning any file extents.
                         current = match inode.mode.get() & 0o170000 {
                             0o040000 => None,
+                            0o010000 | 0o020000 | 0o060000 | 0o140000 => {
+                                if inode.size.get() != 0
+                                    || inode.nbytes.get() != 0
+                                    || inode.rdev.get() > u32::MAX as u64
+                                    || matches!(inode.mode.get() & 0o170000, 0o010000 | 0o140000)
+                                        && inode.rdev.get() != 0
+                                {
+                                    return Err(WriteError::Unsupported);
+                                }
+                                None
+                            }
                             0o100000 if inode.size.get() <= i64::MAX as u64 => {
                                 Some((number, inode.size.get(), inode.nbytes.get()))
                             }

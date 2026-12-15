@@ -114,7 +114,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Reflinks and deduplication     | 🟡     | Clone aligned ranges via Rust or FUSE `copy_file_range`. Verify and deduplicate ranges via Rust. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |
 | Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition across all members. |
 | Tree log and replay            | ⬜     | A pending log prevents opening. No automatic repair or log replay.                                                                          |
-| Special files and inode flags  | 🟡     | List FIFO, socket, device and NODATASUM metadata. Set regular-file compression hints offline. No device activation or unchecked data reads.                               |
+| Special files and inode flags  | 🟡     | Create inert FIFOs, sockets and device nodes via Rust. Read device numbers and set file compression hints. No device activation or unchecked reads.                               |
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
 | Quotas and replication         | ⬜     | No qgroup or simple-quota accounting, send or receive.                                                                                      |
 | Maintenance                    | 🟡     | Read-only array scrub, offline data and parity repair and label changes. No balance, relocation, defrag, resize or conversion. |

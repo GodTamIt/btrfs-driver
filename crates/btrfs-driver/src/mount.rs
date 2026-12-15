@@ -632,7 +632,24 @@ impl Mount {
             .await
     }
 
-    /// Commits another name for a regular file. The handle stays the same.
+    /// Commits a special inode without activating a device, socket or FIFO.
+    ///
+    /// # Errors
+    /// See [`Transaction::mknod`] and [`Transaction::commit`].
+    pub async fn mknod(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        device: Option<crate::DeviceNumber>,
+    ) -> std::result::Result<InodeId, WriteError> {
+        self.change(async |tx| tx.mknod(parent, name, uid, gid, mode, device))
+            .await
+    }
+
+    /// Commits another name for a non-directory inode. The handle stays the same.
     ///
     /// # Errors
     /// See [`Transaction::hard_link`] and [`Transaction::commit`].

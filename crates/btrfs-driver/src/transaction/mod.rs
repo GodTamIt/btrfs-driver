@@ -303,7 +303,7 @@ impl Transaction {
         if mode > 0o777 {
             return Err(WriteError::InvalidInput);
         }
-        self.create(parent, name, uid, gid, 0o100000 | mode, None)
+        self.create(parent, name, (uid, gid), 0o100000 | mode, 0, None)
     }
 
     fn number(&self, id: InodeId) -> Result<u64> {

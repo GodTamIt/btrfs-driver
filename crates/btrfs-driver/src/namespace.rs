@@ -60,6 +60,31 @@ pub enum Special {
     Socket,
 }
 
+/// Device number stored in a special inode. This is not a Btrfs member ID
+/// or a host device handle. Linux packs 12 major and 20 minor bits on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceNumber {
+    /// Device class, from 0 through 4095.
+    pub major: u32,
+    /// Device instance, from 0 through 1048575.
+    pub minor: u32,
+}
+
+impl DeviceNumber {
+    /// Encode the inode's device field, not the host C library's `dev_t`.
+    pub(crate) fn packed(self) -> Option<u32> {
+        (self.major < 1 << 12 && self.minor < 1 << 20).then_some((self.major << 20) | self.minor)
+    }
+
+    fn decode(raw: u64) -> Result<Self> {
+        let raw = u32::try_from(raw).map_err(|_| Error::Unsupported)?;
+        Ok(Self {
+            major: raw >> 20,
+            minor: raw & ((1 << 20) - 1),
+        })
+    }
+}
+
 /// A Unix timestamp. The fractional part is always nonnegative.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Timestamp {
@@ -101,6 +126,8 @@ pub struct Metadata {
     pub gid: u32,
     /// Number of hard links to the inode.
     pub nlink: u32,
+    /// Stored device number, present only for character and block inodes.
+    pub device: Option<DeviceNumber>,
     /// Last access time recorded on disk.
     pub accessed: Timestamp,
     /// Last data modification time.
@@ -138,6 +165,9 @@ impl Metadata {
             uid: item.uid.get(),
             gid: item.gid.get(),
             nlink: item.nlink.get(),
+            device: matches!(kind, Kind::Special(Special::Character | Special::Block))
+                .then(|| DeviceNumber::decode(item.rdev.get()))
+                .transpose()?,
             accessed: item.atime.try_into()?,
             modified: item.mtime.try_into()?,
             changed: item.ctime.try_into()?,
@@ -341,6 +371,7 @@ impl Object {
                 size: 0,
                 allocated: 0,
                 nlink: 1,
+                device: None,
                 uid: 0,
                 gid: 0,
                 created: None,

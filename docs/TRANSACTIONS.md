@@ -255,7 +255,8 @@ comparison and publication. FUSE does not implement `FIDEDUPERANGE`.
 
 Create directories with `create_dir` and regular files with `create_file`.
 Pass numeric UID, GID and the low nine permission bits. Use `hard_link` for
-additional names of regular files. `symlink` stores a raw, nonempty Unix target
+additional names of non-directory inodes, including the symlink itself
+rather than its target. `symlink` stores a raw, nonempty Unix target
 of up to 2,048 bytes without a NUL. `read_link` returns the target without
 following it. `rename` can replace another non-directory or an empty directory
 of the same kind. Moving a directory into itself or a descendant fails.
@@ -322,8 +323,13 @@ applies the caller's umask only when there is no template.
   A small write within a large explicit-hole filesystem extent can exceed the budget. A
   truncation need not stage data past the new EOF. Each new data run needs
   contiguous free space, and new metadata must fit before old space is freed.
-- Only regular files, directories and inline symlinks are accepted. The
-  writer checks directory sizes and parentage, link counts, hash buckets,
+- The writer accepts regular files, directories, inline symlinks and inert
+  special inodes with no data extents. `Transaction::mknod` and `Mount::mknod`
+  take Unix file type and permission bits. Use `None` for pipes and sockets,
+  or `Some(DeviceNumber { major, minor })` for character and block devices.
+  This creates on-disk metadata only. Use `nodev` on subsequent Linux mounts.
+  The driver never opens a device, socket or FIFO from the image.
+- The writer checks directory sizes and parentage, link counts, hash buckets,
   directory indexes and ordinary and extended inode references. On filesystems
   with `extref`, new hard links use a parent-seeded hash bucket when the
   ordinary reference item fills. Noncanonical index layouts are unsupported.

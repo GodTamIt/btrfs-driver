@@ -47,7 +47,7 @@ pub use acl::{AclKind, Credentials, Permissions};
 pub use compression::{Codec, Compression, Decoded};
 pub use device::{ReadDevice, WriteDevice};
 pub use mount::{Mount, MountError, WritePosition, XattrMode};
-pub use namespace::{Entry, InodeId, Kind, Metadata, Special, Timestamp};
+pub use namespace::{DeviceNumber, Entry, InodeId, Kind, Metadata, Special, Timestamp};
 pub use superblock::SuperblockLocation;
 pub use transaction::{ScrubReport, SetAttributes, Transaction, WriteError, XattrEdit};
 pub use volume::{OpenOptions, SeekKind, Volume};

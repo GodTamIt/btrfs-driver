@@ -309,6 +309,7 @@ mod tests {
         uid: 42,
         gid: 100,
         nlink: 1,
+        device: None,
         kind: Kind::Directory,
         allocated: 0,
         size: 0,

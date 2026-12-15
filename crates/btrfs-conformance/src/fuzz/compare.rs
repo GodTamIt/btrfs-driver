@@ -312,6 +312,7 @@ fn metadata(stat: &fs::Metadata, mut actual: Metadata, same_image: bool) -> Resu
         uid: stat.uid(),
         gid: stat.gid(),
         nlink: stat.nlink().try_into()?,
+        device: None,
         ..actual
     };
     if same_image {
