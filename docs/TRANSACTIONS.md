@@ -43,6 +43,13 @@ separate transaction; a series of writes from an application is not atomic.
 An uncertain publication, cancellation during commit or failed reopen
 fences the mount. Unmount and inspect a copy before proceeding.
 
+`Mount::available_data_bytes` reports logical free space in existing data
+chunks after subtracting all reserved superblock stripes. DUP data counts
+once. The estimate changes when the mount installs a new generation. It is
+zero on read-only and fenced mounts. Space outside existing chunks is not
+available for allocation. Fragmentation, metadata space and transaction
+limits can prevent a write even with enough free data bytes.
+
 ## Offline image edits
 
 Use `Transaction::open_image` on an unmounted, regular file. This API

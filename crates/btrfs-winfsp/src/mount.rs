@@ -457,7 +457,7 @@ impl FileSystemContext for Btrfs {
 
     fn get_volume_info(&self, info: &mut VolumeInfo) -> Result<()> {
         info.total_size = self.volume.total_bytes();
-        info.free_size = 0;
+        info.free_size = self.volume.available_data_bytes();
         info.set_volume_label(self.volume.label());
         Ok(())
     }

@@ -244,7 +244,7 @@ impl Catalog {
         if extents != live.extents || free != space || used != sb.bytes_used.get() {
             return Err(Error::Corrupt.into());
         }
-        live.initialize(&store.storage, &free);
+        live.initialize(&store.storage, &free)?;
         for key in retired {
             live.extents.remove(&key).ok_or(Error::Corrupt)?;
         }

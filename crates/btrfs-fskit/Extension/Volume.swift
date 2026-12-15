@@ -100,6 +100,9 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         stats.blockSize = 4096
         stats.ioSize = 65536
         stats.totalBytes = totalBytes
+        let free = (try? withReader(writing: true) { $0.availableBytes }) ?? 0
+        stats.freeBytes = free
+        stats.availableBytes = free
         return stats
     }
 

@@ -339,6 +339,7 @@ async fn cancellation_during_publication_fences_readers_until_remount() {
     .unwrap();
     assert_eq!(mount.sync().await, Err(WriteError::Indeterminate));
     assert_eq!(mount.metadata(id).await, Err(Error::Io));
+    assert_eq!(mount.available_data_bytes(), 0);
     assert_eq!(mount.set_len(id, 0).await, Err(WriteError::Indeterminate));
     drop(mount);
     assert!(done.is_empty());

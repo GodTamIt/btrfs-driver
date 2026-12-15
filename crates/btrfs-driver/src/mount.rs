@@ -5,7 +5,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -122,6 +122,7 @@ pub struct Mount {
 
 struct Writer {
     device: ExclusiveDevice,
+    free_data: AtomicU64,
     transaction: Mutex<Option<Box<Transaction>>>,
 }
 
@@ -223,6 +224,7 @@ impl Mount {
             tx.mounted_view(),
             Some(Writer {
                 device,
+                free_data: AtomicU64::new(tx.free_data()),
                 transaction: Mutex::new(Some(Box::new(tx))),
             }),
         ))
@@ -248,6 +250,19 @@ impl Mount {
     pub fn total_bytes(&self) -> u64 {
         self.total
     }
+    /// Returns free logical bytes in existing writable data chunks, excluding
+    /// reserved superblock stripes and duplicate physical copies. Read-only
+    /// and fenced mounts return zero. This is a snapshot, not a reservation:
+    /// fragmentation, metadata space and transaction limits still apply.
+    pub fn available_data_bytes(&self) -> u64 {
+        if self.fenced.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.writer
+            .as_ref()
+            .map_or(0, |writer| writer.free_data.load(Ordering::Acquire))
+    }
+
     /// Returns the selected tree's on-disk object ID.
     pub fn subvolume_id(&self) -> u64 {
         self.subvolume
@@ -726,7 +741,9 @@ impl Mount {
         *next.handle_history() = history;
         // Drain old readers before releasing the writer lock. The next
         // allocator may reclaim any block retired by this publication.
-        *self.current.write().await = next.mounted_view();
+        let mut current = self.current.write().await;
+        *current = next.mounted_view();
+        writer.free_data.store(next.free_data(), Ordering::Release);
         *state = Some(Box::new(next));
         publication.installed = true;
         result.map(|_| value)

@@ -274,7 +274,7 @@ including the prefix. An empty value succeeds; a missing attribute returns
 
 Access, modification and change times retain nanosecond precision. The
 extension reports birth time only if recorded. It does not report physical
-allocation or advertise free space for writes.
+allocation. Writable mounts report free logical data bytes in existing chunks.
 
 Cargo builds the bridge and its tests only on macOS. The callback tests use
 files, not FSKit or physical media, and do not require signing. The native

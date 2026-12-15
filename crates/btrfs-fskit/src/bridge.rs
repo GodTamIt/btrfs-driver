@@ -725,6 +725,12 @@ extern "C" fn btrfs_fskit_set_len(volume: &Mount, inode: u64, length: u64) -> St
     }
 }
 
+// SAFETY: This is the sole definition of the namespaced Bridge.h available_bytes symbol.
+#[unsafe(no_mangle)]
+extern "C" fn btrfs_fskit_available_bytes(volume: &Mount) -> u64 {
+    volume.available_data_bytes()
+}
+
 // SAFETY: This is the sole definition of the namespaced Bridge.h sync symbol.
 #[unsafe(no_mangle)]
 extern "C" fn btrfs_fskit_sync(volume: &Mount) -> Status {

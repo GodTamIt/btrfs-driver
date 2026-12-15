@@ -973,10 +973,11 @@ impl Filesystem for Image {
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let free = self.volume.available_data_bytes() / 4096;
         reply.statfs(
             self.volume.total_bytes() / 4096,
-            0,
-            0,
+            free,
+            free,
             0,
             0,
             4096,

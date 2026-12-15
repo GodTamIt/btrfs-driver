@@ -18,7 +18,7 @@ use std::{
 };
 
 use btrfs_conformance::{Result, check_images, generate, test_mounts};
-use rustix::fs::{FallocateFlags, copy_file_range, fallocate};
+use rustix::fs::{FallocateFlags, copy_file_range, fallocate, statvfs};
 
 const POLL: Duration = Duration::from_millis(20);
 
@@ -132,9 +132,12 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         file.set_len(8)?;
         let sparse = root.join("sparse-write");
         let data = File::create_new(&sparse)?;
+        let free = statvfs(root)?.f_bavail;
+        assert!(free >= 3);
         fallocate(&data, FallocateFlags::KEEP_SIZE, 1 << 30, 12288)?;
         let reserved = data.metadata()?;
         assert_eq!((reserved.len(), reserved.blocks()), (0, 24));
+        assert_eq!(statvfs(root)?.f_bavail, free - 3);
         fallocate(&data, FallocateFlags::empty(), 1 << 30, 12288)?;
         data.read_exact_at(&mut buf, 1 << 30)?;
         assert_eq!(buf, [0; 5]);
@@ -146,10 +149,12 @@ fn write_files_and_names_then_reopen() -> Result<()> {
             4096,
         )?;
         assert_eq!(data.metadata()?.blocks(), 16);
+        assert_eq!(statvfs(root)?.f_bavail, free - 2);
         let clone = File::create_new(root.join("clone"))?;
         let len = data.metadata()?.len() as usize;
         assert_eq!(copy_file_range(&data, None, &clone, None, len)?, len);
         assert_eq!(clone.metadata()?.blocks(), 16);
+        assert_eq!(statvfs(root)?.f_bavail, free - 2);
         clone.write_all_at(b"clone", 1 << 30)?;
         data.read_exact_at(&mut buf, 1 << 30)?;
         assert_eq!(buf, [0xab; 5]);
@@ -226,6 +231,7 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         Ok(())
     })?;
     with_mount(&image, None, |root| {
+        assert_eq!(statvfs(root)?.f_bavail, 0);
         assert_eq!(fs::read(root.join("hello.txt"))?, b"new data");
         let meta = root.join("hello.txt").metadata()?;
         assert_eq!(

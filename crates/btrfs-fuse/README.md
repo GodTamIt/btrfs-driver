@@ -25,7 +25,8 @@ serves `user.*` attributes and raw `system.posix_acl_access` and
 Access, modification, and change times retain nanosecond precision. Creation
 time is available through `statx` when the inode records it and the kernel
 supports FUSE `statx`. Block counts reflect the inode's allocated bytes.
-Available space is zero.
+Read-only mounts report zero available space. Writable mounts report [free
+data space](../../docs/TRANSACTIONS.md#mounted-writes) in existing chunks.
 
 Each mount runs file transfers on its own Tokio runtime. Up to 16 reads and
 writes in total, each at most 1 MiB, can be in flight. The server waits for

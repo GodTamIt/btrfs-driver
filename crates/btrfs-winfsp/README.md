@@ -71,7 +71,7 @@ copy read-only before retrying: a failed publication may already be visible.
 Creation, deletion, rename, supersede, preallocation, and changes to security,
 EAs, reparse points, attributes or explicit timestamps are not supported.
 Applications that save by creating and renaming a temporary file cannot use
-this mode. Reported free space remains zero.
+this mode. Writable mounts report free logical data bytes in existing chunks.
 
 Directory enumeration retains one listing per open handle. Resuming a scan
 returns the original entries and sizes. Restart the scan or open the directory

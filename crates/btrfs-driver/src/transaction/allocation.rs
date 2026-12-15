@@ -183,21 +183,58 @@ impl Allocation {
     }
 
     /// Takes reservations only from validated, pre-transaction gaps.
-    pub(super) fn initialize(&mut self, storage: &Storage, free: &Records) {
+    pub(super) fn initialize(&mut self, storage: &Storage, free: &Records) -> Result<()> {
         for (start, len, flags) in storage.groups() {
             let class = AllocationType::from_bits_truncate(flags);
             if class.contains(AllocationType::SYSTEM) {
                 continue;
             }
+            // Remove the union of mirror exclusions from the logical pool.
+            // Otherwise a DUP gap can overstate space available to the host.
+            let mut reserved = Vec::new();
+            for physical in storage.replicas(start, len, &class)? {
+                for sb in SuperblockLocation::candidates(u64::MAX) {
+                    let from = sb.byte_offset().saturating_sub(physical);
+                    let to = (sb.byte_offset() + 65536).saturating_sub(physical).min(len);
+                    if from < to {
+                        reserved.push(start.0 + from..start.0 + to);
+                    }
+                }
+            }
+            reserved.sort_unstable_by_key(|r| r.start);
             for &(addr, kind, size) in free
                 .range((start.0, 0, 0)..(start.0 + len, 0, 0))
                 .map(|(key, _)| key)
             {
-                if kind == KeyType::FreeSpaceExtent as u8 {
-                    self.available.push((class.bits(), addr..addr + size));
+                if kind != KeyType::FreeSpaceExtent as u8 {
+                    continue;
+                }
+                let end = addr + size;
+                let mut first = addr;
+                for stripe in &reserved {
+                    if stripe.start >= end {
+                        break;
+                    }
+                    if first < stripe.start {
+                        self.available.push((class.bits(), first..stripe.start));
+                    }
+                    first = first.max(stripe.end);
+                }
+                if first < end {
+                    self.available.push((class.bits(), first..end));
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Free logical bytes in existing data chunks, counting replicas only once.
+    pub(super) fn free_data(&self) -> u64 {
+        self.available
+            .iter()
+            .filter(|(kind, _)| *kind == AllocationType::DATA.bits())
+            .map(|(_, gap)| gap.end - gap.start)
+            .sum()
     }
 
     /// Reserves a contiguous aligned range without crossing any physical

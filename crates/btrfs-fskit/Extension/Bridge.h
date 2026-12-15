@@ -117,6 +117,7 @@ BtrfsStatus btrfs_fskit_write(const BtrfsVolume *_Nonnull volume, uint64_t inode
                                uint64_t offset, const void *_Nonnull buffer, size_t length,
                                size_t *_Nonnull out);
 BtrfsStatus btrfs_fskit_set_len(const BtrfsVolume *_Nonnull volume, uint64_t inode, uint64_t length);
+uint64_t btrfs_fskit_available_bytes(const BtrfsVolume *_Nonnull volume);
 BtrfsStatus btrfs_fskit_sync(const BtrfsVolume *_Nonnull volume);
 
 #endif

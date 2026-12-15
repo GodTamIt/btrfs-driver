@@ -173,6 +173,10 @@ final class Reader {
         device.released.wait()
     }
 
+    var availableBytes: UInt64 {
+        withExtendedLifetime(self) { btrfs_fskit_available_bytes(handle) }
+    }
+
     func sync() throws {
         defer { withExtendedLifetime(self) {} }
         try check(btrfs_fskit_sync(handle))

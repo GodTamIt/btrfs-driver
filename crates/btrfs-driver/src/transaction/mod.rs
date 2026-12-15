@@ -168,6 +168,11 @@ impl Transaction {
         &mut self.catalog.names.history
     }
 
+    /// Free space in the committed allocation map, before staged edits.
+    pub(crate) fn free_data(&self) -> u64 {
+        self.catalog.allocation.free_data()
+    }
+
     /// The generation used to verify a mount's post-commit reopen.
     pub(crate) fn generation(&self) -> u64 {
         self.catalog.generation()
