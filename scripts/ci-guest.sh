@@ -13,7 +13,7 @@ work=$(mktemp -d /tmp/btrfs-guests.XXXX)
 trap 'rm -rf -- "$work"' EXIT
 
 # Use the development shell's linker and ldd for the reader and guest tools.
-cargo build --locked -p btrfs-conformance
+cargo build --locked -p btrfs-conformance -p btrfs-fuse
 export BTRFS_GUEST_READER="${CARGO_TARGET_DIR:-target}/debug/btrfs-conformance"
 export BTRFS_GUEST_LINUX="$work/linux"
 nix build --inputs-from path:./nix --out-link "$BTRFS_GUEST_LINUX" 'nixpkgs#linux^out,modules'
@@ -22,12 +22,14 @@ fixtures() {
     # Put host tools and attr before the static BusyBox applets.
     nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#kmod nixpkgs#cpio \
         nixpkgs#coreutils nixpkgs#findutils nixpkgs#gnugrep nixpkgs#gawk nixpkgs#xz nixpkgs#zstd \
-        nixpkgs#attr nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$@"
+        nixpkgs#attr nixpkgs#fuse3 nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$@"
 }
 
 export BTRFS_ARRAYS="$output/arrays"
 fixtures "$BTRFS_ARRAYS"
 cargo test --locked -p btrfs-driver --test arrays -- --ignored 2>&1 | tee "$output/arrays.log"
+
+BTRFS_GUEST_FUSE="${CARGO_TARGET_DIR:-target}/debug/btrfs-fuse" fixtures "$output/block-write" fuse-write
 
 export BTRFS_FUZZ_STEPS=64
 BTRFS_FUZZ_SEED=0 fixtures "$output/zstd-0" fuzz-zstd

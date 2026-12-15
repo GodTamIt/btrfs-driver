@@ -142,7 +142,7 @@ of checksum and compression settings. [Array fixtures](docs/ARRAY_FIXTURES.md)
 exercise populated RAID sets and snapshots, including a deleted source.
 [Differential fuzzing](docs/FUZZING.md) compares seeded read, write and
 namespace workloads against Linux Btrfs in a disposable guest. CI runs the
-array and snapshot tests plus all five differential profiles.
+array, snapshot and writable FUSE block tests plus all five differential profiles.
 
 ## Development
 

@@ -93,6 +93,16 @@ Each pair uses five verified trials with one release build.
 | `overwrite-batch` | 287.69 | 29.71 | 216.99 | 40.63 |
 | `overwrite-sync` | 80.44 | 30.67 | 79.23 | 40.99 |
 
+A further five verified runs at `0413095` include whole-file reflinks and
+mounted space reporting:
+
+| Operation | Linux Btrfs | Writable FUSE |
+| --- | ---: | ---: |
+| `read-first` | 666.00 | 1,010.68 |
+| `read-repeat` | 13,906.99 | 1,199.84 |
+| `overwrite-batch` | 262.98 | 42.06 |
+| `overwrite-sync` | 85.86 | 40.77 |
+
 These short, fixed-order runs measure the mounted paths, not raw disk speed
 or FUSE overhead in isolation. Host load, storage, virtualization and extent
 layout affect the results. Repeat on the same host and kernel before

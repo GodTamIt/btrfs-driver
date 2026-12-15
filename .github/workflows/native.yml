@@ -39,8 +39,8 @@ jobs:
           printf 'label: dos\nstart=2048, size=524288, type=7\n' | sfdisk partition.raw
           dd if=fixtures/populated.img of=partition.raw bs=1M seek=1 conv=notrunc
           qemu-img convert -f raw -O vpc -o subformat=fixed,force_size=on partition.raw fixtures/partition.vhd
-      - name: Check large trees and sparse files past 4 GiB
-        run: nix shell --inputs-from path:./nix nixpkgs#btrfs-progs -c cargo test --locked -p btrfs-driver --test cache -- --ignored
+      - name: Check large trees, sparse files and compressed transactions
+        run: nix shell --inputs-from path:./nix nixpkgs#btrfs-progs -c cargo test --locked -p btrfs-driver --test cache --test transaction -- --ignored
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: btrfs-compat
@@ -63,7 +63,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - name: Verify complete arrays, snapshots and seeded Linux oracles
+      - name: Verify arrays, snapshots, writable block mounts and Linux oracles
         run: nix develop path:./nix -c scripts/ci-guest.sh "$RUNNER_TEMP/btrfs-guests"
       - name: Preserve sparse images and operation traces on failure
         if: failure()
