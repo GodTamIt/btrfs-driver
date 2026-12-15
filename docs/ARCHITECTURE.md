@@ -236,6 +236,12 @@ key and payload sequences are unchanged. Parent pointers retain their original
 generations for those children. The new root and changed leaves are written
 elsewhere.
 
+For shared data, the writer reconstructs each direct backreference from the
+file extent records and checks the packed list in descending hash order.
+All references must agree on the allocation generation, stored and decoded
+lengths and codec. Only the last removal retires the allocation and checksums.
+An unwritten extent cannot have a second reference.
+
 The writer keeps checksums packed by logical address. Validation consumes
 each stored allocation's range from a private index sharing the same bytes.
 An overlap, missing checksum or unclaimed digest fails validation. Retiring

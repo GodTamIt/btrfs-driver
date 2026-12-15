@@ -7,6 +7,7 @@ mod commit;
 mod directory;
 mod files;
 mod names;
+mod reflink;
 mod trees;
 
 use std::{
@@ -87,7 +88,7 @@ pub(crate) struct HandleHistory {
 /// An exclusive, copy-on-write transaction on a disposable regular image file.
 ///
 /// Use a clean, unmounted single-device image with no snapshots, additional
-/// subvolumes or shared extents. The writer requires skinny metadata and an
+/// subvolumes or sliced extents. The writer requires skinny metadata and an
 /// extent-based free space tree. It uses existing SINGLE or DUP chunks only.
 /// Staged contents are limited to 8 MiB in total. Space and tree capacity
 /// are checked again at commit. No device writes occur during staging.
@@ -348,9 +349,9 @@ impl Transaction {
                 let end = run.end.min(gap.end);
                 while pos < end {
                     let len = (end - pos).min(128 << 10) as usize;
-                    if self.base.read_bytes(id, pos, len).await?.len() != len {
-                        return Err(Error::Corrupt.into());
-                    }
+                    self.catalog
+                        .verify_range(&self.base.data, number, pos, len)
+                        .await?;
                     pos += len as u64;
                 }
             }
@@ -383,11 +384,10 @@ impl Transaction {
             let expected = meta.size.saturating_sub(range.start).min(len as u64) as usize;
             let mut bytes = if range == at && input.is_some() && previous.is_none() {
                 // Even a complete overwrite must not mask a replica mismatch.
-                if overwrites_data
-                    && expected != 0
-                    && self.base.read_bytes(id, range.start, expected).await?.len() != expected
-                {
-                    return Err(Error::Corrupt.into());
+                if overwrites_data && expected != 0 {
+                    self.catalog
+                        .verify_range(&self.base.data, number, range.start, expected)
+                        .await?;
                 }
                 let bytes = input.take().ok_or(Error::Corrupt)?;
                 match bytes {

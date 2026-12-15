@@ -18,7 +18,7 @@ use std::{
 };
 
 use btrfs_conformance::{Result, check_images, generate, test_mounts};
-use rustix::fs::{FallocateFlags, fallocate};
+use rustix::fs::{FallocateFlags, copy_file_range, fallocate};
 
 const POLL: Duration = Duration::from_millis(20);
 
@@ -146,6 +146,13 @@ fn write_files_and_names_then_reopen() -> Result<()> {
             4096,
         )?;
         assert_eq!(data.metadata()?.blocks(), 16);
+        let clone = File::create_new(root.join("clone"))?;
+        let len = data.metadata()?.len() as usize;
+        assert_eq!(copy_file_range(&data, None, &clone, None, len)?, len);
+        assert_eq!(clone.metadata()?.blocks(), 16);
+        clone.write_all_at(b"clone", 1 << 30)?;
+        data.read_exact_at(&mut buf, 1 << 30)?;
+        assert_eq!(buf, [0xab; 5]);
         data.read_exact_at(&mut buf, (1 << 30) + 4094)?;
         assert_eq!(buf, [0xab, 0xab, 0, 0, 0]);
         assert_eq!(fs::read(&path)?, b"new data");
@@ -239,6 +246,10 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         assert_eq!(fs::read(root.join("alias"))?, b"draft done");
         assert!(!root.join("work").try_exists()?);
         let data = File::open(root.join("sparse-write"))?;
+        let clone = File::open(root.join("clone"))?;
+        let mut prefix = [0; 5];
+        clone.read_exact_at(&mut prefix, 1 << 30)?;
+        assert_eq!(&prefix, b"clone");
         assert_eq!(data.metadata()?.len(), (1 << 30) + 12288);
         let mut edge = [0; 4];
         data.read_exact_at(&mut edge, (1 << 30) + 8190)?;

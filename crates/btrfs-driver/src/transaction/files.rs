@@ -259,25 +259,53 @@ impl Catalog {
         offset: u64,
         out: &mut [u8],
     ) -> Result<usize> {
+        let (extents, len) = self.file_range(data, number, offset, out.len())?;
+        extents.read(data, offset, &mut out[..len]).await?;
+        Ok(len)
+    }
+
+    /// Verify the current references, which may belong to a staged clone
+    /// rather than the inode in the original volume.
+    pub(super) async fn verify_range(
+        &self,
+        data: &Data,
+        number: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<()> {
+        let (extents, actual) = self.file_range(data, number, offset, len)?;
+        if actual != len {
+            return Err(Error::Corrupt.into());
+        }
+        extents.into_bytes(data, offset, len).await?;
+        Ok(())
+    }
+
+    fn file_range(
+        &self,
+        data: &Data,
+        number: u64,
+        offset: u64,
+        count: usize,
+    ) -> Result<(Extents, usize)> {
         let meta = Metadata::decode(self.files.get(&inode_key(number)).ok_or(Error::Corrupt)?)?;
         if meta.kind != Kind::File {
             return Err(WriteError::Unsupported);
         }
-        let len = meta.size.saturating_sub(offset).min(out.len() as u64) as usize;
+        let len = meta.size.saturating_sub(offset).min(count as u64) as usize;
         if len == 0 {
-            return Ok(0);
+            return Ok((Extents::default(), 0));
         }
         let extent = |at| (number, KeyType::ExtentData as u8, at);
         let mut extents = Extents::for_range(offset..offset + len as u64, &data.store.codecs);
         for (&(_, _, start), item) in self.files.range(extent(0)..=extent(u64::MAX)) {
             extents.push(start, meta.size, item, data.store.sector)?;
         }
-        extents.read(data, offset, &mut out[..len]).await?;
-        Ok(len)
+        Ok((extents, len))
     }
 
-    /// Proves a one-to-one correspondence between stored sectors, file extent
-    /// records, and checksums. A whole compressed extent owns its stored
+    /// Proves every stored sector has exactly one checksum, independently
+    /// of its reference count. A whole compressed extent owns its stored
     /// sectors but charges the decoded length to the inode.
     pub(super) fn verify_data(
         files: &Records,
@@ -289,6 +317,7 @@ impl Catalog {
         let sectors = Checksums::load(sums, store.checksum, store.sector)?;
         let mut remaining = sectors.clone();
         let mut current = None;
+        let mut written = BTreeMap::new();
         let mut extents = Extents::for_range(0..0, &store.codecs);
         for (&(number, kind, offset), bytes) in files {
             if !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&number) {
@@ -344,13 +373,28 @@ impl Catalog {
                     {
                         return Err(WriteError::Unsupported);
                     }
-                    live.data(Logical(address), len, item.generation.get(), number, offset)?;
-                    if item.extent_type == FileExtentType::Prealloc {
-                        // Its physical bytes are unspecified. Any checksum for
-                        // them must remain unmatched and fail the final check.
-                        continue;
+                    let addr = Logical(address);
+                    if item.extent_type == FileExtentType::Regular {
+                        let layout = (
+                            len,
+                            item.generation.get(),
+                            item.ram_bytes.get(),
+                            item.compression,
+                        );
+                        if let Some(prior) = written.insert(addr, layout) {
+                            if prior != layout {
+                                return Err(Error::Corrupt.into());
+                            }
+                            let refs = live.shared(addr, len, number, offset)?;
+                            live.extents
+                                .insert((address, KeyType::ExtentItem as u8, len), refs);
+                            continue;
+                        }
+                        remaining.remove(addr, len)?;
                     }
-                    remaining.remove(Logical(address), len)?;
+                    // A preallocation never enters the shareable map. Even
+                    // one overlapping reference would make first writes unsafe.
+                    live.data(addr, len, item.generation.get(), number, offset)?;
                 }
                 Ok(
                     KeyType::DirIndex
@@ -470,10 +514,12 @@ impl Catalog {
                 continue;
             }
             let len = item.disk_num_bytes.get();
-            self.allocation
-                .extents
-                .remove(&(addr, KeyType::ExtentItem as u8, len))
-                .ok_or(Error::Corrupt)?;
+            if !self.allocation.release(Logical(addr), len, number, key.2)? {
+                if item.extent_type != FileExtentType::Regular {
+                    return Err(Error::Corrupt.into());
+                }
+                continue;
+            }
             if item.extent_type == FileExtentType::Prealloc {
                 reservations.0.insert(key.2, (Logical(addr), len));
                 continue;

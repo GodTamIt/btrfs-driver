@@ -13,11 +13,11 @@ use btrfs_driver::{
     priority::{self, Priority},
 };
 use fuser::{
-    AccessFlags, BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem,
-    FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, OpenFlags,
-    Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
-    ReplyOpen, ReplyStatfs, ReplyStatx, ReplyWrite, ReplyXattr, Request, StatxAttr, StatxMask,
-    TimeOrNow, WriteFlags,
+    AccessFlags, BsdFileFlags, Config, CopyFileRangeFlags, Errno, FileAttr, FileHandle, FileType,
+    Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption,
+    OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyStatx, ReplyWrite, ReplyXattr, Request, StatxAttr,
+    StatxMask, TimeOrNow, WriteFlags,
 };
 use tokio::{
     runtime::{Handle, Runtime},
@@ -880,6 +880,37 @@ impl Filesystem for Image {
                 Err(error) => reply.error(write_errno(error)),
             }
         }));
+    }
+
+    fn copy_file_range(
+        &self,
+        req: &Request,
+        ino_in: INodeNo,
+        _fh_in: FileHandle,
+        offset_in: u64,
+        ino_out: INodeNo,
+        _fh_out: FileHandle,
+        offset_out: u64,
+        len: u64,
+        flags: CopyFileRangeFlags,
+        reply: ReplyWrite,
+    ) {
+        if !self.volume.is_writable() {
+            return reply.error(Errno::EROFS);
+        }
+        if !flags.is_empty() {
+            return reply.error(Errno::EINVAL);
+        }
+        if offset_in != 0 || offset_out != 0 {
+            return reply.error(Errno::EOPNOTSUPP);
+        }
+        let source = self.inode(ino_in);
+        let destination = self.inode(ino_out);
+        let limit = len.min(u64::from(u32::MAX));
+        match self.wait(req, self.volume.clone_file(source, destination, limit)) {
+            Ok(count) => reply.written(count as u32),
+            Err(error) => reply.error(write_errno(error)),
+        }
     }
 
     fn fallocate(

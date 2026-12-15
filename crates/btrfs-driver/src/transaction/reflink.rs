@@ -1,0 +1,205 @@
+//! Whole data references in one filesystem tree. Only written extents can
+//! be shared: a preallocation must remain private for first writes in place.
+
+use btrfs_diskformat::{
+    ExtentDataRef, ExtentInlineRefType, ExtentItem, FileExtentItem, FileExtentItemHeader,
+    FileExtentType, KeyType, constants::FS_TREE_OBJECTID,
+};
+use rscrypto::{Checksum as _, Crc32C};
+use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
+
+use super::{
+    Result, Transaction, WriteError, allocation::Allocation, files::touch, now, trees::Records,
+};
+use crate::{Error, InodeId, storage::Logical};
+
+const REFERENCE: usize = 1 + size_of::<ExtentDataRef>();
+const MAX_DIRECT: u64 = 16;
+
+/// Inline data references sort by descending hash, not inode number. The
+/// low register continues across the little-endian inode and file offset.
+fn rank(inode: u64, offset: u64) -> u64 {
+    let high = !Crc32C::checksum(&FS_TREE_OBJECTID.to_le_bytes());
+    let mut low = Crc32C::new();
+    low.update(&inode.to_le_bytes());
+    low.update(&offset.to_le_bytes());
+    (u64::from(high) << 31) ^ u64::from(!low.finalize())
+}
+
+fn references(bytes: &[u8], count: u64) -> Result<&[[u8; REFERENCE]]> {
+    let (refs, tail) = bytes.as_chunks::<REFERENCE>();
+    if count == 0 || refs.len() as u64 != count || !tail.is_empty() {
+        return Err(Error::Corrupt.into());
+    }
+    Ok(refs)
+}
+
+fn reference(bytes: &[u8]) -> Result<ExtentDataRef> {
+    let (&kind, body) = bytes.split_first().ok_or(Error::Corrupt)?;
+    let entry = ExtentDataRef::read_from_bytes(body).map_err(|_| Error::Corrupt)?;
+    if kind != ExtentInlineRefType::ExtentDataRef as u8
+        || entry.root.get() != FS_TREE_OBJECTID
+        || entry.count.get() != 1
+    {
+        return Err(WriteError::Unsupported);
+    }
+    Ok(entry)
+}
+
+impl Allocation {
+    /// Prepares the new backreference item without changing the allocation.
+    /// A collision or a need for keyed references rejects the entire clone.
+    pub(super) fn shared(
+        &self,
+        addr: Logical,
+        len: u64,
+        inode: u64,
+        offset: u64,
+    ) -> Result<Vec<u8>> {
+        let key = (addr.0, KeyType::ExtentItem as u8, len);
+        let existing = self.extents.get(&key).ok_or(Error::Corrupt)?;
+        let (mut header, refs) =
+            ExtentItem::read_from_prefix(existing).map_err(|_| Error::Corrupt)?;
+        if header.refs.get() >= MAX_DIRECT {
+            return Err(WriteError::Unsupported);
+        }
+        let value = rank(inode, offset);
+        let mut index = 0;
+        for bytes in references(refs, header.refs.get())? {
+            let entry = reference(bytes)?;
+            let hash = rank(entry.objectid.get(), entry.offset.get());
+            if hash == value {
+                return Err(WriteError::Unsupported);
+            }
+            if hash < value {
+                break;
+            }
+            index += REFERENCE;
+        }
+        header.refs = (header.refs.get() + 1).into();
+        let entry = ExtentDataRef {
+            root: FS_TREE_OBJECTID.into(),
+            objectid: inode.into(),
+            offset: offset.into(),
+            count: 1.into(),
+        };
+        Ok([
+            header.as_bytes(),
+            &refs[..index],
+            &[ExtentInlineRefType::ExtentDataRef as u8],
+            entry.as_bytes(),
+            &refs[index..],
+        ]
+        .concat())
+    }
+
+    /// Drops one direct reference. Only the final removal permits retirement
+    /// of the physical allocation and its checksum range.
+    pub(super) fn release(
+        &mut self,
+        addr: Logical,
+        len: u64,
+        inode: u64,
+        offset: u64,
+    ) -> Result<bool> {
+        let key = (addr.0, KeyType::ExtentItem as u8, len);
+        let item = self.extents.get_mut(&key).ok_or(Error::Corrupt)?;
+        let (mut header, refs) = ExtentItem::read_from_prefix(item).map_err(|_| Error::Corrupt)?;
+        let mut found = None;
+        for (index, bytes) in references(refs, header.refs.get())?.iter().enumerate() {
+            let entry = reference(bytes)?;
+            if entry.objectid.get() == inode && entry.offset.get() == offset {
+                found = Some(size_of::<ExtentItem>() + index * REFERENCE);
+                break;
+            }
+        }
+        let start = found.ok_or(Error::Corrupt)?;
+        if header.refs.get() == 1 {
+            self.extents.remove(&key);
+            return Ok(true);
+        }
+        header.refs = header
+            .refs
+            .get()
+            .checked_sub(1)
+            .ok_or(Error::Corrupt)?
+            .into();
+        item[..size_of::<ExtentItem>()].copy_from_slice(header.as_bytes());
+        item.drain(start..start + REFERENCE);
+        Ok(false)
+    }
+}
+
+impl Transaction {
+    /// Shares a regular file's data with a distinct, empty regular file.
+    /// Holes remain holes. Inline bytes are copied into the destination inode's
+    /// tree records. Other data and checksums stay at their original addresses.
+    /// Names, ownership, mode and attributes are not copied. Later writes to
+    /// either file are private, including within the same transaction.
+    ///
+    /// # Errors
+    /// Rejects stale, identical or protected handles, nonempty destinations,
+    /// pending data edits on either file, unwritten extents and unsupported
+    /// reference layouts. Failure leaves all earlier edits intact.
+    pub fn clone_file(&mut self, source: InodeId, destination: InodeId) -> Result<()> {
+        let source_meta = self.writable_file(source)?;
+        let dest_meta = self.writable_file(destination)?;
+        let src = self.number(source)?;
+        let dst = self.number(destination)?;
+        if src == dst {
+            return Err(WriteError::InvalidInput);
+        }
+        if self.edits.contains_key(&src)
+            || self.edits.contains_key(&dst)
+            || dest_meta.size != 0
+            || dest_meta.allocated != 0
+        {
+            return Err(WriteError::Unsupported);
+        }
+        let key = |number, offset| (number, KeyType::ExtentData as u8, offset);
+        if self
+            .catalog
+            .files
+            .range(key(dst, 0)..=key(dst, u64::MAX))
+            .next()
+            .is_some()
+        {
+            return Err(WriteError::Unsupported);
+        }
+        let mut files = Records::new();
+        let mut refs = Records::new();
+        for (&(_, _, offset), bytes) in self.catalog.files.range(key(src, 0)..=key(src, u64::MAX)) {
+            let (header, _) =
+                FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+            match header.extent_type {
+                FileExtentType::Prealloc => return Err(WriteError::Unsupported),
+                FileExtentType::Inline => (),
+                FileExtentType::Regular => {
+                    let item =
+                        FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+                    let addr = Logical(item.disk_bytenr.get());
+                    let len = item.disk_num_bytes.get();
+                    if addr.0 != 0 {
+                        let updated = self.catalog.allocation.shared(addr, len, dst, offset)?;
+                        if refs
+                            .insert((addr.0, KeyType::ExtentItem as u8, len), updated)
+                            .is_some()
+                        {
+                            return Err(WriteError::Unsupported);
+                        }
+                    }
+                }
+            }
+            files.insert(key(dst, offset), bytes.clone());
+        }
+        self.check_items(files.len())?;
+        let mut inode = self.catalog.editable(dst)?;
+        touch(&mut inode, now()?, self.catalog.generation() + 1)?;
+        inode.size = source_meta.size.into();
+        inode.nbytes = source_meta.allocated.into();
+        self.catalog.allocation.extents.extend(refs);
+        self.catalog.files.extend(files);
+        self.catalog.save(dst, inode);
+        Ok(())
+    }
+}

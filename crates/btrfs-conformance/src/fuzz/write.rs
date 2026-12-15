@@ -7,7 +7,7 @@ use std::{
 
 use btrfs_conformance::Result;
 use btrfs_driver::{Error, InodeId, Transaction, Volume};
-use rustix::fs::{FallocateFlags, fallocate};
+use rustix::fs::{FallocateFlags, fallocate, ioctl_ficlone};
 
 use super::Rng;
 
@@ -119,9 +119,34 @@ impl Edit {
     }
 }
 
+/// Start with shared allocations so the random edits exercise first writes
+/// through either name. Keep a third, untouched copy for the final remount.
+async fn clones(image: &Path, oracle: &Path, seed: u64) -> Result<()> {
+    let data = Edit::payload(256 << 10, seed);
+    let mut tx = Transaction::open_image(image).await?;
+    let root = tx.base().root();
+    let source = tx.create_file(root, b"file-00", 0, 0, 0o644).await?;
+    tx.write(source, 0, &data).await?;
+    tx.commit().await?;
+    fs::write(oracle.join("file-00"), data)?;
+    let original = File::open(oracle.join("file-00"))?;
+    let mut tx = Transaction::open_image(image).await?;
+    let root = tx.base().root();
+    let source = tx.lookup(root, b"file-00")?;
+    for name in ["file-01", "unchanged"] {
+        let target = tx.create_file(root, name.as_bytes(), 0, 0, 0o644).await?;
+        tx.clone_file(source, target)?;
+        let copy = File::create_new(oracle.join(name))?;
+        ioctl_ficlone(&copy, &original)?;
+    }
+    tx.commit().await?;
+    compare(image, oracle).await
+}
+
 /// Apply each committed batch through independent Linux filesystem calls on a
 /// different Btrfs filesystem. Aborted batches must leave no observable trace.
 pub(super) async fn run(image: &Path, oracle: &Path, seed: u64, steps: usize) -> Result<()> {
+    clones(image, oracle, seed).await?;
     let mut rng = Rng(seed);
     let mut step = 0;
     let mut batches = 0;

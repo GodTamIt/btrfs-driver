@@ -519,6 +519,29 @@ impl Mount {
             .await
     }
 
+    /// Clones a complete file into an empty file and returns its length. The
+    /// source must fit within `limit` bytes at the time of the commit.
+    ///
+    /// # Errors
+    /// Returns [`WriteError::Unsupported`] if only a partial copy would fit.
+    /// See [`Transaction::clone_file`] and [`Transaction::commit`].
+    pub async fn clone_file(
+        &self,
+        source: InodeId,
+        destination: InodeId,
+        limit: u64,
+    ) -> std::result::Result<u64, WriteError> {
+        self.change(async |tx| {
+            let size = tx.metadata(source)?.size;
+            if size > limit {
+                return Err(WriteError::Unsupported);
+            }
+            tx.clone_file(source, destination)?;
+            Ok(size)
+        })
+        .await
+    }
+
     /// Removes a file or symlink name. The last removal invalidates the handle.
     ///
     /// # Errors

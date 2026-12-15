@@ -59,7 +59,9 @@ The guest formats two independent filesystems. The Rust writer edits a regular
 file in the initramfs. Linux mounts a separate virtual disk read-write. Both
 profiles group edits into batches of up to 12 operations.
 
-- `fuzz-write` creates and edits files across 16 names. The trace includes
+- `fuzz-write` starts with two clones of one file using `FICLONE` on Linux
+  and `Transaction::clone_file` on the driver. One clone remains untouched.
+  The trace creates and edits files across 16 names and includes
   overwrites, sparse extension, truncation, preallocation with and without
   `KEEP_SIZE`, hole punching, zero-length writes and aborts. Offsets
   and lengths sample inline, sector and stripe boundaries.

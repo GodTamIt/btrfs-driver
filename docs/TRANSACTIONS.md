@@ -121,7 +121,23 @@ Mounted and offline edits honor `COMPRESS` on regular files. An explicit
 the writer prefers Zstandard, then LZO, then zlib. Zstandard and LZO require
 the corresponding filesystem feature to be enabled already. Runs that cannot
 save a full sector stay uncompressed. New inline items are uncompressed.
-Each edited compressed extent must be a complete, unshared allocation.
+Each edited compressed extent must refer to a complete allocation.
+
+## Reflinks
+
+Use `tx.clone_file(source, destination)` to clone file data into an empty
+regular file with no reservations. Neither endpoint may have pending data
+edits. The operation copies inline records and shares stored extents, including
+compressed data. It does not copy the owner, permissions, timestamps or
+attributes. A subsequent write through either inode is private. Removing
+one reference leaves the others and their checksums in place.
+
+Use a source without unwritten extents. Both files must be eligible for
+writes. Only whole extents with up to 16 inline direct references in the
+same filesystem tree are supported. Partial references, keyed backreferences,
+hash collisions and repeated references to one allocation within the clone
+source are not supported. FUSE accepts `copy_file_range` for complete copies
+at offset zero into empty files, not the `FICLONE` ioctl.
 
 ## Stage namespace changes
 
@@ -164,7 +180,7 @@ applies the caller's umask only when there is no template.
 - Supply a device or image exactly the size of the formatted member, with at
   least two matching valid superblocks. A pending log prevents opening.
 - Use a clean top-level filesystem without snapshots, additional subvolumes,
-  shared data extents, quotas or relocation in progress. Require skinny
+  quotas or relocation in progress. Require skinny
   metadata, an extent-based valid free space tree and SINGLE or DUP chunks.
   The block group index can be separate or part of the extent tree.
 - The chunk tree must fit one leaf. The other trees can have one internal
@@ -185,7 +201,7 @@ applies the caller's umask only when there is no template.
   directory indexes and ordinary inode references. Extended inode references
   and noncanonical index layouts are unsupported.
 - Protected inodes, set-ID files, invalid default ACLs, preallocation
-  without `NO_HOLES`, and shared or sliced extents prevent the corresponding
+  without `NO_HOLES`, shared preallocation and sliced extents prevent the corresponding
   edits or writable open. Access ACLs change only on explicit ACL or mode edits.
 
 ## Publication and failures

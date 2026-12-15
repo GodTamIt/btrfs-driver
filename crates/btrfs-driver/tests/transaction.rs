@@ -49,6 +49,59 @@ fn check(image: &Path) {
 }
 
 #[tokio::test]
+async fn reflinks_keep_shared_checksums_until_the_last_reference() {
+    let (_dir, image) = fixture(&[]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let source = tx.lookup(root, b"large").unwrap();
+    for name in [b"copy-a", b"copy-b", b"copy-c"] {
+        let file = tx.create_file(root, name, 21, 22, 0o600).await.unwrap();
+        tx.clone_file(source, file).unwrap();
+        let mut bytes = [0; 8];
+        assert_eq!(tx.read(file, 4093, &mut bytes).await, Ok(8));
+        assert_eq!(bytes, [7; 8]);
+        if name == b"copy-c" {
+            tx.write(file, 0, &vec![9; 20000]).await.unwrap();
+        }
+    }
+    tx.commit().await.unwrap();
+    check(&image);
+    let tree = Command::new("btrfs")
+        .args(["inspect-internal", "dump-tree", "-t", "extent"])
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(tree.status.success());
+    assert!(
+        String::from_utf8_lossy(&tree.stdout)
+            .lines()
+            .any(|line| line.contains("refs 3 gen") && line.contains("DATA"))
+    );
+
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    tx.unlink(root, b"large").unwrap();
+    let a = tx.lookup(root, b"copy-a").unwrap();
+    tx.write(a, 4095, b"abc").await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    for (name, middle) in [
+        (b"copy-a", *b"abc"),
+        (b"copy-b", [7; 3]),
+        (b"copy-c", [9; 3]),
+    ] {
+        let id = tx.lookup(root, name).unwrap();
+        assert_eq!(tx.base().read_bytes(id, 4095, 3).await.unwrap()[..], middle);
+        assert_eq!(tx.metadata(id).unwrap().uid, 21);
+    }
+    tx.unlink(root, b"copy-b").unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+}
+
+#[tokio::test]
 async fn compound_metadata_updates_preserve_acl_entries_and_explicit_mtime() {
     let (_dir, image) = fixture(&[]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

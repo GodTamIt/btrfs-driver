@@ -80,7 +80,9 @@ instead of applying the process umask twice. Security labels and set-ID bits
 cannot be changed.
 
 Create files, directories, hard links to regular files and Unix symbolic
-links. Rename within or between directories, replace compatible entries,
+links. `copy_file_range` can [clone a whole file](../../docs/TRANSACTIONS.md#reflinks)
+into an empty file. Partial copies and `FICLONE` are unsupported.
+Rename within or between directories, replace compatible entries,
 unlink files and remove empty directories. The driver accepts `RENAME_NOREPLACE`
 but not exchange or whiteout. Removing or replacing the last name of an open
 file or directory returns `EBUSY`; close it before retrying. A directory
