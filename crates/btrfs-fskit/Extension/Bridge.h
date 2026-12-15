@@ -11,7 +11,8 @@ typedef enum {
     BTRFS_OK, BTRFS_IO, BTRFS_CORRUPT, BTRFS_UNSUPPORTED, BTRFS_NOT_FOUND,
     BTRFS_NOT_DIRECTORY, BTRFS_IS_DIRECTORY, BTRFS_END, BTRFS_BAD_COOKIE,
     BTRFS_NO_ATTRIBUTE, BTRFS_PERMISSION_DENIED, BTRFS_INVALID_OPTION,
-    BTRFS_READ_ONLY, BTRFS_NO_SPACE, BTRFS_EXISTS, BTRFS_NOT_EMPTY
+    BTRFS_READ_ONLY, BTRFS_NO_SPACE, BTRFS_EXISTS, BTRFS_NOT_EMPTY,
+    BTRFS_BUSY, BTRFS_TOO_MANY_LINKS
 } BtrfsStatus;
 
 typedef struct {
@@ -30,7 +31,7 @@ typedef struct {
 } BtrfsTimestamp;
 
 typedef struct {
-    uint64_t size;
+    uint64_t size, parent; // Zero when no unique known parent is available.
     BtrfsTimestamp accessed, modified, changed, created;
     uint32_t mode, uid, gid, nlink;
     BtrfsKind kind;
@@ -55,6 +56,7 @@ typedef struct {
     uint64_t inode;
     const void *_Nullable name;
     size_t name_len;
+    BtrfsKind kind;
 } BtrfsEntry;
 
 // Fill exactly length bytes synchronously; never retain the buffer. One worker
@@ -89,7 +91,6 @@ BtrfsStatus btrfs_fskit_open_writable(void *_Nonnull context, BtrfsRead _Nonnull
                                       BtrfsRelease _Nonnull release, uint64_t bytes,
                                       uint32_t sector, BtrfsInfo *_Nonnull out);
 void btrfs_fskit_close(BtrfsVolume *_Nonnull volume);
-BtrfsStatus btrfs_fskit_check_read(const BtrfsVolume *_Nonnull volume, uint64_t inode);
 BtrfsStatus btrfs_fskit_check_write(const BtrfsVolume *_Nonnull volume, uint64_t inode);
 // Metadata always contains on-disk Unix ownership and mode, not FSKit attributes.
 BtrfsStatus btrfs_fskit_metadata(const BtrfsVolume *_Nonnull volume, uint64_t inode,
@@ -97,14 +98,23 @@ BtrfsStatus btrfs_fskit_metadata(const BtrfsVolume *_Nonnull volume, uint64_t in
 BtrfsStatus btrfs_fskit_lookup(const BtrfsVolume *_Nonnull volume, uint64_t parent,
                                 const void *_Nonnull name, size_t length, uint64_t *_Nonnull out);
 
-// Each successful entries call returns an immutable snapshot independent of
-// the volume. Concurrent entry calls borrow names from it. Free it once, after
-// all calls have returned and the caller has copied the names it needs.
+// An open grants access until a close with no retained modes. Reclaim releases
+// cached directory listings, not access retained by an open or mapping.
+BtrfsStatus btrfs_fskit_open_item(const BtrfsVolume *_Nonnull volume, uint64_t inode,
+                                   bool read, bool write);
+BtrfsStatus btrfs_fskit_close_item(const BtrfsVolume *_Nonnull volume, uint64_t inode,
+                                    bool retained);
+void btrfs_fskit_reclaim(const BtrfsVolume *_Nonnull volume, uint64_t inode);
+
+// A zero resume verifier starts or rewinds. Otherwise resume that exact listing.
+// Each successful call returns an immutable snapshot including both dots. Free it
+// once after all entry calls have returned and all borrowed names are copied.
 BtrfsStatus btrfs_fskit_entries(const BtrfsVolume *_Nonnull volume, uint64_t parent,
-                                 bool dots, BtrfsDirectory *_Nullable *_Nonnull out);
+                                 uint64_t resume, uint64_t *_Nonnull verifier,
+                                 const BtrfsDirectory *_Nullable *_Nonnull out);
 BtrfsStatus btrfs_fskit_entry(const BtrfsDirectory *_Nonnull directory, uint64_t index,
                                BtrfsEntry *_Nonnull out);
-void btrfs_fskit_free_entries(BtrfsDirectory *_Nonnull directory);
+void btrfs_fskit_free_entries(const BtrfsDirectory *_Nonnull directory);
 
 // Return each successful result, even an empty one, unchanged to free_bytes
 // exactly once. Only list_xattrs uses NUL delimiters, one after each name.
@@ -122,6 +132,18 @@ BtrfsStatus btrfs_fskit_read(const BtrfsVolume *_Nonnull volume, uint64_t inode,
 
 // Mutations borrow their inputs only until return, publish synchronously and
 // reject handles from read-only opens. Attribute changes publish together.
+// Names are raw components. Only symlinks take a target. Removal and rename
+// check the expected inode of each named object. A null over forbids replacement.
+BtrfsStatus btrfs_fskit_create(const BtrfsVolume *_Nonnull volume, uint64_t parent,
+                               BtrfsBytes name, BtrfsKind kind, const BtrfsSetAttributes *_Nonnull attrs,
+                               const BtrfsBytes *_Nullable target, uint64_t *_Nonnull out);
+BtrfsStatus btrfs_fskit_link(const BtrfsVolume *_Nonnull volume, uint64_t inode,
+                             uint64_t parent, BtrfsBytes name);
+BtrfsStatus btrfs_fskit_remove(const BtrfsVolume *_Nonnull volume, uint64_t inode,
+                               uint64_t parent, BtrfsBytes name);
+BtrfsStatus btrfs_fskit_rename(const BtrfsVolume *_Nonnull volume, uint64_t inode,
+                               uint64_t parent, BtrfsBytes name, uint64_t destination,
+                               BtrfsBytes new_name, const uint64_t *_Nullable over);
 BtrfsStatus btrfs_fskit_write(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                                uint64_t offset, const void *_Nonnull buffer, size_t length,
                                size_t *_Nonnull out);

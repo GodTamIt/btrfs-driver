@@ -15,6 +15,9 @@ use btrfs_driver::{
 };
 use futures_lite::future::block_on;
 
+mod namespace;
+use namespace::Session;
+
 type Read = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> bool;
 type Write = unsafe extern "C" fn(*mut c_void, u64, *const u8, usize) -> bool;
 type Flush = unsafe extern "C" fn(*mut c_void) -> bool;
@@ -215,6 +218,8 @@ enum Status {
     NoSpace,
     Exists,
     NotEmpty,
+    Busy,
+    TooManyLinks,
 }
 
 impl From<WriteError> for Status {
@@ -248,7 +253,7 @@ impl From<Error> for Status {
 #[repr(C)]
 #[derive(Default)]
 struct Info {
-    handle: *mut Mount,
+    handle: *mut Session,
     root: u64,
     total_bytes: u64,
     uuid: [u8; 16],
@@ -257,12 +262,22 @@ struct Info {
 }
 
 #[repr(C)]
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum ItemKind {
     #[default]
     File,
     Directory,
     Symlink,
+}
+
+impl From<Kind> for ItemKind {
+    fn from(kind: Kind) -> Self {
+        match kind {
+            Kind::File | Kind::Special(_) => Self::File,
+            Kind::Directory => Self::Directory,
+            Kind::Symlink => Self::Symlink,
+        }
+    }
 }
 
 #[repr(C)]
@@ -324,6 +339,7 @@ impl From<&Changes> for SetAttributes {
 #[derive(Debug, Default, PartialEq)]
 struct Metadata {
     size: u64,
+    parent: u64,
     accessed: Timestamp,
     modified: Timestamp,
     changed: Timestamp,
@@ -340,6 +356,7 @@ impl From<btrfs_driver::Metadata> for Metadata {
     fn from(metadata: btrfs_driver::Metadata) -> Self {
         Self {
             size: metadata.size,
+            parent: 0,
             accessed: metadata.accessed.into(),
             modified: metadata.modified.into(),
             changed: metadata.changed.into(),
@@ -348,20 +365,10 @@ impl From<btrfs_driver::Metadata> for Metadata {
             uid: metadata.uid,
             gid: metadata.gid,
             nlink: metadata.nlink,
-            kind: match metadata.kind {
-                Kind::File | Kind::Special(_) => ItemKind::File,
-                Kind::Directory => ItemKind::Directory,
-                Kind::Symlink => ItemKind::Symlink,
-            },
+            kind: metadata.kind.into(),
             has_created: metadata.created.is_some(),
         }
     }
-}
-
-/// Owns the names shared by concurrent and resumed enumerations of a directory.
-struct Directory {
-    entries: Vec<btrfs_driver::Entry>,
-    dots: Option<[InodeId; 2]>,
 }
 
 #[repr(C)]
@@ -370,6 +377,7 @@ struct Entry {
     inode: u64,
     name: *const u8,
     name_len: usize,
+    kind: ItemKind,
 }
 
 /// Borrowed bytes on input. Outputs own a boxed slice until `btrfs_fskit_free_bytes`.
@@ -511,21 +519,22 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
 
 impl From<Mount> for Info {
     fn from(volume: Mount) -> Self {
-        let volume = Box::new(volume);
+        let session = Box::new(Session::new(volume));
+        let volume = &session.mount;
         Self {
             root: volume.root().0,
             total_bytes: volume.total_bytes(),
             uuid: volume.uuid(),
             label: volume.label().as_ptr(),
             label_len: volume.label().len(),
-            handle: Box::into_raw(volume),
+            handle: Box::into_raw(session),
         }
     }
 }
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h close symbol.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn btrfs_fskit_close(handle: *mut Mount) {
+unsafe extern "C" fn btrfs_fskit_close(handle: *mut Session) {
     // SAFETY: Swift returns the Box::into_raw handle once from deinit, after
     // its last operation and all uses of the borrowed label.
     drop(unsafe { Box::from_raw(handle) });
@@ -533,32 +542,23 @@ unsafe extern "C" fn btrfs_fskit_close(handle: *mut Mount) {
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h metadata symbol.
 #[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_metadata(volume: &Mount, inode: u64, out: &mut Metadata) -> Status {
-    match block_on(volume.metadata(InodeId(inode))) {
+extern "C" fn btrfs_fskit_metadata(volume: &Session, inode: u64, out: &mut Metadata) -> Status {
+    match volume.metadata(InodeId(inode)) {
         Ok(metadata) => {
-            *out = metadata.into();
+            *out = metadata;
             Status::Ok
         }
-        Err(error) => error.into(),
-    }
-}
-
-// SAFETY: This is the sole definition of the namespaced Bridge.h check_read symbol.
-#[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_check_read(volume: &Mount, inode: u64) -> Status {
-    match block_on(volume.check_read(InodeId(inode))) {
-        Ok(()) => Status::Ok,
-        Err(error) => error.into(),
+        Err(error) => error,
     }
 }
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h check_write symbol.
 #[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_check_write(volume: &Mount, inode: u64) -> Status {
-    if !volume.is_writable() {
+extern "C" fn btrfs_fskit_check_write(volume: &Session, inode: u64) -> Status {
+    if !volume.mount.is_writable() {
         return Status::ReadOnly;
     }
-    match block_on(volume.check_write(InodeId(inode))) {
+    match block_on(volume.mount.check_write(InodeId(inode))) {
         Ok(()) => Status::Ok,
         Err(error) => error.into(),
     }
@@ -567,7 +567,7 @@ extern "C" fn btrfs_fskit_check_write(volume: &Mount, inode: u64) -> Status {
 // SAFETY: This is the sole definition of the namespaced Bridge.h lookup symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_lookup(
-    volume: &Mount,
+    volume: &Session,
     parent: u64,
     name: *const u8,
     length: usize,
@@ -576,79 +576,19 @@ unsafe extern "C" fn btrfs_fskit_lookup(
     // SAFETY: Swift passes a non-null Data.withUnsafeBytes borrow of exactly
     // length bytes, separate from out and valid until lookup returns.
     let name = unsafe { slice::from_raw_parts(name, length) };
-    match block_on(volume.lookup(InodeId(parent), name)) {
+    match volume.lookup(InodeId(parent), name) {
         Ok(id) => {
             *out = id.0;
             Status::Ok
         }
-        Err(error) => error.into(),
+        Err(error) => error,
     }
-}
-
-// SAFETY: This is the sole definition of the namespaced Bridge.h entries symbol.
-#[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_entries(
-    volume: &Mount,
-    parent: u64,
-    dots: bool,
-    out: &mut *mut Directory,
-) -> Status {
-    let parent = InodeId(parent);
-    let entries = match block_on(volume.entries(parent)) {
-        Ok(entries) => entries,
-        Err(error) => return error.into(),
-    };
-    let dots = if dots {
-        match block_on(volume.lookup(parent, b"..")) {
-            Ok(id) => Some([parent, id]),
-            Err(error) => return error.into(),
-        }
-    } else {
-        None
-    };
-    *out = Box::into_raw(Box::new(Directory { entries, dots }));
-    Status::Ok
-}
-
-// SAFETY: This is the sole definition of the namespaced Bridge.h free_entries symbol.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn btrfs_fskit_free_entries(directory: *mut Directory) {
-    // SAFETY: Swift returns the snapshot once, after copying the names it uses.
-    drop(unsafe { Box::from_raw(directory) });
-}
-
-/// Cookies are positions in the immutable directory, including the optional
-/// dot entries that FSKit requires only for enumeration without attributes.
-// SAFETY: This is the sole definition of the namespaced Bridge.h entry symbol.
-#[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_entry(directory: &Directory, index: u64, out: &mut Entry) -> Status {
-    let index = index as usize;
-    let (id, name) = match (directory.dots, index) {
-        (Some([id, _]), 0) => (id, b".".as_slice()),
-        (Some([_, id]), 1) => (id, b"..".as_slice()),
-        (dots, index) => {
-            let index = index - if dots.is_some() { 2 } else { 0 };
-            if index == directory.entries.len() {
-                return Status::End;
-            }
-            let Some(entry) = directory.entries.get(index) else {
-                return Status::BadCookie;
-            };
-            (entry.id, entry.name.as_slice())
-        }
-    };
-    *out = Entry {
-        inode: id.0,
-        name: name.as_ptr(),
-        name_len: name.len(),
-    };
-    Status::Ok
 }
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h read_link symbol.
 #[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_read_link(volume: &Mount, inode: u64, out: &mut Bytes) -> Status {
-    match block_on(volume.read_link(InodeId(inode))) {
+extern "C" fn btrfs_fskit_read_link(volume: &Session, inode: u64, out: &mut Bytes) -> Status {
+    match block_on(volume.mount.read_link(InodeId(inode))) {
         Ok(target) => {
             *out = target.into();
             Status::Ok
@@ -660,7 +600,7 @@ extern "C" fn btrfs_fskit_read_link(volume: &Mount, inode: u64, out: &mut Bytes)
 // SAFETY: This is the sole definition of the namespaced Bridge.h get_xattr symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_get_xattr(
-    volume: &Mount,
+    volume: &Session,
     inode: u64,
     name: *const u8,
     length: usize,
@@ -668,7 +608,7 @@ unsafe extern "C" fn btrfs_fskit_get_xattr(
 ) -> Status {
     // SAFETY: Swift borrows length bytes from the name's Data until return.
     let name = unsafe { slice::from_raw_parts(name, length) };
-    match block_on(volume.get_xattr(InodeId(inode), name)) {
+    match block_on(volume.mount.get_xattr(InodeId(inode), name)) {
         Ok(Some(value)) => {
             *out = value.into();
             Status::Ok
@@ -680,8 +620,8 @@ unsafe extern "C" fn btrfs_fskit_get_xattr(
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h list_xattrs symbol.
 #[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_list_xattrs(volume: &Mount, inode: u64, out: &mut Bytes) -> Status {
-    let names = match block_on(volume.list_xattrs(InodeId(inode))) {
+extern "C" fn btrfs_fskit_list_xattrs(volume: &Session, inode: u64, out: &mut Bytes) -> Status {
+    let names = match block_on(volume.mount.list_xattrs(InodeId(inode))) {
         Ok(names) => names,
         Err(error) => return error.into(),
     };
@@ -705,7 +645,7 @@ unsafe extern "C" fn btrfs_fskit_free_bytes(bytes: Bytes) {
 // SAFETY: This is the sole definition of the namespaced Bridge.h read symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_read(
-    volume: &Mount,
+    volume: &Session,
     inode: u64,
     offset: u64,
     buffer: *mut u8,
@@ -719,7 +659,7 @@ unsafe extern "C" fn btrfs_fskit_read(
         buffer.write_bytes(0, length);
         slice::from_raw_parts_mut(buffer, length)
     };
-    match block_on(volume.read(InodeId(inode), offset, buf)) {
+    match block_on(volume.mount.read(InodeId(inode), offset, buf)) {
         Ok(count) => {
             *out = count;
             Status::Ok
@@ -731,19 +671,23 @@ unsafe extern "C" fn btrfs_fskit_read(
 // SAFETY: This is the sole definition of the namespaced Bridge.h write symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_write(
-    volume: &Mount,
+    volume: &Session,
     inode: u64,
     offset: u64,
     buffer: *const u8,
     length: usize,
     out: &mut usize,
 ) -> Status {
-    if !volume.is_writable() {
+    if !volume.mount.is_writable() {
         return Status::ReadOnly;
     }
     // SAFETY: Swift lends length initialized bytes, separate from out, until return.
     let bytes = unsafe { slice::from_raw_parts(buffer, length) };
-    match block_on(volume.write(InodeId(inode), WritePosition::Offset(offset), bytes)) {
+    match block_on(
+        volume
+            .mount
+            .write(InodeId(inode), WritePosition::Offset(offset), bytes),
+    ) {
         Ok(count) => {
             *out = count;
             Status::Ok
@@ -754,15 +698,19 @@ unsafe extern "C" fn btrfs_fskit_write(
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h set_attributes symbol.
 #[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_set_attributes(volume: &Mount, inode: u64, changes: &Changes) -> Status {
-    if !volume.is_writable() {
+extern "C" fn btrfs_fskit_set_attributes(
+    volume: &Session,
+    inode: u64,
+    changes: &Changes,
+) -> Status {
+    if !volume.mount.is_writable() {
         return Status::ReadOnly;
     }
     let attrs = SetAttributes::from(changes);
     if attrs == SetAttributes::default() {
         return Status::Unsupported;
     }
-    match block_on(volume.set_attributes(InodeId(inode), attrs)) {
+    match block_on(volume.mount.set_attributes(InodeId(inode), attrs)) {
         Ok(()) => Status::Ok,
         Err(error) => error.into(),
     }
@@ -776,14 +724,14 @@ const XATTR_DELETE: u32 = 3;
 // SAFETY: This is the sole definition of the namespaced Bridge.h set_xattr symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_set_xattr(
-    volume: &Mount,
+    volume: &Session,
     inode: u64,
     name: *const u8,
     length: usize,
     value: Option<&Bytes>,
     policy: u32,
 ) -> Status {
-    if !volume.is_writable() {
+    if !volume.mount.is_writable() {
         return Status::ReadOnly;
     }
     // SAFETY: Swift lends the name's initialized bytes until return.
@@ -793,7 +741,7 @@ unsafe extern "C" fn btrfs_fskit_set_xattr(
     }
     let id = InodeId(inode);
     let result = match value {
-        None if policy == XATTR_DELETE => block_on(volume.remove_xattr(id, name)),
+        None if policy == XATTR_DELETE => block_on(volume.mount.remove_xattr(id, name)),
         None => return Status::InvalidOption,
         Some(value) => {
             let mode = match policy {
@@ -810,7 +758,7 @@ unsafe extern "C" fn btrfs_fskit_set_xattr(
                 // SAFETY: A nonempty Data borrow covers length bytes until return.
                 unsafe { slice::from_raw_parts(value.data, value.length) }
             };
-            block_on(volume.set_xattr(id, name, bytes, mode))
+            block_on(volume.mount.set_xattr(id, name, bytes, mode))
         }
     };
     match result {
@@ -822,14 +770,14 @@ unsafe extern "C" fn btrfs_fskit_set_xattr(
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h available_bytes symbol.
 #[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_available_bytes(volume: &Mount) -> u64 {
-    volume.available_data_bytes()
+extern "C" fn btrfs_fskit_available_bytes(volume: &Session) -> u64 {
+    volume.mount.available_data_bytes()
 }
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h sync symbol.
 #[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_sync(volume: &Mount) -> Status {
-    match block_on(volume.sync()) {
+extern "C" fn btrfs_fskit_sync(volume: &Session) -> Status {
+    match block_on(volume.mount.sync()) {
         Ok(()) => Status::Ok,
         Err(error) => error.into(),
     }
@@ -841,7 +789,7 @@ mod tests {
 
     use futures_lite::future::poll_once;
 
-    use super::*;
+    use super::{namespace::*, *};
 
     #[test]
     fn symlink_metadata_preserves_signed_times_and_optional_birth_time() {
@@ -897,37 +845,6 @@ mod tests {
                 ..SetAttributes::default()
             }
         );
-    }
-
-    #[test]
-    fn directory_names_survive_seeking_to_other_cookies() {
-        let mut directory = Directory {
-            entries: vec![btrfs_driver::Entry {
-                id: InodeId(300),
-                name: b"\xffchild".to_vec(),
-            }],
-            dots: Some([InodeId(299), InodeId(256)]),
-        };
-        let mut child = Entry::default();
-        assert_eq!(btrfs_fskit_entry(&directory, 2, &mut child), Status::Ok);
-        assert_eq!(child.inode, 300);
-        let mut entry = Entry::default();
-        assert_eq!(btrfs_fskit_entry(&directory, 1, &mut entry), Status::Ok);
-        assert_eq!(entry.inode, 256);
-        assert_eq!(btrfs_fskit_entry(&directory, 0, &mut entry), Status::Ok);
-        assert_eq!(entry.inode, 299);
-        assert_eq!(btrfs_fskit_entry(&directory, 3, &mut entry), Status::End);
-        assert_eq!(
-            btrfs_fskit_entry(&directory, u64::MAX, &mut entry),
-            Status::BadCookie
-        );
-        // SAFETY: The snapshot still owns the name from the first call.
-        let name = unsafe { slice::from_raw_parts(child.name, child.name_len) };
-        assert_eq!(name, b"\xffchild");
-        directory.dots = None;
-        assert_eq!(btrfs_fskit_entry(&directory, 0, &mut entry), Status::Ok);
-        assert_eq!(entry.inode, child.inode);
-        assert_eq!(btrfs_fskit_entry(&directory, 1, &mut entry), Status::End);
     }
 
     #[test]
@@ -1102,14 +1019,14 @@ mod tests {
         released.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
-    fn metadata(volume: &Mount, inode: u64) -> Metadata {
+    fn metadata(volume: &Session, inode: u64) -> Metadata {
         let mut attrs = Metadata::default();
         assert_eq!(btrfs_fskit_metadata(volume, inode, &mut attrs), Status::Ok);
         attrs
     }
 
     fn set_xattr(
-        volume: &Mount,
+        volume: &Session,
         inode: u64,
         name: &[u8],
         value: Option<&[u8]>,
@@ -1136,7 +1053,7 @@ mod tests {
         }
     }
 
-    fn check_xattr(volume: &Mount, inode: u64, name: &[u8], expected: &[u8]) {
+    fn check_xattr(volume: &Session, inode: u64, name: &[u8], expected: &[u8]) {
         let mut value = Bytes::default();
         // SAFETY: The borrowed name is separate from the value output.
         let status =
@@ -1149,7 +1066,7 @@ mod tests {
         }
     }
 
-    fn edit_xattrs(volume: &Mount, inode: u64) {
+    fn edit_xattrs(volume: &Session, inode: u64) {
         let name = b"user.\xff";
         let set = |policy, value: Option<&[u8]>| set_xattr(volume, inode, name, value, policy);
         assert_eq!(set(XATTR_REPLACE, Some(b"")), Status::NoAttribute);
@@ -1202,7 +1119,7 @@ mod tests {
         has_gid: true,
     };
 
-    fn edit_attributes(volume: &Mount, inode: u64) {
+    fn edit_attributes(volume: &Session, inode: u64) {
         let before = metadata(volume, inode);
         let reject = |changes, expected| {
             assert_eq!(
@@ -1242,9 +1159,9 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
-    fn write_attributes_sync_and_reopen_a_private_image() {
+    mod mutations;
+
+    fn edit_image(edit: fn(&Session, u64), reopened: fn(&Session, u64)) {
         let mut source = File::open(std::env::var_os("BTRFS_FSKIT_IMAGE").unwrap()).unwrap();
         assert!(source.metadata().unwrap().is_file());
         let dir = tempfile::tempdir().unwrap();
@@ -1270,7 +1187,21 @@ mod tests {
         assert_eq!(status, Status::Ok);
         // SAFETY: This borrow ends before the sole close below.
         let volume = unsafe { &*info.handle };
-        let inode = hello(volume, info.root);
+        edit(volume, info.root);
+        assert_eq!(btrfs_fskit_sync(volume), Status::Ok);
+        // SAFETY: No call or borrow remains in progress.
+        unsafe { btrfs_fskit_close(info.handle) };
+        check_image(path.into_os_string(), c"permissive", reopened);
+    }
+
+    #[test]
+    #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+    fn write_attributes_sync_and_reopen_a_private_image() {
+        edit_image(edit_file, check_file);
+    }
+
+    fn edit_file(volume: &Session, root: u64) {
+        let inode = hello(volume, root);
         let mut count = 0;
         // SAFETY: The static input and separate count are live until return.
         let status =
@@ -1285,55 +1216,52 @@ mod tests {
             ..Changes::default()
         };
         assert_eq!(
-            btrfs_fskit_set_attributes(volume, info.root, &directory),
+            btrfs_fskit_set_attributes(volume, root, &directory),
             Status::Ok
         );
         assert_eq!(
-            set_xattr(volume, info.root, b"user.empty", Some(b""), XATTR_CREATE),
+            set_xattr(volume, root, b"user.empty", Some(b""), XATTR_CREATE),
             Status::Ok
         );
-        assert_eq!(btrfs_fskit_sync(volume), Status::Ok);
-        // SAFETY: No call or borrow remains in progress.
-        unsafe { btrfs_fskit_close(info.handle) };
-        check_image(path.into_os_string(), c"permissive", |volume, root| {
-            assert_eq!(metadata(volume, root).mode, 0o041750);
-            check_xattr(volume, root, b"user.empty", b"");
-            let inode = hello(volume, root);
-            let mut data = [0; 8];
-            let mut count = 0;
-            // SAFETY: Both outputs are exclusive and live until return.
-            let status = unsafe {
-                btrfs_fskit_read(volume, inode, 0, data.as_mut_ptr(), data.len(), &mut count)
-            };
-            assert_eq!(status, Status::Ok);
-            assert_eq!(&data[..count], b"update");
-            let attrs = metadata(volume, inode);
-            assert_eq!(attrs.size, ATTRS.size);
-            assert_eq!(attrs.mode, 0o100000 | ATTRS.mode);
-            assert_eq!((attrs.uid, attrs.gid), (ATTRS.uid, ATTRS.gid));
-            assert_eq!(attrs.accessed, ATTRS.accessed);
-            assert_eq!(attrs.modified, ATTRS.modified);
-            check_xattr(volume, inode, b"user.\xff", b"\xff\0\x80");
-            assert_eq!(
-                btrfs_fskit_set_attributes(volume, inode, &ATTRS),
-                Status::ReadOnly
-            );
-            assert_eq!(
-                set_xattr(volume, inode, b"user.\xff", None, XATTR_DELETE),
-                Status::ReadOnly
-            );
-            assert_eq!(
-                set_xattr(volume, inode, b"user.\xff", Some(b""), XATTR_SET),
-                Status::ReadOnly
-            );
-            // SAFETY: The input and output do not overlap.
-            let status =
-                unsafe { btrfs_fskit_write(volume, inode, 0, data.as_ptr(), 1, &mut count) };
-            assert_eq!(status, Status::ReadOnly);
-        });
     }
 
-    fn hello(volume: &Mount, root: u64) -> u64 {
+    fn check_file(volume: &Session, root: u64) {
+        assert_eq!(metadata(volume, root).mode, 0o041750);
+        check_xattr(volume, root, b"user.empty", b"");
+        let inode = hello(volume, root);
+        let mut data = [0; 8];
+        let mut count = 0;
+        // SAFETY: Both outputs are exclusive and live until return.
+        let status = unsafe {
+            btrfs_fskit_read(volume, inode, 0, data.as_mut_ptr(), data.len(), &mut count)
+        };
+        assert_eq!(status, Status::Ok);
+        assert_eq!(&data[..count], b"update");
+        let attrs = metadata(volume, inode);
+        assert_eq!(attrs.size, ATTRS.size);
+        assert_eq!(attrs.mode, 0o100000 | ATTRS.mode);
+        assert_eq!((attrs.uid, attrs.gid), (ATTRS.uid, ATTRS.gid));
+        assert_eq!(attrs.accessed, ATTRS.accessed);
+        assert_eq!(attrs.modified, ATTRS.modified);
+        check_xattr(volume, inode, b"user.\xff", b"\xff\0\x80");
+        assert_eq!(
+            btrfs_fskit_set_attributes(volume, inode, &ATTRS),
+            Status::ReadOnly
+        );
+        assert_eq!(
+            set_xattr(volume, inode, b"user.\xff", None, XATTR_DELETE),
+            Status::ReadOnly
+        );
+        assert_eq!(
+            set_xattr(volume, inode, b"user.\xff", Some(b""), XATTR_SET),
+            Status::ReadOnly
+        );
+        // SAFETY: The input and output do not overlap.
+        let status = unsafe { btrfs_fskit_write(volume, inode, 0, data.as_ptr(), 1, &mut count) };
+        assert_eq!(status, Status::ReadOnly);
+    }
+
+    fn hello(volume: &Session, root: u64) -> u64 {
         let mut parent = root;
         for name in [b"docs".as_slice(), b"hello"] {
             // SAFETY: The static name is separate from the inode output.
@@ -1361,7 +1289,7 @@ mod tests {
         }
     }
 
-    fn check_image(path: std::ffi::OsString, policy: &CStr, check: fn(&Mount, u64)) {
+    fn check_image(path: std::ffi::OsString, policy: &CStr, check: fn(&Session, u64)) {
         let file = File::open(path).unwrap();
         let metadata = file.metadata().unwrap();
         assert!(metadata.is_file());
@@ -1386,10 +1314,11 @@ mod tests {
         unsafe { btrfs_fskit_close(info.handle) };
     }
 
-    fn check_populated(volume: &Mount, root: u64) {
-        let mut snapshot = ptr::null_mut();
+    fn check_populated(volume: &Session, root: u64) {
+        let mut snapshot = ptr::null();
+        let mut verifier = 0;
         assert_eq!(
-            btrfs_fskit_entries(volume, root, true, &mut snapshot),
+            btrfs_fskit_entries(volume, root, 0, &mut verifier, &mut snapshot),
             Status::Ok
         );
         // SAFETY: The snapshot and its borrowed names are live until free_entries.
@@ -1414,7 +1343,15 @@ mod tests {
         let attrs = metadata(volume, inode);
         assert_eq!(attrs.kind, ItemKind::File);
         assert_eq!(attrs.size, 100005);
-        assert_eq!(btrfs_fskit_check_read(volume, inode), Status::Ok);
+        assert_eq!(
+            btrfs_fskit_open_item(volume, inode, false, true),
+            Status::ReadOnly
+        );
+        assert_eq!(
+            btrfs_fskit_open_item(volume, inode, true, false),
+            Status::Ok
+        );
+        assert_eq!(btrfs_fskit_close_item(volume, inode, false), Status::Ok);
         let mut names = Bytes::default();
         assert_eq!(
             btrfs_fskit_list_xattrs(volume, inode, &mut names),
@@ -1451,7 +1388,7 @@ mod tests {
         }
     }
 
-    fn check_private(volume: &Mount, root: u64) {
+    fn check_private(volume: &Session, root: u64) {
         let mut inode = 0;
         // SAFETY: The static name is separate from the output.
         let status = unsafe { btrfs_fskit_lookup(volume, root, b"file".as_ptr(), 4, &mut inode) };
@@ -1460,7 +1397,7 @@ mod tests {
         assert_eq!(attrs.mode & 0o777, 0o600);
         assert_ne!(attrs.uid, 12345);
         assert_eq!(
-            btrfs_fskit_check_read(volume, inode),
+            btrfs_fskit_open_item(volume, inode, true, false),
             Status::PermissionDenied
         );
         let mut names = Bytes::default();
@@ -1475,7 +1412,7 @@ mod tests {
         assert_eq!(status, Status::PermissionDenied);
     }
 
-    fn check_links(volume: &Mount, root: u64) {
+    fn check_links(volume: &Session, root: u64) {
         let lookup = |name: &[u8]| {
             let mut inode = 0;
             // SAFETY: The name is borrowed for this call and separate from inode.

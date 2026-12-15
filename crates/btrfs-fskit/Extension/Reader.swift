@@ -72,6 +72,8 @@ private func check(_ status: BtrfsStatus) throws {
     case BTRFS_NO_SPACE: throw POSIXError(.ENOSPC)
     case BTRFS_EXISTS: throw POSIXError(.EEXIST)
     case BTRFS_NOT_EMPTY: throw POSIXError(.ENOTEMPTY)
+    case BTRFS_BUSY: throw POSIXError(.EBUSY)
+    case BTRFS_TOO_MANY_LINKS: throw POSIXError(.EMLINK)
     case BTRFS_NOT_FOUND: throw POSIXError(.ENOENT)
     case BTRFS_NO_ATTRIBUTE: throw POSIXError(.ENOATTR)
     case BTRFS_NOT_DIRECTORY: throw POSIXError(.ENOTDIR)
@@ -81,15 +83,27 @@ private func check(_ status: BtrfsStatus) throws {
     }
 }
 
-/// An immutable listing shared by all enumerations of a live directory item.
+private extension FSFileName {
+    func withBytes<T>(_ body: (BtrfsBytes) throws -> T) throws -> T {
+        try data.withUnsafeBytes { bytes in
+            guard !bytes.isEmpty, let address = bytes.baseAddress else { throw POSIXError(.EINVAL) }
+            return try body(BtrfsBytes(data: address, length: bytes.count))
+        }
+    }
+}
+
+/// A reference to one immutable version of the directory, held while packing.
 final class DirectorySnapshot {
     private let handle: OpaquePointer
+    let verifier: FSDirectoryVerifier
 
-    fileprivate init(volume: OpaquePointer, parent: UInt64) throws {
+    fileprivate init(volume: OpaquePointer, parent: UInt64, resume: UInt64) throws {
         var snapshot: OpaquePointer?
-        try check(btrfs_fskit_entries(volume, parent, true, &snapshot))
+        var version: UInt64 = 0
+        try check(btrfs_fskit_entries(volume, parent, resume, &version, &snapshot))
         guard let snapshot else { throw POSIXError(.EIO) }
         handle = snapshot
+        verifier = FSDirectoryVerifier(version)
     }
 
     deinit {
@@ -97,7 +111,7 @@ final class DirectorySnapshot {
     }
 
     func enumerate(from start: UInt64, dots: Bool,
-                   pack: (UInt64, FSFileName, UInt64) throws -> Bool) throws {
+                   pack: (UInt64, BtrfsKind, FSFileName, UInt64) throws -> Bool) throws {
         // Reclaim can drop the item's reference while we copy a borrowed name.
         defer { withExtendedLifetime(self) {} }
         let skip: UInt64 = dots ? 0 : 2
@@ -112,7 +126,7 @@ final class DirectorySnapshot {
             guard let name = entry.name else { throw POSIXError(.EIO) }
             let bytes = Data(bytes: name, count: entry.name_len)
             index += 1
-            if try !pack(entry.inode, FSFileName(data: bytes), index - skip) { return }
+            if try !pack(entry.inode, entry.kind, FSFileName(data: bytes), index - skip) { return }
         }
     }
 }
@@ -206,9 +220,19 @@ final class Reader {
         try check(btrfs_fskit_set_attributes(handle, inode, &changes))
     }
 
-    func checkRead(_ inode: UInt64) throws {
+    func open(_ inode: UInt64, modes: FSVolume.OpenModes) throws {
         defer { withExtendedLifetime(self) {} }
-        try check(btrfs_fskit_check_read(handle, inode))
+        guard modes.isSubset(of: [.read, .write]) else { throw POSIXError(.ENOTSUP) }
+        try check(btrfs_fskit_open_item(handle, inode, modes.contains(.read), modes.contains(.write)))
+    }
+
+    func close(_ inode: UInt64, retaining modes: FSVolume.OpenModes) throws {
+        defer { withExtendedLifetime(self) {} }
+        try check(btrfs_fskit_close_item(handle, inode, !modes.isEmpty))
+    }
+
+    func reclaim(_ inode: UInt64) {
+        withExtendedLifetime(self) { btrfs_fskit_reclaim(handle, inode) }
     }
 
     func metadata(_ inode: UInt64) throws -> BtrfsMetadata {
@@ -228,9 +252,53 @@ final class Reader {
         }
     }
 
-    func snapshot(_ parent: UInt64) throws -> DirectorySnapshot {
+    func snapshot(_ parent: UInt64, cookie: FSDirectoryCookie, verifier: FSDirectoryVerifier) throws -> DirectorySnapshot {
         defer { withExtendedLifetime(self) {} }
-        return try DirectorySnapshot(volume: handle, parent: parent)
+        let rewind = cookie.rawValue == FSDirectoryCookie.initial.rawValue
+        guard rewind || verifier.rawValue != 0 else { throw FSError(.invalidDirectoryCookie) }
+        return try DirectorySnapshot(volume: handle, parent: parent, resume: rewind ? 0 : verifier.rawValue)
+    }
+
+    func create(_ parent: UInt64, name: FSFileName, kind: BtrfsKind, attributes: BtrfsSetAttributes,
+                target: FSFileName?) throws -> UInt64 {
+        defer { withExtendedLifetime(self) {} }
+        var attrs = attributes
+        var inode: UInt64 = 0
+        try name.withBytes { component in
+            if let target {
+                try target.withBytes { bytes in
+                    var contents = bytes
+                    try check(btrfs_fskit_create(handle, parent, component, kind, &attrs, &contents, &inode))
+                }
+            } else {
+                try check(btrfs_fskit_create(handle, parent, component, kind, &attrs, nil, &inode))
+            }
+        }
+        return inode
+    }
+
+    func link(_ inode: UInt64, parent: UInt64, name: FSFileName) throws {
+        defer { withExtendedLifetime(self) {} }
+        try name.withBytes { try check(btrfs_fskit_link(handle, inode, parent, $0)) }
+    }
+
+    func remove(_ inode: UInt64, parent: UInt64, name: FSFileName) throws {
+        defer { withExtendedLifetime(self) {} }
+        try name.withBytes { try check(btrfs_fskit_remove(handle, inode, parent, $0)) }
+    }
+
+    func rename(_ inode: UInt64, parent: UInt64, name: FSFileName, destination: UInt64,
+                newName: FSFileName, over: UInt64?) throws {
+        defer { withExtendedLifetime(self) {} }
+        try name.withBytes { from in
+            try newName.withBytes { to in
+                if var over {
+                    try check(btrfs_fskit_rename(handle, inode, parent, from, destination, to, &over))
+                } else {
+                    try check(btrfs_fskit_rename(handle, inode, parent, from, destination, to, nil))
+                }
+            }
+        }
     }
 
     private func data(_ load: (UnsafeMutablePointer<BtrfsBytes>) -> BtrfsStatus) throws -> Data {

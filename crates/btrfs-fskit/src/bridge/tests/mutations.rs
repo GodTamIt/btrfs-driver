@@ -1,0 +1,461 @@
+//! Synchronous namespace callbacks on exclusive copies of the shared fixture.
+
+use super::*;
+
+fn input(bytes: &[u8]) -> Bytes {
+    Bytes {
+        data: bytes.as_ptr(),
+        length: bytes.len(),
+    }
+}
+
+fn attributes(mode: u32) -> Changes {
+    Changes {
+        uid: 12,
+        gid: 34,
+        mode,
+        has_uid: true,
+        has_gid: true,
+        has_mode: true,
+        ..Changes::default()
+    }
+}
+
+fn create(
+    volume: &Session,
+    parent: u64,
+    name: &[u8],
+    kind: ItemKind,
+    attrs: Changes,
+    target: Option<&[u8]>,
+) -> Result<u64, Status> {
+    let mut id = 0;
+    // SAFETY: Both byte slices live through the call and are separate from id.
+    let status = unsafe {
+        btrfs_fskit_create(
+            volume,
+            parent,
+            input(name),
+            kind,
+            &attrs,
+            target.map(input).as_ref(),
+            &mut id,
+        )
+    };
+    if status == Status::Ok {
+        Ok(id)
+    } else {
+        assert_eq!(id, 0);
+        Err(status)
+    }
+}
+
+fn lookup(volume: &Session, parent: u64, name: &[u8]) -> Result<u64, Status> {
+    let mut id = 0;
+    // SAFETY: The complete name is borrowed separately from id.
+    let status = unsafe { btrfs_fskit_lookup(volume, parent, name.as_ptr(), name.len(), &mut id) };
+    if status == Status::Ok {
+        Ok(id)
+    } else {
+        Err(status)
+    }
+}
+
+fn remove(volume: &Session, id: u64, parent: u64, name: &[u8]) -> Status {
+    // SAFETY: The name is live until return.
+    unsafe { btrfs_fskit_remove(volume, id, parent, input(name)) }
+}
+
+fn rename(
+    volume: &Session,
+    id: u64,
+    from: (u64, &[u8]),
+    to: (u64, &[u8]),
+    over: Option<u64>,
+) -> Status {
+    // SAFETY: The two names and optional destination handle live until return.
+    unsafe {
+        btrfs_fskit_rename(
+            volume,
+            id,
+            from.0,
+            input(from.1),
+            to.0,
+            input(to.1),
+            over.as_ref(),
+        )
+    }
+}
+
+struct Listing {
+    handle: *const Directory,
+    version: u64,
+}
+
+impl Listing {
+    fn load(volume: &Session, id: u64, resume: u64) -> Result<Self, Status> {
+        let mut handle = ptr::null();
+        let mut version = 0;
+        let status = btrfs_fskit_entries(volume, id, resume, &mut version, &mut handle);
+        if status != Status::Ok {
+            return Err(status);
+        }
+        assert_ne!(version, 0);
+        Ok(Self { handle, version })
+    }
+
+    fn entry(&self, index: u64) -> Result<(u64, ItemKind, &[u8]), Status> {
+        let mut entry = Entry::default();
+        // SAFETY: The snapshot remains live through the returned borrow.
+        let status = unsafe { btrfs_fskit_entry(&*self.handle, index, &mut entry) };
+        if status != Status::Ok {
+            return Err(status);
+        }
+        // SAFETY: A successful callback lends one name from this snapshot.
+        let name = unsafe { slice::from_raw_parts(entry.name, entry.name_len) };
+        Ok((entry.inode, entry.kind, name))
+    }
+}
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        // SAFETY: This is the sole release of the reference from entries.
+        unsafe { btrfs_fskit_free_entries(self.handle) };
+    }
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn open_aliases_and_replacement_follow_item_identity() {
+    edit_image(edit_names, check_names);
+}
+
+fn edit_names(volume: &Session, root: u64) {
+    let dir = create(
+        volume,
+        root,
+        b"folder",
+        ItemKind::Directory,
+        attributes(0o750),
+        None,
+    )
+    .unwrap();
+    let old = create(
+        volume,
+        dir,
+        b"\xff",
+        ItemKind::File,
+        attributes(0o640),
+        None,
+    )
+    .unwrap();
+    assert_eq!(lookup(volume, dir, b"\xff"), Ok(old));
+    assert_eq!(metadata(volume, old).parent, dir);
+    assert_eq!(btrfs_fskit_open_item(volume, old, true, true), Status::Ok);
+    // SAFETY: The names are static.
+    unsafe {
+        assert_eq!(
+            btrfs_fskit_link(volume, dir, root, input(b"bad")),
+            Status::Unsupported
+        );
+        assert_eq!(
+            btrfs_fskit_link(volume, old, root, input(b"alias")),
+            Status::Ok
+        );
+        assert_eq!(
+            btrfs_fskit_link(volume, old, root, input(b"alias")),
+            Status::Exists
+        );
+    }
+    assert_eq!(lookup(volume, root, b"alias"), Ok(old));
+    assert_eq!(metadata(volume, old).nlink, 2);
+    assert_eq!(metadata(volume, old).parent, 0);
+    assert_eq!(
+        rename(volume, old, (dir, b"\xff"), (root, b"alias"), Some(old)),
+        Status::Ok
+    );
+    assert_eq!(remove(volume, old, dir, b"\xff"), Status::Ok);
+    assert_eq!(metadata(volume, old).parent, root);
+    let new = create(
+        volume,
+        dir,
+        b"\xff",
+        ItemKind::File,
+        attributes(0o600),
+        None,
+    )
+    .unwrap();
+    assert_ne!(new, old);
+    assert_eq!(remove(volume, old, dir, b"\xff"), Status::NotFound);
+    let replace = |over| rename(volume, new, (dir, b"\xff"), (root, b"alias"), over);
+    assert_eq!(replace(None), Status::Exists);
+    assert_eq!(replace(Some(new)), Status::NotFound);
+    assert_eq!(btrfs_fskit_close_item(volume, old, true), Status::Ok);
+    assert_eq!(remove(volume, old, root, b"alias"), Status::Busy);
+    assert_eq!(replace(Some(old)), Status::Busy);
+    assert_eq!(lookup(volume, root, b"alias"), Ok(old));
+    assert_eq!(btrfs_fskit_close_item(volume, old, false), Status::Ok);
+    assert_eq!(replace(Some(old)), Status::Ok);
+    assert_eq!(lookup(volume, root, b"alias"), Ok(new));
+    assert_eq!(metadata(volume, new).parent, root);
+    assert_eq!(
+        btrfs_fskit_open_item(volume, old, true, false),
+        Status::NotFound
+    );
+    assert_eq!(volume.metadata(InodeId(old)), Err(Status::NotFound));
+    let link = create(
+        volume,
+        dir,
+        b"target",
+        ItemKind::Symlink,
+        attributes(0o777),
+        Some(b"../\xff"),
+    )
+    .unwrap();
+    assert_eq!(metadata(volume, link).kind, ItemKind::Symlink);
+    assert_eq!(remove(volume, dir, root, b"folder"), Status::NotEmpty);
+    race_open_and_unlink(volume, root);
+}
+
+fn race_open_and_unlink(volume: &Session, root: u64) {
+    let id = create(
+        volume,
+        root,
+        b"race",
+        ItemKind::File,
+        attributes(0o600),
+        None,
+    )
+    .unwrap();
+    let start = std::sync::Barrier::new(2);
+    let unlink = || remove(volume, id, root, b"race");
+    thread::scope(|scope| {
+        let open = scope.spawn(|| {
+            start.wait();
+            btrfs_fskit_open_item(volume, id, true, false)
+        });
+        start.wait();
+        let result = unlink();
+        match (open.join().unwrap(), result) {
+            (Status::Ok, Status::Busy) => {
+                assert_eq!(metadata(volume, id).nlink, 1);
+                assert_eq!(btrfs_fskit_close_item(volume, id, false), Status::Ok);
+                assert_eq!(unlink(), Status::Ok);
+            }
+            (Status::NotFound, Status::Ok) => (),
+            pair => panic!("inconsistent open/unlink: {pair:?}"),
+        }
+    });
+    assert_eq!(lookup(volume, root, b"race"), Err(Status::NotFound));
+}
+
+fn check_names(volume: &Session, root: u64) {
+    let file = lookup(volume, root, b"alias").unwrap();
+    let meta = metadata(volume, file);
+    assert_eq!(
+        (meta.mode, meta.uid, meta.gid, meta.nlink),
+        (0o100600, 12, 34, 1)
+    );
+    let dir = lookup(volume, root, b"folder").unwrap();
+    assert_eq!(lookup(volume, dir, b"\xff"), Err(Status::NotFound));
+    let link = lookup(volume, dir, b"target").unwrap();
+    let mut bytes = Bytes::default();
+    assert_eq!(btrfs_fskit_read_link(volume, link, &mut bytes), Status::Ok);
+    // SAFETY: The returned target is live until its single release.
+    unsafe {
+        assert_eq!(slice::from_raw_parts(bytes.data, bytes.length), b"../\xff");
+        btrfs_fskit_free_bytes(bytes);
+        assert_eq!(
+            btrfs_fskit_link(volume, file, root, input(b"bad")),
+            Status::ReadOnly
+        );
+    }
+    assert_eq!(remove(volume, file, root, b"alias"), Status::ReadOnly);
+    assert_eq!(
+        rename(volume, file, (root, b"alias"), (root, b"bad"), None),
+        Status::ReadOnly
+    );
+    assert_eq!(
+        create(
+            volume,
+            root,
+            b"bad",
+            ItemKind::File,
+            attributes(0o600),
+            None
+        ),
+        Err(Status::ReadOnly)
+    );
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn cookies_survive_replacement_and_directory_moves() {
+    edit_image(edit_directory, |volume, root| {
+        assert_eq!(lookup(volume, root, b"one"), Err(Status::NotFound));
+        assert_eq!(lookup(volume, root, b"two"), Err(Status::NotFound));
+    });
+}
+
+fn edit_directory(volume: &Session, root: u64) {
+    let mkdir = |parent, name: &[u8]| {
+        create(
+            volume,
+            parent,
+            name,
+            ItemKind::Directory,
+            attributes(0o755),
+            None,
+        )
+        .unwrap()
+    };
+    let one = mkdir(root, b"one");
+    let two = mkdir(root, b"two");
+    let child = mkdir(one, b"child");
+    let dest = mkdir(two, b"child");
+    let initial = Listing::load(volume, two, 0).unwrap();
+    let dots = Listing::load(volume, child, 0).unwrap();
+    let retired = Listing::load(volume, dest, 0).unwrap();
+    assert_eq!(
+        initial.entry(2),
+        Ok((dest, ItemKind::Directory, b"child".as_slice()))
+    );
+    assert_eq!(
+        Listing::load(volume, two, 0).unwrap().version,
+        initial.version
+    );
+    assert!(matches!(
+        Listing::load(volume, one, initial.version),
+        Err(Status::BadCookie)
+    ));
+    assert_eq!(
+        rename(volume, one, (root, b"one"), (child, b"loop"), None),
+        Status::InvalidOption
+    );
+    assert_eq!(
+        btrfs_fskit_open_item(volume, child, true, false),
+        Status::Ok
+    );
+    assert_eq!(btrfs_fskit_open_item(volume, dest, true, false), Status::Ok);
+    let replace = || rename(volume, child, (one, b"child"), (two, b"child"), Some(dest));
+    assert_eq!(replace(), Status::Busy);
+    assert_eq!(btrfs_fskit_close_item(volume, dest, false), Status::Ok);
+    assert_eq!(replace(), Status::Ok);
+    let fresh = Listing::load(volume, two, 0).unwrap();
+    assert_ne!(fresh.version, initial.version);
+    assert_eq!(fresh.entry(2).unwrap().0, child);
+    assert_eq!(
+        Listing::load(volume, two, initial.version)
+            .unwrap()
+            .entry(2)
+            .unwrap()
+            .0,
+        dest
+    );
+    assert_eq!(lookup(volume, child, b".."), Ok(two));
+    assert_eq!(dots.entry(1).unwrap().0, one);
+    assert_eq!(
+        Listing::load(volume, child, 0).unwrap().entry(1).unwrap().0,
+        two
+    );
+    assert_eq!(
+        Listing::load(volume, one, 0).unwrap().entry(2),
+        Err(Status::End)
+    );
+    assert!(matches!(
+        Listing::load(volume, dest, 0),
+        Err(Status::NotFound)
+    ));
+    assert!(matches!(
+        Listing::load(volume, dest, retired.version),
+        Err(Status::BadCookie)
+    ));
+    btrfs_fskit_reclaim(volume, two);
+    assert!(matches!(
+        Listing::load(volume, two, fresh.version),
+        Err(Status::BadCookie)
+    ));
+    assert_eq!(fresh.entry(2).unwrap().0, child);
+    assert_eq!(remove(volume, child, two, b"child"), Status::Busy);
+    assert_eq!(btrfs_fskit_close_item(volume, child, false), Status::Ok);
+    assert_eq!(
+        rename(volume, child, (two, b"child"), (two, b"new"), None),
+        Status::Ok
+    );
+    assert_eq!(remove(volume, child, two, b"new"), Status::Ok);
+    assert_eq!(remove(volume, one, root, b"one"), Status::Ok);
+    assert_eq!(remove(volume, two, root, b"two"), Status::Ok);
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn creation_requires_representable_attributes_and_inherits_the_parent_acl() {
+    edit_image(
+        |volume, root| {
+            let file = |attrs| create(volume, root, b"test", ItemKind::File, attrs, None);
+            let base = || attributes(0o666);
+            for attrs in [
+                Changes {
+                    has_uid: false,
+                    ..base()
+                },
+                Changes {
+                    has_gid: false,
+                    ..base()
+                },
+                Changes {
+                    has_mode: false,
+                    ..base()
+                },
+                Changes {
+                    has_accessed: true,
+                    ..base()
+                },
+                Changes {
+                    has_size: true,
+                    size: 1,
+                    ..base()
+                },
+            ] {
+                assert_eq!(file(attrs), Err(Status::Unsupported));
+            }
+            assert_eq!(file(attributes(0o4755)), Err(Status::InvalidOption));
+            for name in [b"..".as_slice(), b"a/b", b"a\0b", b""] {
+                assert_eq!(
+                    create(volume, root, name, ItemKind::File, base(), None),
+                    Err(Status::InvalidOption)
+                );
+            }
+            assert_eq!(
+                create(volume, root, b"test", ItemKind::Symlink, base(), Some(b"a")),
+                Err(Status::Unsupported)
+            );
+            assert_eq!(lookup(volume, root, b"test"), Err(Status::NotFound));
+            let mut acl = 2_u32.to_le_bytes().to_vec();
+            for (tag, perm) in [(1_u16, 7_u16), (4, 4), (32, 0)] {
+                acl.extend(tag.to_le_bytes());
+                acl.extend(perm.to_le_bytes());
+                acl.extend(u32::MAX.to_le_bytes());
+            }
+            block_on(
+                volume
+                    .mount
+                    .set_default_acl(InodeId(root), Some(&acl), XattrMode::Create),
+            )
+            .unwrap();
+            let id = file(Changes {
+                has_size: true,
+                ..base()
+            })
+            .unwrap();
+            assert_eq!(metadata(volume, id).mode, 0o100640);
+            assert_eq!(file(base()), Err(Status::Exists));
+        },
+        |volume, root| {
+            assert_eq!(
+                metadata(volume, lookup(volume, root, b"test").unwrap()).mode,
+                0o100640
+            );
+        },
+    );
+}

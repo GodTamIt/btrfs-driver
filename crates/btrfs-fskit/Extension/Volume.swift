@@ -1,9 +1,9 @@
 import Foundation
 import FSKit
 
-private extension BtrfsMetadata {
+private extension BtrfsKind {
     var itemType: FSItem.ItemType {
-        switch kind {
+        switch self {
         case BTRFS_FILE: return .file
         case BTRFS_DIRECTORY: return .directory
         case BTRFS_SYMLINK: return .symlink
@@ -22,9 +22,10 @@ private extension BtrfsTimestamp {
 }
 
 private extension BtrfsSetAttributes {
-    init(_ request: FSItem.SetAttributesRequest) throws {
+    init(_ request: FSItem.SetAttributesRequest, creating type: FSItem.ItemType? = nil) throws {
+        if request.isValid(.type) && request.type != type { throw POSIXError(.ENOTSUP) }
         let unsupported: [FSItem.Attribute] = [
-            .type, .flags, .linkCount, .fileID, .parentID, .allocSize, .changeTime, .birthTime,
+            .flags, .linkCount, .fileID, .parentID, .allocSize, .changeTime, .birthTime,
             .backupTime, .addedTime, .supportsLimitedXAttrs, .inhibitKernelOffloadedIO,
         ]
         guard !unsupported.contains(where: request.isValid) else { throw POSIXError(.ENOTSUP) }
@@ -82,26 +83,11 @@ private final class Item: FSItem {
     // FSKit assigns sequence numbers as attribute objects are populated. A read
     // of an older generation must not receive a newer number than an update.
     let attributeLock = NSLock()
-    private let lock = NSLock()
-    private var snapshot: DirectorySnapshot?
 
     init(inode: UInt64, parent: UInt64) {
         self.inode = inode
         self.parent = parent
         super.init()
-    }
-
-    func entries(using reader: Reader) throws -> DirectorySnapshot {
-        try lock.withLock {
-            if let snapshot { return snapshot }
-            let listing = try reader.snapshot(inode)
-            snapshot = listing
-            return listing
-        }
-    }
-
-    func reclaim() {
-        lock.withLock { snapshot = nil }
     }
 }
 
@@ -269,7 +255,10 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
     }
 
     func reclaimItem(_ item: FSItem, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
-        (item as? Item)?.reclaim()
+        if let item = item as? Item {
+            // Unmount already drops all cached listings.
+            try? withReader { $0.reclaim(item.inode) }
+        }
         reply(nil)
     }
 
@@ -286,16 +275,15 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         }
     }
 
-    private func attributes(_ request: FSItem.GetAttributesRequest?, inode: UInt64, parent: UInt64,
-                            reader: Reader) throws -> (type: FSItem.ItemType, values: FSItem.Attributes?) {
-        let owner = reader.writable && request != nil ? item(inode, parent: parent) : nil
+    private func attributes(_ request: FSItem.GetAttributesRequest, inode: UInt64, parent: UInt64,
+                            reader: Reader) throws -> FSItem.Attributes {
+        let owner = reader.writable ? item(inode, parent: parent) : nil
         owner?.attributeLock.lock()
         defer { owner?.attributeLock.unlock() }
         let metadata = try reader.metadata(inode)
-        guard let request else { return (metadata.itemType, nil) }
         let attrs = FSItem.Attributes()
         if request.isAttributeWanted(.fileID) { attrs.fileID = try identifier(inode) }
-        if request.isAttributeWanted(.type) { attrs.type = metadata.itemType }
+        if request.isAttributeWanted(.type) { attrs.type = metadata.kind.itemType }
         if request.isAttributeWanted(.size) { attrs.size = metadata.size }
         // Only writable mounts expose Unix ownership. Never enable set-ID execution.
         if request.isAttributeWanted(.mode) {
@@ -321,10 +309,11 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
                     // A child that denies search must not hide its siblings.
                 }
             } else if metadata.nlink == 1 {
-                attrs.parentID = try identifier(parent)
+                let known = reader.writable ? metadata.parent : parent
+                if known != 0 { attrs.parentID = try identifier(known) }
             }
         }
-        return (metadata.itemType, attrs)
+        return attrs
     }
 
     func getAttributes(_ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem,
@@ -332,7 +321,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
         do {
             let attrs = try withReader { reader in
-                try attributes(desiredAttributes, inode: item.inode, parent: item.parent, reader: reader).values
+                try attributes(desiredAttributes, inode: item.inode, parent: item.parent, reader: reader)
             }
             reply(attrs, nil)
         } catch {
@@ -346,17 +335,26 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
                             replyHandler reply: @escaping @Sendable (FSDirectoryVerifier, Error?) -> Void) {
         guard let directory = directory as? Item else { return reply(.initial, POSIXError(.EINVAL)) }
         do {
-            try withReader { reader in
-                let snapshot = try directory.entries(using: reader)
-                try snapshot.enumerate(from: cookie.rawValue, dots: request == nil) { inode, name, next in
-                    let attrs = try attributes(request, inode: inode, parent: directory.inode, reader: reader)
+            let version = try withReader { reader in
+                let snapshot = try reader.snapshot(directory.inode, cookie: cookie, verifier: verifier)
+                try snapshot.enumerate(from: cookie.rawValue, dots: request == nil) { inode, kind, name, next in
+                    let attrs: FSItem.Attributes?
+                    do {
+                        attrs = try request.map {
+                            try attributes($0, inode: inode, parent: directory.inode, reader: reader)
+                        }
+                    } catch let error as POSIXError where error.code == .ENOENT {
+                        // The snapshot can outlive an unlinked child. Never substitute
+                        // attributes from a new object that happens to have its name.
+                        return true
+                    }
                     let id = try identifier(inode)
-                    return packer.packEntry(name: name, itemType: attrs.type,
-                                            itemID: id, nextCookie: FSDirectoryCookie(next), attributes: attrs.values)
+                    return packer.packEntry(name: name, itemType: kind.itemType,
+                                            itemID: id, nextCookie: FSDirectoryCookie(next), attributes: attrs)
                 }
+                return snapshot.verifier
             }
-            // File data changes never invalidate directory cookies.
-            reply(FSDirectoryVerifier(1), nil)
+            reply(version, nil)
         } catch {
             reply(.initial, error)
         }
@@ -366,10 +364,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
                   replyHandler reply: @escaping @Sendable (Error?) -> Void) {
         guard let item = item as? Item else { return reply(POSIXError(.EINVAL)) }
         do {
-            try withReader(writing: modes.contains(.write)) { reader in
-                if modes.contains(.write) { try reader.checkWrite(item.inode) }
-                if modes.contains(.read) { try reader.checkRead(item.inode) }
-            }
+            try withReader(writing: modes.contains(.write)) { try $0.open(item.inode, modes: modes) }
             reply(nil)
         } catch {
             reply(error)
@@ -378,7 +373,13 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
 
     func closeItem(_ item: FSItem, modes: FSVolume.OpenModes,
                    replyHandler reply: @escaping @Sendable (Error?) -> Void) {
-        reply(nil)
+        guard let item = item as? Item else { return reply(POSIXError(.EINVAL)) }
+        do {
+            try withReader { try $0.close(item.inode, retaining: modes) }
+            reply(nil)
+        } catch {
+            reply(error)
+        }
     }
 
     func read(from item: FSItem, at offset: off_t, length: Int, into buffer: FSMutableFileDataBuffer,
@@ -460,31 +461,90 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         }
     }
 
+    private func create(_ name: FSFileName, type: FSItem.ItemType, in directory: FSItem,
+                        attributes: FSItem.SetAttributesRequest, target: FSFileName?,
+                        reply: @Sendable (FSItem?, FSFileName?, Error?) -> Void) {
+        attributes.consumedAttributes = []
+        guard let directory = directory as? Item else { return reply(nil, nil, POSIXError(.EINVAL)) }
+        do {
+            let child = try withReader(writing: true) { reader in
+                let kind: BtrfsKind
+                switch type {
+                case .file: kind = BTRFS_FILE
+                case .directory: kind = BTRFS_DIRECTORY
+                case .symlink where target != nil: kind = BTRFS_SYMLINK
+                default: throw POSIXError(.ENOTSUP)
+                }
+                let changes = try BtrfsSetAttributes(attributes, creating: type)
+                let inode = try reader.create(directory.inode, name: name, kind: kind,
+                                              attributes: changes, target: target)
+                var used: FSItem.Attribute = [.uid, .gid]
+                if changes.has_mode { used.insert(.mode) }
+                if changes.has_size { used.insert(.size) }
+                if attributes.isValid(.type) { used.insert(.type) }
+                attributes.consumedAttributes = used
+                return item(inode, parent: directory.inode)
+            }
+            reply(child, name, nil)
+        } catch {
+            reply(nil, nil, error)
+        }
+    }
+
     func createItem(named name: FSFileName, type: FSItem.ItemType, inDirectory directory: FSItem,
                     attributes: FSItem.SetAttributesRequest,
                     replyHandler reply: @escaping @Sendable (FSItem?, FSFileName?, Error?) -> Void) {
-        reply(nil, nil, POSIXError(.EROFS))
+        create(name, type: type, in: directory, attributes: attributes, target: nil, reply: reply)
     }
 
     func createLink(to item: FSItem, named name: FSFileName, inDirectory directory: FSItem,
                     replyHandler reply: @escaping @Sendable (FSFileName?, Error?) -> Void) {
-        reply(nil, POSIXError(.EROFS))
+        guard let source = item as? Item, let directory = directory as? Item else {
+            return reply(nil, POSIXError(.EINVAL))
+        }
+        do {
+            try withReader(writing: true) { try $0.link(source.inode, parent: directory.inode, name: name) }
+            reply(name, nil)
+        } catch {
+            reply(nil, error)
+        }
     }
 
     func createSymbolicLink(named name: FSFileName, inDirectory directory: FSItem,
                             attributes: FSItem.SetAttributesRequest, linkContents: FSFileName,
                             replyHandler reply: @escaping @Sendable (FSItem?, FSFileName?, Error?) -> Void) {
-        reply(nil, nil, POSIXError(.EROFS))
+        create(name, type: .symlink, in: directory, attributes: attributes, target: linkContents, reply: reply)
     }
 
     func removeItem(_ item: FSItem, named name: FSFileName, fromDirectory directory: FSItem,
                     replyHandler reply: @escaping @Sendable (Error?) -> Void) {
-        reply(POSIXError(.EROFS))
+        guard let item = item as? Item, let directory = directory as? Item else {
+            return reply(POSIXError(.EINVAL))
+        }
+        do {
+            try withReader(writing: true) { try $0.remove(item.inode, parent: directory.inode, name: name) }
+            reply(nil)
+        } catch {
+            reply(error)
+        }
     }
 
     func renameItem(_ item: FSItem, inDirectory sourceDirectory: FSItem, named sourceName: FSFileName,
                     to destinationName: FSFileName, inDirectory destinationDirectory: FSItem, overItem: FSItem?,
                     replyHandler reply: @escaping @Sendable (FSFileName?, Error?) -> Void) {
-        reply(nil, POSIXError(.EROFS))
+        guard let item = item as? Item, let source = sourceDirectory as? Item,
+              let destination = destinationDirectory as? Item, overItem == nil || overItem is Item else {
+            return reply(nil, POSIXError(.EINVAL))
+        }
+        do {
+            try withReader(writing: true) { reader in
+                try reader.rename(item.inode, parent: source.inode, name: sourceName,
+                                  destination: destination.inode, newName: destinationName,
+                                  over: (overItem as? Item)?.inode)
+            }
+            reply(destinationName, nil)
+        } catch {
+            reply(nil, error)
+        }
     }
 }

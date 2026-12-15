@@ -92,9 +92,23 @@ of an existing Linux access ACL. Symlink mode changes, set-ID bits, flags,
 birth and change time requests and other unsupported fields fail the entire
 request before publication.
 
-Files and directories also support binary `user.*` attributes. Creating,
-deleting, linking and renaming directory entries remain unsupported. An editor
-that saves by renaming a temporary file cannot save here.
+Files and directories also support binary `user.*` attributes. Create empty
+files and directories with an explicit numeric UID, GID and nine permission
+bits. The extension uses FSKit's supplied mode without applying another umask.
+The shared writer applies the parent's Linux default ACL, which can further
+restrict the mode. New directories inherit that template too. Symbolic links
+require a UID and GID, use mode `0777` and store the raw target without
+resolution. A conflicting mode, missing owner, initial timestamps, nonzero
+file size or other unsupported creation attributes reject the request. The
+extension never substitutes its own credentials.
+
+Create hard links to regular files. Unlink individual names, remove empty
+directories or rename across directories. A plain rename can atomically
+replace a compatible item only if it matches FSKit's earlier lookup. Removing
+or replacing the last name of an open item returns `EBUSY` until FSKit
+[closes it with no retained modes](https://developer.apple.com/documentation/fskit/fsvolume/opencloseoperations/closeitem(_:modes:replyhandler:)).
+This includes access retained for memory mappings. Exchange and other flagged
+renames are unsupported.
 
 Each successful change has passed the driver's publication barriers.
 Synchronization waits for outstanding publication and reports an uncertain
@@ -149,7 +163,7 @@ into `target/fixtures/`. From the workspace root:
 
 ```sh
 export BTRFS_FIXTURES="$PWD/target/fixtures"
-# Callback tests on a private copy: data, compound attributes, xattrs and reopen.
+# Callback tests on private copies: data, attributes, namespace, cookies and reopen.
 # No disk attachment.
 BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" cargo test -p btrfs-fskit --lib -- --ignored
 # Requires the signed, enabled extension above.
@@ -272,12 +286,18 @@ I/O with cached I/O. Each driver barrier calls synchronous `metadataFlush()`;
 the extension neither treats a successful direct write as a flush nor has a
 separate hardware-cache flush interface.
 
-Each directory `FSItem` loads one immutable listing on first enumeration.
-Concurrent and resumed calls share it and copy names as they pack entries.
+An initial directory cookie starts or rewinds a listing. The mount reuses
+its immutable names, types and `..` until the directory changes. A resumed
+call uses the exact listing identified by its verifier. The mount retains
+up to 16 previous listings across directories. Reclaim or eviction expires
+old verifiers without invalidating active packers. An expired verifier returns
+`invalidDirectoryCookie` rather than indexing a different listing.
+
 Cookies index the visible entries, skipping the two leading [dot entries](https://developer.apple.com/documentation/fskit/fsvolume/operations/enumeratedirectory(_:startingat:verifier:attributes:packer:replyhandler:))
-when attributes are requested. Reclaim or item deallocation releases the
-cached listing once any active enumerations finish. Object IDs identify
-aliases within a mount and are not persistent across mounts.
+when attributes are requested. Enumeration with attributes skips retired
+children; it never reads attributes from a replacement by name. Hard links
+share one live `FSItem`. Retired handles cannot alias a new item within the
+mount. Object IDs are not persistent across mounts.
 
 The extension returns [symbolic link targets](https://developer.apple.com/documentation/fskit/fsvolume/operations/readsymboliclink(_:replyhandler:))
 as bytes, without resolving them. It lists and reads only `user.*`
