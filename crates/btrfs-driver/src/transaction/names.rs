@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use btrfs_diskformat::{
     DirItem, InodeRef, KeyType,
-    constants::{FIRST_FREE_OBJECTID as ROOT, LAST_FREE_OBJECTID},
+    constants::{FIRST_FREE_OBJECTID as ROOT, LAST_FREE_OBJECTID, ORPHAN_OBJECTID},
 };
 use zerocopy::IntoBytes;
 
@@ -47,8 +47,8 @@ impl Directory {
     }
 }
 
-/// Only linked inodes have a live handle. Numbers are never recycled within
-/// the transaction, even if the highest-numbered file loses its last name.
+/// Linked inodes and retained orphans have live handles. Numbers are never
+/// recycled within the mount, even after the last open reference is gone.
 pub(super) struct Names {
     pub(super) owner: u64,
     directories: BTreeMap<u64, Directory>,
@@ -57,6 +57,7 @@ pub(super) struct Names {
     count: usize,
     buckets: BTreeMap<Order, usize>,
     pub(super) removed: BTreeSet<u64>,
+    pub(super) orphans: BTreeSet<u64>,
 }
 
 impl Names {
@@ -101,7 +102,16 @@ impl Names {
             count: 0,
             buckets: BTreeMap::new(),
             removed: BTreeSet::new(),
+            orphans: BTreeSet::new(),
         };
+        let mut original = Records::new();
+        for (key, bytes) in files.extract_if((ORPHAN_OBJECTID, 0, 0).., |_, _| true) {
+            if key.0 != ORPHAN_OBJECTID || key.1 != KeyType::OrphanItem as u8 || !bytes.is_empty() {
+                return Err(WriteError::Unsupported);
+            }
+            names.orphans.insert(key.2);
+            original.insert(key, bytes);
+        }
         let mut metadata = BTreeMap::new();
         for (&(number, kind, _), bytes) in files.iter() {
             if kind == KeyType::InodeItem as u8 {
@@ -124,7 +134,13 @@ impl Names {
             .ok_or(Error::Corrupt)?
             .parent = ROOT;
         let mut counts = BTreeMap::from([(ROOT, 1_u32)]);
-        let mut original = Records::new();
+        for &number in &names.orphans {
+            let inode = metadata.get(&number).ok_or(Error::Corrupt)?;
+            if inode.kind != Kind::File || inode.nlink != 0 {
+                return Err(WriteError::Unsupported);
+            }
+            counts.insert(number, 0);
+        }
         for (k @ (parent, kind, index), bytes) in files.extract_if(.., |k, _| {
             matches!(
                 KeyType::try_from(k.1),
@@ -217,6 +233,12 @@ impl Names {
     /// Emit all three views from the same edges, appending packed siblings
     /// in index order for both colliding names and multiple hard links.
     pub(super) fn encode(&self, files: &mut Records) {
+        for &number in &self.orphans {
+            files.insert(
+                (ORPHAN_OBJECTID, KeyType::OrphanItem as u8, number),
+                Vec::new(),
+            );
+        }
         let root = InodeRef {
             index: 0.into(),
             name_len: 2.into(),
@@ -320,7 +342,7 @@ impl Names {
     /// Includes all hash buckets, backreferences (including the root's)
     /// and directory indexes omitted from the staged inode records.
     pub(super) fn items(&self) -> usize {
-        self.count + self.buckets.len()
+        self.count + self.buckets.len() + self.orphans.len()
     }
 
     fn buckets(parent: u64, number: u64, name: &[u8]) -> [(Order, usize); 2] {
@@ -429,6 +451,7 @@ impl Names {
 
     pub(super) fn retire(&mut self, number: u64) {
         // Keep the ID reserved: distinct inode numbers can hash to the same handle.
+        self.orphans.remove(&number);
         self.history.retired.insert(self.id(number));
         self.removed.insert(number);
         self.directories.remove(&number);

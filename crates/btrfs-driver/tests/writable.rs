@@ -111,6 +111,72 @@ async fn owned_writes_preserve_partial_runs_and_clip_at_eof() {
 }
 
 #[tokio::test]
+async fn last_close_reaps_an_orphan_without_retargeting_a_recreated_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let mount = Mount::open_path(&path).await.unwrap();
+    let root = mount.root();
+    let free = mount.available_data_bytes();
+    let file = mount.lookup(root, b"log").await.unwrap();
+    mount.retain_file(file).await.unwrap();
+    mount.retain_file(file).await.unwrap();
+    mount.unlink(root, b"log").await.unwrap();
+    mount.unlink(root, b"other").await.unwrap();
+    assert!(mount.entries(root).await.unwrap().is_empty());
+    assert_eq!(mount.metadata(file).await.unwrap().nlink, 0);
+    let new = mount.create_file(root, b"log", 1, 2, 0o644).await.unwrap();
+    assert_ne!(file, new);
+    mount.release_file(file).await.unwrap();
+    mount
+        .write(file, WritePosition::Offset(0), &[0x54; 16384])
+        .await
+        .unwrap();
+    assert_eq!(mount.available_data_bytes(), free - 16384);
+    assert!(mount.hard_link(file, root, b"restore").await.is_err());
+    assert_eq!(
+        mount.read_bytes(file, 4095, 2).await.unwrap()[..],
+        [0x54; 2]
+    );
+    assert_eq!(mount.metadata(new).await.unwrap().size, 0);
+    mount.release_file(file).await.unwrap();
+    assert_eq!(mount.metadata(file).await, Err(Error::NotFound));
+    assert_eq!(mount.available_data_bytes(), free);
+    assert_eq!(mount.lookup(root, b"log").await, Ok(new));
+}
+
+#[tokio::test]
+async fn abandoned_orphans_are_reaped_only_by_a_later_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let mount = Mount::open_path(&path).await.unwrap();
+    let root = mount.root();
+    let free = mount.available_data_bytes();
+    let id = mount
+        .create_file(root, b"temporary", 1, 2, 0o600)
+        .await
+        .unwrap();
+    mount.retain_file(id).await.unwrap();
+    mount
+        .write(id, WritePosition::Append, &[0x55; 8192])
+        .await
+        .unwrap();
+    mount.unlink(root, b"temporary").await.unwrap();
+    drop(mount);
+    let mount = Mount::open_path(&path).await.unwrap();
+    assert_eq!(mount.available_data_bytes(), free - 8192);
+    assert_eq!(mount.metadata(id).await, Err(Error::NotFound));
+    assert_eq!(mount.lookup(root, b"temporary").await, Err(Error::NotFound));
+    let new = mount
+        .create_file(root, b"temporary", 1, 2, 0o600)
+        .await
+        .unwrap();
+    assert_ne!(id, new);
+    assert_eq!(mount.available_data_bytes(), free);
+    drop(mount);
+    assert_eq!(Volume::scrub_image(&path).await.unwrap().data_sectors, 0);
+}
+
+#[tokio::test]
 async fn names_follow_commits_but_retired_handles_never_follow_replacements() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());

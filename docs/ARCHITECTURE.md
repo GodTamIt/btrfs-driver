@@ -304,7 +304,9 @@ The offline editor holds one staged directory graph. It checks both directory
 indexes, ordinary inode references, parent reachability, link counts and sizes
 before admitting mutations. A move validates both parents, the destination and
 the source before changing an edge. The commit rebuilds every name index from
-the same graph and retires a file's data on last unlink.
+the same graph. A retained regular file loses its last name without losing
+its data. The filesystem tree carries a zero-link inode and an empty orphan
+item keyed by its inode number until final release.
 
 ## Writable mounts
 
@@ -317,7 +319,10 @@ handoff drains all old readers before the next transaction can reuse blocks.
 Each reopened volume registers the live inode handles, including hard links.
 The mount retains the highest allocated inode number and retired handle hashes
 so a stale handle cannot alias a new inode. FUSE serializes opens with namespace
-changes and rejects last-link removal of open objects. Directory streams retain
+changes and pairs each regular file open with a release. Reopen registers
+an orphan only when the mount still owns an open reference. A fresh mount
+hides abandoned orphans and retires them with the next mutation. Open
+directories cannot be removed or replaced. Directory streams retain
 names and types from one generation, not the backing blocks. `Mount::check_write`
 checks eligibility at open; the mutation checks again under the writer lock.
 

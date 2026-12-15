@@ -90,7 +90,6 @@ struct Image {
 /// between checking the inode and recording an open file or directory.
 #[derive(Default)]
 struct Handles {
-    files: HashMap<InodeId, usize>,
     last: u64,
     open: HashMap<(FileHandle, InodeId), Arc<OnceCell<Directory>>>,
 }
@@ -101,23 +100,8 @@ struct Directory {
 }
 
 impl Handles {
-    fn opened(&mut self, id: InodeId) {
-        *self.files.entry(id).or_default() += 1;
-    }
-
-    fn close(&mut self, id: InodeId) -> Result<(), Errno> {
-        let count = self.files.get_mut(&id).ok_or(Errno::EBADF)?;
-        *count -= 1;
-        if *count == 0 {
-            self.files.remove(&id);
-        }
-        Ok(())
-    }
-
-    async fn removable(&self, mount: &Mount, id: InodeId) -> Result<(), Errno> {
-        if (self.files.contains_key(&id) || self.open.keys().any(|(_, dir)| *dir == id))
-            && mount.metadata(id).await.map_err(errno)?.nlink == 1
-        {
+    fn removable(&self, id: InodeId) -> Result<(), Errno> {
+        if self.open.keys().any(|(_, dir)| *dir == id) {
             return Err(Errno::EBUSY);
         }
         Ok(())
@@ -268,7 +252,7 @@ impl Image {
         let name = name.as_bytes();
         let result = self.namespace(req, async |handles| {
             let id = self.volume.lookup(parent, name).await.map_err(errno)?;
-            handles.removable(&self.volume, id).await?;
+            handles.removable(id)?;
             if directory {
                 self.volume.remove_dir(parent, name).await
             } else {
@@ -506,11 +490,11 @@ impl Filesystem for Image {
         owner: Owner,
         reply: ReplyCreate,
     ) {
-        let result = self.namespace(req, async |handles| {
+        let result = self.namespace(req, async |_| {
             open_access(OpenFlags(flags), true)?;
             let id = self.new_file(parent, name, mode, umask, owner).await?;
             let attr = self.attributes(id).await?;
-            handles.opened(id);
+            self.volume.retain_file(id).await.map_err(write_errno)?;
             Ok(attr)
         });
         match result {
@@ -641,7 +625,7 @@ impl Filesystem for Image {
                 match self.volume.lookup(new_parent, new_name).await {
                     Ok(id) => {
                         if self.volume.lookup(parent, name).await.map_err(errno)? != id {
-                            handles.removable(&self.volume, id).await?;
+                            handles.removable(id)?;
                         }
                     }
                     Err(Error::NotFound) => (),
@@ -762,7 +746,7 @@ impl Filesystem for Image {
         let id = self.inode(ino);
         let writable = self.volume.is_writable();
         let result = if writable {
-            self.namespace(req, async |handles| {
+            self.namespace(req, async |_| {
                 let mask = open_access(flags, true)?;
                 if mask.contains(AccessFlags::W_OK) {
                     self.volume.check_write(id).await.map_err(write_errno)?;
@@ -772,8 +756,7 @@ impl Filesystem for Image {
                 if flags.0 & libc::O_TRUNC != 0 {
                     self.volume.set_len(id, 0).await.map_err(write_errno)?;
                 }
-                handles.opened(id);
-                Ok(())
+                self.volume.retain_file(id).await.map_err(write_errno)
             })
         } else {
             self.wait(req, async {
@@ -790,7 +773,7 @@ impl Filesystem for Image {
 
     fn release(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         _fh: FileHandle,
         _flags: OpenFlags,
@@ -801,11 +784,12 @@ impl Filesystem for Image {
         if !self.volume.is_writable() {
             return reply.ok();
         }
-        let result = self
-            .handles
-            .lock()
-            .map_err(|_| Errno::EIO)
-            .and_then(|mut handles| handles.close(self.inode(ino)));
+        let result = self.namespace(req, async |_| {
+            self.volume
+                .release_file(self.inode(ino))
+                .await
+                .map_err(write_errno)
+        });
         reply_empty(reply, result);
     }
 

@@ -91,6 +91,7 @@ const INLINE: usize = 2048;
 pub(crate) struct HandleHistory {
     last: u64,
     last_tree: u64,
+    open: BTreeMap<InodeId, usize>,
     retired: BTreeSet<InodeId>,
 }
 
@@ -164,7 +165,7 @@ impl Transaction {
 
     /// Establishes a common generation before admitting any array mutation.
     pub(crate) async fn begin(options: OpenOptions, images: Vec<ExclusiveDevice>) -> Result<Self> {
-        let mut tx = Self::reopen(options, images).await?;
+        let mut tx = Self::reopen(options, images, None).await?;
         if tx.devices.len() > 1 {
             // Identical roots and allocation maps can occur in two forks of
             // one image. A member holding only data could belong to either.
@@ -175,8 +176,12 @@ impl Transaction {
 
     /// Reassembles a generation while the original exclusive leases are
     /// still held. The set cannot change members between publications.
-    pub(crate) async fn reopen(options: OpenOptions, images: Vec<ExclusiveDevice>) -> Result<Self> {
-        let (base, catalog, ids) = Self::verified(options, &images).await?;
+    pub(crate) async fn reopen(
+        options: OpenOptions,
+        images: Vec<ExclusiveDevice>,
+        history: Option<HandleHistory>,
+    ) -> Result<Self> {
+        let (base, mut catalog, ids) = Self::verified(options, &images).await?;
         if catalog
             .subvolumes
             .item(&catalog.roots, catalog.names.owner)?
@@ -185,6 +190,20 @@ impl Transaction {
             != 0
         {
             return Err(Error::PermissionDenied.into());
+        }
+        let names = &mut catalog.names;
+        if let Some(history) = history {
+            names.history = history;
+        }
+        // After a crash there are no surviving open descriptions. Reap those
+        // orphans on the next mutation, never as a side effect of opening.
+        for number in std::mem::take(&mut names.orphans) {
+            if names.history.open.contains_key(&names.id(number)) {
+                base.namespace.register_orphan(number)?;
+                names.orphans.insert(number);
+            } else {
+                names.retire(number);
+            }
         }
         Ok(Self {
             devices: ids.into_iter().zip(images).collect(),

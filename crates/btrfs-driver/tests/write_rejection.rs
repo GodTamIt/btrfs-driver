@@ -103,6 +103,21 @@ impl Image {
         }
     }
 
+    fn filesystem_leaves(&self) -> [u64; 2] {
+        let file = self.file.as_file();
+        let bytes = read(file, PRIMARY_SUPERBLOCK_ADDR, size_of::<SuperBlock>());
+        let sb = SuperBlock::try_read_from_bytes(&bytes).unwrap();
+        let mut leaf = read(file, self.chunks[0], NODE);
+        let (key, metadata) = chunk(&mut leaf, AllocationType::METADATA);
+        let root = copies(sb.root.get(), key, metadata);
+        let mut roots = read(file, root[0], NODE);
+        let (_, bytes) = item(&mut roots, |key, _| {
+            key.objectid.get() == FS_TREE_OBJECTID && key.key_type == KeyType::RootItem as u8
+        });
+        let fs = RootItem::read_from_bytes(bytes).unwrap();
+        copies(fs.bytenr.get(), key, metadata)
+    }
+
     /// Change only the selected copies, leaving each independently checksummed.
     async fn reject(&self, offsets: &[u64], change: impl FnOnce(&mut [u8])) {
         let file = self.file.as_file();
@@ -216,6 +231,28 @@ async fn leaf_level_drop_progress_and_future_snapshot_sources_prevent_writes() {
 }
 
 #[tokio::test]
+async fn an_orphan_marker_is_not_authority_to_reap_a_linked_inode() {
+    let image = Image::new().await;
+    let mount = btrfs_driver::Mount::open_path(image.file.path())
+        .await
+        .unwrap();
+    let root = mount.root();
+    let file = mount.create_file(root, b"held", 1, 2, 0o600).await.unwrap();
+    mount.retain_file(file).await.unwrap();
+    mount.unlink(root, b"held").await.unwrap();
+    drop(mount);
+    image
+        .reject(&image.filesystem_leaves(), |leaf| {
+            let (marker, _) = item(leaf, |key, _| key.key_type == KeyType::OrphanItem as u8);
+            let (_, bytes) = item(leaf, |key, _| {
+                key.key_type == KeyType::InodeItem as u8 && key.objectid == marker.offset
+            });
+            InodeItem::mut_from_bytes(bytes).unwrap().nlink = 1.into();
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn writable_eof_must_cover_all_but_final_sector_padding() {
     for size in [4096, 1_u64 << 63] {
         let image = Image::new().await;
@@ -226,18 +263,7 @@ async fn writable_eof_must_cover_all_but_final_sector_padding() {
             .unwrap();
         tx.write(id, 0, &[7; 16384]).await.unwrap();
         tx.commit().await.unwrap();
-        let file = image.file.as_file();
-        let bytes = read(file, PRIMARY_SUPERBLOCK_ADDR, size_of::<SuperBlock>());
-        let sb = SuperBlock::try_read_from_bytes(&bytes).unwrap();
-        let mut leaf = read(file, image.chunks[0], NODE);
-        let (key, metadata) = chunk(&mut leaf, AllocationType::METADATA);
-        let root = copies(sb.root.get(), key, metadata);
-        let mut roots = read(file, root[0], NODE);
-        let (_, bytes) = item(&mut roots, |key, _| {
-            key.objectid.get() == FS_TREE_OBJECTID && key.key_type == KeyType::RootItem as u8
-        });
-        let fs = RootItem::read_from_bytes(bytes).unwrap();
-        let leaves = copies(fs.bytenr.get(), key, metadata);
+        let leaves = image.filesystem_leaves();
         image
             .reject(&leaves, |leaf| {
                 let (_, bytes) = item(leaf, |key, bytes| {

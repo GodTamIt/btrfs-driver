@@ -149,6 +149,8 @@ if [ "$profile" = fuse-subvolume ]; then
     umount /mnt
     wait "$server"
     btrfs-conformance guest-snapshots
+    btrfs inspect-internal dump-tree /dev/vda > /orphan
+    grep 'ORPHAN_ITEM' /orphan
     btrfs check --readonly --check-data-csum /dev/vda
     btrfs inspect-internal dump-tree -t 5 /dev/vda > /tree
     grep '^node .* level 2 ' /tree
@@ -176,11 +178,14 @@ if [ "$profile" = fuse-subvolume ]; then
     umount /mnt
     mount -t btrfs -o nodiscard,noatime /dev/vda /mnt
     cmp /original /mnt/data
+    [ ! -e /mnt/temporary ]
     printf 'Linux' >> /mnt/data
     cmp /piece /mnt/piece
     printf 'private' | dd of=/mnt/piece bs=1 seek=4096 conv=notrunc,fsync
     umount /mnt
     blockdev --setro /dev/vda
+    btrfs inspect-internal dump-tree /dev/vda > /after
+    if grep 'ORPHAN_ITEM' /after; then exit 1; fi
     btrfs check --readonly --check-data-csum /dev/vda
     printf 'VERIFIED %s\n' "$profile"
     exit 0

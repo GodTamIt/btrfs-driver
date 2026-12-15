@@ -96,8 +96,9 @@ final sector must end at source EOF and reach or extend destination EOF.
 `FICLONE` and `FIDEDUPERANGE` are unsupported.
 Rename within or between directories, replace compatible entries,
 unlink files and remove empty directories. The driver accepts `RENAME_NOREPLACE`
-but not exchange or whiteout. Removing or replacing the last name of an open
-file or directory returns `EBUSY`; close it before retrying. A directory
+but not exchange or whiteout. After unlink or rename replacement, an open
+regular file remains readable and writable until final release. Removing
+or replacing an open directory returns `EBUSY`. A directory
 stream retains the names and types from its first read.
 
 All file handles use FUSE direct I/O and attributes expire immediately.

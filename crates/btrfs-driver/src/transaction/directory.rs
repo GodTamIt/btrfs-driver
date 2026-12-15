@@ -300,7 +300,8 @@ impl Transaction {
     /// and exhausted link counts or directory indexes.
     pub fn hard_link(&mut self, source: InodeId, parent: InodeId, name: &[u8]) -> Result<()> {
         let number = self.number(source)?;
-        if self.metadata(source)?.kind != Kind::File {
+        if self.metadata(source)?.kind != Kind::File || self.catalog.names.orphans.contains(&number)
+        {
             return Err(WriteError::Unsupported);
         }
         let parent = self.number(parent)?;
@@ -381,12 +382,48 @@ impl Transaction {
     }
 
     fn drop_link(&mut self, number: u64, inode: InodeItem) {
+        let names = &mut self.catalog.names;
         if inode.nlink.get() == 0 {
-            self.catalog.names.retire(number);
-            self.edits.remove(&number);
-        } else {
-            self.catalog.save(number, inode);
+            if !names.history.open.contains_key(&names.id(number)) {
+                names.retire(number);
+                self.edits.remove(&number);
+                return;
+            }
+            names.orphans.insert(number);
         }
+        self.catalog.save(number, inode);
+    }
+
+    /// Retain the inode, not its current name. Read-only opens can also
+    /// refer to a file in a nested, noneditable tree.
+    pub(crate) fn retain_file(&mut self, id: InodeId) -> Result<()> {
+        if self.base.namespace.object(id)?.kind != Kind::File {
+            return Err(WriteError::InvalidInput);
+        }
+        let count = self.catalog.names.history.open.entry(id).or_default();
+        *count = count.checked_add(1).ok_or(WriteError::NoSpace)?;
+        Ok(())
+    }
+
+    /// Consume one open reference and retire an unlinked file on final close.
+    pub(crate) fn release_file(&mut self, id: InodeId) -> Result<()> {
+        let names = &mut self.catalog.names;
+        let count = names
+            .history
+            .open
+            .get_mut(&id)
+            .ok_or(WriteError::InvalidInput)?;
+        *count -= 1;
+        if *count == 0 {
+            names.history.open.remove(&id);
+            if let Ok(number) = names.number(id)
+                && names.orphans.contains(&number)
+            {
+                names.retire(number);
+                self.catalog.dirty = true;
+            }
+        }
+        Ok(())
     }
 
     /// Moves one name, replacing a compatible destination atomically. Two

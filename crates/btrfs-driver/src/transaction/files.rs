@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, ops::Range};
 use btrfs_diskformat::{
     AllocationType, CompressionType, FileExtentItem, FileExtentItemHeader, FileExtentType,
     IncompatFlags, InodeFlags, InodeItem, KeyType, Time,
-    constants::{FIRST_FREE_OBJECTID, LAST_FREE_OBJECTID},
+    constants::{FIRST_FREE_OBJECTID, LAST_FREE_OBJECTID, ORPHAN_OBJECTID},
 };
 use bytes::Bytes;
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
@@ -323,6 +323,13 @@ impl Catalog {
             let mut current = None;
             let mut extents = Extents::for_range(0..0, &store.codecs);
             for (&(number, kind, offset), bytes) in files {
+                if number == ORPHAN_OBJECTID
+                    && kind == KeyType::OrphanItem as u8
+                    && bytes.is_empty()
+                {
+                    // Names validates the matching zero-link regular inode.
+                    continue;
+                }
                 if !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&number) {
                     return Err(WriteError::Unsupported);
                 }

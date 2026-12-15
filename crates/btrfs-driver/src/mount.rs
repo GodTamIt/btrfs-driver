@@ -719,7 +719,28 @@ impl Mount {
         .await
     }
 
-    /// Removes a file or symlink name. The last removal invalidates the handle.
+    /// Keeps a regular file alive across unlink and rename replacement on a
+    /// writable mount. Pair each successful call with [`Self::release_file`].
+    /// The caller must serialize opening a name with removing that name.
+    ///
+    /// # Errors
+    /// Rejects stale handles, non-files, read-only mounts and fenced writers.
+    pub async fn retain_file(&self, id: InodeId) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.retain_file(id)).await
+    }
+
+    /// Drops an open reference. The final release of a zero-link inode
+    /// commits its removal. Do not retry a release after a publication error:
+    /// a surviving orphan is reaped on a later mutation.
+    ///
+    /// # Errors
+    /// Rejects unmatched releases. See [`Transaction::commit`].
+    pub async fn release_file(&self, id: InodeId) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.release_file(id)).await
+    }
+
+    /// Removes a file or symlink name. The last removal invalidates the handle
+    /// unless the file is held open by [`Self::retain_file`].
     ///
     /// # Errors
     /// See [`Transaction::unlink`] and [`Transaction::commit`].
@@ -744,7 +765,8 @@ impl Mount {
     }
 
     /// Moves a name in one commit. If `replace` is false, the destination
-    /// must be absent. Replacing a last link invalidates its old handle.
+    /// must be absent. A replaced file retained by [`Self::retain_file`]
+    /// remains accessible through its old handle until final release.
     ///
     /// # Errors
     /// Returns [`WriteError::Exists`] for a forbidden replacement. See
@@ -904,15 +926,18 @@ impl Mount {
         if result == Err(WriteError::Indeterminate) {
             return Err(WriteError::Indeterminate);
         }
-        let mut next = Transaction::reopen(writer.options.clone(), writer.devices.clone())
-            .await
-            .map_err(|_| WriteError::Indeterminate)?;
+        let next = Transaction::reopen(
+            writer.options.clone(),
+            writer.devices.clone(),
+            Some(history),
+        )
+        .await
+        .map_err(|_| WriteError::Indeterminate)?;
         if let Ok(number) = result
             && next.generation() != number
         {
             return Err(WriteError::Indeterminate);
         }
-        *next.handle_history() = history;
         // Drain old readers before releasing the writer lock. The next
         // allocator may reclaim any block retired by this publication.
         let mut current = self.current.write().await;

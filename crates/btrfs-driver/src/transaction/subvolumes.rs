@@ -278,6 +278,9 @@ impl Transaction {
                 .ok_or(Error::NotFound)?;
             (branch.files.clone(), &branch.names)
         };
+        if !names.orphans.is_empty() {
+            return Err(WriteError::Unsupported);
+        }
         names.encode(&mut files);
         let mut changes = Allocation::default();
         for (&(inode, kind, offset), bytes) in &files {
@@ -471,6 +474,15 @@ impl Transaction {
             return Err(WriteError::InvalidInput);
         }
         let branch = catalog.subvolumes.others.get(&id).ok_or(Error::Corrupt)?;
+        if branch.names.links().any(|(_, number, _)| {
+            catalog
+                .names
+                .history
+                .open
+                .contains_key(&branch.names.id(number))
+        }) {
+            return Err(WriteError::Unsupported);
+        }
         if branch.names.roots().any(|(_, _, link)| !link.stub) {
             return Err(WriteError::NotEmpty);
         }

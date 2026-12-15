@@ -299,6 +299,8 @@ pub(crate) struct Object {
     pub(crate) kind: Kind,
     /// A snapshot preserves the name, but not the contents, of a nested root.
     stub: bool,
+    /// Only a validated orphan held open across a mounted commit may have no links.
+    orphan: bool,
     /// Whether the complete, immutable extent list agrees with the inode.
     pub(crate) verified_extents: AtomicBool,
 }
@@ -350,7 +352,7 @@ impl Object {
             return Err(Error::Unsupported);
         }
         let metadata = Metadata::from_item(item)?;
-        if metadata.kind != self.kind || metadata.nlink == 0 {
+        if metadata.kind != self.kind || (metadata.nlink == 0) != self.orphan {
             return Err(Error::Corrupt);
         }
         Ok(metadata)
@@ -500,6 +502,7 @@ impl Namespace {
             kind: Kind::Directory,
             parent: Self::ROOT,
             stub: false,
+            orphan: false,
             verified_extents: AtomicBool::new(false),
         };
         object.metadata(store).await?;
@@ -549,6 +552,7 @@ impl Namespace {
                     kind,
                     parent,
                     stub: false,
+                    orphan: false,
                     verified_extents: AtomicBool::new(false),
                 })
             });
@@ -559,6 +563,30 @@ impl Namespace {
                 return Err(Error::Corrupt);
             }
         }
+        Ok(())
+    }
+
+    /// Reestablish a handle held by an open file description. An orphan
+    /// cannot be reached by lookup or registered on a fresh mount.
+    pub(crate) fn register_orphan(&self, number: u64) -> Result<()> {
+        let id = InodeId::child(self.selected, number, false);
+        let mut handles = self.handles.lock().map_err(|_| Error::Io)?;
+        if handles.contains_key(&id) {
+            return Err(Error::Corrupt);
+        }
+        let root = handles.get(&Self::ROOT).ok_or(Error::Corrupt)?.root.clone();
+        handles.insert(
+            id,
+            Arc::new(Object {
+                root,
+                number,
+                kind: Kind::File,
+                parent: Self::ROOT,
+                stub: false,
+                orphan: true,
+                verified_extents: AtomicBool::new(false),
+            }),
+        );
         Ok(())
     }
 
@@ -625,6 +653,7 @@ impl Namespace {
             kind: target.kind,
             parent,
             stub,
+            orphan: false,
             verified_extents: AtomicBool::new(false),
         };
         object.metadata(store).await?;

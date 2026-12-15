@@ -19,8 +19,8 @@ and remove files and directories, with different host constraints.
   Linux block devices. Repeat `--member` for all other members. It supports file and directory creation,
   hard links, symbolic links, rename with or without replacement, unlink,
   empty directory removal, Unix metadata, POSIX ACLs and `user.*` attribute
-  changes. The mount rejects
-  removal or replacement of the last name of an open file or directory.
+  changes. Open regular files survive unlink and rename replacement. The
+  mount rejects removal or replacement of an open directory.
   Attribute and rename conditions are checked under the writer lock.
   The driver requests an exclusive kernel
   claim and checks write protection. This does not stop arbitrary raw writers.
@@ -50,6 +50,13 @@ writes evaluate EOF under the same lock as the mutation. Each request is a
 separate transaction; a series of writes from an application is not atomic.
 An uncertain publication, cancellation during commit or failed reopen
 fences the mount. Unmount and inspect a copy before proceeding.
+
+Pair each `Mount::retain_file` with `release_file` to keep a regular file
+accessible after its last name disappears. Serialize the initial lookup and
+retain with namespace changes. The file reports zero links. Final release
+retires its inode and data references. If the process exits first, the
+next writable open does not issue a handle for the orphan. The next mutation
+in that tree reclaims it. A snapshot cannot capture a pending orphan.
 
 `Mount::available_data_bytes` reports logical free space in existing data
 chunks after subtracting all reserved superblock stripes. Mirrored data counts

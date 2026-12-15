@@ -219,15 +219,29 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         assert_eq!(draft.metadata()?.nlink(), 2);
         fs::remove_file(&temp)?;
         assert_eq!(draft.metadata()?.nlink(), 1);
-        assert_eq!(
-            fs::remove_file(&alias).unwrap_err().raw_os_error(),
-            Some(libc::EBUSY)
-        );
-        assert_eq!(
-            fs::rename(&alias, &path).unwrap_err().raw_os_error(),
-            Some(libc::EBUSY)
-        );
-        fs::rename(&alias, &temp)?;
+        let victim = root.join("victim");
+        let old = File::create_new(&victim)?;
+        old.write_all_at(b"before", 0)?;
+        let another = File::open(&victim)?;
+        fs::rename(&alias, &victim)?;
+        assert_eq!(old.metadata()?.nlink(), 0);
+        assert_eq!(fs::read(&victim)?, b"draft");
+        old.write_all_at(b"after!", 0)?;
+        drop(old);
+        let mut bytes = [0; 6];
+        another.read_exact_at(&mut bytes, 0)?;
+        assert_eq!(&bytes, b"after!");
+        drop(another);
+        fs::rename(&victim, &temp)?;
+        let unlinked = File::create_new(&alias)?;
+        fs::remove_file(&alias)?;
+        assert_eq!(unlinked.metadata()?.nlink(), 0);
+        unlinked.write_all_at(&[0x7a; 8192], 0)?;
+        unlinked.sync_all()?;
+        unlinked.read_exact_at(&mut bytes, 4094)?;
+        assert_eq!(bytes, [0x7a; 6]);
+        assert!(!alias.try_exists()?);
+        drop(unlinked);
         assert_eq!(draft.metadata()?.ino(), temp.metadata()?.ino());
         draft.write_all(b" done")?;
         assert_eq!(
