@@ -658,6 +658,66 @@ async fn moves_replacements_and_last_unlink_preserve_the_live_graph() {
 }
 
 #[tokio::test]
+async fn attribute_batches_are_atomic_across_distinct_and_colliding_buckets() {
+    use btrfs_driver::XattrEdit;
+    let (_dir, image) = fixture(&[]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"hello").unwrap();
+    let first = b"user.07f1fdde41e53057";
+    let second = b"user.5f45dbd7d975f825";
+    tx.set_xattr(file, first, b"prior").unwrap();
+    let before = tx.metadata(file).unwrap();
+    let remove = XattrEdit {
+        name: first,
+        value: None,
+    };
+    let insert = XattrEdit {
+        name: second,
+        value: Some(b"\xff\0"),
+    };
+    let missing = XattrEdit {
+        name: b"user.absent",
+        value: None,
+    };
+    assert_eq!(
+        tx.edit_xattrs(file, &[remove, insert, missing]),
+        Err(Error::NotFound.into())
+    );
+    assert_eq!(
+        tx.edit_xattrs(file, &[remove, insert, remove]),
+        Err(WriteError::InvalidInput)
+    );
+    assert_eq!(tx.metadata(file).unwrap(), before);
+    assert_eq!(tx.get_xattr(file, first).unwrap().unwrap(), b"prior");
+    assert_eq!(tx.get_xattr(file, second).unwrap(), None);
+    tx.edit_xattrs(
+        file,
+        &[
+            remove,
+            insert,
+            XattrEdit {
+                name: b"user.empty",
+                value: Some(&[]),
+            },
+        ],
+    )
+    .unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let volume = Volume::open_image(image).await.unwrap();
+    let alias = volume.lookup(volume.root(), b"alias").await.unwrap();
+    assert_eq!(volume.get_xattr(alias, first).await.unwrap(), None);
+    assert_eq!(
+        volume.get_xattr(alias, second).await.unwrap().unwrap(),
+        b"\xff\0"
+    );
+    assert_eq!(
+        volume.get_xattr(alias, b"user.empty").await.unwrap(),
+        Some(vec![])
+    );
+}
+
+#[tokio::test]
 async fn packed_names_and_attributes_survive_independent_removal() {
     let (_dir, image) = fixture(&[]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

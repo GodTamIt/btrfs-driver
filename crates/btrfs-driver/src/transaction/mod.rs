@@ -22,7 +22,10 @@ use std::{
 use btrfs_diskformat::Time;
 
 use self::trees::Catalog;
-pub use self::{attributes::SetAttributes, scrub::ScrubReport};
+pub use self::{
+    attributes::{SetAttributes, XattrEdit},
+    scrub::ScrubReport,
+};
 use crate::{
     Error, InodeId, Kind, OpenOptions, Volume,
     device::ExclusiveDevice,

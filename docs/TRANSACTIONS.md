@@ -177,7 +177,9 @@ of the same kind. Moving a directory into itself or a descendant fails.
 `unlink` never follows a link; `remove_dir` requires an empty directory.
 
 `set_xattr` and `remove_xattr` change only `user.*` attributes of files and
-directories. `get_xattr` distinguishes empty values from absent names.
+directories. Use `edit_xattrs` for an atomic list of distinct names and binary
+values. `XattrEdit::value` uses `None` for a required removal and `Some(&[])`
+for an empty value. A missing deletion rejects the whole list. `get_xattr` distinguishes empty values from absent names.
 Colliding hashes share a packed item. Each item, including all the names in
 a collision or hard-link bucket, must fit one leaf. Attribute payload growth
 is bounded to 8 MiB per transaction, separately from staged file data.

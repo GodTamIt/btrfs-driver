@@ -681,6 +681,18 @@ impl Mount {
         .await
     }
 
+    /// Commits several user attribute changes together, never a prefix.
+    ///
+    /// # Errors
+    /// See [`Transaction::edit_xattrs`] and [`Transaction::commit`].
+    pub async fn edit_xattrs(
+        &self,
+        id: InodeId,
+        edits: &[crate::XattrEdit<'_>],
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.edit_xattrs(id, edits)).await
+    }
+
     /// Commits a binary `user.*` value under the specified existence condition.
     ///
     /// # Errors

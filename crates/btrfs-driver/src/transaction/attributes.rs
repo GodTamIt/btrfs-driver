@@ -1,6 +1,6 @@
 //! Inode attributes and ACLs. A packed bucket can also contain unrelated security metadata.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use btrfs_diskformat::{DirItem, IncompatFlags, KeyType, Time};
 use zerocopy::IntoBytes;
@@ -15,6 +15,15 @@ use crate::{
     namespace::{Record, name_hash},
     tree::Order,
 };
+
+/// One binary user attribute change in an atomic batch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct XattrEdit<'a> {
+    /// Complete `user.*` name without a trailing NUL.
+    pub name: &'a [u8],
+    /// `None` removes an existing attribute. `Some(&[])` stores an empty value.
+    pub value: Option<&'a [u8]>,
+}
 
 /// One atomic Unix metadata update. Omitted fields retain their values,
 /// except that changing size updates modification time by default.
@@ -316,6 +325,79 @@ impl Transaction {
         Ok(None)
     }
 
+    /// Applies a batch of distinct `user.*` edits to one file or directory.
+    /// Validation and space checks cover the complete result. A failure does
+    /// not expose a prefix or disturb any earlier staged operation.
+    ///
+    /// # Errors
+    /// Rejects duplicate names, missing deletes, invalid names, protected
+    /// inodes, symlinks and results exceeding a leaf or transaction limit.
+    pub fn edit_xattrs(&mut self, id: InodeId, edits: &[XattrEdit<'_>]) -> Result<()> {
+        let number = self.number(id)?;
+        if edits.is_empty() {
+            return Ok(());
+        }
+        if let [edit] = edits {
+            user(edit.name)?;
+            return self.attribute(id, edit.name, edit.value, None);
+        }
+        if self.metadata(id)?.kind == Kind::Symlink {
+            return Err(WriteError::Unsupported);
+        }
+        if edits.len() > 65536 {
+            return Err(WriteError::NoSpace);
+        }
+        let inode = self.catalog.changed(number, now()?)?;
+        let mut grouped = BTreeMap::<u64, BTreeMap<&[u8], Option<&[u8]>>>::new();
+        let mut total = self.catalog.attr_bytes;
+        let mut replaced = 0;
+        for edit in edits {
+            user(edit.name)?;
+            let hash = name_hash(edit.name);
+            let names = grouped.entry(hash).or_default();
+            if names.is_empty()
+                && let Some(old) = self.catalog.files.get(&attr(number, hash))
+            {
+                total -= old.len();
+                replaced += 1;
+            }
+            if names.insert(edit.name, edit.value).is_some() {
+                return Err(WriteError::InvalidInput);
+            }
+        }
+        let mut prepared = Vec::with_capacity(grouped.len());
+        let mut added = 0usize;
+        for (hash, mut names) in grouped {
+            let key = attr(number, hash);
+            let mut rest = self.catalog.files.get(&key).map_or(&[][..], Vec::as_slice);
+            let mut bytes = Vec::new();
+            while !rest.is_empty() {
+                let before = rest;
+                let record = Record::attribute(&mut rest, hash)?;
+                match names.remove(record.name) {
+                    None => bytes.extend_from_slice(&before[..before.len() - rest.len()]),
+                    Some(None) => (),
+                    Some(Some(value)) => self.append_attr(&mut bytes, record.name, value)?,
+                }
+            }
+            for (name, value) in names {
+                self.append_attr(&mut bytes, name, value.ok_or(Error::NotFound)?)?;
+            }
+            total += bytes.len();
+            if total > self.catalog.attr_limit || bytes.len() > self.item_capacity() {
+                return Err(WriteError::NoSpace);
+            }
+            added += usize::from(!bytes.is_empty());
+            prepared.push(Bucket { key, bytes, total });
+        }
+        self.check_items(added.saturating_sub(replaced))?;
+        for bucket in prepared {
+            bucket.apply(&mut self.catalog);
+        }
+        self.catalog.save(number, inode);
+        Ok(())
+    }
+
     /// Sets or replaces a binary `user.*` attribute on a file or directory.
     /// The complete packed bucket must fit in one metadata leaf.
     ///
@@ -356,6 +438,25 @@ impl Transaction {
         Ok(())
     }
 
+    fn append_attr(&self, bytes: &mut Vec<u8>, name: &[u8], value: &[u8]) -> Result<()> {
+        let item = DirItem {
+            location: key((0, 0, 0)),
+            transid: (self.catalog.generation() + 1).into(),
+            data_len: u16::try_from(value.len())
+                .map_err(|_| WriteError::NoSpace)?
+                .into(),
+            name_len: (name.len() as u16).into(),
+            item_type: 8,
+        };
+        if bytes.len() + size_of::<DirItem>() + name.len() + value.len() > self.item_capacity() {
+            return Err(WriteError::NoSpace);
+        }
+        bytes.extend_from_slice(item.as_bytes());
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(value);
+        Ok(())
+    }
+
     fn bucket(&self, number: u64, name: &[u8], value: Option<&[u8]>) -> Result<Bucket> {
         let hash = name_hash(name);
         let bucket = attr(number, hash);
@@ -374,18 +475,7 @@ impl Transaction {
             }
         }
         if let Some(value) = value {
-            let item = DirItem {
-                location: key((0, 0, 0)),
-                transid: (self.catalog.generation() + 1).into(),
-                data_len: u16::try_from(value.len())
-                    .map_err(|_| WriteError::NoSpace)?
-                    .into(),
-                name_len: (name.len() as u16).into(),
-                item_type: 8,
-            };
-            bytes.extend_from_slice(item.as_bytes());
-            bytes.extend_from_slice(name);
-            bytes.extend_from_slice(value);
+            self.append_attr(&mut bytes, name, value)?;
         } else if bytes.len() == old.len() {
             return Err(Error::NotFound.into());
         }
