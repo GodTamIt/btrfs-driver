@@ -98,6 +98,16 @@ impl Checksums {
         self.insert(addr, bytes.into())
     }
 
+    /// Lends adjacent digests covering at most 128 KiB of stored data.
+    pub(super) fn windows(&self) -> impl Iterator<Item = (Logical, &[u8])> {
+        let size = (128 << 10) / self.sector as usize * self.algorithm.width();
+        self.runs.iter().flat_map(move |(&addr, run)| {
+            run.chunks(size)
+                .enumerate()
+                .map(move |(index, sums)| (Logical(addr.0 + (index as u64) * (128 << 10)), sums))
+        })
+    }
+
     /// Enumerates individual digests for mirror recovery without unpacking them.
     pub(super) fn sectors(&self) -> impl Iterator<Item = (Logical, &[u8])> {
         self.runs.iter().flat_map(move |(&addr, run)| {

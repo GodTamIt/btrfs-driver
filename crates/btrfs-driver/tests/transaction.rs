@@ -447,6 +447,63 @@ async fn reservations_survive_reopen_partial_writes_and_eof_changes() {
 }
 
 #[tokio::test]
+async fn scrub_counts_bad_replicas_without_repair_or_double_counting_reflinks() {
+    use std::os::unix::fs::FileExt;
+
+    let (_dir, image) = fixture(&["-d", "dup", "-s", "4096", "-O", "no-holes"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let original = tx.lookup(root, b"large").unwrap();
+    let copy = tx.create_file(root, b"shared", 1, 1, 0o640).await.unwrap();
+    tx.clone_file(original, copy).unwrap();
+    let reserved = tx
+        .create_file(root, b"reserved", 1, 1, 0o640)
+        .await
+        .unwrap();
+    tx.preallocate(reserved, 0, 8192, false).await.unwrap();
+    let generation = tx.commit().await.unwrap();
+    let clean = Volume::scrub_image(&image).await.unwrap();
+    assert!(clean.is_clean());
+    assert_eq!(clean.generation, generation);
+    assert_eq!((clean.data_sectors, clean.physical_sectors), (5, 10));
+
+    let disk = File::options().read(true).write(true).open(&image).unwrap();
+    let mut sector = [0; 4096];
+    let mut copies = (0..disk.metadata().unwrap().len())
+        .step_by(4096)
+        .filter(|&at| {
+            disk.read_exact_at(&mut sector, at).unwrap();
+            sector == [7; 4096]
+        });
+    let first = copies.next().unwrap();
+    let second = copies.find(|&at| at >= first + 20480).unwrap();
+    disk.write_all_at(&[8], first).unwrap();
+    let one = Volume::scrub_image(&image).await.unwrap();
+    assert!(!one.is_clean());
+    assert_eq!((one.checksum_errors, one.uncorrectable_sectors), (1, 0));
+    disk.write_all_at(&[9], second).unwrap();
+    let both = Volume::scrub_image(&image).await.unwrap();
+    assert_eq!(one.first_error, both.first_error);
+    assert_eq!((both.checksum_errors, both.uncorrectable_sectors), (2, 1));
+    assert_eq!(Volume::scrub_image(&image).await.unwrap(), both);
+    // A separate recoverable error must not trigger any writes while the
+    // first logical sector has no good copy.
+    disk.write_all_at(&[8], second + 4096).unwrap();
+    assert_eq!(
+        Transaction::repair_data(&image).await,
+        Err(WriteError::Base(Error::Corrupt))
+    );
+    disk.read_exact_at(&mut sector, second + 4096).unwrap();
+    assert_eq!(sector[0], 8);
+    disk.write_all_at(&[7], second).unwrap();
+    drop(disk);
+    assert_eq!(Transaction::repair_data(&image).await, Ok(2));
+    assert_eq!(Volume::scrub_image(&image).await.unwrap(), clean);
+    assert_eq!(Transaction::repair_data(&image).await, Ok(0));
+    check(&image);
+}
+
+#[tokio::test]
 async fn punching_a_complete_sector_rejects_divergent_data_copies() {
     use std::os::unix::fs::FileExt;
 

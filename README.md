@@ -80,7 +80,9 @@ do not establish that an operating system mounted the filesystem.
 the original checksum or metadata constraints. RAID6 double recovery requires
 the requested range to fit one stripe unit; failed multi-sector data reads
 retry by sector. `Volume::recovered_reads()` counts verified mirror and parity
-recoveries. Reconstruction does not repair the device. There is no degraded
+recoveries. Reconstruction does not repair the device. [Explicit DUP data
+repair](docs/TRANSACTIONS.md#scrub-and-dup-data-repair) is offline only.
+There is no degraded
 assembly, parity writing, parity scrub, rebuild, device add/remove/replace or
 hotplug. System, metadata and data chunks can use different profiles. See [array fixtures](docs/ARRAY_FIXTURES.md).
 
@@ -104,14 +106,14 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Retain unaffected data and unchanged filesystem and checksum leaves.                                         |
 | Mounted writes                 | 🟡     | File data on all adapters. FUSE also creates, links, renames and removes names. One commit per mutation; 8 MiB staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No subvolume operations.                    |
-| Space management               | 🟡     | Use existing SINGLE or DUP chunks, skinny metadata and extent-based free space. Retire old extents after publication.                       |
+| Space management               | 🟡     | Report and allocate logical free data space in existing SINGLE or DUP chunks. Require skinny metadata and extent-based free space.                       |
 | Reflinks and deduplication     | 🟡     | Whole-file clones offline or via FUSE `copy_file_range`. Offline deduplication of matching whole extents. No sliced-extent edits.                                                            |
 | Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit mirror recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition. |
 | Tree log and replay            | ⬜     | A pending log prevents opening. No automatic repair or log replay.                                                                          |
 | Special files and inode flags  | 🟡     | List FIFO, socket, device and NODATASUM metadata. Set regular-file compression hints offline. No device activation or unchecked data reads.                               |
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
 | Quotas and replication         | ⬜     | No qgroup or simple-quota accounting, send or receive.                                                                                      |
-| Maintenance                    | ⬜     | No scrub, data repair, balance, relocation, defragmentation, resize, filesystem conversion or label changes.                                     |
+| Maintenance                    | 🟡     | Read-only scrub of transaction-compatible layouts. Explicit DUP data repair on images. No balance, relocation, defrag, resize or conversion. |
 | Additional storage formats     | ⬜     | No mixed data/metadata chunks, zoned allocation, seed/sprout handling, extent tree v2, RAID stripe tree or discard.                         |
 
 [Linux performance measurements](docs/PERFORMANCE.md) compare first and

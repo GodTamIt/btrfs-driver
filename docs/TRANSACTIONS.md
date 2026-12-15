@@ -240,6 +240,33 @@ inspect a copy read-only. The reader can recover a generation from a valid
 mirror. The writer refuses divergent mirrors. A returned flush depends on the
 host filesystem and storage honoring the durability request.
 
+## Scrub and DUP data repair
+
+`Volume::scrub_image` opens one stable member read-only. It requires the same
+layout as the editor, including agreement of all superblock and metadata
+copies. Metadata errors stop the scan. The returned `ScrubReport` counts
+physical data read and checksum errors, including errors masked by a good
+mirror during ordinary reads. Check `is_clean()` even when the call succeeds.
+Checksums cover stored bytes, not decompression or application-level validity.
+A shared extent counts once; unwritten sectors have no checksums to verify.
+
+```rust
+async fn inspect(path: &str) -> Result<bool, btrfs_driver::Error> {
+    let report = btrfs_driver::Volume::scrub_image(path).await?;
+    Ok(report.is_clean())
+}
+```
+
+For a checksum mismatch on DUP, work on a **separate disposable image copy**.
+`Transaction::repair_data(path)` takes an exclusive lease, rescans the whole
+image and repairs only checksum-invalid sectors from verified copies. An
+unreadable sector, conflicting valid copies, no good copy or more than 8 MiB
+of repairs prevents all writes. Successful repair flushes the changes and
+rechecks the image without changing its generation. The return value counts
+replaced physical sectors. Repair is not atomic. Interruption may leave a
+partially repaired image. Never retry on the assumption that nothing changed.
+Neither ordinary reads nor writable opens perform repairs.
+
 ## Interrupted publication
 
 Ordinary writable opens never repair metadata. If a previous commit stopped

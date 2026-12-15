@@ -386,6 +386,35 @@ impl ExclusiveDevice {
 }
 
 impl Volume {
+    /// Checks a single stable member without requesting write access. Requires
+    /// the same metadata and allocation layout as [`crate::Transaction`].
+    /// All superblock and tree replicas must agree. Each checksummed sector is
+    /// then read from every physical copy; no recovery or repair is performed.
+    /// Keep the member unchanged until the scan finishes.
+    ///
+    /// # Errors
+    /// Returns an error for an unsupported layout, open failure or unverifiable
+    /// metadata. Data errors are counted in the report, not returned as `Err`.
+    /// Cancelling a scan yields no partial report and changes no storage.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # futures_lite::future::block_on(async {
+    /// let report = btrfs_driver::Volume::scrub_image("scratch.img").await?;
+    /// if !report.is_clean() {
+    ///     eprintln!("First data error: {:?}", report.first_error);
+    /// }
+    /// # Ok::<(), btrfs_driver::Error>(())
+    /// # }).unwrap();
+    /// ```
+    pub async fn scrub_image(path: impl AsRef<Path>) -> Result<crate::ScrubReport> {
+        let path = path.as_ref().to_owned();
+        let pool = FilePool::new()?;
+        let shared = pool.clone();
+        let image = pool.run(move |_| Image::open(&path, shared)).await?;
+        crate::ScrubReport::scan(image).await
+    }
+
     /// Opens one image or device without requesting write access.
     ///
     /// The contents must not change while the volume is open. See

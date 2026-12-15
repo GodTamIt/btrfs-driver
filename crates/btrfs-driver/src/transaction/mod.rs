@@ -8,6 +8,7 @@ mod directory;
 mod files;
 mod names;
 mod reflink;
+mod scrub;
 mod trees;
 
 use std::{
@@ -20,8 +21,8 @@ use std::{
 
 use btrfs_diskformat::Time;
 
-pub use self::attributes::SetAttributes;
 use self::trees::Catalog;
+pub use self::{attributes::SetAttributes, scrub::ScrubReport};
 use crate::{
     Error, InodeId, Kind, OpenOptions, Volume, device::ExclusiveDevice, members::Members,
     storage::ReadMode,
@@ -45,8 +46,8 @@ pub enum WriteError {
     NoSpace,
     /// A new block or its durability barrier failed before root publication.
     Io,
-    /// Superblock publication began but did not complete. Reopen and inspect
-    /// the image before deciding whether to retry the operation.
+    /// Publication or explicit repair may have changed the image. Reopen
+    /// and inspect it before deciding whether to retry the operation.
     Indeterminate,
 }
 
@@ -141,19 +142,28 @@ impl Transaction {
 
     /// Validates a fresh generation without releasing the device lease.
     pub(crate) async fn begin(options: OpenOptions, image: ExclusiveDevice) -> Result<Self> {
-        let (members, sb) = Members::assemble(vec![Box::new(image.clone())]).await?;
-        let primary = Catalog::primary(&image, &sb).await?;
-        let base = options
-            .assemble(members, sb, ReadMode::RequireAgreement)
-            .await?;
-        let catalog = Catalog::load(primary, &sb, &base.data.store).await?;
-        base.namespace.register(catalog.names.links())?;
+        let (base, catalog) = Self::verified(options, &image).await?;
         Ok(Self {
             image,
             base: std::sync::Arc::new(base),
             catalog,
             edits: BTreeMap::new(),
         })
+    }
+
+    /// Validate all roots and reference indexes from a stable device view.
+    async fn verified(
+        options: OpenOptions,
+        image: &(impl crate::ReadDevice + Clone + 'static),
+    ) -> Result<(Volume, Catalog)> {
+        let (members, sb) = Members::assemble(vec![Box::new(image.clone())]).await?;
+        let primary = Catalog::primary(image, &sb).await?;
+        let base = options
+            .assemble(members, sb, ReadMode::RequireAgreement)
+            .await?;
+        let catalog = Catalog::load(primary, &sb, &base.data.store).await?;
+        base.namespace.register(catalog.names.links())?;
+        Ok((base, catalog))
     }
 
     /// Only the mount may retain this reader through publication. It drains
