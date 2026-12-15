@@ -59,9 +59,9 @@ typedef struct {
     BtrfsKind kind;
 } BtrfsEntry;
 
-// Fill exactly length bytes synchronously; never retain the buffer. One worker
-// calls all I/O callbacks serially per device. Read-only opens borrow the
-// context and function until close returns or open fails.
+// Fill exactly length bytes synchronously; never retain the buffer. I/O calls
+// are serial per device, but may use different threads. Read-only opens borrow
+// the context and function until close returns or open fails.
 typedef bool (*BtrfsRead)(void *_Nonnull context, uint64_t offset,
                           void *_Nonnull buffer, size_t length);
 

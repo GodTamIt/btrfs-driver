@@ -184,7 +184,7 @@ final class Reader {
     deinit {
         btrfs_fskit_close(handle)
         // A cancelled publication can outlive the handle. Don't admit a new
-        // mount until the worker has stopped using this resource.
+        // mount until all callbacks have stopped using this resource.
         device.released.wait()
     }
 
@@ -205,8 +205,10 @@ final class Reader {
     func write(_ inode: UInt64, at offset: off_t, contents: Data) throws -> Int {
         defer { withExtendedLifetime(self) {} }
         guard offset >= 0 else { throw POSIXError(.EINVAL) }
-        try checkWrite(inode)
-        if contents.isEmpty { return 0 }
+        if contents.isEmpty {
+            try checkWrite(inode)
+            return 0
+        }
         return try contents.withUnsafeBytes { bytes in
             guard let address = bytes.baseAddress else { throw POSIXError(.EINVAL) }
             var count = 0

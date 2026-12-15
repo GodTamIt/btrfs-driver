@@ -233,6 +233,7 @@ dependencies = [
  "async-trait",
  "btrfs-conformance",
  "btrfs-driver",
+ "bytes",
  "futures-lite",
  "plist",
  "tempfile",

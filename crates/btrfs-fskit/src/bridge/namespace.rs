@@ -4,10 +4,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     slice,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
-use btrfs_driver::{InodeId, Kind, Mount};
+use btrfs_driver::{InodeId, Kind, Mount, Volume};
 use futures_lite::future::block_on;
 
 use super::{Bytes, Changes, Entry, ItemKind, Metadata, Status};
@@ -23,15 +23,43 @@ impl From<Result<()>> for Status {
     }
 }
 
-/// Opens, edge validation and namespace publication share a lock. File I/O
-/// still uses the shared mount's generation and writer locks directly.
+/// The mutex protects only in-memory state. Never wait for the mount while
+/// holding it: a reader publishing a lookup can still pin the old generation.
 pub(super) struct Session {
     pub(super) mount: Mount,
     namespace: Mutex<Namespace>,
+    available: Condvar,
+}
+
+/// Opening and closing exclude removal of the same item. Name changes also
+/// exclude fresh directory loads and reclaim, but not reads of an open item.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Slot {
+    Access(InodeId),
+    Names(InodeId),
+}
+use Slot::{Access, Names};
+
+/// Reserve all affected slots together, including coincident rename endpoints.
+struct Reservation<'a, const N: usize> {
+    session: &'a Session,
+    slots: [Slot; N],
+}
+
+impl<const N: usize> Drop for Reservation<'_, N> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.session.lock() {
+            for slot in self.slots {
+                state.busy.remove(&slot);
+            }
+        }
+        self.session.available.notify_all();
+    }
 }
 
 #[derive(Default)]
 struct Namespace {
+    busy: HashSet<Slot>,
     // closeItem reports modes to retain, not the number of handles closed.
     open: HashMap<InodeId, Kind>,
     // Remember only discovered names. When a hard link disappears the surviving
@@ -84,16 +112,6 @@ impl Namespace {
             names.remove(&(parent, name.to_vec()));
         }
     }
-
-    fn victim(&self, mount: &Mount, id: InodeId) -> Result<Victim> {
-        let metadata = block_on(mount.metadata(id))?;
-        let directory = metadata.kind == Kind::Directory;
-        let last = directory || metadata.nlink == 1;
-        if last && metadata.kind != Kind::File && self.open.contains_key(&id) {
-            return Err(Status::Busy);
-        }
-        Ok(Victim { directory, last })
-    }
 }
 
 struct Victim {
@@ -106,6 +124,7 @@ impl Session {
         Self {
             mount,
             namespace: Mutex::default(),
+            available: Condvar::new(),
         }
     }
 
@@ -113,24 +132,47 @@ impl Session {
         self.namespace.lock().map_err(|_| Status::Io)
     }
 
-    fn writable(&self) -> Result<MutexGuard<'_, Namespace>> {
+    fn reserve<const N: usize>(&self, slots: [Slot; N]) -> Result<Reservation<'_, N>> {
+        let mut state = self
+            .available
+            .wait_while(self.lock()?, |state| {
+                slots.iter().any(|slot| state.busy.contains(slot))
+            })
+            .map_err(|_| Status::Io)?;
+        state.busy.extend(slots);
+        Ok(Reservation {
+            session: self,
+            slots,
+        })
+    }
+
+    fn writable<const N: usize>(&self, slots: [Slot; N]) -> Result<Reservation<'_, N>> {
         if !self.mount.is_writable() {
             return Err(Status::ReadOnly);
         }
-        self.lock()
+        self.reserve(slots)
     }
 
     pub(super) fn metadata(&self, id: InodeId) -> Result<Metadata> {
         if !self.mount.is_writable() {
             return Ok(block_on(self.mount.metadata(id))?.into());
         }
-        let namespace = self.lock()?;
-        let mut attrs = Metadata::from(block_on(self.mount.metadata(id))?);
-        if attrs.nlink == 1
-            && let Some(names) = namespace.names.get(&id)
-            && let Some((parent, _)) = names.iter().next()
-        {
-            attrs.parent = parent.0;
+        let view = block_on(self.mount.pin())?;
+        let mut attrs = Metadata::from(block_on(view.metadata(id))?);
+        if attrs.kind == ItemKind::Directory {
+            if id != view.root() {
+                attrs.parent = block_on(view.lookup(id, b".."))?.0;
+            }
+        } else if attrs.nlink == 1 {
+            let namespace = self.lock()?;
+            // Publication can precede the cache update. Omit the optional
+            // hint rather than pair a new link count with an old parent.
+            if !namespace.busy.contains(&Names(id))
+                && let Some(names) = namespace.names.get(&id)
+                && let Some((parent, _)) = names.iter().next()
+            {
+                attrs.parent = parent.0;
+            }
         }
         Ok(attrs)
     }
@@ -139,42 +181,63 @@ impl Session {
         if !self.mount.is_writable() || matches!(name, b"." | b"..") {
             return Ok(block_on(self.mount.lookup(parent, name))?);
         }
-        let mut namespace = self.lock()?;
-        let id = block_on(self.mount.lookup(parent, name))?;
-        namespace.remember(id, parent, name);
+        // Remember the edge before a rename or unlink can retire this view.
+        let view = block_on(self.mount.pin())?;
+        let id = block_on(view.lookup(parent, name))?;
+        self.lock()?.remember(id, parent, name);
         Ok(id)
     }
 
     fn open(&self, id: InodeId, read: bool, write: bool) -> Result<()> {
-        if write && !self.mount.is_writable() {
+        let writable = self.mount.is_writable();
+        if write && !writable {
             return Err(Status::ReadOnly);
         }
-        let mut namespace = self.lock()?;
-        // check_read alone doesn't resolve handles on a permissive mount.
-        let metadata = block_on(self.mount.metadata(id))?;
+        let _access = writable.then(|| self.reserve([Access(id)])).transpose()?;
+        let kind = {
+            let view = block_on(self.mount.pin())?;
+            // check_read alone doesn't resolve handles on a permissive mount.
+            let metadata = block_on(view.metadata(id))?;
+            if read {
+                block_on(view.check_read(id))?;
+            }
+            metadata.kind
+        };
         if write {
-            if metadata.kind == Kind::Directory {
+            if kind == Kind::Directory {
                 block_on(self.mount.check_directory_write(id))?;
             } else {
                 block_on(self.mount.check_write(id))?;
             }
         }
-        if read {
-            block_on(self.mount.check_read(id))?;
+        if !writable || self.lock()?.open.contains_key(&id) {
+            return Ok(());
         }
-        if let std::collections::hash_map::Entry::Vacant(slot) = namespace.open.entry(id) {
-            if metadata.kind == Kind::File && self.mount.is_writable() {
-                block_on(self.mount.retain_file(id))?;
-            }
-            slot.insert(metadata.kind);
+        if kind == Kind::File {
+            block_on(self.mount.retain_file(id))?;
+        }
+        self.lock()?.open.insert(id, kind);
+        Ok(())
+    }
+
+    fn close(&self, id: InodeId, retained: bool) -> Result<()> {
+        if retained || !self.mount.is_writable() {
+            return Ok(());
+        }
+        let _access = self.reserve([Access(id)])?;
+        let opened = self.lock()?.open.remove(&id);
+        if opened == Some(Kind::File) {
+            block_on(self.mount.release_file(id))?;
         }
         Ok(())
     }
 
     fn listing(&self, id: InodeId, resume: u64) -> Result<Arc<Directory>> {
-        let mut state = self.lock()?;
+        // A verifier always refers to an immutable snapshot, even during a
+        // move. A rewind must not reuse a listing about to be invalidated.
+        let state = self.lock()?;
         if let Some(current) = state.current.get(&id)
-            && (resume == 0 || resume == current.verifier)
+            && (resume == current.verifier || (resume == 0 && !state.busy.contains(&Names(id))))
         {
             return Ok(current.clone());
         }
@@ -186,7 +249,13 @@ impl Session {
                 .cloned()
                 .ok_or(Status::BadCookie);
         }
+        drop(state);
+        let _load = self.reserve([Names(id)])?;
+        if let Some(current) = self.lock()?.current.get(&id) {
+            return Ok(current.clone());
+        }
         let (parent, entries) = block_on(self.mount.directory_snapshot(id))?;
+        let mut state = self.lock()?;
         state.verifier = state.verifier.checked_add(1).ok_or(Status::Io)?;
         let listing = Arc::new(Directory {
             inode: id,
@@ -206,7 +275,7 @@ impl Session {
         attrs: &Changes,
         target: Option<&[u8]>,
     ) -> Result<InodeId> {
-        let mut namespace = self.writable()?;
+        let _edit = self.writable([Names(parent)])?;
         if !attrs.has_uid
             || !attrs.has_gid
             || attrs.has_accessed
@@ -230,39 +299,55 @@ impl Session {
             }
             _ => return Err(Status::Unsupported),
         };
+        let mut namespace = self.lock()?;
         namespace.remember(id, parent, name);
         namespace.changed(parent);
         Ok(id)
     }
 
     fn link(&self, id: InodeId, parent: InodeId, name: &[u8]) -> Result<()> {
-        let mut namespace = self.writable()?;
+        let _edit = self.writable([Names(id), Names(parent)])?;
         if block_on(self.mount.metadata(id))?.nlink >= u32::from(u16::MAX) {
             return Err(Status::TooManyLinks);
         }
         block_on(self.mount.hard_link(id, parent, name))?;
+        let mut namespace = self.lock()?;
         namespace.remember(id, parent, name);
         namespace.changed(parent);
         Ok(())
     }
 
     /// Never remove a different object that reused a name since FSKit's lookup.
-    fn check_name(&self, id: InodeId, parent: InodeId, name: &[u8]) -> Result<()> {
-        if block_on(self.mount.lookup(parent, name))? != id {
+    fn check_name(view: &Volume, id: InodeId, parent: InodeId, name: &[u8]) -> Result<()> {
+        if block_on(view.lookup(parent, name))? != id {
             return Err(Status::NotFound);
         }
         Ok(())
     }
 
+    fn victim(&self, view: &Volume, id: InodeId) -> Result<Victim> {
+        let metadata = block_on(view.metadata(id))?;
+        let directory = metadata.kind == Kind::Directory;
+        let last = directory || metadata.nlink == 1;
+        if last && metadata.kind != Kind::File && self.lock()?.open.contains_key(&id) {
+            return Err(Status::Busy);
+        }
+        Ok(Victim { directory, last })
+    }
+
     fn remove(&self, id: InodeId, parent: InodeId, name: &[u8]) -> Result<()> {
-        let mut namespace = self.writable()?;
-        self.check_name(id, parent, name)?;
-        let victim = namespace.victim(&self.mount, id)?;
+        let _edit = self.writable([Names(parent), Names(id), Access(id)])?;
+        let victim = {
+            let view = block_on(self.mount.pin())?;
+            Self::check_name(&view, id, parent, name)?;
+            self.victim(&view, id)?
+        };
         if victim.directory {
             block_on(self.mount.remove_dir(parent, name))?;
         } else {
             block_on(self.mount.unlink(parent, name))?;
         }
+        let mut namespace = self.lock()?;
         namespace.detached(id, parent, name, victim.last);
         namespace.changed(parent);
         Ok(())
@@ -277,14 +362,24 @@ impl Session {
         new_name: &[u8],
         over: Option<InodeId>,
     ) -> Result<()> {
-        let mut namespace = self.writable()?;
-        self.check_name(id, parent, name)?;
+        let target = over.unwrap_or(id);
+        let _edit = self.writable([
+            Names(parent),
+            Names(destination),
+            Names(id),
+            Names(target),
+            Access(target),
+        ])?;
         let same_name = parent == destination && name == new_name;
         let mut victim = None;
-        if let Some(old) = over {
-            self.check_name(old, destination, new_name)?;
-            if old != id {
-                victim = Some((old, namespace.victim(&self.mount, old)?));
+        {
+            let view = block_on(self.mount.pin())?;
+            Self::check_name(&view, id, parent, name)?;
+            if let Some(old) = over {
+                Self::check_name(&view, old, destination, new_name)?;
+                if old != id {
+                    victim = Some((old, self.victim(&view, old)?));
+                }
             }
         }
         block_on(self.mount.rename(
@@ -297,6 +392,7 @@ impl Session {
         if same_name || over == Some(id) {
             return Ok(());
         }
+        let mut namespace = self.lock()?;
         if let Some((old, removed)) = victim {
             namespace.detached(old, destination, new_name, removed.last);
         }
@@ -330,23 +426,17 @@ pub(super) extern "C" fn btrfs_fskit_close_item(
     inode: u64,
     retained: bool,
 ) -> Status {
-    let Ok(mut namespace) = volume.lock() else {
-        return Status::Io;
-    };
-    let id = InodeId(inode);
-    if !retained && namespace.open.remove(&id) == Some(Kind::File) && volume.mount.is_writable() {
-        return block_on(volume.mount.release_file(id))
-            .map_err(Status::from)
-            .into();
-    }
-    Status::Ok
+    volume.close(InodeId(inode), retained).into()
 }
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h reclaim symbol.
 #[unsafe(no_mangle)]
 pub(super) extern "C" fn btrfs_fskit_reclaim(volume: &Session, inode: u64) {
-    if let Ok(mut namespace) = volume.lock() {
-        namespace.forget(InodeId(inode));
+    let id = InodeId(inode);
+    if let Ok(_reclaim) = volume.reserve([Names(id)])
+        && let Ok(mut namespace) = volume.lock()
+    {
+        namespace.forget(id);
     }
 }
 
@@ -500,7 +590,107 @@ pub(super) unsafe extern "C" fn btrfs_fskit_rename(
 
 #[cfg(test)]
 mod tests {
+    use std::{fs::File, io, os::unix::fs::FileExt, sync::mpsc, thread, time::Duration};
+
+    use btrfs_driver::{Error, ReadDevice, WriteDevice};
+
     use super::*;
+
+    #[test]
+    #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+    fn reads_progress_during_rename_without_resurrecting_the_old_parent() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        struct PausedImage {
+            file: File,
+            size: u64,
+            first_flush: Mutex<Option<mpsc::Sender<mpsc::Sender<()>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ReadDevice for PausedImage {
+            fn len_bytes(&self) -> u64 {
+                self.size
+            }
+
+            async fn read_exact_at(
+                &self,
+                offset: u64,
+                buf: &mut [u8],
+            ) -> std::result::Result<(), Error> {
+                self.file.read_exact_at(buf, offset).map_err(|_| Error::Io)
+            }
+        }
+
+        impl WriteDevice for PausedImage {
+            fn sector_bytes(&self) -> u32 {
+                4096
+            }
+
+            fn write_all_at(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+                self.file.write_all_at(bytes, offset)
+            }
+
+            fn sync_all(&self) -> io::Result<()> {
+                if let Some(started) = self.first_flush.lock().unwrap().take() {
+                    let (resume, wait) = mpsc::channel();
+                    started.send(resume).map_err(io::Error::other)?;
+                    wait.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+                }
+                self.file.sync_all()
+            }
+        }
+
+        let mut source = File::open(std::env::var_os("BTRFS_FSKIT_IMAGE").unwrap()).unwrap();
+        assert!(source.metadata().unwrap().is_file());
+        let mut file = tempfile::tempfile().unwrap();
+        let size = io::copy(&mut source, &mut file).unwrap();
+        let (started, paused) = mpsc::channel();
+        let image = PausedImage {
+            file,
+            size,
+            first_flush: Mutex::new(Some(started)),
+        };
+        let volume = Session::new(block_on(Mount::open_device(image)).unwrap());
+        let root = volume.mount.root();
+        let docs = volume.lookup(root, b"docs").unwrap();
+        let hello = volume.lookup(docs, b"hello").unwrap();
+        let old = volume.listing(docs, 0).unwrap();
+        btrfs_fskit_reclaim(&volume, hello.0);
+        thread::scope(|scope| {
+            let rename = scope.spawn(|| volume.rename(hello, docs, b"hello", root, b"moved", None));
+            let resume = paused.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(volume.lookup(docs, b"hello"), Ok(hello));
+            assert_eq!(volume.metadata(hello).unwrap().size, 100005);
+            assert_eq!(volume.metadata(docs).unwrap().parent, root.0);
+            assert_eq!(
+                volume.listing(docs, old.verifier).unwrap().entries,
+                old.entries
+            );
+            let rewind = scope.spawn(|| volume.listing(docs, 0).unwrap());
+            let read = scope.spawn(|| volume.open(hello, true, false));
+            let write = scope.spawn(|| volume.open(hello, false, true));
+            resume.send(()).unwrap();
+            rename.join().unwrap().unwrap();
+            read.join().unwrap().unwrap();
+            write.join().unwrap().unwrap();
+            let fresh = rewind.join().unwrap();
+            assert_ne!(fresh.verifier, old.verifier);
+            assert!(fresh.entries.iter().all(|(entry, _)| entry.id != hello));
+        });
+        assert_eq!(volume.lookup(docs, b"hello"), Err(Status::NotFound));
+        assert_eq!(volume.metadata(hello).unwrap().parent, root.0);
+        assert_eq!(
+            volume.listing(docs, old.verifier).unwrap().entries,
+            old.entries
+        );
+        // The two modes share one reference through unlink and final close.
+        volume.remove(hello, root, b"moved").unwrap();
+        volume.close(hello, true).unwrap();
+        assert_eq!(volume.metadata(hello).unwrap().nlink, 0);
+        volume.close(hello, false).unwrap();
+        assert_eq!(volume.metadata(hello), Err(Status::NotFound));
+    }
 
     #[test]
     fn directory_names_survive_seeking_to_other_cookies() {

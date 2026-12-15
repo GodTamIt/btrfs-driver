@@ -402,8 +402,10 @@ The adapters do not parse disk records. Each adapter translates host requests
 into volume operations and maps the result to the host’s completion convention.
 FUSE and WinFsp run deferred requests on a Tokio runtime per mount. The FSKit
 C interface waits for completion on the calling thread. A dedicated worker
-serializes Swift block reads, writes and flushes. Writable callbacks retain
-the device context until the last worker operation finishes.
+owns queued read buffers. The publication worker lends its own write buffers
+directly to Swift. The workers serialize device callbacks, not namespace
+queries. Writable callbacks retain the device context until both workers
+finish.
 
 ## Interface invariants
 

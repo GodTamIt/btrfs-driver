@@ -301,6 +301,9 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         if request.isAttributeWanted(.parentID) {
             if inode == root {
                 attrs.parentID = .parentOfRoot
+            } else if reader.writable {
+                // The bridge resolves directory parents in the same generation as the attributes.
+                if metadata.parent != 0 { attrs.parentID = try identifier(metadata.parent) }
             } else if metadata.kind == BTRFS_DIRECTORY {
                 // The directory may have been reached through a lookup of "..".
                 do {
@@ -308,9 +311,8 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
                 } catch let error as POSIXError where error.code == .EACCES {
                     // A child that denies search must not hide its siblings.
                 }
-            } else if metadata.nlink == 1 {
-                let known = reader.writable ? metadata.parent : parent
-                if known != 0 { attrs.parentID = try identifier(known) }
+            } else if metadata.nlink == 1 && parent != 0 {
+                attrs.parentID = try identifier(parent)
             }
         }
         return attrs

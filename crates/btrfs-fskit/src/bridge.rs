@@ -5,7 +5,9 @@
 
 use std::{
     ffi::{CStr, c_char, c_void},
-    io, ptr, slice, thread,
+    io, ptr, slice,
+    sync::{Arc, Mutex},
+    thread,
 };
 
 use async_channel::{Sender, bounded};
@@ -35,8 +37,8 @@ struct Callback {
     writer: Option<Writer>,
 }
 
-// SAFETY: Swift allows callbacks on one worker thread. Read-only opens borrow
-// the context through close; writable opens transfer a retain to the worker.
+// SAFETY: Swift permits serial calls from different threads. Read-only opens
+// borrow the context through close; writable opens transfer a retain.
 unsafe impl Send for Callback {}
 
 impl Drop for Callback {
@@ -49,56 +51,33 @@ impl Drop for Callback {
     }
 }
 
-enum Operation {
-    Read { offset: u64, len: usize },
-    Write { offset: u64, data: Vec<u8> },
-    Flush,
-}
-
 struct Request {
-    operation: Operation,
+    offset: u64,
+    len: usize,
     reply: Sender<Result<Vec<u8>, Error>>,
 }
 
-impl Callback {
-    fn run(self, requests: priority::Receiver<Request>) {
-        while let Some((level, request)) = requests.recv_blocking() {
-            if request.reply.is_closed() {
-                continue;
-            }
-            let result = level.run(|| self.perform(request.operation));
-            let _ = request.reply.try_send(result);
-        }
-    }
-
-    fn perform(&self, operation: Operation) -> Result<Vec<u8>, Error> {
+impl Request {
+    fn read(&self, callback: &Mutex<Callback>) -> Result<Vec<u8>, Error> {
         // A cancelled future can release its caller's buffer mid-callback.
         let mut output = Vec::new();
-        let ok = match operation {
-            Operation::Read { offset, len } => {
-                output.resize(len, 0);
-                // SAFETY: The callback borrows exactly len writable bytes.
-                unsafe { (self.read)(self.context, offset, output.as_mut_ptr(), len) }
-            }
-            Operation::Write { offset, data } => {
-                let writer = self.writer.as_ref().ok_or(Error::Io)?;
-                // SAFETY: The callback borrows the worker's data only until return.
-                unsafe { (writer.write)(self.context, offset, data.as_ptr(), data.len()) }
-            }
-            Operation::Flush => {
-                let writer = self.writer.as_ref().ok_or(Error::Io)?;
-                // SAFETY: The worker owns the retained context throughout the flush.
-                unsafe { (writer.flush)(self.context) }
-            }
+        output.try_reserve_exact(self.len).map_err(|_| Error::Io)?;
+        output.resize(self.len, 0);
+        let callback = callback.lock().map_err(|_| Error::Io)?;
+        // SAFETY: The callback borrows exactly len writable bytes until return.
+        let ok = unsafe {
+            (callback.read)(callback.context, self.offset, output.as_mut_ptr(), self.len)
         };
         ok.then_some(output).ok_or(Error::Io)
     }
 }
 
-/// One serial callback worker per open device.
+/// The read worker and the driver's blocking publication worker take turns
+/// using the same Swift resource. Neither lends a buffer to the other.
 struct Device {
     bytes: u64,
     sector: u32,
+    callback: Arc<Mutex<Callback>>,
     requests: priority::Sender<Request>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -114,28 +93,40 @@ impl Device {
             return Err(Error::Unsupported);
         }
         let bytes = bytes - bytes % 4096;
-        let (requests, receiver) = priority::channel(12);
+        let callback = Arc::new(Mutex::new(callback));
+        let reader = callback.clone();
+        let (requests, receiver) = priority::channel::<Request>(12);
         let worker = thread::Builder::new()
-            .spawn(move || callback.run(receiver))
+            .spawn(move || {
+                while let Some((level, request)) = receiver.recv_blocking() {
+                    if !request.reply.is_closed() {
+                        let result = level.run(|| request.read(&reader));
+                        let _ = request.reply.try_send(result);
+                    }
+                }
+            })
             .map_err(|_| Error::Io)?;
         Ok(Self {
             bytes,
             sector,
+            callback,
             requests,
             worker: Some(worker),
         })
     }
 
-    async fn request(&self, operation: Operation) -> Result<Vec<u8>, Error> {
-        let (reply, response) = bounded(1);
-        self.requests.send(Request { operation, reply }).await?;
-        response.recv().await.map_err(|_| Error::Io)?
-    }
-
-    fn publish(&self, operation: Operation) -> io::Result<()> {
-        block_on(self.request(operation))
-            .map(|_| ())
-            .map_err(io::Error::other)
+    fn publish(&self, operation: impl FnOnce(&Writer, *mut c_void) -> bool) -> io::Result<()> {
+        let callback = self
+            .callback
+            .lock()
+            .map_err(|_| io::Error::other(Error::Io))?;
+        let writer = callback
+            .writer
+            .as_ref()
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        operation(writer, callback.context)
+            .then_some(())
+            .ok_or_else(|| io::Error::other(Error::Io))
     }
 }
 
@@ -155,27 +146,31 @@ impl ReadDevice for Device {
     }
 
     async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
-        if offset > self.bytes || buf.len() as u64 > self.bytes - offset {
+        let data = self.read_bytes_at(offset, buf.len()).await?;
+        buf.copy_from_slice(&data);
+        Ok(())
+    }
+
+    async fn read_bytes_at(&self, offset: u64, len: usize) -> Result<bytes::Bytes, Error> {
+        if offset > self.bytes || len as u64 > self.bytes - offset {
             return Err(Error::Io);
         }
-        if buf.is_empty() {
-            return Ok(());
+        if len == 0 {
+            return Ok(bytes::Bytes::new());
         }
         // FSKit's cache uses disjoint 4 KiB blocks even when the caller
         // requests a short, unaligned slice of the resource.
         let prefix = (offset % 4096) as usize;
-        let len = buf
-            .len()
-            .checked_add(prefix)
-            .and_then(|n| n.checked_next_multiple_of(4096))
-            .ok_or(Error::Io)?;
+        let end = prefix.checked_add(len).ok_or(Error::Io)?;
+        let len = end.checked_next_multiple_of(4096).ok_or(Error::Io)?;
         let offset = offset - prefix as u64;
         if len as u64 > self.bytes - offset {
             return Err(Error::Io);
         }
-        let data = self.request(Operation::Read { offset, len }).await?;
-        buf.copy_from_slice(&data[prefix..prefix + buf.len()]);
-        Ok(())
+        let (reply, response) = bounded(1);
+        self.requests.send(Request { offset, len, reply }).await?;
+        let data = response.recv().await.map_err(|_| Error::Io)??;
+        Ok(bytes::Bytes::from(data).slice(prefix..end))
     }
 }
 
@@ -188,14 +183,17 @@ impl WriteDevice for Device {
         if offset > self.bytes || bytes.len() as u64 > self.bytes - offset {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.publish(Operation::Write {
-            offset,
-            data: bytes.to_vec(),
+        self.publish(|writer, context| {
+            // SAFETY: The publication worker owns the plan through this synchronous call.
+            unsafe { (writer.write)(context, offset, bytes.as_ptr(), bytes.len()) }
         })
     }
 
     fn sync_all(&self) -> io::Result<()> {
-        self.publish(Operation::Flush)
+        self.publish(|writer, context| {
+            // SAFETY: The device keeps the context alive throughout the flush.
+            unsafe { (writer.flush)(context) }
+        })
     }
 }
 
@@ -969,7 +967,7 @@ mod tests {
         buffer: *const u8,
         length: usize,
     ) -> bool {
-        // SAFETY: The worker owns the File until release and lends initialized data.
+        // SAFETY: The device owns the File until release and lends initialized data.
         let (file, bytes) = unsafe {
             (
                 &*context.cast::<File>(),
@@ -980,13 +978,44 @@ mod tests {
     }
 
     unsafe extern "C" fn flush_image(context: *mut c_void) -> bool {
-        // SAFETY: The worker owns the File until release.
+        // SAFETY: The device owns the File until release.
         unsafe { &*context.cast::<File>() }.sync_all().is_ok()
     }
 
     unsafe extern "C" fn release_image(context: *mut c_void) {
         // SAFETY: The test transfers one boxed File, returned exactly once here.
         drop(unsafe { Box::from_raw(context.cast::<File>()) });
+    }
+
+    #[test]
+    fn unaligned_owned_read_survives_publication_and_device_release() {
+        let file = tempfile::tempfile().unwrap();
+        let callback = Callback {
+            context: Box::into_raw(Box::new(file)).cast(),
+            read: read_image,
+            writer: Some(Writer {
+                write: write_image,
+                flush: flush_image,
+                release: release_image,
+            }),
+        };
+        // SAFETY: The callbacks own the private file and retain no buffers.
+        let device = unsafe { Device::new(callback, 8192, 4096) }.unwrap();
+        device.write_all_at(0, &[1; 4096]).unwrap();
+        assert_eq!(block_on(device.read_bytes_at(4095, 2)), Err(Error::Io));
+        device.write_all_at(4096, &[2; 4096]).unwrap();
+        device.sync_all().unwrap();
+        let old = block_on(device.read_bytes_at(4095, 2)).unwrap();
+        device.write_all_at(0, &[3; 8192]).unwrap();
+        device.sync_all().unwrap();
+        let mut data = [0; 2];
+        block_on(device.read_exact_at(4095, &mut data)).unwrap();
+        assert_eq!(data, [3, 3]);
+        assert!(block_on(device.read_bytes_at(8192, 0)).unwrap().is_empty());
+        assert_eq!(block_on(device.read_bytes_at(8191, 2)), Err(Error::Io));
+        assert_eq!(block_on(device.read_bytes_at(u64::MAX, 0)), Err(Error::Io));
+        drop(device);
+        assert_eq!(&old[..], &[1, 2]);
     }
 
     #[test]
