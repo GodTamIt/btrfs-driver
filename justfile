@@ -47,8 +47,8 @@ test-block-write dir:
 # Cross-check writes on complete virtual arrays against a Linux Btrfs remount.
 [linux]
 test-array-write dir:
-    cargo build --locked -p btrfs-fuse
-    BTRFS_GUEST_FUSE="$PWD/target/debug/btrfs-fuse" \
+    cargo build --locked --release -p btrfs-fuse
+    BTRFS_GUEST_FUSE="$PWD/target/release/btrfs-fuse" BTRFS_GUEST_GROW_PARITY=1 \
         nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$1" fuse-raid0 fuse-raid1 fuse-raid10 fuse-raid1c3 fuse-raid1c4 fuse-raid5 fuse-raid6
 
 # Compare release FUSE and kernel Btrfs in a private KVM guest (x86_64 NixOS).

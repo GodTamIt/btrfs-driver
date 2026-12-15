@@ -24,7 +24,7 @@ fn format(root: &Path, profile: &str, count: usize) -> Vec<PathBuf> {
         })
         .collect();
     let output = Command::new("mkfs.btrfs")
-        .args(["-q", "-d", profile, "-m", profile])
+        .args(["-q", "-O", "no-holes", "-d", profile, "-m", profile])
         .args(&paths)
         .output()
         .unwrap();
@@ -102,6 +102,68 @@ async fn striped_and_mirrored_publication_preserves_every_device_identity() {
             report.parity_sectors != 0,
             matches!(profile, "raid5" | "raid6")
         );
+    }
+}
+
+async fn grow_array(profile: &str, count: usize, parity: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = format(dir.path(), profile, count);
+    let mount = Mount::open_paths(paths.iter().rev()).await.unwrap();
+    let file = mount
+        .create_file(mount.root(), b"grow", 12, 34, 0o600)
+        .await
+        .unwrap();
+    let old = mount.available_data_bytes();
+    let size = old + (1 << 20);
+    if parity {
+        let mut pos = 0;
+        while pos < size {
+            let len = (size - pos).min(8 << 20) as usize;
+            mount
+                .write_owned(file, WritePosition::Append, vec![0x73; len])
+                .await
+                .unwrap();
+            pos += len as u64;
+        }
+    } else {
+        mount.preallocate(file, 0, size, false).await.unwrap();
+    }
+    mount
+        .write(file, WritePosition::Offset(old - 2), b"crossing")
+        .await
+        .unwrap();
+    assert!(mount.available_data_bytes() > 0);
+    drop(mount);
+    let volume = OpenOptions::new().open_paths(&paths).await.unwrap();
+    let file = volume.lookup(volume.root(), b"grow").await.unwrap();
+    let bytes = volume.read_bytes(file, old - 3, 10).await.unwrap();
+    let edge = if parity { 0x73 } else { 0 };
+    assert_eq!(
+        (bytes[0], &bytes[1..9], bytes[9]),
+        (edge, b"crossing".as_slice(), edge)
+    );
+    let report = Volume::scrub_paths(&paths).await.unwrap();
+    assert!(report.is_clean(), "{profile}: {report:?}");
+}
+
+#[tokio::test]
+async fn expansion_retains_stripe_width_and_replica_placement() {
+    for (profile, count) in [
+        ("raid0", 3),
+        ("raid1", 4),
+        ("raid1c3", 3),
+        ("raid1c4", 4),
+        ("raid10", 4),
+    ] {
+        grow_array(profile, count, false).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "writes and scrubs the full initial RAID5 and RAID6 groups"]
+async fn expansion_preserves_parity_on_both_sides_of_the_old_group_boundary() {
+    for (profile, count) in [("raid5", 3), ("raid6", 4)] {
+        grow_array(profile, count, true).await;
     }
 }
 
@@ -198,6 +260,9 @@ async fn incomplete_duplicate_and_divergent_sets_never_publish() {
 async fn recovery_accepts_only_complete_prefixes_in_device_and_mirror_order() {
     let dir = tempfile::tempdir().unwrap();
     let paths = format(dir.path(), "raid1c3", 3);
+    let mount = Mount::open_paths(&paths).await.unwrap();
+    let reserve = mount.available_data_bytes() + (1 << 20);
+    drop(mount);
     let before = mirrors(&paths);
     let mut tx = Transaction::open_images(paths.iter().rev()).await.unwrap();
     let file = tx
@@ -206,6 +271,7 @@ async fn recovery_accepts_only_complete_prefixes_in_device_and_mirror_order() {
         .unwrap();
     tx.set_label("after").unwrap();
     tx.write(file, 0, &[0x55; 8192]).await.unwrap();
+    tx.preallocate(file, 1 << 20, reserve, true).await.unwrap();
     let generation = tx.commit().await.unwrap();
     let after = mirrors(&paths);
     let restore = |index: usize, bytes: &[u8]| {
@@ -234,6 +300,27 @@ async fn recovery_accepts_only_complete_prefixes_in_device_and_mirror_order() {
             generation
         );
         assert_eq!(mirrors(&paths), after);
+    }
+    // A counter in a surviving copy must match its own generation even if
+    // no other copy of that member has reached it yet.
+    for &index in &order[1..] {
+        restore(index, &before[index]);
+    }
+    let mut wrong = after[0].clone();
+    {
+        use crc::{CRC_32_ISCSI, Crc};
+        use zerocopy::TryFromBytes;
+        let header = btrfs_diskformat::SuperBlock::try_mut_from_bytes(&mut wrong).unwrap();
+        header.dev_item.bytes_used = (header.dev_item.bytes_used.get() - 4096).into();
+        let digest = Crc::<u32>::new(&CRC_32_ISCSI).checksum(&wrong[32..]);
+        wrong[..4].copy_from_slice(&digest.to_le_bytes());
+    }
+    restore(0, &wrong);
+    let invalid = mirrors(&paths);
+    assert!(Mount::repair_paths(&paths).await.is_err());
+    assert_eq!(mirrors(&paths), invalid);
+    for &index in &order {
+        restore(index, &after[index]);
     }
     // Every member independently has a new primary, but the secondaries are
     // out of order. A per-member recovery would silently accept this layout.

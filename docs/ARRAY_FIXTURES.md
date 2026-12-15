@@ -26,6 +26,14 @@ nix shell nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c \
 ```
 
 Omit the profile arguments for all three snapshot variants and all seven RAID sets.
+
+`just test-array-write NEW_DIRECTORY` uses a release FUSE server on separate
+virtual disks. It fills each initial data group, appends a data chunk and
+checks the new bytes, every checksum and a Linux scrub. Mirrored and striped
+profiles use preallocation to fill the original group. RAID5 and RAID6 use
+full writes because parity reservations are unsupported. The CI guest run
+omits those two bulk fills; the separate ignored Rust parity-growth test
+runs on the host's disposable array images.
 To check the raw Linux device backend as well, pass the dynamically linked
 conformance binary to the generator. The guest runs it against the virtual
 block devices after unmount, not against regular files:

@@ -98,7 +98,6 @@ impl Catalog {
             let copy = SuperBlock::try_read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
             let mut member = copy.dev_item;
             if copy.generation.get().checked_add(1) == Some(sb.generation.get())
-                && sb.num_devices.get() == 1
                 && sb.chunk_root_generation == sb.generation
                 && copy.chunk_root != sb.chunk_root
                 && member.bytes_used < sb.dev_item.bytes_used

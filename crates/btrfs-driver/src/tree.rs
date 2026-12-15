@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     marker::PhantomData,
     ops::{Deref, Range, RangeInclusive},
     sync::{Arc, OnceLock},
@@ -18,7 +19,7 @@ use zerocopy::{FromBytes, TryFromBytes};
 use crate::{
     Error, Result,
     checksum::Checksum,
-    members::Members,
+    members::{DeviceId, Members},
     storage::{ChunkMap, Logical, ReadMode, Storage},
 };
 
@@ -214,8 +215,8 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    /// Reads the chunk map using the system array. Zero capacity bypasses the cache.
-    pub(crate) async fn open(
+    /// Only the system array is available until the chunk tree is verified.
+    fn bootstrap(
         members: Members,
         sb: &SuperBlock,
         capacity: u64,
@@ -223,7 +224,7 @@ impl Store {
         codecs: crate::compression::Codecs,
     ) -> Result<Self> {
         let node_size = sb.nodesize.get();
-        let mut store = Self {
+        Ok(Self {
             storage: Storage::new(members, sb, mode)?,
             codecs,
             writable_uuid: (mode == ReadMode::RequireAgreement).then(OnceLock::new),
@@ -239,7 +240,55 @@ impl Store {
                     .weigher(move |_, _| node_size)
                     .build()
             }),
+        })
+    }
+
+    /// During growth some members may have no remaining superblock for this
+    /// generation. Read their counters from its verified system tree. The
+    /// recovery caller must still prove every observed counter, both physical
+    /// maps and the exact transition before publishing any missing copies.
+    pub(crate) async fn recovery_members(members: Members, sb: &SuperBlock) -> Result<Members> {
+        let store = Self::bootstrap(
+            members,
+            sb,
+            0,
+            ReadMode::RequireAgreement,
+            Default::default(),
+        )?;
+        let mut usage = BTreeMap::new();
+        let key = |id| {
+            (
+                btrfs_diskformat::constants::DEV_ITEMS_OBJECTID,
+                KeyType::DevItem as u8,
+                id,
+            )
         };
+        Tree::chunks(sb)
+            .range(&store, key(0)..=key(u64::MAX), |key, bytes| {
+                let record = btrfs_diskformat::DevItem::read_from_bytes(bytes)
+                    .map_err(|_| Error::Corrupt)?;
+                if usage
+                    .insert(DeviceId(key.offset.get()), record.bytes_used.get())
+                    .is_some()
+                    || usage.len() > store.storage.members.len()
+                {
+                    return Err(Error::Corrupt);
+                }
+                Ok(())
+            })
+            .await?;
+        store.storage.members.with_usage(&usage)
+    }
+
+    /// Reads the chunk map using the system array. Zero capacity bypasses the cache.
+    pub(crate) async fn open(
+        members: Members,
+        sb: &SuperBlock,
+        capacity: u64,
+        mode: ReadMode,
+        codecs: crate::compression::Codecs,
+    ) -> Result<Self> {
+        let mut store = Self::bootstrap(members, sb, capacity, mode, codecs)?;
         let tree = Tree::chunks(sb);
         let members = &store.storage.members;
         let mut records = 0;
@@ -272,11 +321,11 @@ impl Store {
     pub(crate) fn expanded<'a>(
         &self,
         sb: &SuperBlock,
-        usage: u64,
+        usage: &BTreeMap<DeviceId, u64>,
         records: impl Iterator<Item = (Key, &'a [u8])>,
     ) -> Result<Self> {
         self.writable_identity()?;
-        let members = self.storage.members.expanded(usage)?;
+        let members = self.storage.members.with_usage(usage)?;
         let mut chunks = ChunkMap::default();
         let mut devices = 0;
         for (key, bytes) in records {

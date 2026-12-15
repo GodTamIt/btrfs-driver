@@ -325,16 +325,21 @@ applies the caller's umask only when there is no template.
 ## Data chunk growth
 
 When a data run cannot fit in an existing group, the writer can append one
-new data chunk in the same transaction. This requires one member, separate
-data and metadata groups and a uniform SINGLE or DUP data profile. The new
-chunk uses up to 32 MiB of logical space in whole MiB units, with one or two
-physical stripes after the last allocated device extent. This does not resize
+new data chunk in the same transaction. This requires separate data and
+metadata groups and a uniform data profile. The new chunk uses the stripe
+order, width and redundancy of the highest-addressed data group. Each stripe
+uses a whole number of MiB after the last allocated extent on its member.
+The target is at most 32 MiB of logical space, or 1 MiB per data column for
+wider arrays. The smallest participating tail limits growth. This does not resize
 the filesystem, reuse gaps between chunks or change the system chunk array.
 Space for the replacement chunk and device trees must already be available.
 
 The planner verifies the expanded map and the device extent index before
 placing data. Each reader keeps the old map until publication. A failure to
 fit all writes, including reservations, aborts planning before any transfer.
+During recovery a member may lack a copy from one of the generations.
+The driver checks every surviving allocation counter against its generation's
+chunk tree and reproduces the exact append from the previous maps.
 The free-space report includes the new group only after commit. Unallocated
 device space is not a promise that growth will succeed.
 

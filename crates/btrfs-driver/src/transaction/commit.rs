@@ -273,16 +273,7 @@ impl Catalog {
         for (owner, leaves) in trees {
             let tree = TreeImage::encode(owner, &reservations[&owner], leaves, generation, store)?;
             if owner == CHUNK_TREE_OBJECTID {
-                let member = store
-                    .storage
-                    .members
-                    .item(DeviceId(sb.dev_item.devid.get()))?;
-                super::growth::publish(
-                    &mut self.primary,
-                    tree.root,
-                    tree.level,
-                    member.bytes_used.get(),
-                )?;
+                super::growth::publish(&mut self.primary, tree.root, tree.level)?;
                 for (addr, bytes) in tree.blocks {
                     plan.add(store, addr, AllocationType::SYSTEM, bytes)?;
                 }
@@ -442,6 +433,7 @@ fn backup(sb: &SuperBlock, roots: &Records) -> Result<RootBackup> {
 struct History {
     generations: BTreeMap<u64, Vec<u8>>,
     copies: BTreeMap<(u64, DeviceId), u64>,
+    usage: BTreeMap<(u64, DeviceId), u64>,
 }
 
 impl History {
@@ -456,6 +448,14 @@ impl History {
 
     fn record(&mut self, bytes: Vec<u8>) -> Result<()> {
         let sb = SuperBlock::try_read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
+        let key = (sb.generation.get(), DeviceId(sb.dev_item.devid.get()));
+        if self
+            .usage
+            .insert(key, sb.dev_item.bytes_used.get())
+            .is_some()
+        {
+            return Err(Error::Corrupt.into());
+        }
         if let Some(other) = self.generations.get(&sb.generation.get()) {
             if !Self::agrees(other, &bytes) {
                 return Err(Error::Corrupt.into());
@@ -495,6 +495,32 @@ impl History {
             self.record(bytes)?;
         }
         Ok(())
+    }
+
+    /// A prefix can straddle member primaries as well as secondary mirrors.
+    /// Recover a missing counter from the chunk tree only for a growth
+    /// transition, and never override an observed counter for that generation.
+    async fn reconcile(
+        &self,
+        members: crate::members::Members,
+        sb: &SuperBlock,
+        grew: bool,
+    ) -> Result<crate::members::Members> {
+        let members = if grew {
+            Store::recovery_members(members, sb).await?
+        } else {
+            members
+        };
+        for (id, item) in members.items() {
+            if self
+                .usage
+                .get(&(sb.generation.get(), id))
+                .is_some_and(|&observed| observed != item.bytes_used.get())
+            {
+                return Err(Error::Corrupt.into());
+            }
+        }
+        Ok(members)
     }
 
     /// Returns the exact suffix that can be published without changing a
@@ -556,29 +582,31 @@ impl super::Transaction {
         let (generation, primary) = history.generations.pop_last().ok_or(Error::NotFound)?;
         let stale = history.stale(generation)?;
         let sb = SuperBlock::try_read_from_bytes(&primary).map_err(|_| Error::Corrupt)?;
+        let previous = history.generations.pop_last().map(|(_, bytes)| bytes);
+        let old = previous
+            .as_deref()
+            .map(SuperBlock::try_read_from_bytes)
+            .transpose()
+            .map_err(|_| Error::Corrupt)?;
+        let grew = old
+            .as_ref()
+            .is_some_and(|old| old.chunk_root != sb.chunk_root);
         let members = Members::from_items(&sb, records)?;
+        let members = Box::pin(history.reconcile(members, &sb, grew)).await?;
         let volume = OpenOptions::new()
             .assemble(members, sb, ReadMode::RequireAgreement)
             .await?;
         let store = &volume.data.store;
         let mut catalog = Box::pin(Catalog::load(primary, &sb, store, FS_TREE_OBJECTID)).await?;
-        let Some((_, previous)) = history.generations.pop_last() else {
+        let Some((previous, old)) = previous.zip(old) else {
             return Ok(generation);
         };
-        let old = SuperBlock::try_read_from_bytes(&previous).map_err(|_| Error::Corrupt)?;
         let mut predicted = previous.clone();
-        let grew = old.chunk_root != sb.chunk_root;
         if grew {
-            if sb.num_devices.get() != 1
-                || sb.dev_item.bytes_used.get() <= old.dev_item.bytes_used.get()
-            {
-                return Err(Error::Corrupt.into());
-            }
             super::growth::publish(
                 &mut predicted,
                 Logical(sb.chunk_root.get()),
                 sb.chunk_root_level,
-                sb.dev_item.bytes_used.get(),
             )?;
         }
         advance(
@@ -600,16 +628,13 @@ impl super::Transaction {
             .iter()
             .map(|(&id, device)| {
                 Ok((
-                    if grew {
-                        old.dev_item
-                    } else {
-                        *store.storage.members.item(id)?
-                    },
+                    *store.storage.members.item(id)?,
                     Box::new(device.clone()) as Box<dyn ReadDevice>,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
         let old_members = Members::from_items(&old, old_records)?;
+        let old_members = Box::pin(history.reconcile(old_members, &old, grew)).await?;
         let old_volume =
             Box::pin(OpenOptions::new().assemble(old_members, old, ReadMode::RequireAgreement))
                 .await?;
@@ -621,9 +646,8 @@ impl super::Transaction {
         ))
         .await?;
         if grew {
-            let (_, _, usage) = prior.physical.append(&old_volume.data.store, &old)?;
-            if usage != sb.dev_item.bytes_used.get()
-                || prior.physical.chunks != catalog.physical.chunks
+            prior.physical.append(&old_volume.data.store, &old)?;
+            if prior.physical.chunks != catalog.physical.chunks
                 || prior.physical.devices != catalog.physical.devices
             {
                 return Err(Error::Corrupt.into());

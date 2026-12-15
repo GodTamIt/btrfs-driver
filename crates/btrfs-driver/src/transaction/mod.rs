@@ -101,9 +101,9 @@ pub(crate) struct HandleHistory {
 /// Use a clean, unmounted filesystem without shared internal nodes or
 /// shared or sliced preallocation. The selected root must be writable. Other
 /// subvolumes are validated but not selected for edits. The writer requires
-/// skinny metadata and an extent-based free space tree. One-member filesystems
-/// with separate data and metadata groups can append a SINGLE or DUP data
-/// chunk. Array allocations require existing groups and full free parity rows.
+/// skinny metadata and an extent-based free space tree. Separate data groups
+/// can grow by one chunk per transaction, preserving profile and stripe order.
+/// Parity allocations require complete free rows.
 /// Staged contents are limited to 8 MiB in total. Space and tree capacity
 /// are checked again at commit. No device writes occur during staging.
 ///

@@ -41,7 +41,7 @@ jobs:
           dd if=fixtures/populated.img of=partition.raw bs=1M seek=1 conv=notrunc
           qemu-img convert -f raw -O vpc -o subformat=fixed,force_size=on partition.raw fixtures/partition.vhd
       - name: Check large trees, sparse files and compressed transactions
-        run: nix shell --inputs-from path:./nix nixpkgs#btrfs-progs -c cargo test --locked -p btrfs-driver --test cache --test transaction --test subvolume_writes -- --ignored
+        run: nix shell --inputs-from path:./nix nixpkgs#btrfs-progs -c cargo test --locked -p btrfs-driver --test cache --test transaction --test subvolume_writes --test array_writes -- --ignored
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: btrfs-compat

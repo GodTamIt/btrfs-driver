@@ -72,6 +72,9 @@ case $profile in
         mount -t btrfs -o nodiscard /dev/vda /mnt
         awk 'BEGIN {for (i=0; i<65536; i++) printf "%015d\n", i}' > /expected
         cp /expected /mnt/file
+        btrfs filesystem df -b /mnt > /df
+        units=$(awk -F'[=,]' '/^Data,/ { total += $3 } END { print int(total / 1048576) }' /df)
+        [ "$units" -gt 0 ]
         umount /mnt
         case $count in
             2) start_fuse /dev/vdb --member /dev/vda ;;
@@ -85,6 +88,17 @@ case $profile in
         printf 'across stripe' | dd of=/expected bs=1 seek=65531 conv=notrunc
         cmp /expected /mnt/file
         mv /mnt/file /mnt/edited
+        case $raid in
+            raid5|raid6)
+                if [ -f /grow-parity ]; then
+                    dd if=/dev/zero of=/mnt/grown bs=1048576 count="$units" conv=fsync
+                fi ;;
+            *) fallocate -l "$((units * 1048576))" /mnt/grown ;;
+        esac
+        if [ -f /mnt/grown ]; then
+            dd if=/expected of=/mnt/grown bs=1048576 seek="$units" conv=notrunc,fsync
+            printf 'GROWN %s beyond %s MiB\n' "$raid" "$units"
+        fi
         umount /mnt
         wait "$server"
         for device in "$@"; do
@@ -98,6 +112,10 @@ case $profile in
         btrfs check --readonly --check-data-csum /dev/vda
         mount -t btrfs -o ro,noatime /dev/vda /mnt
         cmp /expected /mnt/edited
+        if [ -f /grow-parity ] || { [ "$raid" != raid5 ] && [ "$raid" != raid6 ]; }; then
+            dd if=/mnt/grown of=/tail bs=1048576 skip="$units"
+            cmp /expected /tail
+        fi
         awk 'BEGIN {for (i=0; i<65536; i++) printf "%015d\n", i}' > /original
         cmp /original /mnt/new
         # glibc loads the unwinder by name when scrub cancels its progress thread.

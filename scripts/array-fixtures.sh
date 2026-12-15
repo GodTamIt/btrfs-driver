@@ -73,6 +73,9 @@ for cmd in "${tools[@]}"; do
     cp "$(command -v "$cmd")" "$root/bin/$cmd"
 done
 if [[ -n $fuse ]]; then
+    if [[ ${BTRFS_GUEST_GROW_PARITY:-0} == 1 ]]; then
+        : > "$root/grow-parity"
+    fi
     install -m755 "$fuse" "$root/bin/btrfs-fuse"
     tools+=(btrfs-fuse)
 fi

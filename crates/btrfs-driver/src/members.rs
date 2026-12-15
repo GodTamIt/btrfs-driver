@@ -99,19 +99,23 @@ impl Members {
         Ok(Self(members))
     }
 
-    /// A private planning view over the same exclusive device. No reader of
-    /// the committed generation observes the increased allocation counter.
-    pub(crate) fn expanded(&self, usage: u64) -> Result<Self> {
-        if self.len() != 1 {
-            return Err(Error::Unsupported);
-        }
-        let (&id, (original, device)) = self.0.first_key_value().ok_or(Error::Corrupt)?;
-        let mut item = *original;
-        if usage <= item.bytes_used.get() || usage > item.total_bytes.get() {
+    /// A private view over the same leases. Planning and recovery both check
+    /// these counters against the complete physical extent map before use.
+    pub(crate) fn with_usage(&self, usage: &BTreeMap<DeviceId, u64>) -> Result<Self> {
+        if usage.len() != self.len() {
             return Err(Error::Corrupt);
         }
-        item.bytes_used = usage.into();
-        Ok(Self(BTreeMap::from([(id, (item, device.clone()))])))
+        let mut members = BTreeMap::new();
+        for (&id, (original, device)) in &self.0 {
+            let mut item = *original;
+            let used = *usage.get(&id).ok_or(Error::Corrupt)?;
+            if used > item.total_bytes.get() {
+                return Err(Error::Corrupt);
+            }
+            item.bytes_used = used.into();
+            members.insert(id, (item, device.clone()));
+        }
+        Ok(Self(members))
     }
 
     /// Returns the number of independently identified members.
