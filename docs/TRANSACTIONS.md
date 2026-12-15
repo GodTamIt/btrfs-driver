@@ -38,7 +38,7 @@ and remove files and directories, with different host constraints.
   hard and symbolic links. An open object's last name cannot be removed.
 
 The driver uses host mount access as the security boundary. Writable opens
-do not accept fixed Unix credentials, SID mappings or other subvolumes. Never grant access to a writable mount on the assumption
+do not accept fixed Unix credentials or SID mappings. Never grant access to a writable mount on the assumption
 that the driver enforces the stored Unix credentials.
 
 `Mount::open_path` and `Mount::open_paths` own one lease per member across all generations. A host resource
@@ -67,6 +67,13 @@ positions covering checksummed data or metadata. A
 mounted writer does this once per lease set, not after each commit.
 Both APIs reject device paths. The editor operates with the authority of the process
 that owns the image. `Volume` and `ReadDevice` alone never permit writes.
+
+The editor changes one selected filesystem tree per transaction. Use
+`OpenOptions::new().subvolume(id).open_transaction(path)` or
+`open_transaction_images(paths)` for an explicit selection. The default is
+honored otherwise. Use `open_writable_paths` for the same selection on a
+mount. Nested roots remain readable through the selected tree but must be
+opened separately for writes. A read-only root cannot be selected for edits.
 
 `tx.set_label(label)` stages a filesystem label with the other edits. Use
 at most 255 UTF-8 bytes without NULs, or an empty string to clear the label.
@@ -213,8 +220,8 @@ applies the caller's umask only when there is no template.
 
 - Supply a device or image exactly the size of the formatted member, with at
   least two matching valid superblocks. A pending log prevents opening.
-- Use a clean top-level filesystem without snapshots, additional subvolumes,
-  quotas or relocation in progress. Require skinny
+- Use clean filesystem trees without quotas, shared metadata blocks,
+  received roots or relocation in progress. Require skinny
   metadata and an extent-based valid free space tree. Use existing SINGLE,
   DUP, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, RAID5 or RAID6 chunks. System,
   metadata and data profiles can differ.
@@ -226,7 +233,8 @@ applies the caller's umask only when there is no template.
   level and up to 256 blocks each, subject to the node's pointer capacity.
   Allocation and free-space indexes must fit after including their own
   reservations. A layout that cannot stabilize fails before writing.
-  The editor admits at most 65,536 items per tree. Checksum capacity depends
+  All filesystem trees together must fit 1,024 blocks. The editor admits
+  at most 65,536 items per tree. Checksum capacity depends
   on digest width and run packing, not a separate sector count. The same
   limits apply to the new generation.
 - Stage at most 8 MiB of replacement bytes per transaction. The budget covers

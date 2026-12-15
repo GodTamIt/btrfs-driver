@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use btrfs_diskformat::{
     DirItem, InodeRef, KeyType,
-    constants::{FIRST_FREE_OBJECTID as ROOT, FS_TREE_OBJECTID, LAST_FREE_OBJECTID},
+    constants::{FIRST_FREE_OBJECTID as ROOT, LAST_FREE_OBJECTID},
 };
 use zerocopy::IntoBytes;
 
 use super::{
     Result, WriteError,
+    allocation::FileId,
     files::inode_key,
     trees::{Records, key},
 };
@@ -26,6 +27,10 @@ pub(super) struct Link {
     pub(super) kind: Kind,
     pub(super) generation: u64,
     pub(super) index: u64,
+    /// A root item target uses a different object ID space from local inodes.
+    pub(super) root_offset: Option<u64>,
+    /// A nested root captured without a root reference by a snapshot.
+    pub(super) stub: bool,
 }
 
 #[derive(Default)]
@@ -45,6 +50,7 @@ impl Directory {
 /// Only linked inodes have a live handle. Numbers are never recycled within
 /// the transaction, even if the highest-numbered file loses its last name.
 pub(super) struct Names {
+    pub(super) owner: u64,
     directories: BTreeMap<u64, Directory>,
     handles: BTreeMap<InodeId, u64>,
     pub(super) history: super::HandleHistory,
@@ -54,18 +60,41 @@ pub(super) struct Names {
 }
 
 impl Names {
-    pub(super) fn id(number: u64) -> InodeId {
+    pub(super) fn file(&self, inode: u64) -> FileId {
+        FileId {
+            tree: self.owner,
+            inode,
+        }
+    }
+
+    pub(super) fn id(&self, number: u64) -> InodeId {
         if number == ROOT {
             Namespace::ROOT
         } else {
-            InodeId::child(FS_TREE_OBJECTID, number, false)
+            InodeId::child(self.owner, number, false)
+        }
+    }
+
+    pub(super) fn target(&self, link: Link) -> InodeId {
+        if link.stub {
+            InodeId::child(self.owner, link.number, true)
+        } else if link.root_offset.is_some() {
+            InodeId::child(link.number, ROOT, false)
+        } else {
+            self.id(link.number)
         }
     }
 
     /// Check every name in both directions before allowing a mutation to
     /// remove the last reference to an inode or change a directory's parent.
-    pub(super) fn load(files: &mut Records, generation: u64) -> Result<Self> {
+    pub(super) fn load(
+        owner: u64,
+        files: &mut Records,
+        generation: u64,
+        roots: &Records,
+    ) -> Result<Self> {
         let mut names = Self {
+            owner,
             directories: BTreeMap::new(),
             handles: BTreeMap::new(),
             history: super::HandleHistory::default(),
@@ -80,7 +109,7 @@ impl Names {
                 if meta.kind == Kind::Directory {
                     names.directories.insert(number, Directory::default());
                 }
-                if names.handles.insert(Self::id(number), number).is_some() {
+                if names.handles.insert(names.id(number), number).is_some() {
                     return Err(WriteError::Unsupported);
                 }
                 names.history.last = number;
@@ -108,16 +137,16 @@ impl Names {
             if kind == KeyType::DirIndex as u8 {
                 let mut tail = bytes.as_slice();
                 let record = Record::take(&mut tail)?;
-                let (number, kind) = record.inode()?;
+                let (number, kind, root_offset) = record.directory_target()?;
                 if !tail.is_empty()
                     || index < 2
                     || record.item.transid.get() > generation
-                    || metadata.get(&number).map(|m| m.kind) != Some(kind)
-                    || number == ROOT
+                    || root_offset.is_none()
+                        && (metadata.get(&number).map(|m| m.kind) != Some(kind) || number == ROOT)
                 {
                     return Err(Error::Corrupt.into());
                 }
-                if kind == Kind::Directory {
+                if root_offset.is_none() && kind == Kind::Directory {
                     let dir = names.directories.get_mut(&number).ok_or(Error::Corrupt)?;
                     if dir.parent != 0 {
                         return Err(Error::Corrupt.into());
@@ -129,6 +158,9 @@ impl Names {
                     kind,
                     index,
                     generation: record.item.transid.get(),
+                    root_offset,
+                    stub: root_offset.is_some()
+                        && !roots.contains_key(&(owner, KeyType::RootRef as u8, number)),
                 };
                 let dir = names.directories.get_mut(&parent).ok_or(Error::Corrupt)?;
                 if dir.entries.insert(record.name.to_vec(), link).is_some() {
@@ -136,7 +168,9 @@ impl Names {
                 }
                 dir.last = index;
                 names.count += 1;
-                *counts.entry(number).or_default() += 1;
+                if root_offset.is_none() {
+                    *counts.entry(number).or_default() += 1;
+                }
             }
             if kind != KeyType::DirIndex as u8 {
                 names.buckets.insert(k, bytes.len());
@@ -165,7 +199,7 @@ impl Names {
                     .directory(number)?
                     .entries
                     .values()
-                    .filter(|entry| entry.kind == Kind::Directory)
+                    .filter(|entry| entry.kind == Kind::Directory && entry.root_offset.is_none())
                     .map(|entry| entry.number),
             );
         }
@@ -196,7 +230,10 @@ impl Names {
             sorted.sort_unstable_by_key(|(_, entry)| entry.index);
             for (name, link) in sorted {
                 let entry = DirItem {
-                    location: key(inode_key(link.number)),
+                    location: key(match link.root_offset {
+                        None => inode_key(link.number),
+                        Some(offset) => (link.number, KeyType::RootItem as u8, offset),
+                    }),
                     transid: link.generation.into(),
                     data_len: 0.into(),
                     name_len: (name.len() as u16).into(),
@@ -216,6 +253,9 @@ impl Names {
                     .or_default()
                     .extend_from_slice(&bytes);
                 files.insert((parent, KeyType::DirIndex as u8, link.index), bytes);
+                if link.root_offset.is_some() {
+                    continue;
+                }
                 let reference = InodeRef {
                     index: link.index.into(),
                     name_len: entry.name_len,
@@ -230,11 +270,22 @@ impl Names {
     }
 
     /// Enumerates verified ordinary links for mounts retaining inode handles.
-    pub(super) fn links(&self) -> impl Iterator<Item = (InodeId, u64, Kind)> {
+    pub(super) fn links(&self) -> impl Iterator<Item = (u64, u64, Kind)> {
         self.directories.iter().flat_map(|(&parent, dir)| {
             dir.entries
                 .values()
-                .map(move |link| (Self::id(parent), link.number, link.kind))
+                .filter(|link| link.root_offset.is_none())
+                .map(move |link| (parent, link.number, link.kind))
+        })
+    }
+
+    /// Nested root entries, including the empty stubs captured by a snapshot.
+    pub(super) fn roots(&self) -> impl Iterator<Item = (u64, &[u8], Link)> {
+        self.directories.iter().flat_map(|(&parent, dir)| {
+            dir.entries
+                .iter()
+                .filter(|(_, link)| link.root_offset.is_some())
+                .map(move |(name, link)| (parent, name.as_slice(), *link))
         })
     }
 
@@ -259,7 +310,7 @@ impl Names {
             .checked_add(1)
             .filter(|n| *n <= LAST_FREE_OBJECTID)
             .ok_or(WriteError::NoSpace)?;
-        let id = Self::id(number);
+        let id = self.id(number);
         if self.handles.contains_key(&id) || self.history.retired.contains(&id) {
             return Err(WriteError::Unsupported);
         }
@@ -324,14 +375,17 @@ impl Names {
 
     /// Apply a fully validated insertion. A directory move also changes `..`.
     pub(super) fn insert(&mut self, parent: u64, name: &[u8], link: Link) {
-        for (key, len) in Self::buckets(parent, link.number, name) {
+        for (key, len) in Self::buckets(parent, link.number, name)
+            .into_iter()
+            .take(if link.root_offset.is_some() { 1 } else { 2 })
+        {
             *self.buckets.entry(key).or_default() += len;
         }
-        if link.number > self.history.last {
-            self.handles.insert(Self::id(link.number), link.number);
+        if link.root_offset.is_none() && link.number > self.history.last {
+            self.handles.insert(self.id(link.number), link.number);
             self.history.last = link.number;
         }
-        if link.kind == Kind::Directory {
+        if link.root_offset.is_none() && link.kind == Kind::Directory {
             self.directories.entry(link.number).or_default().parent = parent;
         }
         if let Some(dir) = self.directories.get_mut(&parent) {
@@ -348,7 +402,10 @@ impl Names {
             .and_then(|dir| dir.entries.remove(name))
         {
             self.count -= 1;
-            for (key, len) in Self::buckets(parent, link.number, name) {
+            for (key, len) in Self::buckets(parent, link.number, name)
+                .into_iter()
+                .take(if link.root_offset.is_some() { 1 } else { 2 })
+            {
                 if let Some(total) = self.buckets.get_mut(&key) {
                     *total -= len;
                     if *total == 0 {
@@ -361,7 +418,7 @@ impl Names {
 
     pub(super) fn retire(&mut self, number: u64) {
         // Keep the ID reserved: distinct inode numbers can hash to the same handle.
-        self.history.retired.insert(Self::id(number));
+        self.history.retired.insert(self.id(number));
         self.removed.insert(number);
         self.directories.remove(&number);
     }

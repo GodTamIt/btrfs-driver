@@ -9,6 +9,7 @@ mod files;
 mod names;
 mod reflink;
 mod scrub;
+mod subvolumes;
 mod trees;
 
 use std::{
@@ -93,8 +94,9 @@ pub(crate) struct HandleHistory {
 
 /// An exclusive, copy-on-write transaction on a complete set of disposable images.
 ///
-/// Use a clean, unmounted filesystem with no snapshots, additional subvolumes
-/// or sliced extents. The writer requires skinny metadata and an extent-based
+/// Use a clean, unmounted filesystem without shared metadata blocks or
+/// sliced extents. The selected root must be writable. Other subvolumes are
+/// validated but not selected for edits. The writer requires skinny metadata and an extent-based
 /// free space tree. Allocations use existing groups and require complete
 /// free rows in parity groups.
 /// Staged contents are limited to 8 MiB in total. Space and tree capacity
@@ -150,11 +152,7 @@ impl Transaction {
     /// See [`Self::open_image`]. Missing or conflicting members and unsupported
     /// layouts fail before any write. No partial set is returned.
     pub async fn open_images(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Result<Self> {
-        Self::begin(
-            OpenOptions::new(),
-            ExclusiveDevice::open_images(paths).await?,
-        )
-        .await
+        OpenOptions::new().open_transaction_images(paths).await
     }
 
     /// Opens an eligible image after checking the requested mount policy.
@@ -177,6 +175,15 @@ impl Transaction {
     /// still held. The set cannot change members between publications.
     pub(crate) async fn reopen(options: OpenOptions, images: Vec<ExclusiveDevice>) -> Result<Self> {
         let (base, catalog, ids) = Self::verified(options, &images).await?;
+        if catalog
+            .subvolumes
+            .item(&catalog.roots, catalog.names.owner)?
+            .flags
+            .get()
+            != 0
+        {
+            return Err(Error::PermissionDenied.into());
+        }
         Ok(Self {
             devices: ids.into_iter().zip(images).collect(),
             base: std::sync::Arc::new(base),
@@ -220,8 +227,8 @@ impl Transaction {
         let base = options
             .assemble(members, sb, ReadMode::RequireAgreement)
             .await?;
-        let catalog = Catalog::load(primary, &sb, &base.data.store).await?;
-        base.namespace.register(catalog.names.links())?;
+        let catalog = Catalog::load(primary, &sb, &base.data.store, base.subvolume_id()).await?;
+        catalog.register(&base).await?;
         Ok((base, catalog, ids))
     }
 

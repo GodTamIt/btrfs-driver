@@ -206,13 +206,15 @@ impl<'a> Record<'a> {
         Ok(record)
     }
 
-    /// Resolves a non-subvolume entry in a writable filesystem tree.
-    pub(crate) fn inode(&self) -> Result<(u64, Kind)> {
+    /// Resolves an ordinary inode or a nested root. The optional root-key
+    /// offset preserves the original directory record across commits.
+    pub(crate) fn directory_target(&self) -> Result<(u64, Kind, Option<u64>)> {
         let target = self.target()?;
-        if target.subvolume {
-            return Err(Error::Unsupported);
-        }
-        Ok((target.number, target.kind))
+        Ok((
+            target.number,
+            target.kind,
+            target.subvolume.then_some(self.item.location.offset.get()),
+        ))
     }
 
     fn target(&self) -> Result<Target> {
@@ -514,15 +516,25 @@ impl Namespace {
             .ok_or(Error::NotFound)
     }
 
-    /// Registers the cross-checked single-root graph of a writable generation.
-    /// Host file handles can outlive a data commit and need not repeat lookup.
-    pub(crate) fn register(&self, links: impl Iterator<Item = (InodeId, u64, Kind)>) -> Result<()> {
+    /// Registers the verified ordinary links in a reachable tree. Host handles
+    /// can outlive a commit, even when an ancestor has moved.
+    pub(crate) fn register(
+        &self,
+        anchor: InodeId,
+        owner: u64,
+        links: impl Iterator<Item = (u64, u64, Kind)>,
+    ) -> Result<()> {
         let mut handles = self.handles.lock().map_err(|_| Error::Io)?;
-        let root = handles.get(&Self::ROOT).ok_or(Error::Corrupt)?.root.clone();
-        if root.id != FS_TREE_OBJECTID || root.directory != FIRST_FREE_OBJECTID {
+        let root = handles.get(&anchor).ok_or(Error::Corrupt)?.root.clone();
+        if root.id != owner || root.directory != FIRST_FREE_OBJECTID {
             return Err(Error::Unsupported);
         }
         for (parent, number, kind) in links {
+            let parent = if parent == root.directory {
+                anchor
+            } else {
+                InodeId::child(owner, parent, false)
+            };
             let id = InodeId::child(root.id, number, false);
             let previous = handles.entry(id).or_insert_with(|| {
                 Arc::new(Object {

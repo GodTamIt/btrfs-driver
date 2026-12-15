@@ -22,7 +22,7 @@ struct Args {
     #[arg(long)]
     act_as: Option<btrfs_driver::Credentials>,
     /// Exclusively open all supplied members to edit files, names and attributes.
-    #[arg(long, conflicts_with_all = ["act_as", "subvolume_id"])]
+    #[arg(long, conflicts_with = "act_as")]
     write: bool,
 }
 
@@ -64,9 +64,9 @@ mod tests {
         .unwrap();
         assert!(multi.write);
         assert_eq!(multi.member.len(), 2);
-        for conflict in [&["5"][..], &["--act-as", "uid=1000,gid=100"]] {
-            let result = Args::try_parse_from(write.clone().chain(conflict.iter().copied()));
-            assert_eq!(result.err().unwrap().kind(), ErrorKind::ArgumentConflict);
-        }
+        let selected = Args::try_parse_from(write.clone().chain(["257"])).unwrap();
+        assert_eq!(selected.subvolume_id, Some(257));
+        let result = Args::try_parse_from(write.chain(["--act-as", "uid=1000,gid=100"]));
+        assert_eq!(result.err().unwrap().kind(), ErrorKind::ArgumentConflict);
     }
 }

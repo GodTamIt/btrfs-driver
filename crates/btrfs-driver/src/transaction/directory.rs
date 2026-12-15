@@ -8,7 +8,7 @@ use zerocopy::{FromZeros, IntoBytes};
 use super::{
     Result, Transaction, WriteError,
     files::{inode_key, touch},
-    names::{self, Link, Names},
+    names::{self, Link},
     now,
     trees::Catalog,
 };
@@ -40,7 +40,7 @@ impl Catalog {
         self.dirty = true;
     }
 
-    fn parent_update(
+    pub(super) fn parent_update(
         &self,
         number: u64,
         removed: usize,
@@ -69,7 +69,7 @@ impl Catalog {
         Ok(inode)
     }
 
-    fn find(&self, parent: u64, name: &[u8]) -> Result<Link> {
+    pub(super) fn find(&self, parent: u64, name: &[u8]) -> Result<Link> {
         names::validate(name)?;
         self.names
             .directory(parent)?
@@ -107,8 +107,8 @@ impl Transaction {
         let directory = self.catalog.names.directory(number)?;
         match name {
             b"." => Ok(parent),
-            b".." => Ok(Names::id(directory.parent)),
-            _ => Ok(Names::id(self.catalog.find(number, name)?.number)),
+            b".." => Ok(self.catalog.names.id(directory.parent)),
+            _ => Ok(self.catalog.names.target(self.catalog.find(number, name)?)),
         }
     }
 
@@ -122,7 +122,7 @@ impl Transaction {
             .entries
             .iter()
             .map(|(name, link)| Entry {
-                id: Names::id(link.number),
+                id: self.catalog.names.target(*link),
                 name: name.clone(),
             })
             .collect())
@@ -227,6 +227,15 @@ impl Transaction {
         let parent = self.number(parent)?;
         let index = self.catalog.names.vacant(parent, name)?;
         let number = self.catalog.names.fresh()?;
+        // A nested tree's handle must not be reused by an inode created here.
+        if self
+            .base
+            .namespace
+            .object(self.catalog.names.id(number))
+            .is_ok()
+        {
+            return Err(WriteError::Unsupported);
+        }
         let (mode, inherited) = self.inherit(parent_id, number, mode)?;
         let added =
             self.catalog
@@ -276,9 +285,11 @@ impl Transaction {
                 kind,
                 generation,
                 index,
+                root_offset: None,
+                stub: false,
             },
         );
-        Ok(Names::id(number))
+        Ok(catalog.names.id(number))
     }
 
     /// Adds a name for a regular file. All aliases observe the same staged
@@ -321,6 +332,8 @@ impl Transaction {
                 kind: Kind::File,
                 generation,
                 index,
+                root_offset: None,
+                stub: false,
             },
         );
         Ok(())
@@ -347,6 +360,9 @@ impl Transaction {
     fn remove(&mut self, parent: InodeId, name: &[u8], directory: bool) -> Result<()> {
         let parent = self.number(parent)?;
         let link = self.catalog.find(parent, name)?;
+        if link.root_offset.is_some() {
+            return Err(WriteError::Unsupported);
+        }
         if (link.kind == Kind::Directory) != directory {
             return Err(if directory {
                 Error::NotDirectory
@@ -393,6 +409,9 @@ impl Transaction {
         names::validate(new_name)?;
         let destination = self.catalog.names.directory(to)?;
         let replaced = destination.entries.get(new_name).copied();
+        if source.root_offset.is_some() || replaced.is_some_and(|link| link.root_offset.is_some()) {
+            return Err(WriteError::Unsupported);
+        }
         if let Some(entry) = replaced {
             if source.number == entry.number {
                 return Ok(());

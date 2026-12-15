@@ -6,7 +6,12 @@ use btrfs_diskformat::{
 };
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
-use super::{Result, WriteError, allocation::Allocation, names::Names};
+use super::{
+    Result, WriteError,
+    allocation::Allocation,
+    names::Names,
+    subvolumes::{Branch, Subvolumes, filesystem},
+};
 use crate::{
     Error, ReadDevice, SuperblockLocation,
     members::DeviceId,
@@ -25,6 +30,7 @@ pub(super) struct Catalog {
     pub(super) label: Option<String>,
     pub(super) header: Header,
     pub(super) roots: Records,
+    pub(super) subvolumes: Subvolumes,
     pub(super) files: Records,
     pub(super) original: BTreeMap<u64, Vec<OriginalLeaf>>,
     pub(super) names: Names,
@@ -121,7 +127,12 @@ impl Catalog {
 
     /// Reconstructs the complete live extent set independently of the extent
     /// tree before using any supposedly free bytes.
-    pub(super) async fn load(primary: Vec<u8>, sb: &SuperBlock, store: &Store) -> Result<Self> {
+    pub(super) async fn load(
+        primary: Vec<u8>,
+        sb: &SuperBlock,
+        store: &Store,
+        selected: u64,
+    ) -> Result<Self> {
         let node = u64::from(sb.nodesize.get());
         let root = Tree::roots(sb);
         let roots = items(&root, store).await?;
@@ -158,35 +169,54 @@ impl Catalog {
         )?;
         let mut trees = BTreeMap::new();
         let mut original = BTreeMap::new();
+        let mut filesystems = BTreeMap::new();
+        let mut keys = BTreeMap::new();
+        let mut pinned = BTreeMap::<u64, Vec<Order>>::new();
+        let mut fs_blocks = 0usize;
         for &(owner, kind, offset) in roots.keys() {
             if kind != KeyType::RootItem as u8 {
                 if !matches!(
                     KeyType::try_from(kind),
-                    Ok(KeyType::InodeItem | KeyType::InodeRef | KeyType::DirItem)
+                    Ok(KeyType::InodeItem
+                        | KeyType::InodeRef
+                        | KeyType::DirItem
+                        | KeyType::RootRef
+                        | KeyType::RootBackref)
                 ) {
                     return Err(WriteError::Unsupported);
                 }
                 continue;
             }
             let mutable = match owner {
-                FS_TREE_OBJECTID
-                | CSUM_TREE_OBJECTID
+                id if filesystem(id) => id == selected,
+                CSUM_TREE_OBJECTID
                 | EXTENT_TREE_OBJECTID
                 | FREE_SPACE_TREE_OBJECTID
                 | BLOCK_GROUP_TREE_OBJECTID => true,
                 DEV_TREE_OBJECTID | UUID_TREE_OBJECTID | DATA_RELOC_TREE_OBJECTID => false,
                 _ => return Err(WriteError::Unsupported),
             };
-            if offset != 0 {
+            let (tree, item) = root.resolve(store, owner).await?;
+            if filesystem(owner) {
+                if keys.insert(owner, (owner, kind, offset)).is_some()
+                    || item.root_dirid.get() != FIRST_FREE_OBJECTID
+                    || item.flags.get() > 1
+                    || item.received_uuid != [0; 16]
+                    || item.last_snapshot.get() > sb.generation.get()
+                    || owner == FS_TREE_OBJECTID && (offset != 0 || item.parent_uuid != [0; 16])
+                {
+                    return Err(WriteError::Unsupported);
+                }
+            } else if offset != 0
+                || item.flags.get() != 0
+                || item.parent_uuid != [0; 16]
+                || item.last_snapshot.get() != 0
+            {
                 return Err(WriteError::Unsupported);
             }
-            let (tree, item) = root.resolve(store, owner).await?;
             if item.generation_v2 != item.generation
-                || item.flags.get() != 0
                 || item.refs.get() != 1
-                || item.parent_uuid != [0; 16]
                 || item.drop_level != 0
-                || item.last_snapshot.get() != 0
                 || item.level > 1
             {
                 return Err(WriteError::Unsupported);
@@ -195,13 +225,25 @@ impl Catalog {
             if blocks.len() > 256 || item.bytes_used.get() != node * blocks.len() as u64 {
                 return Err(WriteError::Unsupported);
             }
-            for (addr, generation, level) in blocks {
-                live.metadata(addr, owner, generation, level)?;
-                if mutable {
-                    retired.push((addr.0, KeyType::MetadataItem as u8, u64::from(level)));
+            if filesystem(owner) {
+                fs_blocks += blocks.len();
+                if fs_blocks > super::subvolumes::MAX_FS_BLOCKS {
+                    return Err(WriteError::Unsupported);
                 }
             }
-            if matches!(owner, FS_TREE_OBJECTID | CSUM_TREE_OBJECTID) {
+            for (addr, generation, level) in blocks {
+                let key = (addr.0, KeyType::MetadataItem as u8, u64::from(level));
+                if live.extents.contains_key(&key) {
+                    return Err(WriteError::Unsupported);
+                }
+                live.metadata(addr, owner, generation, level)?;
+                if mutable {
+                    retired.push(key);
+                } else if filesystem(owner) || owner == UUID_TREE_OBJECTID {
+                    pinned.entry(owner).or_default().push(key);
+                }
+            }
+            if owner == selected || owner == CSUM_TREE_OBJECTID {
                 original.insert(owner, tree.original_leaves(store).await?);
             }
             let records = items(&tree, store).await?;
@@ -210,12 +252,16 @@ impl Catalog {
             {
                 return Err(WriteError::Unsupported);
             }
-            trees.insert(owner, records);
+            if filesystem(owner) {
+                filesystems.insert(owner, records);
+            } else {
+                trees.insert(owner, records);
+            }
         }
         let separate_groups =
             sb.compat_ro_flags.get() & CompatRoFlags::BLOCK_GROUP_TREE.bits() != 0;
         let mut take = |id| trees.remove(&id).ok_or(Error::Corrupt);
-        let mut files = take(FS_TREE_OBJECTID)?;
+        let uuids = take(UUID_TREE_OBJECTID)?;
         let mut extents = take(EXTENT_TREE_OBJECTID)?;
         let sums = take(CSUM_TREE_OBJECTID)?;
         let space = take(FREE_SPACE_TREE_OBJECTID)?;
@@ -230,9 +276,32 @@ impl Catalog {
             return Err(Error::Corrupt.into());
         }
         let no_holes = sb.incompat_flags.get() & IncompatFlags::NO_HOLES.bits() != 0;
-        let checksums = Self::verify_data(&files, sums, &mut live, store, no_holes)?;
-        let names = Names::load(&mut files, sb.generation.get())?;
+        let checksums = Self::verify_data(&filesystems, sums, &mut live, store, no_holes)?;
+        let mut files = filesystems.remove(&selected).ok_or(Error::NotFound)?;
+        let names = Names::load(selected, &mut files, sb.generation.get(), &roots)?;
         let attr_bytes = Self::verify_attributes(&files)?;
+        let mut others = BTreeMap::new();
+        for (owner, mut files) in filesystems {
+            Self::verify_attributes(&files)?;
+            let names = Names::load(owner, &mut files, sb.generation.get(), &roots)?;
+            let blocks = pinned.remove(&owner).ok_or(Error::Corrupt)?;
+            others.insert(
+                owner,
+                Branch {
+                    files,
+                    names,
+                    blocks,
+                },
+            );
+        }
+        let subvolumes = Subvolumes {
+            others,
+            keys,
+            uuids,
+            uuid_blocks: pinned.remove(&UUID_TREE_OBJECTID).ok_or(Error::Corrupt)?,
+            uuid_dirty: false,
+        };
+        subvolumes.validate(&roots, &names)?;
         let (groups, free, used) = live.account(&store.storage, node, store.sector)?;
         if let Some(records) = group_records {
             if groups != records {
@@ -263,6 +332,7 @@ impl Catalog {
             label: None,
             header,
             roots,
+            subvolumes,
             files,
             original,
             names,

@@ -187,10 +187,11 @@ impl Catalog {
         // A checksum run must leave room to split the item at both ends.
         let max_sum = node - size_of::<Header>() - 4 * size_of::<Item>();
         let sums = self.checksums.records(max_sum);
+        let selected = self.names.owner;
         let mut trees = BTreeMap::from([
             (
-                FS_TREE_OBJECTID,
-                TreeImage::changed(self.files, node, &self.original[&FS_TREE_OBJECTID])?,
+                selected,
+                TreeImage::changed(self.files, node, &self.original[&selected])?,
             ),
             (
                 CSUM_TREE_OBJECTID,
@@ -206,24 +207,51 @@ impl Catalog {
         if self.separate_groups {
             trees.insert(BLOCK_GROUP_TREE_OBJECTID, Vec::new());
         }
+        if self.subvolumes.uuid_dirty {
+            for key in self.subvolumes.uuid_blocks {
+                self.allocation.extents.remove(&key).ok_or(Error::Corrupt)?;
+            }
+            trees.insert(
+                UUID_TREE_OBJECTID,
+                TreeImage::pack(self.subvolumes.uuids, node)?,
+            );
+        }
+        let mut fs_blocks = 0;
+        for (owner, mut branch) in self.subvolumes.others {
+            fs_blocks += branch.blocks.len();
+            if branch.blocks.is_empty() {
+                branch.names.encode(&mut branch.files);
+                trees.insert(owner, TreeImage::pack(branch.files, node)?);
+            }
+        }
         let parity_space = std::mem::take(&mut self.allocation.parity_space);
         let Layout { reservations, used } =
             Layout::solve(self.allocation, store, generation, &mut trees)?;
+        for (owner, blocks) in &reservations {
+            if super::subvolumes::filesystem(*owner) {
+                fs_blocks += blocks.len();
+            }
+        }
+        if fs_blocks > super::subvolumes::MAX_FS_BLOCKS {
+            return Err(WriteError::NoSpace);
+        }
         trees.remove(&ROOT_TREE_OBJECTID);
         for (owner, leaves) in trees {
             let tree =
                 TreeImage::encode(owner, &reservations[&owner], leaves, &self.header, store)?;
-            let item = self
-                .roots
-                .get_mut(&(owner, KeyType::RootItem as u8, 0))
-                .ok_or(Error::Corrupt)?;
+            let key = self.subvolumes.keys.get(&owner).copied().unwrap_or((
+                owner,
+                KeyType::RootItem as u8,
+                0,
+            ));
+            let item = self.roots.get_mut(&key).ok_or(Error::Corrupt)?;
             let root = RootItem::mut_from_bytes(item).map_err(|_| Error::Corrupt)?;
             root.bytenr = tree.root.0.into();
             root.generation = generation.into();
             root.generation_v2 = generation.into();
             root.level = tree.level;
             root.bytes_used = ((reservations[&owner].len() * node) as u64).into();
-            if owner == FS_TREE_OBJECTID {
+            if super::subvolumes::filesystem(owner) {
                 root.ctransid = generation.into();
                 root.ctime = time;
             }
@@ -476,7 +504,7 @@ impl super::Transaction {
             .assemble(members, sb, ReadMode::RequireAgreement)
             .await?;
         let store = &volume.data.store;
-        let mut catalog = Box::pin(Catalog::load(primary, &sb, store)).await?;
+        let mut catalog = Box::pin(Catalog::load(primary, &sb, store, FS_TREE_OBJECTID)).await?;
         let Some((_, previous)) = history.generations.pop_last() else {
             return Ok(generation);
         };
@@ -497,7 +525,7 @@ impl super::Transaction {
         }
         // The old roots must still be valid: no later transaction could have
         // reused their blocks between two superblock writes in this commit.
-        Box::pin(Catalog::load(previous, &old, store)).await?;
+        Box::pin(Catalog::load(previous, &old, store, FS_TREE_OBJECTID)).await?;
         super::ScrubReport::verify(&volume, &mut catalog).await?;
         let mut plan = Plan {
             members: leases.keys().copied().collect(),

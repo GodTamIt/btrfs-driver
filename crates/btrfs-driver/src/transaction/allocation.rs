@@ -3,7 +3,7 @@ use std::ops::Range;
 use btrfs_diskformat::{
     AllocationType, BlockGroupItem, ExtentDataRef, ExtentFlags, ExtentInlineRefHeader,
     ExtentInlineRefType, ExtentItem, FreeSpaceInfo, KeyType,
-    constants::{CHUNK_TREE_OBJECTID, FIRST_CHUNK_TREE_OBJECTID, FS_TREE_OBJECTID},
+    constants::{CHUNK_TREE_OBJECTID, FIRST_CHUNK_TREE_OBJECTID},
 };
 use zerocopy::{IntoBytes, TryFromBytes};
 
@@ -12,6 +12,13 @@ use crate::{
     Error,
     storage::{Logical, Storage},
 };
+
+/// An on-disk inode identity, independent of the mount's selected root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FileId {
+    pub(super) tree: u64,
+    pub(super) inode: u64,
+}
 
 /// The committed free ranges and the next generation's extent references.
 /// Retired extents never enter the reservation pool of the retiring transaction.
@@ -69,12 +76,12 @@ impl Allocation {
         addr: Logical,
         len: u64,
         generation: u64,
-        inode: u64,
+        file: FileId,
         offset: u64,
     ) -> Result<()> {
         let reference = ExtentDataRef {
-            root: FS_TREE_OBJECTID.into(),
-            objectid: inode.into(),
+            root: file.tree.into(),
+            objectid: file.inode.into(),
             offset: offset.into(),
             count: 1.into(),
         };

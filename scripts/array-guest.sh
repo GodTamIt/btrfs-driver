@@ -25,7 +25,9 @@ set -- /dev/vd[a-d]
 [ "$#" = "$count" ] && [ -b /dev/vda ] || exit 1
 
 start_fuse() {
-    btrfs-fuse --write "$@" /mnt &
+    first=$1
+    shift
+    btrfs-fuse --write "$first" /mnt "$@" &
     server=$!
     until grep -q ' /mnt fuse' /proc/mounts; do kill -0 "$server"; sleep 0.1; done
 }
@@ -105,6 +107,45 @@ case $profile in
         printf 'VERIFIED %s\n' "$profile"
         exit 0 ;;
 esac
+if [ "$profile" = fuse-subvolume ]; then
+    [ "$count" = 1 ] && [ -c /dev/fuse ] || exit 1
+    mkfs.btrfs -K -d single -m dup /dev/vda
+    mount -t btrfs -o nodiscard /dev/vda /mnt
+    btrfs subvolume create /mnt/source
+    yes 'snapshot bytes' | head -c 131072 > /original
+    cp /original /mnt/source/data
+    btrfs subvolume snapshot -r /mnt/source /mnt/protected
+    btrfs subvolume snapshot /mnt/source /mnt/branch
+    branch=$(btrfs inspect-internal rootid /mnt/branch)
+    protected=$(btrfs inspect-internal rootid /mnt/protected)
+    btrfs subvolume set-default "$branch" /mnt
+    umount /mnt
+    if btrfs-fuse --write /dev/vda /mnt "$protected"; then exit 1; fi
+    start_fuse /dev/vda
+    cmp /original /mnt/data
+    printf 'edited' | dd of=/mnt/data bs=1 seek=4094 conv=notrunc,fsync
+    printf branch > /mnt/name
+    umount /mnt
+    wait "$server"
+    start_fuse /dev/vda 5
+    printf top > /mnt/name
+    cmp /original /mnt/source/data
+    cmp /original /mnt/protected/data
+    [ "$(cat /mnt/branch/name)" = branch ]
+    umount /mnt
+    wait "$server"
+    blockdev --setro /dev/vda
+    btrfs check --readonly --check-data-csum /dev/vda
+    mount -t btrfs -o ro,noatime,subvolid=5 /dev/vda /mnt
+    [ "$(cat /mnt/name)" = top ]
+    cmp /original /mnt/source/data
+    cmp /original /mnt/protected/data
+    printf 'edited' | dd of=/original bs=1 seek=4094 conv=notrunc
+    cmp /original /mnt/branch/data
+    umount /mnt
+    printf 'VERIFIED %s\n' "$profile"
+    exit 0
+fi
 if [ "$profile" = fuse-write ]; then
     [ "$count" = 1 ] && [ -c /dev/fuse ] || exit 1
     mkdir /busy

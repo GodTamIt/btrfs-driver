@@ -1,16 +1,16 @@
-//! Whole data references in one filesystem tree. Only written extents can
+//! Whole data references across filesystem trees. Only written extents can
 //! be shared: a preallocation must remain private for first writes in place.
 
 use btrfs_diskformat::{
     ExtentDataRef, ExtentInlineRefType, ExtentItem, FileExtentItem, FileExtentItemHeader,
-    FileExtentType, KeyType, constants::FS_TREE_OBJECTID,
+    FileExtentType, KeyType,
 };
 use rscrypto::{Checksum as _, Crc32C};
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
 use super::{
     Result, Transaction, WriteError,
-    allocation::Allocation,
+    allocation::{Allocation, FileId},
     files::touch,
     now,
     trees::{Catalog, Records},
@@ -22,10 +22,10 @@ const MAX_DIRECT: u64 = 16;
 
 /// Inline data references sort by descending hash, not inode number. The
 /// low register continues across the little-endian inode and file offset.
-fn rank(inode: u64, offset: u64) -> u64 {
-    let high = !Crc32C::checksum(&FS_TREE_OBJECTID.to_le_bytes());
+fn rank(file: FileId, offset: u64) -> u64 {
+    let high = !Crc32C::checksum(&file.tree.to_le_bytes());
     let mut low = Crc32C::new();
-    low.update(&inode.to_le_bytes());
+    low.update(&file.inode.to_le_bytes());
     low.update(&offset.to_le_bytes());
     (u64::from(high) << 31) ^ u64::from(!low.finalize())
 }
@@ -41,10 +41,7 @@ fn references(bytes: &[u8], count: u64) -> Result<&[[u8; REFERENCE]]> {
 fn reference(bytes: &[u8]) -> Result<ExtentDataRef> {
     let (&kind, body) = bytes.split_first().ok_or(Error::Corrupt)?;
     let entry = ExtentDataRef::read_from_bytes(body).map_err(|_| Error::Corrupt)?;
-    if kind != ExtentInlineRefType::ExtentDataRef as u8
-        || entry.root.get() != FS_TREE_OBJECTID
-        || entry.count.get() != 1
-    {
+    if kind != ExtentInlineRefType::ExtentDataRef as u8 || entry.count.get() != 1 {
         return Err(WriteError::Unsupported);
     }
     Ok(entry)
@@ -57,7 +54,7 @@ impl Allocation {
         &self,
         addr: Logical,
         len: u64,
-        inode: u64,
+        file: FileId,
         offset: u64,
     ) -> Result<Vec<u8>> {
         let key = (addr.0, KeyType::ExtentItem as u8, len);
@@ -67,11 +64,17 @@ impl Allocation {
         if header.refs.get() >= MAX_DIRECT {
             return Err(WriteError::Unsupported);
         }
-        let value = rank(inode, offset);
+        let value = rank(file, offset);
         let mut index = 0;
         for bytes in references(refs, header.refs.get())? {
             let entry = reference(bytes)?;
-            let hash = rank(entry.objectid.get(), entry.offset.get());
+            let hash = rank(
+                FileId {
+                    tree: entry.root.get(),
+                    inode: entry.objectid.get(),
+                },
+                entry.offset.get(),
+            );
             if hash == value {
                 return Err(WriteError::Unsupported);
             }
@@ -82,8 +85,8 @@ impl Allocation {
         }
         header.refs = (header.refs.get() + 1).into();
         let entry = ExtentDataRef {
-            root: FS_TREE_OBJECTID.into(),
-            objectid: inode.into(),
+            root: file.tree.into(),
+            objectid: file.inode.into(),
             offset: offset.into(),
             count: 1.into(),
         };
@@ -103,7 +106,7 @@ impl Allocation {
         &mut self,
         addr: Logical,
         len: u64,
-        inode: u64,
+        file: FileId,
         offset: u64,
     ) -> Result<bool> {
         let key = (addr.0, KeyType::ExtentItem as u8, len);
@@ -112,7 +115,10 @@ impl Allocation {
         let mut found = None;
         for (index, bytes) in references(refs, header.refs.get())?.iter().enumerate() {
             let entry = reference(bytes)?;
-            if entry.objectid.get() == inode && entry.offset.get() == offset {
+            if entry.root.get() == file.tree
+                && entry.objectid.get() == file.inode
+                && entry.offset.get() == offset
+            {
                 found = Some(size_of::<ExtentItem>() + index * REFERENCE);
                 break;
             }
@@ -163,12 +169,12 @@ impl Catalog {
         let mut files = Records::new();
         for (offset, from, to) in changes {
             let old = key(&to);
-            if refs.release(Logical(old.0), old.2, dst, offset)? {
+            if refs.release(Logical(old.0), old.2, self.names.file(dst), offset)? {
                 checksums.remove(Logical(old.0), old.2)?;
                 retired.push(old);
             }
             let new = key(&from);
-            let bytes = refs.shared(Logical(new.0), new.2, dst, offset)?;
+            let bytes = refs.shared(Logical(new.0), new.2, self.names.file(dst), offset)?;
             refs.extents.insert(new, bytes);
             files.insert(
                 (dst, KeyType::ExtentData as u8, offset),
@@ -330,7 +336,12 @@ impl Transaction {
                     let addr = Logical(item.disk_bytenr.get());
                     let len = item.disk_num_bytes.get();
                     if addr.0 != 0 {
-                        let updated = self.catalog.allocation.shared(addr, len, dst, offset)?;
+                        let updated = self.catalog.allocation.shared(
+                            addr,
+                            len,
+                            self.catalog.names.file(dst),
+                            offset,
+                        )?;
                         if refs
                             .insert((addr.0, KeyType::ExtentItem as u8, len), updated)
                             .is_some()

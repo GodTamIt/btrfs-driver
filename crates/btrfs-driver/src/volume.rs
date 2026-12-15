@@ -67,16 +67,55 @@ impl OpenOptions {
     /// No Unix access policy applies to the privileged editor.
     ///
     /// # Errors
-    /// Rejects a credential or a root other than the top-level filesystem.
+    /// Rejects fixed credentials, absent roots and read-only subvolumes.
     /// See [`crate::Transaction::open_image`] for image requirements.
     pub async fn open_transaction(
         self,
         path: impl AsRef<std::path::Path>,
     ) -> std::result::Result<crate::Transaction, crate::WriteError> {
-        if self.credential.is_some() || self.root.is_some_and(|id| id != FS_TREE_OBJECTID) {
+        if self.credential.is_some() {
             return Err(crate::WriteError::Unsupported);
         }
         crate::Transaction::open_with(self, path.as_ref()).await
+    }
+
+    /// Opens the selected root on a complete set of disposable regular images
+    /// using this cache and decoder configuration.
+    ///
+    /// # Errors
+    /// See [`Self::open_transaction`] and [`crate::Transaction::open_images`].
+    pub async fn open_transaction_images(
+        self,
+        paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
+    ) -> std::result::Result<crate::Transaction, crate::WriteError> {
+        if self.credential.is_some() {
+            return Err(crate::WriteError::Unsupported);
+        }
+        crate::Transaction::begin(
+            self,
+            crate::device::ExclusiveDevice::open_images(paths).await?,
+        )
+        .await
+    }
+
+    /// Exclusively leases all paths for a writable mount of the selected root.
+    /// Nested roots remain readable but cannot be edited via their parent.
+    ///
+    /// # Errors
+    /// See [`crate::Mount::open_paths`]. Rejects fixed credentials and read-only roots.
+    pub async fn open_writable_paths(
+        self,
+        paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
+    ) -> std::result::Result<crate::Mount, crate::MountError> {
+        if self.credential.is_some() {
+            return Err(crate::MountError::Filesystem(
+                crate::WriteError::Unsupported,
+            ));
+        }
+        let devices = crate::device::ExclusiveDevice::mount_paths(paths).await?;
+        crate::Mount::writable(self, devices)
+            .await
+            .map_err(crate::MountError::Filesystem)
     }
 
     /// Selects the default subvolume and a 32 MiB metadata cache.

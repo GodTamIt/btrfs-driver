@@ -121,6 +121,7 @@ pub struct Mount {
 }
 
 struct Writer {
+    options: OpenOptions,
     devices: Vec<ExclusiveDevice>,
     free_data: AtomicU64,
     transaction: Mutex<Option<Box<Transaction>>>,
@@ -194,9 +195,7 @@ impl Mount {
     pub async fn open_paths(
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> std::result::Result<Self, MountError> {
-        Self::writable(ExclusiveDevice::mount_paths(paths).await?)
-            .await
-            .map_err(MountError::Filesystem)
+        OpenOptions::new().open_writable_paths(paths).await
     }
 
     /// Finishes a publication interrupted between complete superblock writes.
@@ -242,7 +241,7 @@ impl Mount {
     pub async fn open_device(
         device: impl WriteDevice + 'static,
     ) -> std::result::Result<Self, WriteError> {
-        Self::writable(vec![ExclusiveDevice::callback(device)?]).await
+        Self::writable(OpenOptions::new(), vec![ExclusiveDevice::callback(device)?]).await
     }
 
     /// Takes exclusive ownership of every member of one writable filesystem.
@@ -254,14 +253,19 @@ impl Mount {
     pub async fn open_devices(
         devices: Vec<Box<dyn WriteDevice>>,
     ) -> std::result::Result<Self, WriteError> {
-        Self::writable(ExclusiveDevice::callbacks(devices)?).await
+        Self::writable(OpenOptions::new(), ExclusiveDevice::callbacks(devices)?).await
     }
 
-    async fn writable(devices: Vec<ExclusiveDevice>) -> std::result::Result<Self, WriteError> {
-        let tx = Transaction::begin(OpenOptions::new(), devices.clone()).await?;
+    /// Pins the selected tree and decoder configuration across publications.
+    pub(crate) async fn writable(
+        options: OpenOptions,
+        devices: Vec<ExclusiveDevice>,
+    ) -> std::result::Result<Self, WriteError> {
+        let tx = Transaction::begin(options.clone(), devices.clone()).await?;
         Ok(Self::new(
             tx.mounted_view(),
             Some(Writer {
+                options,
                 devices,
                 free_data: AtomicU64::new(tx.free_data()),
                 transaction: Mutex::new(Some(Box::new(tx))),
@@ -782,7 +786,7 @@ impl Mount {
         if result == Err(WriteError::Indeterminate) {
             return Err(WriteError::Indeterminate);
         }
-        let mut next = Transaction::reopen(OpenOptions::new(), writer.devices.clone())
+        let mut next = Transaction::reopen(writer.options.clone(), writer.devices.clone())
             .await
             .map_err(|_| WriteError::Indeterminate)?;
         if let Ok(number) = result

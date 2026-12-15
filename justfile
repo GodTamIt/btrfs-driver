@@ -42,7 +42,7 @@ fuzz dir profile="fuzz-write" seed="1" steps="256":
 test-block-write dir:
     cargo build --locked -p btrfs-fuse
     BTRFS_GUEST_FUSE="$PWD/target/debug/btrfs-fuse" \
-        nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$1" fuse-write
+        nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$1" fuse-write fuse-subvolume
 
 # Cross-check writes on complete virtual arrays against a Linux Btrfs remount.
 [linux]

@@ -105,8 +105,8 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links offline, via FUSE or via FSKit.                    |
 | Extended attributes            | 🟡     | Read, set and remove binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes).            |
 | Permissions and ACLs           | 🟡     | Edit access and default ACLs offline and through FUSE. Inherit default ACLs at creation. Credential or SID enforcement is read-only.                        |
-| Subvolumes                     | 🟡     | Read default, explicit and nested roots. FSKit selects the default. No creation, deletion or default-root changes.                          |
-| Snapshots                      | 🟡     | Read existing read-only and writable snapshots, including deleted-source trees and nested stubs. No snapshot edits or rollback.             |
+| Subvolumes                     | 🟡     | Select a writable root via Rust or FUSE. Validate nested roots and preserve their handles. No creation, deletion or default-root changes.                          |
+| Snapshots                      | 🟡     | Read existing read-only and writable snapshots, including deleted-source trees and nested stubs. Edit writable snapshots without shared tree blocks. No rollback.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Retain unaffected data and unchanged filesystem and checksum leaves.                                         |
 | Mounted writes                 | 🟡     | File and directory creation, rename and removal on all adapters, with host-specific restrictions. One commit per mutation; 8 MiB staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No subvolume operations.                    |

@@ -33,13 +33,13 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     let mountpoint = &args.mountpoint;
     let members = std::iter::once(&args.image).chain(&args.member);
+    let mut options = OpenOptions::new();
+    if let Some(id) = args.subvolume_id {
+        options = options.subvolume(id);
+    }
     let volume = if args.write {
-        runtime.block_on(Mount::open_paths(members))
+        runtime.block_on(options.open_writable_paths(members))
     } else {
-        let mut options = OpenOptions::new();
-        if let Some(id) = args.subvolume_id {
-            options = options.subvolume(id);
-        }
         if let Some(user) = args.act_as {
             options = options.act_as(user);
         }

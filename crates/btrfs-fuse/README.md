@@ -61,7 +61,9 @@ clean, unmounted images or Linux block devices that meet the driver's
 [write requirements](../../docs/TRANSACTIONS.md). Keep a separate original.
 The driver requires exclusive access for the entire mount. Unix image locks
 are advisory. Pass all other members with `--member`. Do not combine
-`--write` with `--act-as` or a subvolume ID. A failed writable open does not fall back to a read-only mount.
+`--write` with `--act-as`. Supply a subvolume ID to edit that root instead
+of the default. Nested roots are readable but require a separate writable
+mount to edit. A failed writable open does not fall back to a read-only mount.
 
 ```sh
 mkdir mnt

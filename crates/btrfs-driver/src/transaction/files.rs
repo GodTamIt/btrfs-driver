@@ -10,7 +10,7 @@ use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
 use super::{
     Result, WriteError,
-    allocation::Allocation,
+    allocation::{Allocation, FileId},
     checksums::Checksums,
     commit::Plan,
     trees::{Catalog, Records},
@@ -309,7 +309,7 @@ impl Catalog {
     /// of its reference count. A whole compressed extent owns its stored
     /// sectors but charges the decoded length to the inode.
     pub(super) fn verify_data(
-        files: &Records,
+        filesystems: &BTreeMap<u64, Records>,
         sums: Records,
         live: &mut Allocation,
         store: &Store,
@@ -317,108 +317,130 @@ impl Catalog {
     ) -> Result<Checksums> {
         let sectors = Checksums::load(sums, store.checksum, store.sector)?;
         let mut remaining = sectors.clone();
-        let mut current = None;
         let mut written = BTreeMap::new();
-        let mut extents = Extents::for_range(0..0, &store.codecs);
-        for (&(number, kind, offset), bytes) in files {
-            if !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&number) {
-                return Err(WriteError::Unsupported);
-            }
-            match KeyType::try_from(kind) {
-                Ok(KeyType::InodeItem) if offset == 0 => {
-                    if current.is_some_and(|(_, _, expected)| expected != extents.allocated()) {
-                        return Err(Error::Corrupt.into());
-                    }
-                    let inode = InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
-                    if inode.flags.get() & btrfs_diskformat::InodeFlags::NO_DATA_SUM.bits() != 0 {
-                        return Err(WriteError::Unsupported);
-                    }
-                    // An empty mkfs root can charge one node to the directory
-                    // without owning any file extents.
-                    current = match inode.mode.get() & 0o170000 {
-                        0o040000 => None,
-                        0o100000 if inode.size.get() <= i64::MAX as u64 => {
-                            Some((number, inode.size.get(), inode.nbytes.get()))
-                        }
-                        0o120000 => {
-                            let link = files
-                                .get(&(number, KeyType::ExtentData as u8, 0))
-                                .ok_or(Error::Corrupt)?;
-                            Extents::link(link, inode.size.get(), store.sector, &store.codecs)?;
-                            Some((number, inode.nbytes.get(), inode.nbytes.get()))
-                        }
-                        _ => return Err(WriteError::Unsupported),
-                    };
-                    extents = Extents::for_range(0..0, &store.codecs);
+        for (&tree, files) in filesystems {
+            let mut current = None;
+            let mut extents = Extents::for_range(0..0, &store.codecs);
+            for (&(number, kind, offset), bytes) in files {
+                if !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&number) {
+                    return Err(WriteError::Unsupported);
                 }
-                Ok(KeyType::ExtentData) => {
-                    let (id, size, _) = current.ok_or(Error::Corrupt)?;
-                    if number != id {
-                        return Err(Error::Corrupt.into());
-                    }
-                    extents.push(offset, size, bytes, store.sector)?;
-                    let (header, _) = FileExtentItemHeader::try_read_from_prefix(bytes)
-                        .map_err(|_| Error::Corrupt)?;
-                    if header.extent_type == FileExtentType::Inline {
-                        continue;
-                    }
-                    let item =
-                        FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
-                    // A whole written extent may include final-sector padding,
-                    // but never an unverified sector beyond the visible file.
-                    if item.extent_type == FileExtentType::Regular
-                        && offset + item.num_bytes.get() > size.next_multiple_of(store.sector)
-                    {
-                        return Err(WriteError::Unsupported);
-                    }
-                    let address = item.disk_bytenr.get();
-                    if address == 0 {
-                        continue;
-                    }
-                    let len = item.disk_num_bytes.get();
-                    if item.offset.get() != 0
-                        || item.num_bytes.get() != item.ram_bytes.get()
-                        || item.extent_type == FileExtentType::Prealloc
-                            && (!no_holes || offset + item.num_bytes.get() > 1 << 63)
-                    {
-                        return Err(WriteError::Unsupported);
-                    }
-                    let addr = Logical(address);
-                    if item.extent_type == FileExtentType::Regular {
-                        let layout = (
-                            len,
-                            item.generation.get(),
-                            item.ram_bytes.get(),
-                            item.compression,
-                        );
-                        if let Some(prior) = written.insert(addr, layout) {
-                            if prior != layout {
-                                return Err(Error::Corrupt.into());
+                match KeyType::try_from(kind) {
+                    Ok(KeyType::InodeItem) if offset == 0 => {
+                        if current.is_some_and(|(_, _, expected)| expected != extents.allocated()) {
+                            return Err(Error::Corrupt.into());
+                        }
+                        let inode =
+                            InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+                        if inode.flags.get() & btrfs_diskformat::InodeFlags::NO_DATA_SUM.bits() != 0
+                        {
+                            return Err(WriteError::Unsupported);
+                        }
+                        // An empty mkfs root can charge one node to the directory
+                        // without owning any file extents.
+                        current = match inode.mode.get() & 0o170000 {
+                            0o040000 => None,
+                            0o100000 if inode.size.get() <= i64::MAX as u64 => {
+                                Some((number, inode.size.get(), inode.nbytes.get()))
                             }
-                            let refs = live.shared(addr, len, number, offset)?;
-                            live.extents
-                                .insert((address, KeyType::ExtentItem as u8, len), refs);
+                            0o120000 => {
+                                let link = files
+                                    .get(&(number, KeyType::ExtentData as u8, 0))
+                                    .ok_or(Error::Corrupt)?;
+                                Extents::link(link, inode.size.get(), store.sector, &store.codecs)?;
+                                Some((number, inode.nbytes.get(), inode.nbytes.get()))
+                            }
+                            _ => return Err(WriteError::Unsupported),
+                        };
+                        extents = Extents::for_range(0..0, &store.codecs);
+                    }
+                    Ok(KeyType::ExtentData) => {
+                        let (id, size, _) = current.ok_or(Error::Corrupt)?;
+                        if number != id {
+                            return Err(Error::Corrupt.into());
+                        }
+                        extents.push(offset, size, bytes, store.sector)?;
+                        let (header, _) = FileExtentItemHeader::try_read_from_prefix(bytes)
+                            .map_err(|_| Error::Corrupt)?;
+                        if header.extent_type == FileExtentType::Inline {
                             continue;
                         }
-                        remaining.remove(addr, len)?;
+                        let item = FileExtentItem::try_read_from_bytes(bytes)
+                            .map_err(|_| Error::Corrupt)?;
+                        // A whole written extent may include final-sector padding,
+                        // but never an unverified sector beyond the visible file.
+                        if item.extent_type == FileExtentType::Regular
+                            && offset + item.num_bytes.get() > size.next_multiple_of(store.sector)
+                        {
+                            return Err(WriteError::Unsupported);
+                        }
+                        let address = item.disk_bytenr.get();
+                        if address == 0 {
+                            continue;
+                        }
+                        let len = item.disk_num_bytes.get();
+                        if item.offset.get() != 0
+                            || item.num_bytes.get() != item.ram_bytes.get()
+                            || item.extent_type == FileExtentType::Prealloc
+                                && (!no_holes || offset + item.num_bytes.get() > 1 << 63)
+                        {
+                            return Err(WriteError::Unsupported);
+                        }
+                        let addr = Logical(address);
+                        if item.extent_type == FileExtentType::Regular {
+                            let layout = (
+                                len,
+                                item.generation.get(),
+                                item.ram_bytes.get(),
+                                item.compression,
+                            );
+                            if let Some(prior) = written.insert(addr, layout) {
+                                if prior != layout {
+                                    return Err(Error::Corrupt.into());
+                                }
+                                let refs = live.shared(
+                                    addr,
+                                    len,
+                                    FileId {
+                                        tree,
+                                        inode: number,
+                                    },
+                                    offset,
+                                )?;
+                                live.extents
+                                    .insert((address, KeyType::ExtentItem as u8, len), refs);
+                                continue;
+                            }
+                            remaining.remove(addr, len)?;
+                        }
+                        // A preallocation never enters the shareable map. Even
+                        // one overlapping reference would make first writes unsafe.
+                        live.data(
+                            addr,
+                            len,
+                            item.generation.get(),
+                            FileId {
+                                tree,
+                                inode: number,
+                            },
+                            offset,
+                        )?;
                     }
-                    // A preallocation never enters the shareable map. Even
-                    // one overlapping reference would make first writes unsafe.
-                    live.data(addr, len, item.generation.get(), number, offset)?;
+                    Ok(
+                        KeyType::DirIndex
+                        | KeyType::DirItem
+                        | KeyType::InodeRef
+                        | KeyType::InodeExtRef
+                        | KeyType::XattrItem,
+                    ) => (),
+                    _ => return Err(WriteError::Unsupported),
                 }
-                Ok(
-                    KeyType::DirIndex
-                    | KeyType::DirItem
-                    | KeyType::InodeRef
-                    | KeyType::InodeExtRef
-                    | KeyType::XattrItem,
-                ) => (),
-                _ => return Err(WriteError::Unsupported),
+            }
+            if current.is_some_and(|(_, _, expected)| expected != extents.allocated()) {
+                return Err(Error::Corrupt.into());
             }
         }
-        if !remaining.is_empty()
-            || current.is_some_and(|(_, _, expected)| expected != extents.allocated())
-        {
+        if !remaining.is_empty() {
             return Err(Error::Corrupt.into());
         }
         Ok(sectors)
@@ -524,7 +546,10 @@ impl Catalog {
                 continue;
             }
             let len = item.disk_num_bytes.get();
-            if !self.allocation.release(Logical(addr), len, number, key.2)? {
+            if !self
+                .allocation
+                .release(Logical(addr), len, self.names.file(number), key.2)?
+            {
                 if item.extent_type != FileExtentType::Regular {
                     return Err(Error::Corrupt.into());
                 }
@@ -587,7 +612,7 @@ impl Catalog {
                     return Err(WriteError::Unsupported);
                 }
                 self.allocation
-                    .data(addr, len, generation, number, offset)?;
+                    .data(addr, len, generation, self.names.file(number), offset)?;
                 let item = FileExtentItem {
                     generation: generation.into(),
                     ram_bytes: len.into(),
@@ -665,7 +690,7 @@ impl Catalog {
                 };
                 let addr = self.data_address(store, reserved, len)?;
                 self.allocation
-                    .data(addr, len, generation, number, offset)?;
+                    .data(addr, len, generation, self.names.file(number), offset)?;
                 self.checksums.add(addr, &data)?;
                 plan.add(store, addr, AllocationType::DATA, data)?;
                 let item = FileExtentItem {
