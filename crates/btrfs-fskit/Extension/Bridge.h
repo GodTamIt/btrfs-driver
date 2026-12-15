@@ -37,6 +37,15 @@ typedef struct {
     bool has_created;
 } BtrfsMetadata;
 
+// Only fields with a corresponding has_* flag participate in the update.
+// Mode contains permission and sticky bits only. Times are relative to the Unix epoch.
+typedef struct {
+    uint64_t size;
+    BtrfsTimestamp accessed, modified;
+    uint32_t mode, uid, gid;
+    bool has_size, has_accessed, has_modified, has_mode, has_uid, has_gid;
+} BtrfsSetAttributes;
+
 typedef struct {
     const void *_Nullable data;
     size_t length;
@@ -111,12 +120,23 @@ BtrfsStatus btrfs_fskit_read(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                               uint64_t offset, void *_Nonnull buffer, size_t length,
                               size_t *_Nonnull out);
 
-// The caller lends length initialized bytes only until write returns. Both
-// mutations publish synchronously and reject handles from read-only opens.
+// Mutations borrow their inputs only until return, publish synchronously and
+// reject handles from read-only opens. Attribute changes publish together.
 BtrfsStatus btrfs_fskit_write(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                                uint64_t offset, const void *_Nonnull buffer, size_t length,
                                size_t *_Nonnull out);
-BtrfsStatus btrfs_fskit_set_len(const BtrfsVolume *_Nonnull volume, uint64_t inode, uint64_t length);
+BtrfsStatus btrfs_fskit_set_attributes(const BtrfsVolume *_Nonnull volume, uint64_t inode,
+                                       const BtrfsSetAttributes *_Nonnull changes);
+
+#define BTRFS_XATTR_SET 0u
+#define BTRFS_XATTR_CREATE 1u
+#define BTRFS_XATTR_REPLACE 2u
+#define BTRFS_XATTR_DELETE 3u
+
+// Only DELETE takes a null value. An empty value may have a null data pointer.
+BtrfsStatus btrfs_fskit_set_xattr(const BtrfsVolume *_Nonnull volume, uint64_t inode,
+                                  const void *_Nonnull name, size_t length,
+                                  const BtrfsBytes *_Nullable value, uint32_t policy);
 uint64_t btrfs_fskit_available_bytes(const BtrfsVolume *_Nonnull volume);
 BtrfsStatus btrfs_fskit_sync(const BtrfsVolume *_Nonnull volume);
 

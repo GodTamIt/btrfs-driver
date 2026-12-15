@@ -77,12 +77,24 @@ read-only resource, incompatible geometry, failed synchronous buffer flush or
 unsupported [transaction layout](../../docs/TRANSACTIONS.md#eligibility-and-limits)
 prevents a writable mount. Physical and logical block sizes must divide 4096.
 
-**Anyone who can reach a writable mount can modify eligible files.** No Linux
-user identity is inferred. Regular files appear as `0666`; directories and
-symbolic links remain `0555`. Only overwrites, extension and truncation of
-existing regular files are supported. Creating, deleting, linking, renaming,
-changing permissions or timestamps, and writing extended attributes are not.
-An editor that saves by renaming a temporary file cannot save here.
+**Treat anyone who can reach a writable mount as able to modify eligible
+files and their ownership.** The extension passes numeric UIDs, GIDs and
+permission bits to macOS, excluding set-ID bits. macOS can restrict operations
+based on these attributes. The driver does not infer a Linux user identity or
+enforce Linux access rules on a writable mount.
+
+Overwrite, extend or truncate existing regular files. A single
+[attribute request](https://developer.apple.com/documentation/fskit/fsvolume/operations/setattributes(_:on:replyhandler:))
+can change mode (permission and sticky bits), UID, GID, access time,
+modification time and file size together. An explicit modification time wins
+over a simultaneous resize. A mode change also updates the permission classes
+of an existing Linux access ACL. Symlink mode changes, set-ID bits, flags,
+birth and change time requests and other unsupported fields fail the entire
+request before publication.
+
+Files and directories also support binary `user.*` attributes. Creating,
+deleting, linking and renaming directory entries remain unsupported. An editor
+that saves by renaming a temporary file cannot save here.
 
 Each successful change has passed the driver's publication barriers.
 Synchronization waits for outstanding publication and reports an uncertain
@@ -137,7 +149,8 @@ into `target/fixtures/`. From the workspace root:
 
 ```sh
 export BTRFS_FIXTURES="$PWD/target/fixtures"
-# Callback tests, including a write and reopen on a private copy. No disk attachment.
+# Callback tests on a private copy: data, compound attributes, xattrs and reopen.
+# No disk attachment.
 BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" cargo test -p btrfs-fskit --lib -- --ignored
 # Requires the signed, enabled extension above.
 cargo test -p btrfs-fskit --test mount -- --ignored --nocapture
@@ -269,8 +282,12 @@ aliases within a mount and are not persistent across mounts.
 The extension returns [symbolic link targets](https://developer.apple.com/documentation/fskit/fsvolume/operations/readsymboliclink(_:replyhandler:))
 as bytes, without resolving them. It lists and reads only `user.*`
 [extended attributes](https://developer.apple.com/documentation/fskit/fsvolume/xattroperations),
-including the prefix. An empty value succeeds; a missing attribute returns
-`ENOATTR`. Setting or removing attributes returns `EROFS`.
+including the prefix. Writable mounts honor FSKit's
+[set policy](https://developer.apple.com/documentation/fskit/fsvolume/setxattrpolicy)
+under the writer lock. An unconditional set creates or replaces. Create-only
+fails with `EEXIST` for an existing name. Reading, replacing or deleting a
+missing name returns `ENOATTR`. An empty value is distinct from deletion.
+Other namespaces, including ACL and security attributes, cannot be written.
 
 Access, modification and change times retain nanosecond precision. The
 extension reports birth time only if recorded. It does not report physical

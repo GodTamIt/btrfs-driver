@@ -200,10 +200,10 @@ final class Reader {
         }
     }
 
-    func truncate(_ inode: UInt64, size: UInt64) throws {
+    func setAttributes(_ inode: UInt64, changes: BtrfsSetAttributes) throws {
         defer { withExtendedLifetime(self) {} }
-        try checkWrite(inode)
-        try check(btrfs_fskit_set_len(handle, inode, size))
+        var changes = changes
+        try check(btrfs_fskit_set_attributes(handle, inode, &changes))
     }
 
     func checkRead(_ inode: UInt64) throws {
@@ -252,6 +252,28 @@ final class Reader {
         try name.data.withUnsafeBytes { bytes in
             guard !bytes.isEmpty, let address = bytes.baseAddress else { throw POSIXError(.ENOATTR) }
             return try data { btrfs_fskit_get_xattr(handle, inode, address, bytes.count, $0) }
+        }
+    }
+
+    func setXattr(_ inode: UInt64, name: FSFileName, value: Data?, policy: FSVolume.SetXattrPolicy) throws {
+        defer { withExtendedLifetime(self) {} }
+        let operation: UInt32
+        switch policy {
+        case .alwaysSet: operation = BTRFS_XATTR_SET
+        case .mustCreate: operation = BTRFS_XATTR_CREATE
+        case .mustReplace: operation = BTRFS_XATTR_REPLACE
+        case .delete: operation = BTRFS_XATTR_DELETE
+        @unknown default: throw POSIXError(.ENOTSUP)
+        }
+        try name.data.withUnsafeBytes { bytes in
+            guard !bytes.isEmpty, let address = bytes.baseAddress else { throw POSIXError(.EINVAL) }
+            guard let value else {
+                return try check(btrfs_fskit_set_xattr(handle, inode, address, bytes.count, nil, operation))
+            }
+            try value.withUnsafeBytes { data in
+                var input = BtrfsBytes(data: data.baseAddress, length: data.count)
+                try check(btrfs_fskit_set_xattr(handle, inode, address, bytes.count, &input, operation))
+            }
         }
     }
 

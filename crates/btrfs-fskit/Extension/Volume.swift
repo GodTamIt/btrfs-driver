@@ -13,12 +13,75 @@ private extension BtrfsMetadata {
 }
 
 private extension BtrfsTimestamp {
+    init(_ time: timespec) throws {
+        guard let nanos = UInt32(exactly: time.tv_nsec) else { throw POSIXError(.EINVAL) }
+        self.init(seconds: Int64(time.tv_sec), nanos: nanos)
+    }
+
     var time: timespec { timespec(tv_sec: Int(seconds), tv_nsec: Int(nanos)) }
+}
+
+private extension BtrfsSetAttributes {
+    init(_ request: FSItem.SetAttributesRequest) throws {
+        let unsupported: [FSItem.Attribute] = [
+            .type, .flags, .linkCount, .fileID, .parentID, .allocSize, .changeTime, .birthTime,
+            .backupTime, .addedTime, .supportsLimitedXAttrs, .inhibitKernelOffloadedIO,
+        ]
+        guard !unsupported.contains(where: request.isValid) else { throw POSIXError(.ENOTSUP) }
+        self.init()
+        has_mode = request.isValid(.mode)
+        has_uid = request.isValid(.uid)
+        has_gid = request.isValid(.gid)
+        has_size = request.isValid(.size)
+        has_accessed = request.isValid(.accessTime)
+        has_modified = request.isValid(.modifyTime)
+        if has_mode { mode = request.mode }
+        if has_uid { uid = request.uid }
+        if has_gid { gid = request.gid }
+        if has_size { size = request.size }
+        if has_accessed { accessed = try BtrfsTimestamp(request.accessTime) }
+        if has_modified { modified = try BtrfsTimestamp(request.modifyTime) }
+    }
+
+    // The driver commits the requested values exactly. Avoid a fallible read after publication.
+    func result(for request: FSItem.SetAttributesRequest) -> FSItem.Attributes {
+        let result = FSItem.Attributes()
+        var consumed: FSItem.Attribute = []
+        if has_mode {
+            result.mode = mode
+            consumed.insert(.mode)
+        }
+        if has_uid {
+            result.uid = uid
+            consumed.insert(.uid)
+        }
+        if has_gid {
+            result.gid = gid
+            consumed.insert(.gid)
+        }
+        if has_size {
+            result.size = size
+            consumed.insert(.size)
+        }
+        if has_accessed {
+            result.accessTime = accessed.time
+            consumed.insert(.accessTime)
+        }
+        if has_modified {
+            result.modifyTime = modified.time
+            consumed.insert(.modifyTime)
+        }
+        request.consumedAttributes = consumed
+        return result
+    }
 }
 
 private final class Item: FSItem {
     let inode: UInt64
     let parent: UInt64
+    // FSKit assigns sequence numbers as attribute objects are populated. A read
+    // of an older generation must not receive a newer number than an update.
+    let attributeLock = NSLock()
     private let lock = NSLock()
     private var snapshot: DirectorySnapshot?
 
@@ -91,7 +154,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         capabilities.supports64BitObjectIDs = true
         capabilities.supportsHardLinks = true
         capabilities.supportsSymbolicLinks = true
-        capabilities.doesNotSupportSettingFilePermissions = true
+        capabilities.doesNotSupportSettingFilePermissions = lifecycle.withLock { reader?.writable != true }
         return capabilities
     }
 
@@ -168,7 +231,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
     private func withReader<T>(writing: Bool = false, _ body: (Reader) throws -> T) throws -> T {
         let mount = try lifecycle.withLock { () -> Reader in
             guard let reader else { throw POSIXError(.ENODEV) }
-            if writing && requiredOptions.contains(.readOnly) { throw POSIXError(.EROFS) }
+            if writing && (!reader.writable || requiredOptions.contains(.readOnly)) { throw POSIXError(.EROFS) }
             requests.enter()
             return reader
         }
@@ -223,19 +286,23 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         }
     }
 
-    private func attributes(_ request: FSItem.GetAttributesRequest, metadata: BtrfsMetadata,
-                            inode: UInt64, parent: UInt64, reader: Reader) throws -> FSItem.Attributes {
+    private func attributes(_ request: FSItem.GetAttributesRequest?, inode: UInt64, parent: UInt64,
+                            reader: Reader) throws -> (type: FSItem.ItemType, values: FSItem.Attributes?) {
+        let owner = reader.writable && request != nil ? item(inode, parent: parent) : nil
+        owner?.attributeLock.lock()
+        defer { owner?.attributeLock.unlock() }
+        let metadata = try reader.metadata(inode)
+        guard let request else { return (metadata.itemType, nil) }
         let attrs = FSItem.Attributes()
         if request.isAttributeWanted(.fileID) { attrs.fileID = try identifier(inode) }
         if request.isAttributeWanted(.type) { attrs.type = metadata.itemType }
         if request.isAttributeWanted(.size) { attrs.size = metadata.size }
-        // Synthetic noowners IDs keep local UID matches and the Linux ACL
-        // mask from overriding the mount's access policy.
+        // Only writable mounts expose Unix ownership. Never enable set-ID execution.
         if request.isAttributeWanted(.mode) {
-            attrs.mode = metadata.kind == BTRFS_FILE ? (reader.writable ? 0o666 : 0o444) : 0o555
+            attrs.mode = reader.writable ? metadata.mode & 0o1777 : (metadata.kind == BTRFS_FILE ? 0o444 : 0o555)
         }
-        if request.isAttributeWanted(.uid) { attrs.uid = 99 }
-        if request.isAttributeWanted(.gid) { attrs.gid = 99 }
+        if request.isAttributeWanted(.uid) { attrs.uid = reader.writable ? metadata.uid : 99 }
+        if request.isAttributeWanted(.gid) { attrs.gid = reader.writable ? metadata.gid : 99 }
         if request.isAttributeWanted(.linkCount) { attrs.linkCount = metadata.nlink }
         if request.isAttributeWanted(.accessTime) { attrs.accessTime = metadata.accessed.time }
         if request.isAttributeWanted(.modifyTime) { attrs.modifyTime = metadata.modified.time }
@@ -257,7 +324,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
                 attrs.parentID = try identifier(parent)
             }
         }
-        return attrs
+        return (metadata.itemType, attrs)
     }
 
     func getAttributes(_ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem,
@@ -265,8 +332,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
         do {
             let attrs = try withReader { reader in
-                try attributes(desiredAttributes, metadata: reader.metadata(item.inode),
-                               inode: item.inode, parent: item.parent, reader: reader)
+                try attributes(desiredAttributes, inode: item.inode, parent: item.parent, reader: reader).values
             }
             reply(attrs, nil)
         } catch {
@@ -283,13 +349,10 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
             try withReader { reader in
                 let snapshot = try directory.entries(using: reader)
                 try snapshot.enumerate(from: cookie.rawValue, dots: request == nil) { inode, name, next in
-                    let metadata = try reader.metadata(inode)
-                    let attrs = try request.map {
-                        try attributes($0, metadata: metadata, inode: inode, parent: directory.inode, reader: reader)
-                    }
+                    let attrs = try attributes(request, inode: inode, parent: directory.inode, reader: reader)
                     let id = try identifier(inode)
-                    return packer.packEntry(name: name, itemType: metadata.itemType,
-                                            itemID: id, nextCookie: FSDirectoryCookie(next), attributes: attrs)
+                    return packer.packEntry(name: name, itemType: attrs.type,
+                                            itemID: id, nextCookie: FSDirectoryCookie(next), attributes: attrs.values)
                 }
             }
             // File data changes never invalidate directory cookies.
@@ -360,7 +423,13 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
 
     func setXattr(named name: FSFileName, to value: Data?, on item: FSItem, policy: FSVolume.SetXattrPolicy,
                   replyHandler reply: @escaping @Sendable (Error?) -> Void) {
-        reply(POSIXError(.EROFS))
+        guard let item = item as? Item else { return reply(POSIXError(.EINVAL)) }
+        do {
+            try withReader(writing: true) { try $0.setXattr(item.inode, name: name, value: value, policy: policy) }
+            reply(nil)
+        } catch {
+            reply(error)
+        }
     }
 
     func write(contents: Data, to item: FSItem, at offset: off_t,
@@ -378,21 +447,13 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         newAttributes.consumedAttributes = []
         guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
         do {
-            try withReader(writing: true) { reader in
-                guard reader.writable else { throw POSIXError(.EROFS) }
-                let unsupported: [FSItem.Attribute] = [
-                    .type, .mode, .uid, .gid, .flags, .linkCount, .fileID, .parentID, .allocSize,
-                    .accessTime, .modifyTime, .changeTime, .birthTime, .backupTime, .addedTime,
-                    .supportsLimitedXAttrs, .inhibitKernelOffloadedIO,
-                ]
-                guard newAttributes.isValid(.size), !unsupported.contains(where: newAttributes.isValid) else {
-                    throw POSIXError(.ENOTSUP)
+            let attrs = try withReader(writing: true) { reader in
+                let changes = try BtrfsSetAttributes(newAttributes)
+                return try item.attributeLock.withLock {
+                    try reader.setAttributes(item.inode, changes: changes)
+                    return changes.result(for: newAttributes)
                 }
-                try reader.truncate(item.inode, size: newAttributes.size)
             }
-            newAttributes.consumedAttributes = .size
-            let attrs = FSItem.Attributes()
-            attrs.size = newAttributes.size
             reply(attrs, nil)
         } catch {
             reply(nil, error)

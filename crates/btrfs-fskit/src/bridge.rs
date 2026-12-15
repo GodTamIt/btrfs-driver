@@ -10,8 +10,8 @@ use std::{
 
 use async_channel::{Sender, bounded};
 use btrfs_driver::{
-    Credentials, Error, InodeId, Kind, Mount, OpenOptions, ReadDevice, WriteDevice, WriteError,
-    WritePosition, priority,
+    Credentials, Error, InodeId, Kind, Mount, OpenOptions, ReadDevice, SetAttributes, WriteDevice,
+    WriteError, WritePosition, XattrMode, priority,
 };
 use futures_lite::future::block_on;
 
@@ -266,7 +266,7 @@ enum ItemKind {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Timestamp {
     seconds: i64,
     nanos: u32,
@@ -281,8 +281,47 @@ impl From<btrfs_driver::Timestamp> for Timestamp {
     }
 }
 
+impl From<Timestamp> for btrfs_driver::Timestamp {
+    fn from(time: Timestamp) -> Self {
+        Self {
+            seconds: time.seconds,
+            nanos: time.nanos,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Default)]
+struct Changes {
+    size: u64,
+    accessed: Timestamp,
+    modified: Timestamp,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    has_size: bool,
+    has_accessed: bool,
+    has_modified: bool,
+    has_mode: bool,
+    has_uid: bool,
+    has_gid: bool,
+}
+
+impl From<&Changes> for SetAttributes {
+    fn from(changes: &Changes) -> Self {
+        Self {
+            size: changes.has_size.then_some(changes.size),
+            accessed: changes.has_accessed.then(|| changes.accessed.into()),
+            modified: changes.has_modified.then(|| changes.modified.into()),
+            mode: changes.has_mode.then_some(changes.mode),
+            uid: changes.has_uid.then_some(changes.uid),
+            gid: changes.has_gid.then_some(changes.gid),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Default, PartialEq)]
 struct Metadata {
     size: u64,
     accessed: Timestamp,
@@ -333,7 +372,7 @@ struct Entry {
     name_len: usize,
 }
 
-/// A boxed byte slice returned to Swift until `btrfs_fskit_free_bytes`.
+/// Borrowed bytes on input. Outputs own a boxed slice until `btrfs_fskit_free_bytes`.
 #[repr(C)]
 #[derive(Default)]
 struct Bytes {
@@ -713,14 +752,70 @@ unsafe extern "C" fn btrfs_fskit_write(
     }
 }
 
-// SAFETY: This is the sole definition of the namespaced Bridge.h set_len symbol.
+// SAFETY: This is the sole definition of the namespaced Bridge.h set_attributes symbol.
 #[unsafe(no_mangle)]
-extern "C" fn btrfs_fskit_set_len(volume: &Mount, inode: u64, length: u64) -> Status {
+extern "C" fn btrfs_fskit_set_attributes(volume: &Mount, inode: u64, changes: &Changes) -> Status {
     if !volume.is_writable() {
         return Status::ReadOnly;
     }
-    match block_on(volume.set_len(InodeId(inode), length)) {
+    let attrs = SetAttributes::from(changes);
+    if attrs == SetAttributes::default() {
+        return Status::Unsupported;
+    }
+    match block_on(volume.set_attributes(InodeId(inode), attrs)) {
         Ok(()) => Status::Ok,
+        Err(error) => error.into(),
+    }
+}
+
+const XATTR_SET: u32 = 0;
+const XATTR_CREATE: u32 = 1;
+const XATTR_REPLACE: u32 = 2;
+const XATTR_DELETE: u32 = 3;
+
+// SAFETY: This is the sole definition of the namespaced Bridge.h set_xattr symbol.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn btrfs_fskit_set_xattr(
+    volume: &Mount,
+    inode: u64,
+    name: *const u8,
+    length: usize,
+    value: Option<&Bytes>,
+    policy: u32,
+) -> Status {
+    if !volume.is_writable() {
+        return Status::ReadOnly;
+    }
+    // SAFETY: Swift lends the name's initialized bytes until return.
+    let name = unsafe { slice::from_raw_parts(name, length) };
+    if !name.starts_with(b"user.") {
+        return Status::Unsupported;
+    }
+    let id = InodeId(inode);
+    let result = match value {
+        None if policy == XATTR_DELETE => block_on(volume.remove_xattr(id, name)),
+        None => return Status::InvalidOption,
+        Some(value) => {
+            let mode = match policy {
+                XATTR_SET => XattrMode::Set,
+                XATTR_CREATE => XattrMode::Create,
+                XATTR_REPLACE => XattrMode::Replace,
+                _ => return Status::InvalidOption,
+            };
+            let bytes = if value.length == 0 {
+                &[]
+            } else if value.data.is_null() {
+                return Status::InvalidOption;
+            } else {
+                // SAFETY: A nonempty Data borrow covers length bytes until return.
+                unsafe { slice::from_raw_parts(value.data, value.length) }
+            };
+            block_on(volume.set_xattr(id, name, bytes, mode))
+        }
+    };
+    match result {
+        Ok(()) => Status::Ok,
+        Err(WriteError::Base(Error::NotFound)) => Status::NoAttribute,
         Err(error) => error.into(),
     }
 }
@@ -778,6 +873,30 @@ mod tests {
         let attrs = Metadata::from(source);
         assert!(attrs.has_created);
         assert_eq!((attrs.created.seconds, attrs.created.nanos), (0, 1));
+    }
+
+    #[test]
+    fn attribute_presence_is_independent_of_zero_values() {
+        let changes = Changes {
+            has_size: true,
+            has_gid: true,
+            has_modified: true,
+            mode: 0o777,
+            uid: u32::MAX,
+            ..Changes::default()
+        };
+        assert_eq!(
+            SetAttributes::from(&changes),
+            SetAttributes {
+                size: Some(0),
+                gid: Some(0),
+                modified: Some(btrfs_driver::Timestamp {
+                    seconds: 0,
+                    nanos: 0
+                }),
+                ..SetAttributes::default()
+            }
+        );
     }
 
     #[test]
@@ -983,9 +1102,149 @@ mod tests {
         released.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
+    fn metadata(volume: &Mount, inode: u64) -> Metadata {
+        let mut attrs = Metadata::default();
+        assert_eq!(btrfs_fskit_metadata(volume, inode, &mut attrs), Status::Ok);
+        attrs
+    }
+
+    fn set_xattr(
+        volume: &Mount,
+        inode: u64,
+        name: &[u8],
+        value: Option<&[u8]>,
+        policy: u32,
+    ) -> Status {
+        let input = value.map(|bytes| Bytes {
+            data: if bytes.is_empty() {
+                ptr::null()
+            } else {
+                bytes.as_ptr()
+            },
+            length: bytes.len(),
+        });
+        // SAFETY: Both slices and the optional descriptor live until return.
+        unsafe {
+            btrfs_fskit_set_xattr(
+                volume,
+                inode,
+                name.as_ptr(),
+                name.len(),
+                input.as_ref(),
+                policy,
+            )
+        }
+    }
+
+    fn check_xattr(volume: &Mount, inode: u64, name: &[u8], expected: &[u8]) {
+        let mut value = Bytes::default();
+        // SAFETY: The borrowed name is separate from the value output.
+        let status =
+            unsafe { btrfs_fskit_get_xattr(volume, inode, name.as_ptr(), name.len(), &mut value) };
+        assert_eq!(status, Status::Ok);
+        // SAFETY: Each successful result remains live until this sole release.
+        unsafe {
+            assert_eq!(slice::from_raw_parts(value.data, value.length), expected);
+            btrfs_fskit_free_bytes(value);
+        }
+    }
+
+    fn edit_xattrs(volume: &Mount, inode: u64) {
+        let name = b"user.\xff";
+        let set = |policy, value: Option<&[u8]>| set_xattr(volume, inode, name, value, policy);
+        assert_eq!(set(XATTR_REPLACE, Some(b"")), Status::NoAttribute);
+        assert_eq!(set(XATTR_CREATE, Some(b"")), Status::Ok);
+        assert_eq!(set(XATTR_CREATE, Some(b"new")), Status::Exists);
+        assert_eq!(set(XATTR_DELETE, Some(b"")), Status::InvalidOption);
+        assert_eq!(set(XATTR_SET, None), Status::InvalidOption);
+        assert_eq!(set(u32::MAX, Some(b"new")), Status::InvalidOption);
+        check_xattr(volume, inode, name, b"");
+        assert_eq!(set(XATTR_REPLACE, Some(b"\0\xff")), Status::Ok);
+        check_xattr(volume, inode, name, b"\0\xff");
+        assert_eq!(set(XATTR_DELETE, None), Status::Ok);
+        assert_eq!(set(XATTR_DELETE, None), Status::NoAttribute);
+        assert_eq!(set(XATTR_SET, Some(b"initial")), Status::Ok);
+        assert_eq!(set(XATTR_SET, Some(b"\xff\0\x80")), Status::Ok);
+        for protected in [
+            b"system.posix_acl_access".as_slice(),
+            b"security.capability",
+            b"com.apple.FinderInfo",
+        ] {
+            assert_eq!(
+                set_xattr(volume, inode, protected, Some(b""), XATTR_SET),
+                Status::Unsupported
+            );
+            assert_eq!(
+                set_xattr(volume, inode, protected, None, XATTR_DELETE),
+                Status::Unsupported
+            );
+        }
+    }
+
+    const ATTRS: Changes = Changes {
+        size: 6,
+        accessed: Timestamp {
+            seconds: -2,
+            nanos: 999_999_999,
+        },
+        modified: Timestamp {
+            seconds: 123,
+            nanos: 456,
+        },
+        mode: 0o640,
+        uid: 101,
+        gid: 102,
+        has_size: true,
+        has_accessed: true,
+        has_modified: true,
+        has_mode: true,
+        has_uid: true,
+        has_gid: true,
+    };
+
+    fn edit_attributes(volume: &Mount, inode: u64) {
+        let before = metadata(volume, inode);
+        let reject = |changes, expected| {
+            assert_eq!(
+                btrfs_fskit_set_attributes(volume, inode, &changes),
+                expected
+            );
+            assert_eq!(metadata(volume, inode), before);
+        };
+        reject(Changes::default(), Status::Unsupported);
+        let mut invalid = ATTRS;
+        invalid.modified.nanos = 1_000_000_000;
+        reject(invalid, Status::InvalidOption);
+        reject(
+            Changes {
+                mode: 0o4755,
+                ..ATTRS
+            },
+            Status::InvalidOption,
+        );
+        reject(
+            Changes {
+                uid: u32::MAX,
+                ..ATTRS
+            },
+            Status::InvalidOption,
+        );
+        reject(
+            Changes {
+                size: u64::MAX,
+                ..ATTRS
+            },
+            Status::NoSpace,
+        );
+        assert_eq!(
+            btrfs_fskit_set_attributes(volume, inode, &ATTRS),
+            Status::Ok
+        );
+    }
+
     #[test]
     #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
-    fn write_truncate_sync_and_reopen_a_private_image() {
+    fn write_attributes_sync_and_reopen_a_private_image() {
         let mut source = File::open(std::env::var_os("BTRFS_FSKIT_IMAGE").unwrap()).unwrap();
         assert!(source.metadata().unwrap().is_file());
         let dir = tempfile::tempdir().unwrap();
@@ -1018,11 +1277,27 @@ mod tests {
             unsafe { btrfs_fskit_write(volume, inode, 0, b"updated".as_ptr(), 7, &mut count) };
         assert_eq!(status, Status::Ok);
         assert_eq!(count, 7);
-        assert_eq!(btrfs_fskit_set_len(volume, inode, 6), Status::Ok);
+        edit_xattrs(volume, inode);
+        edit_attributes(volume, inode);
+        let directory = Changes {
+            mode: 0o1750,
+            has_mode: true,
+            ..Changes::default()
+        };
+        assert_eq!(
+            btrfs_fskit_set_attributes(volume, info.root, &directory),
+            Status::Ok
+        );
+        assert_eq!(
+            set_xattr(volume, info.root, b"user.empty", Some(b""), XATTR_CREATE),
+            Status::Ok
+        );
         assert_eq!(btrfs_fskit_sync(volume), Status::Ok);
         // SAFETY: No call or borrow remains in progress.
         unsafe { btrfs_fskit_close(info.handle) };
         check_image(path.into_os_string(), c"permissive", |volume, root| {
+            assert_eq!(metadata(volume, root).mode, 0o041750);
+            check_xattr(volume, root, b"user.empty", b"");
             let inode = hello(volume, root);
             let mut data = [0; 8];
             let mut count = 0;
@@ -1032,7 +1307,25 @@ mod tests {
             };
             assert_eq!(status, Status::Ok);
             assert_eq!(&data[..count], b"update");
-            assert_eq!(btrfs_fskit_set_len(volume, inode, 0), Status::ReadOnly);
+            let attrs = metadata(volume, inode);
+            assert_eq!(attrs.size, ATTRS.size);
+            assert_eq!(attrs.mode, 0o100000 | ATTRS.mode);
+            assert_eq!((attrs.uid, attrs.gid), (ATTRS.uid, ATTRS.gid));
+            assert_eq!(attrs.accessed, ATTRS.accessed);
+            assert_eq!(attrs.modified, ATTRS.modified);
+            check_xattr(volume, inode, b"user.\xff", b"\xff\0\x80");
+            assert_eq!(
+                btrfs_fskit_set_attributes(volume, inode, &ATTRS),
+                Status::ReadOnly
+            );
+            assert_eq!(
+                set_xattr(volume, inode, b"user.\xff", None, XATTR_DELETE),
+                Status::ReadOnly
+            );
+            assert_eq!(
+                set_xattr(volume, inode, b"user.\xff", Some(b""), XATTR_SET),
+                Status::ReadOnly
+            );
             // SAFETY: The input and output do not overlap.
             let status =
                 unsafe { btrfs_fskit_write(volume, inode, 0, data.as_ptr(), 1, &mut count) };
@@ -1118,8 +1411,7 @@ mod tests {
         let status =
             unsafe { btrfs_fskit_lookup(volume, directory, b"hello".as_ptr(), 5, &mut inode) };
         assert_eq!(status, Status::Ok);
-        let mut attrs = Metadata::default();
-        assert_eq!(btrfs_fskit_metadata(volume, inode, &mut attrs), Status::Ok);
+        let attrs = metadata(volume, inode);
         assert_eq!(attrs.kind, ItemKind::File);
         assert_eq!(attrs.size, 100005);
         assert_eq!(btrfs_fskit_check_read(volume, inode), Status::Ok);
@@ -1164,8 +1456,7 @@ mod tests {
         // SAFETY: The static name is separate from the output.
         let status = unsafe { btrfs_fskit_lookup(volume, root, b"file".as_ptr(), 4, &mut inode) };
         assert_eq!(status, Status::Ok);
-        let mut attrs = Metadata::default();
-        assert_eq!(btrfs_fskit_metadata(volume, inode, &mut attrs), Status::Ok);
+        let attrs = metadata(volume, inode);
         assert_eq!(attrs.mode & 0o777, 0o600);
         assert_ne!(attrs.uid, 12345);
         assert_eq!(
@@ -1223,13 +1514,7 @@ mod tests {
             ("user.empty", b"".as_slice()),
             ("user.fixture", &[0, 1, 2, 3]),
         ] {
-            let mut bytes = Bytes::default();
-            // SAFETY: The name is borrowed for this call and separate from bytes.
-            let status = unsafe {
-                btrfs_fskit_get_xattr(volume, inode, name.as_ptr(), name.len(), &mut bytes)
-            };
-            assert_eq!(status, Status::Ok);
-            check_bytes(bytes, value);
+            check_xattr(volume, inode, name.as_bytes(), value);
         }
     }
 }
