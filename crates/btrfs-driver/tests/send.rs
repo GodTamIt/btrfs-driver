@@ -227,11 +227,15 @@ async fn v2_replicates_changes_to_reservations_beyond_an_empty_files_eof() {
     let mut tx = Transaction::open_image(&source).await.unwrap();
     let root = tx.base().root();
     let file = tx.create_file(root, b"empty", 1, 2, 0o600).await.unwrap();
+    let flags = btrfs_driver::FileFlags::NO_DUMP | btrfs_driver::FileFlags::NO_ATIME;
+    tx.set_file_flags(file, flags).unwrap();
     let at = 1 << 30;
     tx.preallocate(file, at, 65536, true).await.unwrap();
     tx.commit().await.unwrap();
     let mut tx = Transaction::open_image(&source).await.unwrap();
     let first = tx.snapshot(5, root, b"first", true).unwrap();
+    tx.set_file_flags(file, btrfs_driver::FileFlags::empty())
+        .unwrap();
     tx.punch_hole(file, at + 4096, 12288).await.unwrap();
     tx.commit().await.unwrap();
     let mut tx = Transaction::open_image(&source).await.unwrap();
@@ -263,6 +267,14 @@ async fn v2_replicates_changes_to_reservations_beyond_an_empty_files_eof() {
         let id = received.lookup(root, b"empty").await.unwrap();
         let meta = received.metadata(id).await.unwrap();
         assert_eq!((meta.size, meta.allocated), (0, allocated));
+        assert_eq!(
+            meta.flags,
+            if parent.is_some() {
+                btrfs_driver::FileFlags::empty()
+            } else {
+                flags
+            }
+        );
     }
     assert!(
         Command::new("btrfs")
@@ -316,6 +328,43 @@ async fn v2_never_exports_the_backing_frame_of_a_partial_reflink() {
         rest = tail;
     }
     assert_eq!(writes, 1);
+}
+
+#[tokio::test]
+async fn v2_fileattr_is_not_authority_to_set_internal_or_protected_bits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = image(dir.path(), "attrs.img");
+    let mut stream = start();
+    stream[13] = 2;
+    command(&mut stream, 3, &[(15, b"file"), (3, &257u64.to_le_bytes())]);
+    for bits in [1u64, 2, 16, 64, 128, 1 << 60] {
+        let mut bad = stream.clone();
+        command(&mut bad, 24, &[(15, b"file"), (26, &bits.to_le_bytes())]);
+        command(&mut bad, 21, &[]);
+        let tx = Transaction::open_image(&path).await.unwrap();
+        let root = tx.base().root();
+        assert!(matches!(
+            tx.receive(root, &mut bad.as_slice()).await,
+            Err(ReceiveError::Unsupported)
+        ));
+    }
+    command(
+        &mut stream,
+        24,
+        &[(15, b"file"), (26, &0xb20u64.to_le_bytes())],
+    );
+    command(&mut stream, 21, &[]);
+    let tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let tree = tx.receive(root, &mut stream.as_slice()).await.unwrap();
+    let volume = OpenOptions::new()
+        .subvolume(tree)
+        .open_image(path)
+        .await
+        .unwrap();
+    let file = volume.lookup(root, b"file").await.unwrap();
+    assert_eq!(volume.metadata(file).await.unwrap().flags.bits(), 0xb20);
+    assert_eq!(volume.compression_property(file).await.unwrap(), None);
 }
 
 #[tokio::test]

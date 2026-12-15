@@ -499,10 +499,15 @@ impl Transaction {
         let mut bits = inode.flags.get() ^ changed.bits();
         if changed.contains(FileFlags::COMPRESS) {
             bits &= !InodeFlags::NO_COMPRESS.bits();
-            let value = flags
-                .contains(FileFlags::COMPRESS)
+            // FILEATTR carries a bare hint. A stream supplies an explicit
+            // codec separately and must not contradict that property.
+            let present = self.compression_property(id)?.is_some();
+            if self.receiving && present {
+                return Err(WriteError::InvalidInput);
+            }
+            let value = (flags.contains(FileFlags::COMPRESS) && !self.receiving)
                 .then_some(CompressionProperty::Codec(Codec::Zlib).as_bytes());
-            if value.is_some() || self.compression_property(id)?.is_some() {
+            if value.is_some() || present {
                 self.bucket(number, CompressionProperty::NAME, value)?
                     .apply(&mut self.catalog);
             }

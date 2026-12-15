@@ -615,6 +615,18 @@ impl Volume {
                 )
                 .await?;
         }
+        // Zero is significant when a snapshot clears its parent's flags.
+        if stream.v2 && matches!(meta.kind, Kind::File | Kind::Directory) {
+            stream
+                .command(
+                    C::FileAttr,
+                    &[
+                        (A::Path, path),
+                        (A::Flags, &meta.flags.bits().to_le_bytes()),
+                    ],
+                )
+                .await?;
+        }
         let fields = [
             (A::Path, path),
             (A::Accessed, &time(meta.accessed)),

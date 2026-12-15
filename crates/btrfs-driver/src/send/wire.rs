@@ -44,6 +44,7 @@ pub(crate) enum Command {
     Times = 20,
     End = 21,
     Fallocate = 23,
+    FileAttr = 24,
     EncodedWrite = 25,
 }
 
@@ -76,6 +77,7 @@ pub(crate) enum Attr {
     CloneOffset = 23,
     CloneLength = 24,
     FallocateMode = 25,
+    Flags = 26,
     FileLength = 27,
     UnencodedLength = 28,
     UnencodedOffset = 29,

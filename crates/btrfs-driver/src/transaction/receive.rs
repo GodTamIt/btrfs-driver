@@ -622,6 +622,19 @@ impl Transaction {
                     self.remove_xattr(id, name)?;
                 }
             }
+            C::FileAttr => {
+                let id = self.stream_lookup(path)?;
+                let flags =
+                    crate::FileFlags::from_bits(fields.number(A::Flags)?).ok_or(Unsupported)?;
+                if flags.intersects(
+                    crate::FileFlags::IMMUTABLE
+                        | crate::FileFlags::APPEND
+                        | crate::FileFlags::NO_COW,
+                ) {
+                    return Err(Unsupported);
+                }
+                self.set_file_flags(id, flags)?;
+            }
             C::Fallocate => {
                 let id = self.stream_lookup(path)?;
                 let offset = fields.number(A::Offset)?;

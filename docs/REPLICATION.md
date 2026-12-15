@@ -121,7 +121,12 @@ rules](TRANSACTIONS.md#publication-and-failures) apply.
   decoded bounds and re-encodes the requested slice according to destination
   policy. It does not depend on identical source and destination sector sizes
   for LZO segment decoding.
-- Other external clone sources, file attribute commands, set-ID modes, security
+- Version 2 `FILEATTR` carries user-visible Btrfs inode flags for regular
+  files and directories. The receiver accepts sync, directory sync, no-dump,
+  no-atime and compression. Immutable, append-only, no-COW and unknown bits
+  are rejected. Other receivers can ignore `FILEATTR`; `btrfs receive` 7.3
+  accepted a test stream without restoring its sync or no-dump bits.
+- Other external clone sources, set-ID modes, security
   attributes and quotas carried by the sender are not supported. An explicit
   compression property requires a regular file or directory and either
   `none` or a codec enabled on the receiving filesystem. The destination's own quotas still apply.
