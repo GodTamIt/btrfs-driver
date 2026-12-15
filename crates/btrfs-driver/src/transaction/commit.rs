@@ -653,7 +653,7 @@ impl super::Transaction {
         let members = Members::from_items(&sb, records)?;
         let members = Box::pin(history.reconcile(members, &sb, grew)).await?;
         let volume = OpenOptions::new()
-            .assemble(members, sb, ReadMode::RequireAgreement)
+            .assemble(members, sb, ReadMode::RequireAgreement, None)
             .await?;
         let store = &volume.data.store;
         let mut catalog = Box::pin(Catalog::load(primary, &sb, store, FS_TREE_OBJECTID)).await?;
@@ -695,9 +695,13 @@ impl super::Transaction {
             .collect::<Result<Vec<_>>>()?;
         let old_members = Members::from_items(&old, old_records)?;
         let old_members = Box::pin(history.reconcile(old_members, &old, grew)).await?;
-        let old_volume =
-            Box::pin(OpenOptions::new().assemble(old_members, old, ReadMode::RequireAgreement))
-                .await?;
+        let old_volume = Box::pin(OpenOptions::new().assemble(
+            old_members,
+            old,
+            ReadMode::RequireAgreement,
+            None,
+        ))
+        .await?;
         let mut prior = Box::pin(Catalog::load(
             previous,
             &old,

@@ -1185,6 +1185,7 @@ impl Mount {
         // using the current generation during publication and verification.
         let mut tx = state.take().ok_or(WriteError::Indeterminate)?;
         let history = std::mem::take(tx.handle_history());
+        let previous = tx.mounted_view();
         let mut publication = Publication {
             fenced: &self.fenced,
             installed: false,
@@ -1196,7 +1197,7 @@ impl Mount {
         let next = Transaction::reopen(
             writer.options.clone(),
             writer.devices.clone(),
-            Some(history),
+            Some((&previous, history)),
         )
         .await
         .map_err(|_| WriteError::Indeterminate)?;

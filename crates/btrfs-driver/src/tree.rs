@@ -42,8 +42,19 @@ fn order(key: Key) -> Order {
     (key.objectid.get(), key.key_type, key.offset.get())
 }
 
-/// Parent-supplied constraints on a block. A hit is valid only for the same
-/// generation and key interval. The filesystem identity is implicit in `Store`.
+/// Identity of immutable bytes within a verified chunk map. Ownership and
+/// separator bounds belong to the incoming edge, not the allocation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct BlockKey {
+    addr: Logical,
+    generation: u64,
+    level: u8,
+    system: bool,
+}
+
+type Blocks = Cache<BlockKey, Arc<Block>>;
+
+/// Parent-supplied constraints, checked independently on every cache hit.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Expected {
     owner: u64,
@@ -124,35 +135,63 @@ impl Expected {
         }
     }
 
-    fn decode(&self, bytes: &[u8], fsid: [u8; 16], referenced: bool) -> Result<Block> {
-        let (header, body) = Header::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
-        let count = header.num_items.get() as usize;
-        // A snapshot has its own root. Unmodified descendants can still name
-        // an ancestor, but may not postdate the fork from that ancestor.
-        let owner = header.tree_id.get();
+    fn key(&self) -> BlockKey {
+        BlockKey {
+            addr: self.addr,
+            generation: self.generation,
+            level: self.level,
+            system: self.owner == CHUNK_TREE_OBJECTID,
+        }
+    }
+
+    /// A snapshot has its own root. Unmodified descendants can still name
+    /// an ancestor, but may not postdate the fork from that ancestor.
+    fn check(&self, block: &Block, referenced: bool) -> Result<()> {
+        let (owner, first, last) = match block {
+            Block::Leaf { owner, items, .. } => (
+                *owner,
+                items.first().map(|i| order(i.key)),
+                items.last().map(|i| order(i.key)),
+            ),
+            Block::Node { owner, pointers } => (
+                *owner,
+                pointers.first().map(|p| order(p.key)),
+                pointers.last().map(|p| order(p.key)),
+            ),
+        };
         let shared = self.first.is_some()
             && self
                 .ancestors
                 .iter()
                 .any(|&(id, through)| id == owner && self.generation <= through);
+        if owner != self.owner
+            && !shared
+            && !(referenced && (FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&owner))
+            || self.first.is_some() && first != self.first
+            || last
+                .zip(self.upper)
+                .is_some_and(|(last, upper)| last >= upper)
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    fn decode(&self, bytes: &[u8], fsid: [u8; 16]) -> Result<Block> {
+        let (header, body) = Header::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+        let count = header.num_items.get() as usize;
+        let owner = header.tree_id.get();
         if header.fs_uuid != fsid
             || header.logical_address.get() != self.addr.0
-            || owner != self.owner
-                && !shared
-                && !(referenced && (FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&owner))
             || header.generation.get() != self.generation
             || header.level != self.level
-            || count == 0 && (self.level != 0 || self.first.is_some())
+            || count == 0 && self.level != 0
         {
             return Err(Error::Corrupt);
         }
         let mut previous = None;
         let mut check_key = |key| {
-            if previous.map_or_else(
-                || self.first.is_some_and(|first| first != key),
-                |last| last >= key,
-            ) || self.upper.is_some_and(|end| key >= end)
-            {
+            if previous.is_some_and(|last| last >= key) {
                 return Err(Error::Corrupt);
             }
             previous = Some(key);
@@ -221,8 +260,9 @@ pub(crate) struct Store {
     roots: Tree,
     /// Size of each complete leaf or internal node, in bytes.
     pub(crate) node_size: u32,
-    cache: Option<Cache<Expected, Arc<Block>>>,
-    loads: crate::priority::Loads<Expected>,
+    cache: Option<Blocks>,
+    previous: Option<Blocks>,
+    loads: crate::priority::Loads<BlockKey>,
     writable_uuid: Option<OnceLock<[u8; 16]>>,
 }
 
@@ -245,6 +285,7 @@ impl Store {
             metadata_uuid: crate::superblock::metadata_uuid(sb),
             roots: Tree::roots(sb),
             node_size,
+            previous: None,
             loads: crate::priority::Loads::new(),
             cache: (capacity > 0).then(|| {
                 Cache::builder()
@@ -328,6 +369,29 @@ impl Store {
         Ok(store)
     }
 
+    /// During mounted handoff only, promote blocks reached again by the new
+    /// walk. The previous generation is still pinned, so none of its live
+    /// metadata can have been reused. Never inherit on recovery or a new open.
+    pub(crate) fn inherit(&mut self, old: &Self) -> Result<()> {
+        let generation = self.roots.0.generation;
+        if !matches!(generation.checked_sub(old.roots.0.generation), Some(0 | 1))
+            || self.node_size != old.node_size
+            || self.sector != old.sector
+            || self.checksum.0 != old.checksum.0
+            || self.writable_identity()? != old.writable_identity()?
+            || !self.storage.preserves(&old.storage)
+        {
+            return Err(Error::Corrupt);
+        }
+        self.previous = old.cache.clone();
+        Ok(())
+    }
+
+    /// Discard unreachable entries before the allocator can reuse old blocks.
+    pub(crate) fn finish_handoff(&mut self) {
+        self.previous = None;
+    }
+
     /// Builds an isolated publication map from prospective chunk records.
     /// The live reader keeps its original mappings and allocation counters.
     pub(crate) fn expanded<'a>(
@@ -364,6 +428,7 @@ impl Store {
             roots: self.roots.clone(),
             node_size: self.node_size,
             cache: None,
+            previous: None,
             loads: crate::priority::Loads::new(),
             writable_uuid: self.writable_uuid.clone(),
         })
@@ -466,19 +531,21 @@ impl Store {
         Ok(false)
     }
 
-    async fn load(&self, expected: Expected) -> Result<Arc<Block>> {
+    async fn load(&self, expected: &Expected, referenced: bool) -> Result<Arc<Block>> {
         if expected.level > 7 || !expected.addr.0.is_multiple_of(self.sector) {
             return Err(Error::Corrupt);
+        }
+        if let Some(previous) = &self.previous
+            && expected.generation < self.roots.0.generation
+            && let Some(block) = previous.get(&expected.key()).await
+        {
+            expected.check(&block, referenced)?;
+            return Ok(block);
         }
         let class = if expected.owner == CHUNK_TREE_OBJECTID {
             AllocationType::SYSTEM
         } else {
             AllocationType::METADATA
-        };
-        let referenced = if expected.deleted_through.is_some() {
-            Box::pin(self.referenced(&expected)).await?
-        } else {
-            false
         };
         let verify = |buf: &[u8]| {
             if !self.checksum.metadata(buf) {
@@ -493,10 +560,10 @@ impl Store {
                     return None;
                 }
             }
-            expected
-                .decode(buf, self.metadata_uuid, referenced)
-                .ok()
-                .map(Arc::new)
+            let block = expected.decode(buf, self.metadata_uuid).ok()?;
+            // Keep edge checks in the verifier so a bad replica can be retried.
+            expected.check(&block, referenced).ok()?;
+            Some(Arc::new(block))
         };
         let len = self.node_size as usize;
         if let Some((_, block)) = self
@@ -513,22 +580,29 @@ impl Store {
     }
 
     async fn block(&self, expected: Expected) -> Result<Arc<Block>> {
-        let Some(cache) = &self.cache else {
-            return Box::pin(self.load(expected)).await;
+        // A deleted ancestor's proof belongs to this generation's extent
+        // tree. Resolve it outside the single-flight load for the target.
+        let referenced = if expected.deleted_through.is_some() {
+            Box::pin(self.referenced(&expected)).await?
+        } else {
+            false
         };
-        if let Some(block) = cache.get(&expected).await {
+        let Some(cache) = &self.cache else {
+            return Box::pin(self.load(&expected, referenced)).await;
+        };
+        let key = expected.key();
+        if let Some(block) = cache.get(&key).await {
+            expected.check(&block, referenced)?;
             return Ok(block);
         }
         // Keep the cache initializer and its I/O buffers out of the future
         // embedded in every tree walk, including nested snapshot proofs.
         Box::pin(async {
-            let mut interest = self.loads.join(&expected);
-            let load = interest.load(self.load(expected.clone()));
-            let block = cache
-                .try_get_with(expected.clone(), load)
-                .await
-                .map_err(|e| *e)?;
+            let mut interest = self.loads.join(&key);
+            let load = interest.load(self.load(&expected, referenced));
+            let block = cache.try_get_with(key, load).await.map_err(|e| *e)?;
             interest.published();
+            expected.check(&block, referenced)?;
             Ok(block)
         })
         .await
@@ -925,6 +999,27 @@ mod tests {
         let reloaded = roots.get(&store, key).await.unwrap().unwrap();
         assert_eq!(&*exact, &*reloaded);
         assert_eq!(exact.len(), size_of::<RootItem>());
+    }
+
+    #[tokio::test]
+    async fn snapshots_share_bytes_but_not_the_proof_of_ownership() {
+        let store = cached_store().await;
+        let (source, _) = store.roots.resolve(&store, FS_TREE_OBJECTID).await.unwrap();
+        let original = store.block(source.0.clone()).await.unwrap();
+        let Block::Leaf { items, .. } = &*original else {
+            panic!("expected a small filesystem tree")
+        };
+        let generation = source.0.generation;
+        let mut child = Expected {
+            owner: FIRST_FREE_OBJECTID,
+            first: Some(order(items[0].key)),
+            ancestors: Arc::from([(FS_TREE_OBJECTID, generation)]),
+            ..source.0
+        };
+        let inherited = store.block(child.clone()).await.unwrap();
+        assert!(Arc::ptr_eq(&original, &inherited));
+        child.ancestors = Arc::from([(FS_TREE_OBJECTID, generation - 1)]);
+        assert!(matches!(store.block(child).await, Err(Error::Corrupt)));
     }
 
     #[tokio::test]

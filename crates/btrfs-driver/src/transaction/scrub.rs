@@ -71,7 +71,8 @@ impl ScrubReport {
         devices: &[impl ReadDevice + Clone + 'static],
         recoverable: impl FnMut(Physical, &[u8]) -> super::Result<()>,
     ) -> super::Result<(Self, Vec<DeviceId>)> {
-        let (base, mut catalog, ids) = Transaction::verified(OpenOptions::new(), devices).await?;
+        let (base, mut catalog, ids) =
+            Transaction::verified(OpenOptions::new(), devices, None).await?;
         let report = Self::scan_live(&base, &mut catalog, recoverable).await?;
         Ok((report, ids))
     }

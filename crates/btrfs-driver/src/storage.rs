@@ -287,6 +287,23 @@ impl Storage {
         Ok(())
     }
 
+    /// Check the translation used by already verified blocks on the same
+    /// exclusive leases. Appending groups must not relocate an old stripe.
+    pub(crate) fn preserves(&self, previous: &Self) -> bool {
+        self.mode == ReadMode::RequireAgreement
+            && previous.mode == self.mode
+            && self
+                .members
+                .items()
+                .map(|(id, item)| (id, item.uuid))
+                .eq(previous.members.items().map(|(id, item)| (id, item.uuid)))
+            && previous
+                .chunks
+                .ranges
+                .iter()
+                .all(|(addr, mapping)| self.chunks.ranges.get(addr) == Some(mapping))
+    }
+
     /// Enumerates logical groups with the original allocation and profile bits.
     pub(crate) fn groups(&self) -> impl Iterator<Item = (Logical, u64, u64)> {
         self.chunks.ranges.iter().map(|(&start, mapping)| {

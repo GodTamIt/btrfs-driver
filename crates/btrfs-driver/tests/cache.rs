@@ -51,6 +51,51 @@ impl ReadDevice for Device {
     }
 }
 
+impl btrfs_driver::WriteDevice for Device {
+    fn sector_bytes(&self) -> u32 {
+        4096
+    }
+
+    fn write_all_at(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.0.write_all_at(data, offset)
+    }
+
+    fn sync_all(&self) -> std::io::Result<()> {
+        self.0.sync_all()
+    }
+}
+
+#[tokio::test]
+async fn mounted_publications_read_back_changes_without_reloading_untouched_leaves() {
+    use btrfs_driver::{Mount, WritePosition};
+    let dir = tempdir().unwrap();
+    let path = format(dir.path(), 800, "");
+    let trace = Arc::new(Trace::default());
+    let file = File::options().read(true).write(true).open(path).unwrap();
+    let mount = Mount::open_device(Device(file, trace.clone()))
+        .await
+        .unwrap();
+    let id = mount.lookup(mount.root(), b"400").await.unwrap();
+    let initial = trace.calls.swap(0, Relaxed);
+    for value in 1..=4 {
+        mount
+            .write(id, WritePosition::Offset(0), &[value; 8])
+            .await
+            .unwrap();
+        let reads = trace.calls.swap(0, Relaxed);
+        assert!(
+            reads > 0 && reads < initial / 2,
+            "{reads} reads after {initial} at open"
+        );
+        assert_eq!(&mount.read_bytes(id, 0, 8).await.unwrap()[..], &[value; 8]);
+        let other = mount.lookup(mount.root(), b"799").await.unwrap();
+        assert_eq!(
+            &mount.read_bytes(other, 0, 8).await.unwrap()[..],
+            &799usize.to_le_bytes()
+        );
+    }
+}
+
 fn format(dir: &Path, count: usize, suffix: &str) -> std::path::PathBuf {
     let seed = dir.join("seed");
     fs::create_dir(&seed).unwrap();

@@ -193,7 +193,7 @@ impl OpenOptions {
     /// roots or stripe geometry. See [`Self::open`] for device errors.
     pub async fn open_devices(self, devices: Vec<Box<dyn ReadDevice>>) -> Result<Volume> {
         let (members, sb) = Members::assemble(devices).await?;
-        self.assemble(members, sb, ReadMode::Recover).await
+        self.assemble(members, sb, ReadMode::Recover, None).await
     }
 
     /// Opens a checked member set with one replica policy for all reads,
@@ -203,8 +203,15 @@ impl OpenOptions {
         members: Members,
         sb: btrfs_diskformat::SuperBlock,
         mode: ReadMode,
+        previous: Option<&Volume>,
     ) -> Result<Volume> {
-        let store = Store::open(members, &sb, self.capacity, mode, self.codecs).await?;
+        let mut store = Store::open(members, &sb, self.capacity, mode, self.codecs).await?;
+        if let Some(old) = previous {
+            if old.uuid != sb.fsid {
+                return Err(Error::Corrupt);
+            }
+            store.inherit(&old.data.store)?;
+        }
         let roots = Tree::roots(&sb);
         let selected = match self.root {
             None if sb.incompat_flags.get() & IncompatFlags::DEFAULT_SUBVOL.bits() == 0 => {

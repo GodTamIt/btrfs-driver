@@ -115,11 +115,14 @@ address, generation, level, and first-key constraints.
 
 ## Verified block cache
 
-`Store` scopes the Moka cache to one volume. Keys include the logical address,
-tree owner, generation, level, and parent-supplied key bounds. A load verifies
-the checksum, header, key ordering, and record boundaries before publishing
-a node. Concurrent requests for the same key share a load. A failed load
-publishes no value. Exact and predecessor lookups pin the leaf's packed bytes
+`Store` keys immutable tree blocks by logical address, generation, level and
+allocation class within a verified volume. A load verifies the checksum,
+header, key ordering and record boundaries. Every caller checks the owner,
+snapshot ancestry and parent-supplied key bounds, even on a cache hit. A
+deleted source needs a reference proof from the current extent tree. This
+lets snapshots share a parsed block without sharing their ownership proofs.
+Concurrent requests for the same key share a load. A failed load publishes
+no value. Exact and predecessor lookups pin the leaf's packed bytes
 rather than cloning item payloads. Eviction does not invalidate a live slice. Cancelling the loader allows another waiter to retry.
 
 `OpenOptions::cache_bytes` sets a target measured in on-disk node bytes
@@ -341,7 +344,11 @@ superblock exclusions from every physical stripe back into logical space.
 One worker retains all leases through publication, even after cancellation.
 Every member flushes before the first superblock write. Each copy retains its
 own device item and receives a separate barrier. Reopening creates a new cache
-and namespace.
+and namespace. During mounted handoff, the new walk can promote verified
+blocks from the pinned predecessor after rechecking the superblocks, chunk
+tree, member identities and old stripe mappings. Only blocks reached again
+survive the handoff. Newly written blocks still require readback and replica
+agreement. Independent opens, scrub and recovery never inherit a cache.
 
 The offline editor holds one staged directory graph. It checks both directory
 indexes, ordinary and extended inode references, parent reachability, link counts and sizes

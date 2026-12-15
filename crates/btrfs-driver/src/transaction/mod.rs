@@ -194,9 +194,10 @@ impl Transaction {
     pub(crate) async fn reopen(
         options: OpenOptions,
         images: Vec<ExclusiveDevice>,
-        history: Option<HandleHistory>,
+        previous: Option<(&Volume, HandleHistory)>,
     ) -> Result<Self> {
-        let (base, mut catalog, ids) = Self::verified(options, &images).await?;
+        let (base, mut catalog, ids) =
+            Self::verified(options, &images, previous.as_ref().map(|(view, _)| *view)).await?;
         if catalog
             .subvolumes
             .item(&catalog.roots, catalog.names.owner)?
@@ -207,7 +208,7 @@ impl Transaction {
             return Err(Error::PermissionDenied.into());
         }
         let names = &mut catalog.names;
-        if let Some(history) = history {
+        if let Some((_, history)) = previous {
             names.history = history;
         }
         // After a crash there are no surviving open descriptions. Reap those
@@ -233,6 +234,7 @@ impl Transaction {
     async fn verified(
         options: OpenOptions,
         images: &[impl crate::ReadDevice + Clone + 'static],
+        previous: Option<&Volume>,
     ) -> Result<(Volume, Catalog, Vec<DeviceId>)> {
         let mut common: Option<(btrfs_diskformat::SuperBlock, Vec<u8>)> = None;
         let mut ids = Vec::with_capacity(images.len());
@@ -260,11 +262,12 @@ impl Transaction {
         }
         let (sb, primary) = common.ok_or(Error::NotFound)?;
         let members = Members::from_items(&sb, records)?;
-        let base = options
-            .assemble(members, sb, ReadMode::RequireAgreement)
+        let mut base = options
+            .assemble(members, sb, ReadMode::RequireAgreement, previous)
             .await?;
         let catalog = Catalog::load(primary, &sb, &base.data.store, base.subvolume_id()).await?;
         catalog.register(&base).await?;
+        base.data.store.finish_handoff();
         Ok((base, catalog, ids))
     }
 
