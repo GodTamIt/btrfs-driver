@@ -446,26 +446,23 @@ impl Storage {
         Ok((size, copies))
     }
 
-    /// Returns a device-owned range only when there is one physical source.
-    /// Stripes, mirrors and ranges crossing a chunk boundary use the regular
-    /// transfer path so recovery and replica agreement remain mandatory.
-    pub(crate) async fn read_single(
+    /// Transfer a contiguous range without a caller-side bounce buffer. A
+    /// mirror must supply the entire verified range. Cross-stripe reads and
+    /// parity recovery use the assembling path instead.
+    pub(crate) async fn read_contiguous<T>(
         &self,
         addr: Logical,
-        class: AllocationType,
+        class: &AllocationType,
         len: usize,
-        verify: impl FnOnce(&[u8]) -> bool,
-    ) -> Result<Option<bytes::Bytes>> {
+        verify: impl Fn(&[u8]) -> Option<T>,
+    ) -> Result<Option<(bytes::Bytes, T)>> {
         let (&start, mapping) = self
             .chunks
             .ranges
             .range(..=addr)
             .next_back()
             .ok_or(Error::Corrupt)?;
-        let [stripe] = mapping.stripes.as_slice() else {
-            return Ok(None);
-        };
-        if !mapping.supports(&class) {
+        if !mapping.supports(class) || addr.0 >= mapping.end {
             return Err(Error::Corrupt);
         }
         if addr
@@ -475,14 +472,56 @@ impl Storage {
         {
             return Ok(None);
         }
-        let data = self
-            .members
-            .read_bytes(stripe.device, stripe.offset + (addr.0 - start.0), len)
-            .await?;
-        if !verify(&data) {
-            return Err(Error::Corrupt);
+        let layout = &mapping.layout;
+        let at = addr.0 - start.0;
+        let within = at % layout.unit;
+        if (layout.data > 1 || layout.parity != 0) && len as u64 > layout.unit - within
+            || layout.parity != 0 && self.mode == ReadMode::Recover
+        {
+            return Ok(None);
         }
-        Ok(Some(data))
+        let read = |copy| {
+            let (row, column) = layout.position(at / layout.unit, copy);
+            let stripe = mapping.stripes[column];
+            self.members.read_bytes(
+                stripe.device,
+                stripe.offset + row * layout.unit + within,
+                len,
+            )
+        };
+        if self.mode == ReadMode::RequireAgreement && layout.copies > 1 {
+            let (data, mirror) = futures_lite::future::try_zip(read(0), read(1)).await?;
+            if data != mirror {
+                return Err(Error::Corrupt);
+            }
+            drop(mirror);
+            for copy in 2..layout.copies {
+                if data != read(copy).await? {
+                    return Err(Error::Corrupt);
+                }
+            }
+            let value = verify(&data).ok_or(Error::Corrupt)?;
+            return Ok(Some((data, value)));
+        }
+        let mut error = Error::Io;
+        for copy in 0..layout.copies {
+            let Ok(data) = read(copy).await else {
+                continue;
+            };
+            if let Some(value) = verify(&data) {
+                if copy != 0 {
+                    self.recovered.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(Some((data, value)));
+            }
+            error = Error::Corrupt;
+        }
+        // Different sectors can have their only good copy on different
+        // mirrors. The data reader retries those requests one sector at a time.
+        if layout.copies > 1 && class.contains(AllocationType::DATA) {
+            return Ok(None);
+        }
+        Err(error)
     }
 
     /// Reads one logical range and checks it as a unit. A failed direct read

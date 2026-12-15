@@ -117,6 +117,22 @@ The Linux first pass ranged from 277.75 to 709.53 MiB/s. The FUSE batched
 write ranged from 23.33 to 47.19 MiB/s. This workload uses aligned 128 KiB
 writes; it does not isolate the cost of small partial writes or cloning.
 
+A paired comparison alternates `c4a3fd6` and the contiguous mirror-buffer
+path five times with one fixed workload binary. All ten trials passed the
+Linux remount checks. Median MiB/s:
+
+| Operation | Linux Btrfs | FUSE (`c4a3fd6`) | Linux Btrfs | FUSE (contiguous mirror buffers) |
+| --- | ---: | ---: | ---: | ---: |
+| `read-first` | 693.14 | 964.27 | 681.23 | 984.32 |
+| `read-repeat` | 12,500.12 | 1,174.50 | 12,329.65 | 1,172.08 |
+| `overwrite-batch` | 284.12 | 43.18 | 297.89 | 44.22 |
+| `overwrite-sync` | 85.21 | 44.68 | 79.45 | 44.90 |
+
+The medians do not establish a throughput gain. The transfer path removes
+the extra node-sized destination and comparison buffers from contiguous DUP
+metadata reads. These disks have SINGLE file data, so the timings do not
+measure returning a mirrored file's verified buffer to the client.
+
 These short, fixed-order runs measure the mounted paths, not raw disk speed
 or FUSE overhead in isolation. Host load, storage, virtualization and extent
 layout affect the results. Repeat on the same host and kernel before

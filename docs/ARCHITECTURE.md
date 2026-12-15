@@ -24,19 +24,22 @@ even when a prefix of the requested buffer is available.
 
 `Volume::open`, `Volume::open_image`, and `Volume::read` return `Send` futures
 for `Send` arguments. The caller supplies the executor. Superblock selection,
-tree traversal, and extent reads await `ReadDevice::read_exact_at`. Parsing,
+tree traversal, and extent reads await device transfers. Parsing,
 address translation, and checksum verification run synchronously. Directory
 lookup, enumeration, inode reads, link targets, and extended attributes can
 all require device I/O. Volume properties and the selected root are resident.
 
 `Volume::read_bytes` and `Mount::read_bytes` return an immutable owned range.
-For a single unstriped physical source and checksum run within a 128 KiB
-window, the file backend transfers its allocation through `ReadDevice::read_bytes_at`.
+For a contiguous physical range and checksum run within a 128 KiB window,
+the file backend transfers its allocation through `ReadDevice::read_bytes_at`.
 The driver checks the returned length and verifies full sectors before slicing
-out the requested bytes. FUSE lends this buffer to the reply. Compressed data
-requires a decoded allocation. Scattered reads, mirrors and parity use the
-ordinary assembly and recovery path. Returned bytes outlive the generation
-and do not pin the device or borrow a mutable mapping.
+out the requested bytes. FUSE lends this buffer to the reply. A read-only
+mount can return a verified mirror's buffer after retry. An editor compares
+all replicas, reading the first pair concurrently. Contiguous tree blocks use
+the same path before parsing and caching. Cross-stripe reads, parity recovery
+and sector-by-sector retries still assemble a new buffer. Compressed data
+requires a decoded allocation. Returned bytes outlive the generation and do
+not pin the device or borrow a mutable mapping.
 
 Dropping a read future ends access to its output buffer. A submitted device
 operation may still complete. The caller must discard the buffer contents on

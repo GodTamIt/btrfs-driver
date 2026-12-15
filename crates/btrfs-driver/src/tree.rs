@@ -463,26 +463,35 @@ impl Store {
         } else {
             false
         };
-        let mut bytes = vec![0; self.node_size as usize];
-        self.storage
-            .read(expected.addr, class, &mut bytes, |buf| {
-                if !self.checksum.metadata(buf) {
+        let verify = |buf: &[u8]| {
+            if !self.checksum.metadata(buf) {
+                return None;
+            }
+            if let Some(uuid) = &self.writable_uuid {
+                let (header, _) = Header::try_read_from_prefix(buf).ok()?;
+                if header.flags != [1, 0, 0, 0, 0, 0, 0]
+                    || !matches!(header.backref_rev, btrfs_diskformat::BackrefRevision::Mixed)
+                    || header.chunk_tree_uuid != *uuid.get_or_init(|| header.chunk_tree_uuid)
+                {
                     return None;
                 }
-                if let Some(uuid) = &self.writable_uuid {
-                    let (header, _) = Header::try_read_from_prefix(buf).ok()?;
-                    if header.flags != [1, 0, 0, 0, 0, 0, 0]
-                        || !matches!(header.backref_rev, btrfs_diskformat::BackrefRevision::Mixed)
-                        || header.chunk_tree_uuid != *uuid.get_or_init(|| header.chunk_tree_uuid)
-                    {
-                        return None;
-                    }
-                }
-                expected
-                    .decode(buf, self.fsid, referenced)
-                    .ok()
-                    .map(Arc::new)
-            })
+            }
+            expected
+                .decode(buf, self.fsid, referenced)
+                .ok()
+                .map(Arc::new)
+        };
+        let len = self.node_size as usize;
+        if let Some((_, block)) = self
+            .storage
+            .read_contiguous(expected.addr, &class, len, verify)
+            .await?
+        {
+            return Ok(block);
+        }
+        let mut bytes = vec![0; len];
+        self.storage
+            .read(expected.addr, class, &mut bytes, verify)
             .await
     }
 

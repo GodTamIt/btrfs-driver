@@ -136,11 +136,11 @@ impl Data {
         let data = self
             .store
             .storage
-            .read_single(start, AllocationType::DATA, padded, |bytes| {
-                self.verified(bytes, sums)
+            .read_contiguous(start, &AllocationType::DATA, padded, |bytes| {
+                self.verified(bytes, sums).then_some(())
             })
             .await?;
-        Ok(data.map(|bytes| bytes.slice(skip..skip + len)))
+        Ok(data.map(|(bytes, ())| bytes.slice(skip..skip + len)))
     }
 
     /// Coalesces adjacent sectors covered by the same checksum item.

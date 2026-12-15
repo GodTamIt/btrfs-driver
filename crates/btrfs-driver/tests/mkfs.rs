@@ -299,6 +299,63 @@ async fn pending_windows_can_be_cancelled_and_retried() {
 }
 
 #[tokio::test]
+async fn an_owned_read_can_return_the_verified_mirror_buffer_after_a_retry() {
+    use std::sync::{Arc, OnceLock};
+
+    use bytes::Bytes;
+    struct Mirrors {
+        file: File,
+        damaged: OnceLock<u64>,
+        good: Arc<OnceLock<Bytes>>,
+    }
+    #[async_trait::async_trait]
+    impl ReadDevice for Mirrors {
+        fn len_bytes(&self) -> u64 {
+            CAPACITY
+        }
+        async fn read_exact_at(&self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+            self.file.read_exact_at(out, offset).map_err(|_| Error::Io)
+        }
+        async fn read_bytes_at(&self, offset: u64, len: usize) -> Result<Bytes, Error> {
+            let mut buf = vec![0; len];
+            self.read_exact_at(offset, &mut buf).await?;
+            if buf == [0x5a; 4096] {
+                if *self.damaged.get_or_init(|| offset) == offset {
+                    // Outside the requested slice but inside the verified sector.
+                    buf[4095] ^= 1;
+                } else {
+                    let data = Bytes::from(buf);
+                    let _ = self.good.set(data.clone());
+                    return Ok(data);
+                }
+            }
+            Ok(buf.into())
+        }
+    }
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("dup.img");
+    let seed = dir.path().join("seed");
+    fs::create_dir(&seed).unwrap();
+    fs::write(seed.join("data"), [0x5a; 8192]).unwrap();
+    format(&image, &["-s", "4096", "-d", "dup"], Some(&seed));
+    let good = Arc::new(OnceLock::new());
+    let volume = Volume::open(Mirrors {
+        file: File::open(image).unwrap(),
+        damaged: OnceLock::new(),
+        good: good.clone(),
+    })
+    .await
+    .unwrap();
+    let file = volume.lookup(volume.root(), b"data").await.unwrap();
+    let result = volume.read_bytes(file, 73, 512).await.unwrap();
+    assert_eq!(volume.recovered_reads(), 1);
+    drop(volume);
+    assert_eq!(result.as_ptr(), good.get().unwrap()[73..].as_ptr());
+    drop(good);
+    assert_eq!(result[..], [0x5a; 512]);
+}
+
+#[tokio::test]
 async fn a_batched_read_can_recover_different_sectors_from_each_copy() {
     use std::sync::OnceLock;
 
