@@ -113,6 +113,9 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Maintenance                    | ⬜     | No scrub, data repair, balance, relocation, defragmentation, resize, filesystem conversion or label changes.                                     |
 | Additional storage formats     | ⬜     | No mixed data/metadata chunks, zoned allocation, seed/sprout handling, extent tree v2, RAID stripe tree or discard.                         |
 
+[Linux performance measurements](docs/PERFORMANCE.md) compare first and
+repeat reads, batched overwrites and per-write `fsync` on disposable disks.
+
 See [read-only filesystem requirements](docs/BRINGUP.md) and
 [driver interfaces](docs/ARCHITECTURE.md). [btrfs-diskformat] defines the
 on-disk records.
@@ -152,6 +155,7 @@ just check-compat         # read target/compat on any host
 just test-mount           # opt-in; see native prerequisites above
 just fuzz target/fuzz     # opt-in; x86_64 NixOS, new output directory
 just test-block-write target/block-write  # opt-in; private Linux guest
+just bench-mount target/bench  # opt-in; compare release FUSE with Linux Btrfs in KVM
 ```
 
 Use `path:./nix` with versions of Nix whose libgit2 lacks SHA-256 support.

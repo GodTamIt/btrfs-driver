@@ -23,6 +23,45 @@ case $profile in
 esac
 set -- /dev/vd[a-d]
 [ "$#" = "$count" ] && [ -b /dev/vda ] || exit 1
+
+start_fuse() {
+    btrfs-fuse --write "$1" /mnt &
+    server=$!
+    until grep -q ' /mnt fuse' /proc/mounts; do kill -0 "$server"; sleep 0.1; done
+}
+
+if [ "$profile" = bench ]; then
+    [ "$count" = 2 ] && [ -b /dev/vdb ] && [ -c /dev/fuse ] || exit 1
+    printf 'BENCH kernel=%s\n' "$(uname -r)"
+    for device in "$@"; do
+        mkfs.btrfs -K -d single -m dup "$device"
+        mount -t btrfs -o nodiscard,noatime "$device" /mnt
+        (cd /mnt && mount-bench prepare)
+        umount /mnt
+        sync
+        printf '3\n' > /proc/sys/vm/drop_caches
+        if [ "$device" = /dev/vda ]; then
+            backend=kernel
+            mount -t btrfs -o nodiscard,noatime "$device" /mnt
+        else
+            backend=fuse
+            start_fuse "$device"
+        fi
+        (cd /mnt && mount-bench "$backend")
+        umount /mnt
+        if [ "$backend" = fuse ]; then wait "$server"; fi
+        blockdev --setro "$device"
+        printf '3\n' > /proc/sys/vm/drop_caches
+        btrfs inspect-internal dump-super "$device" > /super
+        grep '^log_root[[:space:]]*0$' /super
+        btrfs check --readonly --check-data-csum "$device"
+        mount -t btrfs -o ro,noatime "$device" /mnt
+        (cd /mnt && mount-bench verify)
+        umount /mnt
+    done
+    printf 'VERIFIED %s\n' "$profile"
+    exit 0
+fi
 if [ "$profile" = fuse-write ]; then
     [ "$count" = 1 ] && [ -c /dev/fuse ] || exit 1
     mkdir /busy
@@ -32,9 +71,7 @@ if [ "$profile" = fuse-write ]; then
     ln /busy/file /busy/alias
     if btrfs-fuse --write /dev/vda /mnt; then exit 1; fi
     umount /busy
-    btrfs-fuse --write /dev/vda /mnt &
-    server=$!
-    until grep -q ' /mnt fuse' /proc/mounts; do kill -0 "$server"; sleep 0.1; done
+    start_fuse /dev/vda
     [ "$(cat /mnt/file)" = original ]
     printf 'updated' > /mnt/file
     printf ' data' >> /mnt/alias

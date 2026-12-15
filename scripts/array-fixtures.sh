@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Generate disposable Btrfs sets on x86_64 Linux. See docs/{ARRAY_FIXTURES,FUZZING}.md.
+# Generate disposable Btrfs sets on x86_64 Linux. See docs/{ARRAY_FIXTURES,FUZZING,PERFORMANCE}.md.
 set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-namespace] | NEW_DIRECTORY fuse-write\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-namespace] | NEW_DIRECTORY fuse-write | NEW_DIRECTORY bench\n' "$0" >&2
     exit 1
 fi
 
@@ -29,10 +29,14 @@ if [[ -n ${BTRFS_GUEST_READER:-} ]]; then
 fi
 tools=(btrfs mkfs.btrfs setfacl getfacl)
 fuse=
-if [[ $# == 2 && $2 == fuse-write ]]; then
+bench=
+if [[ $# == 2 && ( $2 == fuse-write || $2 == bench ) ]]; then
     fuse=$(realpath "${BTRFS_GUEST_FUSE:?Set BTRFS_GUEST_FUSE to the btrfs-fuse binary}")
     tools+=(fusermount3)
     drivers+=(fuse)
+    if [[ $2 == bench ]]; then
+        bench=$(realpath "${BTRFS_GUEST_BENCH:?Set BTRFS_GUEST_BENCH to the mount-bench binary}")
+    fi
 fi
 fuzz_args=
 if [[ $# == 2 && ( $2 == fuzz || $2 == fuzz-zstd || $2 == fuzz-zlib || $2 == fuzz-write || $2 == fuzz-namespace ) ]]; then
@@ -54,7 +58,11 @@ if (( $# == 0 )); then
     set -- snapshot deleted legacy raid1 raid0 raid10 raid1c3 raid1c4 raid5 raid6
 fi
 
-work=$(mktemp -d /tmp/btrfs-arrays.XXXX)
+if [[ -n $bench ]]; then
+    work=$(mktemp -d /tmp/btrfs-bench.XXXX)
+else
+    work=$(mktemp -d /tmp/btrfs-arrays.XXXX)
+fi
 trap 'rm -rf -- "$work"' EXIT
 root=$work/root
 mkdir -p "$root"/{bin,dev,proc,sys,mnt,tmp}
@@ -67,6 +75,10 @@ done
 if [[ -n $fuse ]]; then
     install -m755 "$fuse" "$root/bin/btrfs-fuse"
     tools+=(btrfs-fuse)
+fi
+if [[ -n $bench ]]; then
+    install -m755 "$bench" "$root/bin/mount-bench"
+    tools+=(mount-bench)
 fi
 if [[ -n $reader ]]; then
     install -m755 "$reader" "$root/bin/btrfs-conformance"
@@ -97,6 +109,8 @@ done < "$work/modules"
 (cd "$root" && find . -print0 | cpio --null --quiet -o -H newc --owner=0:0) > "$work/initrd"
 
 for profile in "$@"; do
+    accel=${BTRFS_GUEST_ACCEL:-kvm:tcg}
+    cache=
     case $profile in
         fuzz|fuzz-zstd|fuzz-zlib|fuzz-write|fuzz-namespace)
             [[ -n $fuzz_args ]] || { printf 'Run fuzz separately\n' >&2; exit 1; }
@@ -104,6 +118,11 @@ for profile in "$@"; do
         fuse-write)
             [[ -n $fuse ]] || { printf 'Run fuse-write separately\n' >&2; exit 1; }
             images=("$profile.img") ;;
+        bench)
+            [[ -n $bench ]] || { printf 'Run bench separately\n' >&2; exit 1; }
+            images=(kernel.img fuse.img)
+            accel=kvm
+            cache=,cache=none ;;
         snapshot|deleted|legacy) images=("$profile.img") ;;
         raid0|raid1) images=("$profile"-{1,2}.img) ;;
         raid1c3|raid5) images=("$profile"-{1,2,3}.img) ;;
@@ -114,10 +133,10 @@ for profile in "$@"; do
     for image in "${images[@]}"; do
         (set -C; : > "$image")
         truncate -s 256M "$image"
-        drives+=(-drive "file=$image,format=raw,if=virtio")
+        drives+=(-drive "file=$image,format=raw,if=virtio$cache")
     done
     printf 'Generating %s\n' "${images[*]}"
-    timeout 180 "$qemu" -machine "accel=${BTRFS_GUEST_ACCEL:-kvm:tcg}" -m 768 -smp 2 -nodefaults -no-reboot \
+    timeout 180 "$qemu" -machine "accel=$accel" -m 768 -smp 2 -nodefaults -no-reboot \
         -display none -serial stdio -nic none -kernel "$kernel" -initrd "$work/initrd" \
         -append "console=ttyS0 quiet panic=1 -- $profile ${#images[@]}$fuzz_args" "${drives[@]}" \
         </dev/null 2>&1 | tee "$profile.log"

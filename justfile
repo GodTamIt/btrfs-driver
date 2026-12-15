@@ -44,6 +44,14 @@ test-block-write dir:
     BTRFS_GUEST_FUSE="$PWD/target/debug/btrfs-fuse" \
         nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$1" fuse-write
 
+# Compare release FUSE and kernel Btrfs in a private KVM guest (x86_64 NixOS).
+[linux]
+bench-mount dir:
+    cargo build --locked --release -p btrfs-fuse
+    cargo build --locked --release -p btrfs-conformance --example mount-bench
+    BTRFS_GUEST_FUSE="$PWD/target/release/btrfs-fuse" BTRFS_GUEST_BENCH="$PWD/target/release/examples/mount-bench" \
+        nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$1" bench
+
 # Mount verified private copies. Outside Linux, set BTRFS_FIXTURES first.
 test-mount:
     cargo test --locked --workspace --test mount -- --ignored --nocapture
