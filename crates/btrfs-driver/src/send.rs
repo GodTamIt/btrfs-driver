@@ -108,7 +108,7 @@ impl Volume {
         name: &[u8],
         output: &mut W,
     ) -> Result<()> {
-        self.send_to(name, None, output).await
+        self.send_to(name, None, output, false).await
     }
 
     /// Writes a version 1 snapshot stream relative to a different read-only
@@ -125,7 +125,24 @@ impl Volume {
         parent: &Volume,
         output: &mut W,
     ) -> Result<()> {
-        self.send_to(name, Some(parent), output).await
+        self.send_to(name, Some(parent), output, false).await
+    }
+
+    /// Writes a version 2 stream. `parent` selects an incremental send.
+    /// Whole compressed frames with verified zero padding use encoded writes
+    /// when no parent comparison is needed. Slices and changed windows are
+    /// sent as decoded bytes. Creation times accompany the other timestamps.
+    ///
+    /// # Errors
+    /// See [`Self::send`] and [`Self::send_incremental`]. A receiver must
+    /// support version 2 and the encoded-I/O commands in this stream.
+    pub async fn send_v2<W: AsyncWrite + Unpin + ?Sized>(
+        &self,
+        name: &[u8],
+        parent: Option<&Volume>,
+        output: &mut W,
+    ) -> Result<()> {
+        self.send_to(name, parent, output, true).await
     }
 
     async fn send_identity(&self) -> Result<([u8; 16], u64)> {
@@ -154,6 +171,7 @@ impl Volume {
         name: &[u8],
         parent: Option<&Volume>,
         output: &mut W,
+        v2: bool,
     ) -> Result<()> {
         if !(1..=255).contains(&name.len())
             || matches!(name, b"." | b"..")
@@ -180,7 +198,7 @@ impl Volume {
             path_len: 0,
             children: self.entries(root).await?.into_iter(),
         }];
-        let mut stream = Stream::begin(output).await?;
+        let mut stream = Stream::begin(output, v2).await?;
         let transid = transid.to_le_bytes();
         let fields = [
             (A::Path, name),
@@ -358,7 +376,33 @@ impl Volume {
             }
             at = start;
             while at < end {
-                let len = (end - at).min(48 << 10) as usize;
+                if stream.v2 && previous.is_none() {
+                    let (extents, _) = self.file_range(id, at, 1).await?;
+                    if let Some(frame) = extents.encoded(&self.data, at).await? {
+                        if frame.visible == 0 || frame.visible > end - at {
+                            return Err(Error::Corrupt.into());
+                        }
+                        stream
+                            .command(
+                                C::EncodedWrite,
+                                &[
+                                    (A::Path, path),
+                                    (A::Offset, &at.to_le_bytes()),
+                                    (A::FileLength, &frame.visible.to_le_bytes()),
+                                    (A::UnencodedLength, &frame.ram.to_le_bytes()),
+                                    (A::UnencodedOffset, &0u64.to_le_bytes()),
+                                    (A::Compression, &frame.compression.to_le_bytes()),
+                                    (A::Encryption, &0u32.to_le_bytes()),
+                                    (A::Data, &frame.bytes),
+                                ],
+                            )
+                            .await?;
+                        at += frame.visible;
+                        continue;
+                    }
+                }
+                let window = if stream.v2 { 128 << 10 } else { 48 << 10 };
+                let len = (end - at).min(window) as usize;
                 let data = self.read_bytes(id, at, len).await?;
                 if data.len() != len {
                     return Err(Error::Corrupt.into());
@@ -501,16 +545,14 @@ impl Volume {
                 )
                 .await?;
         }
-        stream
-            .command(
-                C::Times,
-                &[
-                    (A::Path, path),
-                    (A::Accessed, &time(meta.accessed)),
-                    (A::Modified, &time(meta.modified)),
-                    (A::Changed, &time(meta.changed)),
-                ],
-            )
-            .await
+        let fields = [
+            (A::Path, path),
+            (A::Accessed, &time(meta.accessed)),
+            (A::Modified, &time(meta.modified)),
+            (A::Changed, &time(meta.changed)),
+            (A::Created, &time(meta.created.unwrap_or_default())),
+        ];
+        let count = if stream.v2 { 5 } else { 4 };
+        stream.command(C::Times, &fields[..count]).await
     }
 }

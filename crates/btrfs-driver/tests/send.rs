@@ -75,6 +75,30 @@ async fn full_stream_preserves_raw_paths_aliases_and_sparse_boundaries() {
     volume.send(b"backup", &mut out).await.unwrap();
     assert_eq!(&out[..limited.len()], &limited);
     assert!(out.len() < 140000);
+    let mut compressed = Vec::new();
+    volume
+        .send_v2(b"backup", None, &mut compressed)
+        .await
+        .unwrap();
+    assert!(compressed.len() < 10000);
+    let other = image(dir.path(), "v2.img");
+    let tx = Transaction::open_image(&other).await.unwrap();
+    let id = tx.receive(root, &mut compressed.as_slice()).await.unwrap();
+    let decoded = OpenOptions::new()
+        .subvolume(id)
+        .open_image(&other)
+        .await
+        .unwrap();
+    let file = decoded.lookup(root, b"alias").await.unwrap();
+    let original = volume.lookup(root, b"alias").await.unwrap();
+    assert_eq!(
+        decoded.metadata(file).await.unwrap().created,
+        volume.metadata(original).await.unwrap().created
+    );
+    assert_eq!(
+        decoded.read_bytes(file, 1 << 30, 131072).await.unwrap()[..],
+        vec![b'f'; 131072]
+    );
     assert!(out.windows(9).any(|s| s == b"nonutf8-\xff"));
     assert_eq!(
         &out[out.len() - 10..],
@@ -193,6 +217,49 @@ fn start() -> Vec<u8> {
         &[(15, b"imported"), (1, &[37; 16]), (2, &0u64.to_le_bytes())],
     );
     out
+}
+
+#[tokio::test]
+async fn v2_never_exports_the_backing_frame_of_a_partial_reflink() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = image(dir.path(), "sliced.img");
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"source", 1, 2, 0o600).await.unwrap();
+    let mut content = vec![0x61; 131072];
+    content[4096..8192].fill(0x62);
+    tx.set_compression(file, true).unwrap();
+    tx.write(file, 0, &content).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let slice = tx.create_file(root, b"slice", 1, 2, 0o600).await.unwrap();
+    tx.clone_range(file, 4096, slice, 0, 4096).unwrap();
+    tx.unlink(root, b"source").unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let snap = tx.snapshot(5, root, b"snap", true).unwrap();
+    tx.commit().await.unwrap();
+    let volume = OpenOptions::new()
+        .subvolume(snap)
+        .open_image(&path)
+        .await
+        .unwrap();
+    let mut stream = Vec::new();
+    volume.send_v2(b"slice", None, &mut stream).await.unwrap();
+    let mut rest = &stream[17..];
+    let mut writes = 0;
+    while !rest.is_empty() {
+        let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        let cmd = u16::from_le_bytes(rest[4..6].try_into().unwrap());
+        let (frame, tail) = rest.split_at(10 + len);
+        assert_ne!(cmd, 25, "encoded data would include the other sectors");
+        if cmd == 15 {
+            assert!(frame.ends_with(&[0x62; 4096]));
+            writes += 1;
+        }
+        rest = tail;
+    }
+    assert_eq!(writes, 1);
 }
 
 #[tokio::test]

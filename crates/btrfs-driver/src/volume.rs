@@ -551,7 +551,13 @@ impl Volume {
         })
     }
 
-    async fn file_range(&self, id: InodeId, offset: u64, len: usize) -> Result<(Extents, usize)> {
+    /// Validates file data access and retains only intersecting extent items.
+    pub(crate) async fn file_range(
+        &self,
+        id: InodeId,
+        offset: u64,
+        len: usize,
+    ) -> Result<(Extents, usize)> {
         let (extents, count) = self.walk_file(id, offset, Some(len), |_| true).await?;
         Ok((extents, count as usize))
     }

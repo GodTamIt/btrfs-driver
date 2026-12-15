@@ -104,13 +104,15 @@ pub(super) fn time(stamp: Timestamp) -> [u8; 12] {
 pub(super) struct Stream<'a, W: ?Sized> {
     sink: &'a mut W,
     frame: Vec<u8>,
+    pub(super) v2: bool,
 }
 
 impl<'a, W: AsyncWrite + Unpin + ?Sized> Stream<'a, W> {
-    pub(super) async fn begin(sink: &'a mut W) -> Result<Self> {
-        sink.write_all(STREAM).await?;
+    pub(super) async fn begin(sink: &'a mut W, v2: bool) -> Result<Self> {
+        sink.write_all(if v2 { STREAM_V2 } else { STREAM }).await?;
         Ok(Self {
             sink,
+            v2,
             frame: Vec::new(),
         })
     }
@@ -120,9 +122,15 @@ impl<'a, W: AsyncWrite + Unpin + ?Sized> Stream<'a, W> {
         self.frame.extend_from_slice(&[0; HEADER]);
         let mut payload = &[][..];
         for (index, &(tag, bytes)) in fields.iter().enumerate() {
-            let len = u16::try_from(bytes.len()).map_err(|_| SendError::TooLarge)?;
             self.frame.extend_from_slice(&(tag as u16).to_le_bytes());
-            self.frame.extend_from_slice(&len.to_le_bytes());
+            if self.v2 && matches!(tag, Attr::Data) {
+                if index + 1 != fields.len() {
+                    return Err(crate::Error::Corrupt.into());
+                }
+            } else {
+                let len = u16::try_from(bytes.len()).map_err(|_| SendError::TooLarge)?;
+                self.frame.extend_from_slice(&len.to_le_bytes());
+            }
             if index + 1 == fields.len() && matches!(tag, Attr::Data | Attr::XattrData) {
                 payload = bytes;
             } else {
@@ -130,7 +138,7 @@ impl<'a, W: AsyncWrite + Unpin + ?Sized> Stream<'a, W> {
             }
         }
         let size = self.frame.len() + payload.len();
-        if size > 65536 {
+        if size > if self.v2 { 192 << 10 } else { 64 << 10 } {
             return Err(SendError::TooLarge);
         }
         self.frame[..4].copy_from_slice(&((size - HEADER) as u32).to_le_bytes());

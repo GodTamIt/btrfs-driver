@@ -25,8 +25,8 @@ data. The receiver can create symlinks and special files and set ownership.
 
 ## Scope
 
-- File payloads are checksum-verified, decoded and sent in chunks of at most
-  48 KiB. Reflinks are materialized; holes and unwritten reservations carry
+- Version 1 file payloads are checksum-verified, decoded and sent in chunks
+  of at most 48 KiB. Reflinks are materialized; holes and unwritten reservations carry
   no data. A final truncate preserves a trailing hole. Physical allocation,
   compression and preallocation are not reproduced.
 - Hard links use one data stream per inode. Directory times and default ACLs
@@ -37,9 +37,21 @@ data. The receiver can create symlinks and special files and set ownership.
 - Nested subvolumes and snapshot stubs are excluded. Send each tree
   separately. Fixed-credential views and unchecksummed file streams are not
   supported. Paths are limited to 4,095 bytes, attribute data to 8 MiB per
-  inode and each serialized command to 64 KiB. Directory listings, inode
+  inode and each version 1 command to 64 KiB. Directory listings, inode
   handles and outstanding hard-link names use memory proportional to the
   namespace. File data does not accumulate in the driver.
+
+## Encoded sends
+
+Use `snapshot.send_v2(b"backup", None, out).await` for version 2, or pass
+`Some(&parent)` for an incremental send. Raw file writes use up to 128 KiB
+per command. A whole compressed extent can travel as a checked encoded frame
+when its decoded bytes and stored padding outside the visible range are
+zero. The driver verifies the stream and its sector checksums first. It
+sends decoded data for partial reflinks, changes compared against existing
+parent data and extents with nonzero padding. A v2 command is limited to
+192 KiB. The stream includes creation times, though not every receiver can
+restore them.
 
 ## Incremental send
 
@@ -112,7 +124,7 @@ Run `nix develop path:./nix -c just test-send NEW_DIRECTORY` with the
 [guest prerequisites](ARRAY_FIXTURES.md). Linux creates a compressed sparse
 file, hard and symbolic links, binary attributes, ACLs and special files in a
 read-only snapshot. The driver emits a stream from the unmounted virtual
-disk, followed by an incremental update. `btrfs receive` applies both to a
+disk, followed by an encoded version 2 incremental update. `btrfs receive` applies both to a
 second disposable filesystem mounted
 `nodev`. In the opposite direction, Linux emits a stream with `btrfs send
 --proto 1` and an incremental update with `--proto 2 --compressed-data -p`. Rust imports both into a

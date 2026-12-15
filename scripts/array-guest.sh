@@ -85,8 +85,9 @@ if [ "$profile" = send ]; then
     blockdev --setro /dev/vda
     btrfs-conformance send-stream /dev/vda "$frozen" backup > /tmp/stream
     btrfs receive --dump -f /tmp/stream
-    btrfs-conformance send-stream /dev/vda "$delta" delta "$frozen" > /tmp/rust-delta
-    btrfs receive --dump -f /tmp/rust-delta
+    btrfs-conformance send-stream-v2 /dev/vda "$delta" delta "$frozen" > /tmp/rust-delta
+    btrfs receive --dump -f /tmp/rust-delta > /rust-dump
+    grep '^encoded_write .*delta/encoded' /rust-dump
     [ "$(stat -c %s /tmp/rust-delta)" -lt "$(stat -c %s /tmp/stream)" ]
     mount -t btrfs -o nodiscard,nodev,noatime /dev/vdb /mnt
     btrfs receive -f /tmp/stream /mnt

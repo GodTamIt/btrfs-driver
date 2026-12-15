@@ -27,6 +27,19 @@ struct Extent {
     source: Source,
 }
 
+/// One checked, unsliced encoded-I/O frame. The two lengths can differ
+/// when the file ends inside the final compressed sector.
+pub(crate) struct Encoded {
+    /// Stored data including sector padding, after checksum verification.
+    pub(crate) bytes: bytes::Bytes,
+    /// Version 2 wire codec, including LZO segment size.
+    pub(crate) compression: u32,
+    /// Decoded logical allocation size.
+    pub(crate) ram: u64,
+    /// File bytes covered by the command.
+    pub(crate) visible: u64,
+}
+
 /// Ordered, non-overlapping ranges in one file. Gaps are implicit holes.
 #[derive(Default)]
 pub(crate) struct Extents {
@@ -138,6 +151,55 @@ impl Extents {
             self.items.push(Extent { start, end, source });
         }
         Ok(written.then_some(start..end.min(size)))
+    }
+
+    /// Do not transmit hidden parts of an allocation or nonzero padding.
+    /// A sliced mapping can contain unrelated data from a different file.
+    pub(crate) async fn encoded(&self, data: &Data, offset: u64) -> Result<Option<Encoded>> {
+        let [
+            Extent {
+                start,
+                end,
+                source:
+                    Source::Compressed {
+                        addr,
+                        stored,
+                        encoding,
+                        slice,
+                    },
+            },
+        ] = self.items.as_slice()
+        else {
+            return Ok(None);
+        };
+        if *start != offset || slice.start != 0 || end - start != encoding.ram as u64 {
+            return Ok(None);
+        }
+        let bytes = match data.read_single(*addr, *stored).await? {
+            Some(bytes) => bytes,
+            None => {
+                let mut bytes = vec![0; *stored];
+                data.read(*addr, &mut bytes).await?;
+                bytes.into()
+            }
+        };
+        let (output, used) = encoding.decode_frame(&bytes, encoding.sector, &self.codecs)?;
+        let padding = output.get(slice.end..).ok_or(Error::Corrupt)?;
+        if padding.iter().chain(&bytes[used..]).any(|&b| b != 0) {
+            return Ok(None);
+        }
+        let compression = match encoding.codec {
+            CompressionType::Zlib => 1,
+            CompressionType::Zstd => 2,
+            CompressionType::Lzo => 3 + encoding.sector.ilog2() - 12,
+            CompressionType::None => return Err(Error::Corrupt),
+        };
+        Ok(Some(Encoded {
+            bytes,
+            compression,
+            ram: encoding.ram as u64,
+            visible: slice.end as u64,
+        }))
     }
 
     /// Returns the bytes charged to the inode by these items. Compressed
@@ -374,6 +436,16 @@ impl Encoding {
     /// Consumes one complete stream. Both lengths are recorded in whole
     /// sectors for disk extents and in exact bytes for inline data.
     fn decode(&self, input: &[u8], alignment: usize, codecs: &Codecs) -> Result<Vec<u8>> {
+        self.decode_frame(input, alignment, codecs)
+            .map(|(bytes, _)| bytes)
+    }
+
+    fn decode_frame(
+        &self,
+        input: &[u8],
+        alignment: usize,
+        codecs: &Codecs,
+    ) -> Result<(Vec<u8>, usize)> {
         // Linux can compress a whole sector even when the inline item
         // charges only the file's short prefix. Never expose the padding.
         let limit = if alignment == 1 {
@@ -397,7 +469,7 @@ impl Encoding {
         {
             return Err(Error::Corrupt);
         }
-        Ok(output)
+        Ok((output, consumed))
     }
 
     /// The total length includes its own header. Each subsequent length

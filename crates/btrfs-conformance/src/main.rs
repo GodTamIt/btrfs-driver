@@ -35,7 +35,7 @@ fn main() -> Result<()> {
         });
     }
     #[cfg(target_os = "linux")]
-    if action == "send-stream" {
+    if action == "send-stream" || action == "send-stream-v2" {
         let (Some(source), Some(id), Some(name), parent, None) = (
             args.next(),
             args.next(),
@@ -44,7 +44,7 @@ fn main() -> Result<()> {
             args.next(),
         ) else {
             return Err(
-                "usage: btrfs-conformance send-stream SOURCE SUBVOLUME_ID NAME [PARENT_ID] > STREAM".into(),
+                "usage: btrfs-conformance send-stream[-v2] SOURCE SUBVOLUME_ID NAME [PARENT_ID] > STREAM".into(),
             );
         };
         let id = id.to_str().ok_or("invalid subvolume ID")?.parse()?;
@@ -56,12 +56,22 @@ fn main() -> Result<()> {
             // This process has one task; blocking on the external sink cannot
             // stall another filesystem operation on the same executor.
             let mut sink = futures_lite::io::AssertAsync::new(std::io::stdout().lock());
-            if let Some(parent) = parent {
+            let parent = if let Some(parent) = parent {
                 let id = parent.to_str().ok_or("invalid parent ID")?.parse()?;
-                let parent = btrfs_driver::OpenOptions::new()
-                    .subvolume(id)
-                    .open_paths([&source])
+                Some(
+                    btrfs_driver::OpenOptions::new()
+                        .subvolume(id)
+                        .open_paths([&source])
+                        .await?,
+                )
+            } else {
+                None
+            };
+            if action == "send-stream-v2" {
+                volume
+                    .send_v2(name.as_encoded_bytes(), parent.as_ref(), &mut sink)
                     .await?;
+            } else if let Some(parent) = parent {
                 volume
                     .send_incremental(name.as_encoded_bytes(), &parent, &mut sink)
                     .await?;
