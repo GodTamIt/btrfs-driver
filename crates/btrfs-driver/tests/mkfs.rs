@@ -66,6 +66,10 @@ async fn fresh_volume_and_damaged_primary() {
     };
     damage_next();
     assert_eq!(Volume::open_image(&image).await.unwrap().uuid(), uuid);
+    assert!(matches!(
+        btrfs_driver::Transaction::open_image(&image).await,
+        Err(btrfs_driver::WriteError::Base(Error::Corrupt))
+    ));
     damage_next();
     assert!(matches!(
         Volume::open_image(&image).await,

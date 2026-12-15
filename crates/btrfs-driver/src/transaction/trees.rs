@@ -72,22 +72,8 @@ impl Catalog {
         self.generation
     }
 
-    /// Accept only clean, matching superblocks. Read recovery can choose one
-    /// good mirror, but the writer must not overwrite a divergent generation.
-    pub(super) async fn primary(device: &dyn ReadDevice, sb: &SuperBlock) -> Result<Vec<u8>> {
-        let (primary, stale) = Self::mirrors(device, sb).await?;
-        if !stale.is_empty() {
-            return Err(Error::Corrupt.into());
-        }
-        Ok(primary)
-    }
-
-    /// Recognizes only a prefix of matching newest copies starting with the
-    /// primary, followed by a suffix at one identical previous generation.
-    pub(super) async fn mirrors(
-        device: &dyn ReadDevice,
-        sb: &SuperBlock,
-    ) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+    /// Geometry and feature requirements common to edits and mirror recovery.
+    pub(super) fn eligible(device: &dyn ReadDevice, sb: &SuperBlock) -> Result<()> {
         let required = CompatRoFlags::FREE_SPACE_TREE | CompatRoFlags::FREE_SPACE_TREE_VALID;
         let flags = CompatRoFlags::from_bits_retain(sb.compat_ro_flags.get());
         // A disabled space cache has neither a v2 tree nor a live v1
@@ -97,10 +83,21 @@ impl Catalog {
             || sb.compat_flags.get() != 0
             || !uncached && (flags - CompatRoFlags::BLOCK_GROUP_TREE).bits() != required.bits()
             || sb.dev_item.total_bytes.get() != device.len_bytes()
+            || SuperblockLocation::candidates(device.len_bytes()).count() < 2
             || sb.generation.get() == u64::MAX
         {
             return Err(WriteError::Unsupported);
         }
+        Ok(())
+    }
+
+    /// Recognizes only a prefix of matching newest copies starting with the
+    /// primary, followed by a suffix at one identical previous generation.
+    pub(super) async fn mirrors(
+        device: &dyn ReadDevice,
+        sb: &SuperBlock,
+    ) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+        Self::eligible(device, sb)?;
         let mut primary = Vec::new();
         let mut stale: Vec<Vec<u8>> = Vec::new();
         let start = std::mem::offset_of!(SuperBlock, flags);
@@ -146,9 +143,6 @@ impl Catalog {
                 }
                 stale.push(bytes);
             }
-        }
-        if SuperblockLocation::candidates(device.len_bytes()).count() < 2 {
-            return Err(WriteError::Unsupported);
         }
         Ok((primary, stale))
     }

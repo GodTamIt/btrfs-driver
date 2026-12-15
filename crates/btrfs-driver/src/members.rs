@@ -19,21 +19,11 @@ pub(crate) struct Members(BTreeMap<DeviceId, (DevItem, Arc<dyn ReadDevice>)>);
 impl Members {
     /// Selects mirrors independently, then reconciles their common roots and geometry.
     pub(crate) async fn assemble(devices: Vec<Box<dyn ReadDevice>>) -> Result<(Self, SuperBlock)> {
-        let (members, sb, _) = Self::assemble_indexed(devices).await?;
-        Ok((members, sb))
-    }
-
-    /// Also returns the validated device numbers in caller order so writable
-    /// leases bind to the same addresses used by the reader.
-    pub(crate) async fn assemble_indexed(
-        devices: Vec<Box<dyn ReadDevice>>,
-    ) -> Result<(Self, SuperBlock, Vec<DeviceId>)> {
-        let mut order = Vec::with_capacity(devices.len());
         let count = devices.len() as u64;
         let mut selected = None;
         let mut records = Vec::with_capacity(devices.len());
         for device in devices {
-            let sb = superblock::select(&*device).await?;
+            let sb = superblock::select(&*device).await?.header;
             if sb.num_devices.get() != count {
                 return Err(Error::Unsupported);
             }
@@ -60,11 +50,10 @@ impl Members {
             {
                 return Err(Error::Corrupt);
             }
-            order.push(DeviceId(sb.dev_item.devid.get()));
             records.push((sb.dev_item, device));
         }
         let sb = selected.ok_or(Error::NotFound)?;
-        Ok((Self::from_items(&sb, records)?, sb, order))
+        Ok((Self::from_items(&sb, records)?, sb))
     }
 
     /// Attaches one validated device record per lease. The caller must first

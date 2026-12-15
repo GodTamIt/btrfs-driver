@@ -233,33 +233,32 @@ impl Transaction {
         options: OpenOptions,
         images: &[impl crate::ReadDevice + Clone + 'static],
     ) -> Result<(Volume, Catalog, Vec<DeviceId>)> {
-        use btrfs_diskformat::{SuperBlock, constants::CSUM_SIZE};
-        use zerocopy::TryFromBytes;
-
-        let devices = images
-            .iter()
-            .cloned()
-            .map(|d| Box::new(d) as Box<dyn crate::ReadDevice>)
-            .collect();
-        let (members, sb, ids) = Members::assemble_indexed(devices).await?;
-        let mut primary = Vec::new();
-        for (&id, image) in ids.iter().zip(images) {
-            let mut local = sb;
-            local.dev_item = *members.item(id)?;
-            let mut bytes = Catalog::primary(image, &local).await?;
-            if primary.is_empty() {
-                primary = bytes;
-            } else {
-                // No member may contribute a different backup history or
-                // feature state. Only its identity and digest may differ.
-                SuperBlock::try_mut_from_bytes(&mut bytes)
-                    .map_err(|_| Error::Corrupt)?
-                    .dev_item = sb.dev_item;
-                if bytes[CSUM_SIZE..] != primary[CSUM_SIZE..] {
+        let mut common: Option<(btrfs_diskformat::SuperBlock, Vec<u8>)> = None;
+        let mut ids = Vec::with_capacity(images.len());
+        let mut records = Vec::with_capacity(images.len());
+        for image in images {
+            let selected = crate::superblock::select(image).await?;
+            let sb = selected.header;
+            if sb.num_devices.get() != images.len() as u64 {
+                return Err(Error::Unsupported.into());
+            }
+            Catalog::eligible(image, &sb)?;
+            let primary = selected.primary()?;
+            if let Some((_, ref bytes)) = common {
+                if !crate::superblock::agrees(bytes, &primary) {
                     return Err(Error::Corrupt.into());
                 }
+            } else {
+                common = Some((sb, primary.to_vec()));
             }
+            ids.push(DeviceId(sb.dev_item.devid.get()));
+            records.push((
+                sb.dev_item,
+                Box::new(image.clone()) as Box<dyn crate::ReadDevice>,
+            ));
         }
+        let (sb, primary) = common.ok_or(Error::NotFound)?;
+        let members = Members::from_items(&sb, records)?;
         let base = options
             .assemble(members, sb, ReadMode::RequireAgreement)
             .await?;

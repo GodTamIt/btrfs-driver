@@ -2,6 +2,7 @@ use btrfs_diskformat::{
     IncompatFlags, SuperBlock,
     constants::{MAGIC, SUPERBLOCK_ADDRS},
 };
+use bytes::Bytes;
 use zerocopy::TryFromBytes;
 
 use crate::{Error, ReadDevice, Result, checksum::Checksum};
@@ -77,33 +78,71 @@ pub(crate) fn metadata_uuid(sb: &SuperBlock) -> [u8; 16] {
     }
 }
 
+/// A selected generation and the exact bytes covered by its checksum.
+pub(crate) struct Selected {
+    /// Newest verified header, preferring the primary when copies agree.
+    pub(crate) header: SuperBlock,
+    bytes: Bytes,
+    agreement: Result<()>,
+}
+
+impl Selected {
+    /// Returns the primary image only if every candidate verified and matched.
+    /// A read-only open or explicit recovery may instead use just the header.
+    pub(crate) fn primary(self) -> Result<Bytes> {
+        self.agreement?;
+        Ok(self.bytes)
+    }
+}
+
+/// Compares verified records from different members or mirror positions.
+/// Each device record must be independently bound to its own lease.
+pub(crate) fn agrees(left: &[u8], right: &[u8]) -> bool {
+    let start = std::mem::offset_of!(SuperBlock, flags);
+    let device = std::mem::offset_of!(SuperBlock, dev_item);
+    let end = device + size_of::<btrfs_diskformat::DevItem>();
+    let fsid = std::mem::offset_of!(SuperBlock, fsid)..std::mem::offset_of!(SuperBlock, bytenr);
+    left[fsid.clone()] == right[fsid]
+        && left[start..device] == right[start..device]
+        && left[end..] == right[end..]
+}
+
 /// Selects the newest valid superblock and checks its features and geometry.
 /// Returns an error if copies of the same generation disagree.
-pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
+pub(crate) async fn select(device: &dyn ReadDevice) -> Result<Selected> {
     // The copies differ in checksum and physical address. Compare the FSID
     // separately, then require the rest of a generation to agree byte for byte.
     const BODY: usize = core::mem::offset_of!(SuperBlock, flags);
     let mut best: Option<SuperBlock> = None;
-    let mut body = [0; SuperblockLocation::BYTE_LEN - BODY];
+    let mut selected = Bytes::new();
+    let mut agreement = Ok(());
     let mut failure = Error::Corrupt;
     for location in SuperblockLocation::candidates(device.len_bytes()) {
         let offset = location.byte_offset();
-        let mut bytes = [0; SuperblockLocation::BYTE_LEN];
-        if device.read_exact_at(offset, &mut bytes).await.is_err() {
-            failure = Error::Io;
-            continue;
-        }
+        let bytes = match device
+            .read_bytes_at(offset, SuperblockLocation::BYTE_LEN)
+            .await
+        {
+            Ok(bytes) if bytes.len() == SuperblockLocation::BYTE_LEN => bytes,
+            _ => {
+                failure = Error::Io;
+                agreement = Err(Error::Io);
+                continue;
+            }
+        };
         let Ok(copy) = SuperBlock::try_read_from_bytes(&bytes) else {
+            agreement = Err(Error::Corrupt);
             let magic = core::mem::offset_of!(SuperBlock, magic);
             if bytes[magic..].starts_with(&MAGIC.to_le_bytes()) {
                 failure = Error::Unsupported;
             }
             continue;
         };
-        if copy.magic.get() != MAGIC || copy.bytenr.get() != offset {
-            continue;
-        }
-        if !Checksum(copy.csum_type).metadata(&bytes) {
+        if copy.magic.get() != MAGIC
+            || copy.bytenr.get() != offset
+            || !Checksum(copy.csum_type).metadata(&bytes)
+        {
+            agreement = Err(Error::Corrupt);
             continue;
         }
         if let Some(previous) = best {
@@ -113,14 +152,16 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
             {
                 return Err(Error::Corrupt);
             }
-            if previous.generation == copy.generation && body != bytes[BODY..] {
+            if previous.generation != copy.generation {
+                agreement = Err(Error::Corrupt);
+            } else if selected[BODY..] != bytes[BODY..] {
                 return Err(Error::Corrupt);
             }
             if previous.generation >= copy.generation {
                 continue;
             }
         }
-        body.copy_from_slice(&bytes[BODY..]);
+        selected = bytes;
         best = Some(copy);
     }
     let sb = best.ok_or(failure)?;
@@ -163,5 +204,9 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<SuperBlock> {
     {
         return Err(Error::Corrupt);
     }
-    Ok(sb)
+    Ok(Selected {
+        header: sb,
+        bytes: selected,
+        agreement,
+    })
 }

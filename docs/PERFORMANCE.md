@@ -133,6 +133,21 @@ the extra node-sized destination and comparison buffers from contiguous DUP
 metadata reads. These disks have SINGLE file data, so the timings do not
 measure returning a mirrored file's verified buffer to the client.
 
+Five more alternating trials compare `bab5623` with single-pass superblock
+validation. Both builds check all copies on every writable reopen. The
+single-pass build uses the verified primary buffer rather than rereading the
+two copies on each benchmark disk. All ten runs passed. Median MiB/s:
+
+| Operation | Linux Btrfs | FUSE (`bab5623`) | Linux Btrfs | FUSE (single pass) |
+| --- | ---: | ---: | ---: | ---: |
+| `read-first` | 691.32 | 1,046.42 | 701.47 | 996.58 |
+| `read-repeat` | 14,136.08 | 1,228.64 | 13,768.39 | 1,180.50 |
+| `overwrite-batch` | 307.20 | 47.84 | 301.81 | 48.51 |
+| `overwrite-sync` | 90.43 | 49.27 | 84.51 | 48.91 |
+
+The reduction in device requests did not produce a clear throughput change.
+The single-pass FUSE first read ranged from 282.34 to 1,040.06 MiB/s.
+
 These short, fixed-order runs measure the mounted paths, not raw disk speed
 or FUSE overhead in isolation. Host load, storage, virtualization and extent
 layout affect the results. Repeat on the same host and kernel before

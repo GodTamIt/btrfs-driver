@@ -505,19 +505,6 @@ struct History {
 }
 
 impl History {
-    // Each member's device record is separately bound to its lease by
-    // Catalog::mirrors and checked against the device and chunk trees.
-    fn agrees(left: &[u8], right: &[u8]) -> bool {
-        let start = std::mem::offset_of!(SuperBlock, flags);
-        let device = std::mem::offset_of!(SuperBlock, dev_item);
-        let end = device + size_of::<btrfs_diskformat::DevItem>();
-        // The public FSID precedes bytenr and can differ from dev_item.fsid.
-        let fsid = std::mem::offset_of!(SuperBlock, fsid)..std::mem::offset_of!(SuperBlock, bytenr);
-        left[fsid.clone()] == right[fsid]
-            && left[start..device] == right[start..device]
-            && left[end..] == right[end..]
-    }
-
     fn record(&mut self, bytes: Vec<u8>) -> Result<()> {
         let sb = SuperBlock::try_read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
         let key = (sb.generation.get(), DeviceId(sb.dev_item.devid.get()));
@@ -529,7 +516,7 @@ impl History {
             return Err(Error::Corrupt.into());
         }
         if let Some(other) = self.generations.get(&sb.generation.get()) {
-            if !Self::agrees(other, &bytes) {
+            if !crate::superblock::agrees(other, &bytes) {
                 return Err(Error::Corrupt.into());
             }
         } else {
@@ -645,7 +632,7 @@ impl super::Transaction {
         let mut leases = BTreeMap::new();
         let mut records = Vec::with_capacity(devices.len());
         for device in devices {
-            let sb = crate::superblock::select(&device).await?;
+            let sb = crate::superblock::select(&device).await?.header;
             let (primary, stale) = Catalog::mirrors(&device, &sb).await?;
             history.observe(&sb, primary, stale)?;
             records.push((sb.dev_item, Box::new(device.clone()) as Box<dyn ReadDevice>));
@@ -692,7 +679,7 @@ impl super::Transaction {
             // field: changed labels require valid UTF-8 and zero padding.
             (old.label != sb.label).then_some(volume.label()),
         )?;
-        if !History::agrees(&predicted, &catalog.primary) || old.root == sb.root {
+        if !crate::superblock::agrees(&predicted, &catalog.primary) || old.root == sb.root {
             return Err(Error::Corrupt.into());
         }
         // A deleted-source snapshot proves inherited blocks against its own
