@@ -74,10 +74,13 @@ if [ "$profile" = send ]; then
     cp /mnt/source/common /partial
     rm -r /mnt/source/old
     printf 'replaced' > /mnt/source/old
+    yes 'compressed delta' | head -c 225000 > /encoded
+    cp /encoded /mnt/source/encoded
     btrfs subvolume snapshot -r /mnt/source /mnt/delta
     delta=$(btrfs inspect-internal rootid /mnt/delta)
-    btrfs send --proto 1 -p /mnt/backup -f /tmp/delta.stream /mnt/delta
-    btrfs receive --dump -f /tmp/delta.stream
+    btrfs send --proto 2 --compressed-data -p /mnt/backup -f /tmp/delta.stream /mnt/delta
+    btrfs receive --dump -f /tmp/delta.stream > /delta-dump
+    grep '^encoded_write .*delta/encoded' /delta-dump
     umount /mnt
     blockdev --setro /dev/vda
     btrfs-conformance send-stream /dev/vda "$frozen" backup > /tmp/stream
@@ -120,6 +123,7 @@ if [ "$profile" = send ]; then
         cmp /data /mnt/backup/common
         cmp /data /mnt/delta/unchanged
         cmp /partial /mnt/delta/common
+        cmp /encoded /mnt/delta/encoded
         [ "$(cat /mnt/delta/old)" = replaced ]
         cmp /changed /mnt/delta/alias
         cmp /changed /mnt/delta/link

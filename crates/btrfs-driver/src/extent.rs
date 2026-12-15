@@ -336,6 +336,40 @@ struct Encoding {
     sector: usize,
 }
 
+/// Decode one Btrfs encoded-I/O payload. LZO specifies its source sector
+/// size in the codec number. Other streams can use any legal sector padding
+/// common to the encoded and decoded lengths, independent of the destination.
+pub(crate) fn decode_encoded(
+    input: &[u8],
+    compression: u32,
+    ram: usize,
+    codecs: &Codecs,
+) -> Result<Vec<u8>> {
+    if input.is_empty()
+        || input.len() > MAX_COMPRESSED as usize
+        || ram == 0
+        || ram > MAX_COMPRESSED as usize
+    {
+        return Err(Error::Corrupt);
+    }
+    let (codec, sector) = match compression {
+        0 if input.len() == ram => return Ok(input.to_vec()),
+        1 => (CompressionType::Zlib, ram),
+        2 => (CompressionType::Zstd, ram),
+        3..=7 => (CompressionType::Lzo, 4096usize << (compression - 3)),
+        _ => return Err(Error::Unsupported),
+    };
+    let common = 1usize << (ram | input.len()).trailing_zeros().min(16);
+    let alignment = if common < 4096 {
+        1
+    } else if codec == CompressionType::Lzo {
+        sector
+    } else {
+        common
+    };
+    Encoding { codec, sector, ram }.decode(input, alignment, codecs)
+}
+
 impl Encoding {
     /// Consumes one complete stream. Both lengths are recorded in whole
     /// sectors for disk extents and in exact bytes for inline data.

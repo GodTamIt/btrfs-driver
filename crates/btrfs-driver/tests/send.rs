@@ -167,7 +167,9 @@ fn command(out: &mut Vec<u8>, kind: u16, fields: &[(u16, &[u8])]) {
     out.extend_from_slice(&[0; 10]);
     for &(tag, data) in fields {
         out.extend_from_slice(&tag.to_le_bytes());
-        out.extend_from_slice(&u16::try_from(data.len()).unwrap().to_le_bytes());
+        if out[13] == 1 || tag != 19 {
+            out.extend_from_slice(&u16::try_from(data.len()).unwrap().to_le_bytes());
+        }
         out.extend_from_slice(data);
     }
     let frame = &mut out[start..];
@@ -191,6 +193,84 @@ fn start() -> Vec<u8> {
         &[(15, b"imported"), (1, &[37; 16]), (2, &0u64.to_le_bytes())],
     );
     out
+}
+
+#[tokio::test]
+async fn v2_data_is_terminal_and_encoded_slices_cannot_expose_other_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = image(dir.path(), "v2.img");
+    let mut stream = start();
+    stream[13] = 2;
+    command(&mut stream, 3, &[(15, b"data"), (3, &300u64.to_le_bytes())]);
+    let encoded =
+        |stream: &mut Vec<u8>, codec: u32, at: u64, start: u64, encryption: u32, bytes: &[u8]| {
+            command(
+                stream,
+                25,
+                &[
+                    (15, b"data"),
+                    (18, &at.to_le_bytes()),
+                    (27, &3u64.to_le_bytes()),
+                    (28, &5u64.to_le_bytes()),
+                    (29, &start.to_le_bytes()),
+                    (30, &codec.to_le_bytes()),
+                    (31, &encryption.to_le_bytes()),
+                    (19, bytes),
+                ],
+            );
+        };
+    let lzo = b"\x11\0\0\0\x09\0\0\0\x16hello\x11\0\0";
+    for (start, encryption) in [(3, 0), (2, 1)] {
+        let mut bad = stream.clone();
+        encoded(&mut bad, 3, 0, start, encryption, lzo);
+        command(&mut bad, 21, &[]);
+        let tx = Transaction::open_image(&path).await.unwrap();
+        let root = tx.base().root();
+        assert!(tx.receive(root, &mut bad.as_slice()).await.is_err());
+    }
+    encoded(&mut stream, 3, 0, 2, 0, lzo);
+    encoded(
+        &mut stream,
+        1,
+        3,
+        1,
+        0,
+        b"\x78\x9c\xcb\x48\xcd\xc9\xc9\x07\0\x06\x2c\x02\x15",
+    );
+    command(
+        &mut stream,
+        15,
+        &[
+            (15, b"data"),
+            (18, &6u64.to_le_bytes()),
+            (19, &vec![0xa6; 131072]),
+        ],
+    );
+    command(
+        &mut stream,
+        23,
+        &[
+            (15, b"data"),
+            (18, &4096u64.to_le_bytes()),
+            (4, &4096u64.to_le_bytes()),
+            (25, &3u32.to_le_bytes()),
+        ],
+    );
+    command(&mut stream, 21, &[]);
+    let tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let tree = tx.receive(root, &mut stream.as_slice()).await.unwrap();
+    let result = OpenOptions::new()
+        .subvolume(tree)
+        .open_image(path)
+        .await
+        .unwrap();
+    let file = result.lookup(root, b"data").await.unwrap();
+    let content = result.read_bytes(file, 0, 131078).await.unwrap();
+    assert_eq!(&content[..6], b"lloell");
+    assert!(content[6..4096].iter().all(|&b| b == 0xa6));
+    assert_eq!(content[4096..8192], [0; 4096]);
+    assert!(content[8192..].iter().all(|&b| b == 0xa6));
 }
 
 #[tokio::test]

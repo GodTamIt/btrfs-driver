@@ -60,7 +60,7 @@ surviving common name can also need full data transfer.
 ## Atomic receive
 
 `Transaction::receive` consumes a clean offline transaction and a
-`futures_io` reader containing a single full or incremental v1 stream. The
+`futures_io` reader containing a single full or incremental v1 or v2 stream. The
 first command names a new subvolume under the supplied directory. No path in the
 stream resolves outside that tree or follows a symlink. Stream commands
 can create symlinks and special inode metadata. Use only trusted streams
@@ -96,7 +96,12 @@ rules](TRANSACTIONS.md#publication-and-failures) apply.
   tree privately and applies all changes to the new branch. The original
   remains unchanged. A clone can name staged contents or the immutable parent,
   even if its path was removed from the new branch. Clone data is materialized.
-- Other external clone sources, encoded writes, set-ID modes, security
+- Version 2 accepts terminal data fields, creation times, allocation, zero
+  and punch operations, and unencrypted encoded writes. The receiver checks
+  decoded bounds and re-encodes the requested slice according to destination
+  policy. It does not depend on identical source and destination sector sizes
+  for LZO segment decoding.
+- Other external clone sources, file attribute commands, set-ID modes, security
   attributes and quotas carried by the sender are not supported. An explicit
   compression property requires a regular file and a codec enabled on the
   receiving filesystem. The destination's own quotas still apply.
@@ -110,7 +115,7 @@ read-only snapshot. The driver emits a stream from the unmounted virtual
 disk, followed by an incremental update. `btrfs receive` applies both to a
 second disposable filesystem mounted
 `nodev`. In the opposite direction, Linux emits a stream with `btrfs send
---proto 1` and an incremental update with `-p`. Rust imports both into a
+--proto 1` and an incremental update with `--proto 2 --compressed-data -p`. Rust imports both into a
 new image on a third virtual disk.
 The guest checks both destinations with `btrfs check --readonly
 --check-data-csum`, remounts them read-only and compares identities, contents,

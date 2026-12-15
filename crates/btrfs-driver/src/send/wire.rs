@@ -1,4 +1,4 @@
-//! Version 1 of the published Btrfs [send stream format](https://btrfs.readthedocs.io/en/latest/dev/dev-send-stream.html).
+//! Versions 1 and 2 of the published Btrfs [send stream format](https://btrfs.readthedocs.io/en/latest/dev/dev-send-stream.html).
 //! These are stream tags, not on-disk tree keys.
 
 use futures_lite::io::{AsyncWrite, AsyncWriteExt};
@@ -9,10 +9,12 @@ use crate::Timestamp;
 
 /// Complete stream descriptor, including the terminating NUL and version.
 pub(crate) const STREAM: &[u8] = b"btrfs-stream\0\x01\x00\x00\x00";
+/// Version 2 omits the length word of the final DATA field.
+pub(crate) const STREAM_V2: &[u8] = b"btrfs-stream\0\x02\x00\x00\x00";
 /// Payload length, command ID and CRC32C.
 pub(crate) const HEADER: usize = 10;
 
-/// Supported v1 operations, identified by their wire numbers.
+/// Supported operations, identified by their wire numbers.
 #[derive(Clone, Copy, PartialEq, Eq, zerocopy::TryFromBytes)]
 #[expect(
     dead_code,
@@ -41,9 +43,11 @@ pub(crate) enum Command {
     Chown = 19,
     Times = 20,
     End = 21,
+    Fallocate = 23,
+    EncodedWrite = 25,
 }
 
-/// Command field IDs for the bounded v1 TLV table.
+/// Command field IDs for the bounded TLV table.
 #[derive(Clone, Copy)]
 #[repr(u16)]
 pub(crate) enum Attr {
@@ -58,6 +62,7 @@ pub(crate) enum Attr {
     Changed = 9,
     Modified = 10,
     Accessed = 11,
+    Created = 12,
     XattrName = 13,
     XattrData = 14,
     Path = 15,
@@ -70,6 +75,12 @@ pub(crate) enum Attr {
     ClonePath = 22,
     CloneOffset = 23,
     CloneLength = 24,
+    FallocateMode = 25,
+    FileLength = 27,
+    UnencodedLength = 28,
+    UnencodedOffset = 29,
+    Compression = 30,
+    Encryption = 31,
 }
 
 /// The protocol starts with a raw zero register and stores the uncomplemented

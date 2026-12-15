@@ -14,7 +14,7 @@ use crate::{
     tree::received_key,
 };
 
-/// Failure to receive a standalone send stream. Parsing and staging failures
+/// Failure to receive a send stream. Parsing and staging failures
 /// never publish the new name or modify the backing devices.
 #[derive(Debug)]
 pub enum ReceiveError {
@@ -70,16 +70,24 @@ use ReceiveError::{InvalidStream, TooLarge, Unsupported};
 
 /// Consume each TLV exactly once. Duplicate tags and unexpected operands
 /// cannot silently change how a receiver interprets the same command.
-struct Fields<'a>([Option<&'a [u8]>; 25]);
+struct Fields<'a>([Option<&'a [u8]>; 32]);
 
 impl<'a> Fields<'a> {
-    fn parse(mut bytes: &'a [u8]) -> Result<Self> {
-        let mut values = Self([None; 25]);
+    fn parse(mut bytes: &'a [u8], v2: bool) -> Result<Self> {
+        let mut values = Self([None; 32]);
         while !bytes.is_empty() {
-            let (head, tail) = bytes.split_first_chunk::<4>().ok_or(InvalidStream)?;
-            let tag = u16::from_le_bytes([head[0], head[1]]) as usize;
-            let len = u16::from_le_bytes([head[2], head[3]]) as usize;
-            let (value, rest) = tail.split_at_checked(len).ok_or(InvalidStream)?;
+            let (tag, tail) = bytes.split_first_chunk::<2>().ok_or(InvalidStream)?;
+            let tag = u16::from_le_bytes(*tag) as usize;
+            if !v2 && (tag == A::Created as usize || tag > A::CloneLength as usize) {
+                return Err(Unsupported);
+            }
+            let (value, rest) = if v2 && tag == A::Data as usize {
+                (tail, &[][..])
+            } else {
+                let (size, tail) = tail.split_first_chunk::<2>().ok_or(InvalidStream)?;
+                tail.split_at_checked(u16::from_le_bytes(*size) as usize)
+                    .ok_or(InvalidStream)?
+            };
             if values
                 .0
                 .get_mut(tag)
@@ -121,6 +129,48 @@ impl<'a> Fields<'a> {
         }
         Ok(stamp)
     }
+    fn optional_word(&mut self, tag: A) -> Result<u32> {
+        if self.present(tag) {
+            Ok(u32::from_le_bytes(self.fixed(tag)?))
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn decoded(&mut self, tx: &Transaction) -> Result<Vec<u8>> {
+        if self.optional_word(A::Encryption)? != 0 {
+            return Err(Unsupported);
+        }
+        let compression = self.optional_word(A::Compression)?;
+        let ram = self.number(A::UnencodedLength)?;
+        let start = self.number(A::UnencodedOffset)?;
+        let len = self.number(A::FileLength)?;
+        if ram > 128 << 10 || len == 0 || start.checked_add(len).is_none_or(|end| end > ram) {
+            return Err(InvalidStream);
+        }
+        let mut data = crate::extent::decode_encoded(
+            self.bytes(A::Data)?,
+            compression,
+            ram as usize,
+            &tx.base.data.store.codecs,
+        )
+        .map_err(|e| {
+            if e == Error::Unsupported {
+                Unsupported
+            } else {
+                InvalidStream
+            }
+        })?;
+        if start + len > data.len() as u64 {
+            return Err(InvalidStream);
+        }
+        if start != 0 {
+            data.copy_within(start as usize..(start + len) as usize, 0);
+        }
+        data.truncate(len as usize);
+        Ok(data)
+    }
+
     fn finish(self) -> Result<()> {
         if self.0.iter().any(Option::is_some) {
             return Err(InvalidStream);
@@ -132,6 +182,7 @@ impl<'a> Fields<'a> {
 struct Reader<'a, R: ?Sized> {
     input: &'a mut R,
     buffer: Vec<u8>,
+    v2: bool,
     budget: usize,
 }
 
@@ -152,8 +203,11 @@ impl<R: AsyncRead + Unpin + ?Sized> Reader<'_, R> {
             return Err(InvalidStream);
         }
         let code = u16::from_le_bytes([header[4], header[5]]);
+        if !self.v2 && code > C::End as u16 {
+            return Err(Unsupported);
+        }
         let cmd = C::try_read_from_bytes(&code.to_ne_bytes()).map_err(|_| Unsupported)?;
-        Ok((cmd, Fields::parse(body)?))
+        Ok((cmd, Fields::parse(body, self.v2)?))
     }
 }
 
@@ -200,7 +254,7 @@ impl Pending {
         tx: &mut Transaction,
         id: InodeId,
         offset: u64,
-        data: &[u8],
+        data: Cow<'_, [u8]>,
     ) -> Result<()> {
         if data.is_empty() {
             return Err(InvalidStream);
@@ -210,17 +264,20 @@ impl Pending {
         }) {
             self.flush(tx).await?;
         }
-        let (_, _, bytes) = self.run.get_or_insert_with(|| (id, offset, Vec::new()));
-        if bytes.len() + data.len() > super::LIMIT {
-            return Err(TooLarge);
+        if let Some((_, _, bytes)) = &mut self.run {
+            if bytes.len() + data.len() > super::LIMIT {
+                return Err(TooLarge);
+            }
+            bytes.extend_from_slice(&data);
+        } else {
+            self.run = Some((id, offset, data.into_owned()));
         }
-        bytes.extend_from_slice(data);
         Ok(())
     }
 }
 
 impl Transaction {
-    /// Consumes a clean transaction and imports one complete version 1 stream
+    /// Consumes a clean transaction and imports one complete v1 or v2 stream
     /// as a new read-only subvolume below `parent`. Returns its local tree ID.
     /// The destination must not exist. The input must end just after `END`.
     /// A snapshot stream must identify an existing read-only received parent
@@ -258,12 +315,15 @@ impl Transaction {
         }
         let mut descriptor = [0; wire::STREAM.len()];
         input.read_exact(&mut descriptor).await?;
-        if descriptor != wire::STREAM {
+        let v2 = descriptor == wire::STREAM_V2;
+        if !v2 && descriptor != wire::STREAM {
             return Err(Unsupported);
         }
+        let capacity = if v2 { 192 << 10 } else { 64 << 10 };
         let mut reader = Reader {
             input,
-            buffer: vec![0; 65536 - wire::HEADER],
+            v2,
+            buffer: vec![0; capacity - wire::HEADER],
             budget: 64 << 20,
         };
         let (cmd, mut fields) = reader.read().await?;
@@ -310,7 +370,7 @@ impl Transaction {
                 futures_lite::future::yield_now().await;
             }
             let (cmd, mut fields) = reader.read().await?;
-            if cmd != C::Write {
+            if !matches!(cmd, C::Write | C::EncodedWrite) {
                 pending.flush(&mut self).await?;
             }
             if cmd == C::End {
@@ -324,16 +384,15 @@ impl Transaction {
                 return Ok(id);
             }
             let path = fields.bytes(A::Path)?;
-            if cmd == C::Write {
+            if matches!(cmd, C::Write | C::EncodedWrite) {
                 let file = self.stream_lookup(path)?;
-                pending
-                    .write(
-                        &mut self,
-                        file,
-                        fields.number(A::Offset)?,
-                        fields.bytes(A::Data)?,
-                    )
-                    .await?;
+                let offset = fields.number(A::Offset)?;
+                let data = if cmd == C::Write {
+                    Cow::Borrowed(fields.bytes(A::Data)?)
+                } else {
+                    Cow::Owned(fields.decoded(&self)?)
+                };
+                pending.write(&mut self, file, offset, data).await?;
             } else {
                 self.apply_stream(cmd, path, &mut fields, sources).await?;
             }
@@ -566,6 +625,18 @@ impl Transaction {
                     self.remove_xattr(id, name)?;
                 }
             }
+            C::Fallocate => {
+                let id = self.stream_lookup(path)?;
+                let offset = fields.number(A::Offset)?;
+                let size = fields.number(A::Size)?;
+                let mode = u32::from_le_bytes(fields.fixed(A::FallocateMode)?);
+                match mode {
+                    0 | 1 => self.preallocate(id, offset, size, mode == 1).await?,
+                    3 => self.punch_hole(id, offset, size).await?,
+                    0x10 | 0x11 => self.zero_range(id, offset, size, mode == 0x11).await?,
+                    _ => return Err(Unsupported),
+                }
+            }
             C::Truncate => {
                 self.set_len(self.stream_lookup(path)?, fields.number(A::Size)?)
                     .await?
@@ -584,6 +655,16 @@ impl Transaction {
                     fields.time(A::Changed)?;
                 }
                 self.set_attributes(id, attrs).await?;
+                if cmd == C::Times && fields.present(A::Created) {
+                    let created = fields.time(A::Created)?;
+                    let number = self.number(id)?;
+                    let mut inode = self.catalog.inode(number)?;
+                    inode.otime = btrfs_diskformat::Time {
+                        timestamp: created.seconds.into(),
+                        nanoseconds: created.nanos.into(),
+                    };
+                    self.catalog.save(number, inode);
+                }
             }
             C::Clone => {
                 let identity = Identity::clone_source(fields)?;
@@ -612,7 +693,9 @@ impl Transaction {
                 self.write_input(dst, to, Cow::Owned(bytes)).await?;
                 futures_lite::future::yield_now().await;
             }
-            C::Subvolume | C::Snapshot | C::End | C::Write => return Err(InvalidStream),
+            C::Subvolume | C::Snapshot | C::End | C::Write | C::EncodedWrite => {
+                return Err(InvalidStream);
+            }
         }
         Ok(())
     }
