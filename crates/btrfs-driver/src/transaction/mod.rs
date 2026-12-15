@@ -556,7 +556,7 @@ impl Transaction {
 
     /// Whether publication would require a new generation.
     pub(crate) fn is_dirty(&self) -> bool {
-        !self.edits.is_empty() || self.catalog.dirty
+        !self.edits.is_empty() || self.catalog.dirty || self.catalog.label.is_some()
     }
 
     /// Publishes all staged files as one generation and returns its number.

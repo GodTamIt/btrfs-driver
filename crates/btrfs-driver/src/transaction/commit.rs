@@ -215,7 +215,14 @@ impl Catalog {
         for (addr, bytes) in root.blocks {
             plan.add(store, addr, AllocationType::METADATA, bytes)?;
         }
-        advance(&mut self.primary, root.root, root.level, used, &self.roots)?;
+        advance(
+            &mut self.primary,
+            root.root,
+            root.level,
+            used,
+            &self.roots,
+            self.label.as_deref(),
+        )?;
         for location in SuperblockLocation::candidates(sb.total_bytes.get()) {
             let mut bytes = self.primary.clone();
             let copy = SuperBlock::try_mut_from_bytes(&mut bytes).map_err(|_| Error::Corrupt)?;
@@ -228,10 +235,29 @@ impl Catalog {
     }
 }
 
+fn encoded_label(label: &str) -> Result<[u8; LABEL_SIZE]> {
+    if label.len() >= LABEL_SIZE || label.as_bytes().contains(&0) {
+        return Err(WriteError::InvalidInput);
+    }
+    let mut field = [0; LABEL_SIZE];
+    field[..label.len()].copy_from_slice(label.as_bytes());
+    Ok(field)
+}
+
 /// The only superblock fields an ordinary transaction changes, apart from
 /// address and checksum. Recovery replays this exact transition in memory.
-fn advance(bytes: &mut [u8], root: Logical, level: u8, used: u64, roots: &Records) -> Result<()> {
+fn advance(
+    bytes: &mut [u8],
+    root: Logical,
+    level: u8,
+    used: u64,
+    roots: &Records,
+    label: Option<&str>,
+) -> Result<()> {
     let primary = SuperBlock::try_mut_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+    if let Some(label) = label {
+        primary.label = encoded_label(label)?;
+    }
     if primary.uuid_tree_generation == primary.generation {
         primary.uuid_tree_generation = (primary.generation.get() + 1).into();
     }
@@ -288,6 +314,31 @@ fn backup(sb: &SuperBlock, roots: &Records) -> Result<RootBackup> {
 }
 
 impl super::Transaction {
+    /// Returns the staged filesystem label, or the original display label.
+    pub fn label(&self) -> &str {
+        self.catalog
+            .label
+            .as_deref()
+            .unwrap_or_else(|| self.base.label())
+    }
+
+    /// Stages a UTF-8 filesystem label for publication with the other edits.
+    /// The empty string clears it. Unchanged labels do not advance the generation.
+    ///
+    /// # Errors
+    /// Rejects embedded NULs and labels longer than 255 bytes, not characters.
+    pub fn set_label(&mut self, label: &str) -> Result<()> {
+        let field = encoded_label(label)?;
+        let start = std::mem::offset_of!(SuperBlock, label);
+        let original = self
+            .catalog
+            .primary
+            .get(start..start + LABEL_SIZE)
+            .ok_or(Error::Corrupt)?;
+        self.catalog.label = (original != field).then(|| label.to_owned());
+        Ok(())
+    }
+
     /// Checks both generations and all current data before rewriting any
     /// stale mirror. Never touch the primary or repair an ambiguous history.
     pub(crate) async fn repair(device: crate::device::ExclusiveDevice) -> Result<u64> {
@@ -311,6 +362,9 @@ impl super::Transaction {
             sb.root_level,
             sb.bytes_used.get(),
             &catalog.roots,
+            // Re-encode rather than accepting arbitrary differences in the
+            // field: changed labels require valid UTF-8 and zero padding.
+            (old.label != sb.label).then_some(volume.label()),
         )?;
         let start = std::mem::offset_of!(SuperBlock, flags);
         if predicted[start..] != catalog.primary[start..] || old.root == sb.root {

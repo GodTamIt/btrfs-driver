@@ -56,6 +56,11 @@ Use `Transaction::open_image` on an unmounted, regular file. This API
 rejects device paths. The editor operates with the authority of the process
 that owns the image. `Volume` and `ReadDevice` alone never permit writes.
 
+`tx.set_label(label)` stages a filesystem label with the other edits. Use
+at most 255 UTF-8 bytes without NULs, or an empty string to clear the label.
+`tx.label()` sees the staged value; `tx.base().label()` retains the old one.
+The commit updates all superblock copies. Mounted label changes are unsupported.
+
 ## Edit a file
 
 Create an isolated fixture on Linux:
@@ -280,7 +285,8 @@ async fn recover() -> Result<u64, btrfs_driver::MountError> {
 
 The primary must be newest. All stale mirrors must be valid and agree at
 exactly the preceding generation. The driver checks both sets of roots and
-allocation indexes, reproduces the expected superblock transition, and
+allocation indexes, reproduces the expected superblock transition including
+any canonical zero-padded UTF-8 label change, and
 verifies every current data checksum, including replica agreement. It flushes
 before updating stale secondary copies and flushes each one separately. It
 does not change the primary or increment the generation. A matching set needs

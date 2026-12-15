@@ -20,6 +20,8 @@ pub(super) type Records = BTreeMap<Order, Vec<u8>>;
 /// record controls a write destination.
 pub(super) struct Catalog {
     pub(super) primary: Vec<u8>,
+    /// Validated new label, or `None` to preserve the exact original bytes.
+    pub(super) label: Option<String>,
     pub(super) header: Header,
     pub(super) roots: Records,
     pub(super) files: Records,
@@ -250,6 +252,7 @@ impl Catalog {
         }
         Ok(Self {
             primary,
+            label: None,
             header,
             roots,
             files,

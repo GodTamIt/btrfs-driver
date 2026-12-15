@@ -82,8 +82,8 @@ the requested range to fit one stripe unit; failed multi-sector data reads
 retry by sector. `Volume::recovered_reads()` counts verified mirror and parity
 recoveries. Reconstruction does not repair the device. [Explicit DUP data
 repair](docs/TRANSACTIONS.md#scrub-and-dup-data-repair) is offline only.
-There is no degraded
-assembly, parity writing, parity scrub, rebuild, device add/remove/replace or
+There is no degraded assembly, parity writing, parity scrub, rebuild,
+device add/remove/replace or
 hotplug. System, metadata and data chunks can use different profiles. See [array fixtures](docs/ARRAY_FIXTURES.md).
 
 ### Filesystem operations and formats
@@ -113,7 +113,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Special files and inode flags  | 🟡     | List FIFO, socket, device and NODATASUM metadata. Set regular-file compression hints offline. No device activation or unchecked data reads.                               |
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
 | Quotas and replication         | ⬜     | No qgroup or simple-quota accounting, send or receive.                                                                                      |
-| Maintenance                    | 🟡     | Read-only scrub of transaction-compatible layouts. Explicit DUP data repair on images. No balance, relocation, defrag, resize or conversion. |
+| Maintenance                    | 🟡     | Read-only scrub, offline DUP data repair and label changes on eligible images. No balance, relocation, defrag, resize or conversion. |
 | Additional storage formats     | ⬜     | No mixed data/metadata chunks, zoned allocation, seed/sprout handling, extent tree v2, RAID stripe tree or discard.                         |
 
 [Linux performance measurements](docs/PERFORMANCE.md) compare first and

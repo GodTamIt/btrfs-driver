@@ -227,6 +227,14 @@ async fn only_a_verified_interrupted_publication_can_resume() {
     let mut tx = btrfs_driver::Transaction::open_image(&path).await.unwrap();
     let id = tx.lookup(tx.base().root(), b"log").unwrap();
     tx.write(id, 0, &[0x79; 8192]).await.unwrap();
+    tx.set_label("verified-π").unwrap();
+    assert_eq!(
+        tx.set_label(&"π".repeat(128)),
+        Err(WriteError::InvalidInput)
+    );
+    assert_eq!(tx.set_label("bad\0label"), Err(WriteError::InvalidInput));
+    assert_eq!(tx.label(), "verified-π");
+    assert_eq!(tx.base().label(), "");
     let generation = tx.commit().await.unwrap();
     let mut published = [0; 4096];
     disk.read_exact_at(&mut published, mirror).unwrap();
@@ -249,7 +257,20 @@ async fn only_a_verified_interrupted_publication_can_resume() {
     assert_eq!(Mount::repair_mirrors(&path).await.unwrap(), generation);
     disk.read_exact_at(&mut sector, mirror).unwrap();
     assert_eq!(sector, published);
+    let label = Command::new("btrfs")
+        .args(["filesystem", "label"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(label.status.success());
+    assert_eq!(label.stdout, "verified-π\n".as_bytes());
+    let mut tx = btrfs_driver::Transaction::open_image(&path).await.unwrap();
+    assert_eq!(tx.label(), "verified-π");
+    tx.set_label("").unwrap();
+    tx.set_label("verified-π").unwrap();
+    assert_eq!(tx.commit().await.unwrap(), generation);
     let mount = Mount::open_path(&path).await.unwrap();
+    assert_eq!(mount.label(), "verified-π");
     let id = mount.lookup(mount.root(), b"log").await.unwrap();
     mount.set_len(id, 2).await.unwrap();
     drop(mount);
