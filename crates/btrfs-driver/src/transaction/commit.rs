@@ -263,6 +263,16 @@ impl Catalog {
                 trees.insert(owner, TreeImage::pack(branch.files, node)?);
             }
         }
+        if let Some(quotas) = self.quotas {
+            let records = quotas.finish(
+                &self.subvolumes.keys,
+                &self.allocation,
+                &trees,
+                node,
+                generation,
+            )?;
+            trees.insert(QUOTA_TREE_OBJECTID, TreeImage::pack(records, node)?);
+        }
         let layout = if self.physical.expanded.is_some() {
             None
         } else {

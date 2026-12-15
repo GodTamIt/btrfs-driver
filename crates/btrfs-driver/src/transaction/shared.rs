@@ -62,6 +62,10 @@ impl Leaves {
         Ok(())
     }
 
+    pub(super) fn owners(&self, address: Logical) -> Option<&BTreeSet<u64>> {
+        self.0.get(&address).map(|owners| &owners.trees)
+    }
+
     pub(super) fn shared(&self, address: Logical, tree: u64) -> bool {
         self.0
             .get(&address)

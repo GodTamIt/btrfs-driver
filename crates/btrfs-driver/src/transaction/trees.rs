@@ -38,6 +38,7 @@ pub(super) struct Catalog {
     pub(super) roots: Records,
     pub(super) physical: super::growth::Index,
     pub(super) metadata_format: super::metadata::MetadataFormat,
+    pub(super) quotas: Option<super::quotas::Accounting>,
     pub(super) subvolumes: Subvolumes,
     pub(super) files: Records,
     pub(super) original: BTreeMap<u64, Vec<OriginalLeaf>>,
@@ -203,6 +204,7 @@ impl Catalog {
                 CSUM_TREE_OBJECTID
                 | EXTENT_TREE_OBJECTID
                 | FREE_SPACE_TREE_OBJECTID
+                | QUOTA_TREE_OBJECTID
                 | BLOCK_GROUP_TREE_OBJECTID => true,
                 DEV_TREE_OBJECTID | UUID_TREE_OBJECTID | DATA_RELOC_TREE_OBJECTID => false,
                 _ => return Err(WriteError::Unsupported),
@@ -313,6 +315,19 @@ impl Catalog {
         }
         let no_holes = sb.incompat_flags.get() & IncompatFlags::NO_HOLES.bits() != 0;
         let checksums = Self::verify_data(&filesystems, sums, &mut live, store, no_holes)?;
+        let quotas = trees
+            .remove(&QUOTA_TREE_OBJECTID)
+            .map(|records| {
+                super::quotas::Accounting::load(
+                    records,
+                    sb.generation.get(),
+                    &keys,
+                    &live,
+                    node,
+                    &uses,
+                )
+            })
+            .transpose()?;
         let rewrite = uses.verify(&filesystems, &live, &mut extents)?;
         if rewrite.contains(&selected) {
             original.insert(selected, Vec::new());
@@ -403,6 +418,7 @@ impl Catalog {
             roots,
             physical,
             metadata_format,
+            quotas,
             subvolumes,
             files,
             original,

@@ -60,6 +60,128 @@ fn linux_quota_counters_distinguish_shared_space_from_simple_ownership() {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires quota and squota images from scripts/array-fixtures.sh"]
+fn full_quota_limits_cover_ancestors_cow_and_subvolume_lifetimes() {
+    use btrfs_driver::{Mount, QgroupId, Transaction, WriteError, WritePosition};
+    block_on(async {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("quota.img");
+        std::fs::copy(image("quota"), &path).unwrap();
+        let id = |level, number| QgroupId::new(level, number).unwrap();
+        let root = OpenOptions::new()
+            .subvolume(258)
+            .open_writable_paths([&path])
+            .await
+            .unwrap();
+        let held = root
+            .create_file(root.root(), b"subject", 0, 0, 0o600)
+            .await
+            .unwrap();
+        let before = root.quotas().await.unwrap().unwrap();
+        assert_eq!(
+            root.preallocate(held, 0, 512 << 10, true).await,
+            Err(WriteError::QuotaExceeded)
+        );
+        assert_eq!(root.quotas().await.unwrap().unwrap(), before);
+        assert_eq!(root.metadata(held).await.unwrap().allocated, 0);
+        root.set_quota_limits(id(0, 258), Some(512 << 10), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            root.preallocate(held, 0, 512 << 10, true).await,
+            Err(WriteError::QuotaExceeded)
+        );
+        root.write(held, WritePosition::Append, &[0x71; 8192])
+            .await
+            .unwrap();
+        drop(root);
+        let branch = OpenOptions::new()
+            .subvolume(257)
+            .open_writable_paths([&path])
+            .await
+            .unwrap();
+        let data = branch.lookup(branch.root(), b"shared").await.unwrap();
+        let parent = id(1, 7);
+        let before = branch.quotas().await.unwrap().unwrap();
+        let bytes = before.groups[&parent].referenced;
+        branch
+            .set_quota_limits(parent, Some(bytes), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            branch
+                .write(data, WritePosition::Offset(4096), b"fork")
+                .await,
+            Err(WriteError::QuotaExceeded)
+        );
+        assert_eq!(branch.read_bytes(data, 4096, 4).await.unwrap()[..], [0; 4]);
+        branch
+            .set_quota_limits(parent, Some(bytes + 4096), None)
+            .await
+            .unwrap();
+        branch
+            .write(data, WritePosition::Offset(4096), b"fork")
+            .await
+            .unwrap();
+        let now = branch.quotas().await.unwrap().unwrap();
+        assert_eq!(now.groups[&parent].exclusive, bytes + 4096);
+        assert_eq!(
+            now.groups[&id(0, 257)].exclusive,
+            before.groups[&id(0, 257)].exclusive + 4096
+        );
+        drop(branch);
+        let top = Mount::open_path(&path).await.unwrap();
+        let snap = top
+            .snapshot(257, top.root(), b"snapshot", true)
+            .await
+            .unwrap();
+        let now = top.quotas().await.unwrap().unwrap();
+        assert_eq!(now.groups[&id(0, snap)].exclusive, 16384);
+        assert!(now.groups[&parent].exclusive < bytes);
+        top.delete_subvolume(top.root(), b"snapshot").await.unwrap();
+        let now = top.quotas().await.unwrap().unwrap();
+        assert!(!now.groups.contains_key(&id(0, snap)));
+        assert_eq!(now.groups[&parent].exclusive, bytes + 4096);
+        drop(top);
+        let mut tx = Transaction::open_image(&path).await.unwrap();
+        let root = tx.base().root();
+        let new = tx.create_subvolume(root, b"new", 0, 0, 0o700).unwrap();
+        tx.set_quota_limits(id(0, new), Some(65536), None).unwrap();
+        let temp = tx.create_subvolume(root, b"temp", 0, 0, 0o700).unwrap();
+        tx.set_quota_limits(id(0, temp), Some(131072), None)
+            .unwrap();
+        tx.delete_subvolume(root, b"temp").unwrap();
+        assert_eq!(
+            tx.set_quota_limits(id(0, temp), None, None),
+            Err(WriteError::Base(Error::NotFound))
+        );
+        tx.commit().await.unwrap();
+        let tx = Transaction::open_image(&path).await.unwrap();
+        let current = tx.base().quotas().await.unwrap().unwrap();
+        assert_eq!(current.groups[&id(0, new)].max_referenced, Some(65536));
+        assert!(!current.groups.contains_key(&id(0, temp)));
+        tx.abort();
+        let result = std::process::Command::new("btrfs")
+            .args(["check", "--readonly", "--check-data-csum"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        std::fs::copy(image("squota"), &path).unwrap();
+        assert!(matches!(
+            Transaction::open_image(&path).await,
+            Err(WriteError::Unsupported)
+        ));
+    });
+}
+
 #[test]
 #[ignore = "requires BTRFS_ARRAYS from scripts/array-fixtures.sh"]
 fn striped_and_mirrored_payloads() {

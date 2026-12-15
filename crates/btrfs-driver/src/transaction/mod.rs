@@ -10,6 +10,7 @@ mod growth;
 mod holes;
 mod metadata;
 mod names;
+mod quotas;
 mod reflink;
 mod scrub;
 mod shared;
@@ -55,6 +56,8 @@ pub enum WriteError {
     InvalidInput,
     /// The transaction exceeds a staging, tree or free space limit.
     NoSpace,
+    /// The planned generation would exceed a quota group's space limit.
+    QuotaExceeded,
     /// A new block or its durability barrier failed before root publication.
     Io,
     /// Publication or explicit repair may have changed the image. Reopen
@@ -77,6 +80,7 @@ impl fmt::Display for WriteError {
             Self::NotEmpty => "directory not empty",
             Self::InvalidInput => "invalid file name, range or metadata",
             Self::NoSpace => "insufficient transaction space",
+            Self::QuotaExceeded => "quota group limit exceeded",
             Self::Io => "failed to persist new blocks",
             Self::Indeterminate => "commit outcome unknown; inspect the image before retrying",
         })

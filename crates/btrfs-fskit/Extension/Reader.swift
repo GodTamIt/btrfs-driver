@@ -74,6 +74,7 @@ private func check(_ status: BtrfsStatus) throws {
     case BTRFS_NOT_EMPTY: throw POSIXError(.ENOTEMPTY)
     case BTRFS_BUSY: throw POSIXError(.EBUSY)
     case BTRFS_TOO_MANY_LINKS: throw POSIXError(.EMLINK)
+    case BTRFS_QUOTA_EXCEEDED: throw POSIXError(.EDQUOT)
     case BTRFS_NOT_FOUND: throw POSIXError(.ENOENT)
     case BTRFS_NO_ATTRIBUTE: throw POSIXError(.ENOATTR)
     case BTRFS_NOT_DIRECTORY: throw POSIXError(.ENOTDIR)

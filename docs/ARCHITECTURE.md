@@ -268,6 +268,14 @@ An overlap, missing checksum or unclaimed digest fails validation. Retiring
 an extent splits at most two boundary runs, and new sectors are hashed into
 one buffer per stored allocation.
 
+Full qgroup accounting uses one membership set per subvolume. For a shared
+allocation, the union of those sets receives the referenced bytes and their
+intersection receives the exclusive bytes. The writer verifies this against
+the committed quota tree before editing. Final filesystem tree block counts
+are known before the allocation indexes are packed, so limits can reject a
+transaction before any physical write. Global indexes do not charge themselves
+to a subvolume.
+
 Allocation indexes describe their own blocks. The planner reserves a candidate
 layout from the original free pool, regenerates the extent, group and free-space
 trees, and compares the resulting block counts with the reservations. A cycle

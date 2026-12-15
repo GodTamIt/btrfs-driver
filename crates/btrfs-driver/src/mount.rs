@@ -641,6 +641,20 @@ impl Mount {
             .await
     }
 
+    /// Updates both limits on an existing quota group in one generation.
+    ///
+    /// # Errors
+    /// See [`Transaction::set_quota_limits`] and [`Transaction::commit`].
+    pub async fn set_quota_limits(
+        &self,
+        id: crate::QgroupId,
+        referenced: Option<u64>,
+        exclusive: Option<u64>,
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.set_quota_limits(id, referenced, exclusive))
+            .await
+    }
+
     /// Selects the default for future opens, without changing this mount's root.
     ///
     /// # Errors

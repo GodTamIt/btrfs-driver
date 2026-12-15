@@ -5,7 +5,7 @@ use windows::{
         Foundation::{
             NTSTATUS, STATUS_ACCESS_DENIED, STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL,
             STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED,
-            STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
+            STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_QUOTA_EXCEEDED,
         },
         Storage::FileSystem::{FILE_APPEND_DATA, FILE_WRITE_DATA, INVALID_FILE_ATTRIBUTES},
     },
@@ -110,6 +110,7 @@ pub(super) fn write_status(error: WriteError) -> NTSTATUS {
         WriteError::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
         WriteError::InvalidInput => STATUS_INVALID_PARAMETER,
         WriteError::NoSpace => STATUS_DISK_FULL,
+        WriteError::QuotaExceeded => STATUS_QUOTA_EXCEEDED,
         WriteError::Io | WriteError::Indeterminate => STATUS_IO_DEVICE_ERROR,
     }
 }

@@ -1187,6 +1187,7 @@ fn write_errno(error: WriteError) -> Errno {
         WriteError::NotEmpty => Errno::ENOTEMPTY,
         WriteError::InvalidInput => Errno::EINVAL,
         WriteError::NoSpace => Errno::ENOSPC,
+        WriteError::QuotaExceeded => Errno::EDQUOT,
         WriteError::Io | WriteError::Indeterminate => Errno::EIO,
     }
 }

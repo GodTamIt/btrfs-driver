@@ -220,6 +220,7 @@ enum Status {
     NotEmpty,
     Busy,
     TooManyLinks,
+    QuotaExceeded,
 }
 
 impl From<WriteError> for Status {
@@ -229,6 +230,7 @@ impl From<WriteError> for Status {
             WriteError::Unsupported => Self::Unsupported,
             WriteError::InvalidInput => Self::InvalidOption,
             WriteError::NoSpace => Self::NoSpace,
+            WriteError::QuotaExceeded => Self::QuotaExceeded,
             WriteError::Io | WriteError::Indeterminate => Self::Io,
             WriteError::Exists => Self::Exists,
             WriteError::NotEmpty => Self::NotEmpty,

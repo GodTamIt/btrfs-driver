@@ -254,6 +254,31 @@ EOFs. Extent boundaries, stored lengths and codecs may differ. Common sparse
 gaps require no I/O. `Mount::deduplicate_range` holds the writer lock through
 comparison and publication. FUSE does not implement `FIDEDUPERANGE`.
 
+## Quota groups
+
+`Volume::quotas` and `Mount::quotas` report the stored counters, limits and
+direct parents in both full and simple mode. A fixed-credential reader cannot
+inspect the filesystem-wide quota tree. A missing tree returns `None`.
+Check `consistent` before relying on a report. A writable open also recomputes
+the full accounting from the verified extent graph, including shared leaves,
+and requires exact agreement. Simple quotas, active rescans, inconsistent
+counters and unsupported limit flags prevent a writable open.
+
+`Transaction::set_quota_limits` and `Mount::set_quota_limits` take a
+`QgroupId` and two optional byte limits: referenced and exclusive. `None`
+clears the corresponding limit. Lowering a limit below existing usage does
+not remove data. A commit that increases usage above the limit fails with
+`WriteError::QuotaExceeded` before writing. FUSE reports `EDQUOT`.
+
+Each allocation counts once per referencing group, even with multiple
+reflinks or paths through the hierarchy. It is exclusive to a group if all
+referencing subvolumes belong to that group. Charges include filesystem
+metadata, unwritten reservations and stored compressed data, not extra
+physical replicas. Creating or deleting a subvolume adds or removes its
+level-zero group. Limits can be set in the same transaction as creation.
+New subvolumes do not inherit higher-level memberships. A writable tree can
+belong to at most 256 distinct groups including itself and all ancestors.
+
 ## File defragmentation
 
 `Transaction::defragment_range(id, start..end)` stages one run of adjacent
@@ -322,7 +347,7 @@ applies the caller's umask only when there is no template.
 
 - Supply a device or image exactly the size of the formatted member, with at
   least two matching valid superblocks. A pending log prevents opening.
-- Use clean filesystem trees without quotas, shared internal nodes,
+- Use clean filesystem trees without shared internal nodes,
   received roots or relocation in progress. Both legacy and skinny metadata
   extents are supported, including retained legacy records after an upgrade.
   Use a valid free space tree or a filesystem with the space cache disabled.

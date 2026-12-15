@@ -61,6 +61,15 @@ fn reference(bytes: &[u8]) -> Result<ExtentDataRef> {
     Ok(entry)
 }
 
+/// Reflinks and split slices in one tree count only once toward its quota.
+pub(super) fn owners(bytes: &[u8], trees: &mut std::collections::BTreeSet<u64>) -> Result<()> {
+    let (header, tail) = ExtentItem::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+    for entry in references(tail, header.refs.get())? {
+        trees.insert(reference(entry)?.root.get());
+    }
+    Ok(())
+}
+
 impl Allocation {
     /// Copies only touched allocation records into a private change set.
     /// A later failure must discard all earlier reference increments.

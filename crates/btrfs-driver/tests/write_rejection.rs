@@ -167,6 +167,37 @@ impl Image {
 }
 
 #[tokio::test]
+#[ignore = "requires the Linux quota image in BTRFS_ARRAYS"]
+async fn quota_writes_require_correct_counters_and_a_completed_rescan() {
+    use btrfs_diskformat::{
+        QgroupInfoItem, QgroupStatusFlags, QgroupStatusItemHeader, constants::QUOTA_TREE_OBJECTID,
+    };
+    let dir = std::path::PathBuf::from(std::env::var_os("BTRFS_ARRAYS").unwrap());
+    for scanning in [true, false] {
+        let file = NamedTempFile::new().unwrap();
+        std::fs::copy(dir.join("quota.img"), file.path()).unwrap();
+        let image = Image::load(file).await;
+        image
+            .reject(&image.tree_leaves(QUOTA_TREE_OBJECTID), |leaf| {
+                if scanning {
+                    let (_, bytes) =
+                        item(leaf, |key, _| key.key_type == KeyType::QgroupStatus as u8);
+                    let (status, _) = QgroupStatusItemHeader::mut_from_prefix(bytes).unwrap();
+                    status.flags = (status.flags.get() | QgroupStatusFlags::RESCAN.bits()).into();
+                } else {
+                    let (_, bytes) = item(leaf, |key, _| {
+                        key.key_type == KeyType::QgroupInfo as u8 && key.offset.get() == 256
+                    });
+                    let info = QgroupInfoItem::mut_from_bytes(bytes).unwrap();
+                    info.referenced = (info.referenced.get() - 4096).into();
+                    info.referenced_compressed = info.referenced;
+                }
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires the Linux snapshot image in BTRFS_ARRAYS"]
 async fn snapshot_privatization_rejects_misdirected_leaf_and_data_references() {
     let dir = std::path::PathBuf::from(std::env::var_os("BTRFS_ARRAYS").unwrap());
