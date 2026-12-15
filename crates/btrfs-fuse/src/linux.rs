@@ -851,6 +851,26 @@ impl Filesystem for Image {
         }));
     }
 
+    fn fallocate(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        length: u64,
+        mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        if !self.volume.is_writable() {
+            return reply.error(Errno::EROFS);
+        }
+        if mode != libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE {
+            return reply.error(Errno::EOPNOTSUPP);
+        }
+        let result = self.wait(req, self.volume.punch_hole(self.inode(ino), offset, length));
+        reply_empty(reply, result.map_err(write_errno));
+    }
+
     fn flush(
         &self,
         req: &Request,

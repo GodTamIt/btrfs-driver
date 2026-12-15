@@ -189,6 +189,7 @@ version = "0.0.1"
 dependencies = [
  "btrfs-driver",
  "futures-lite",
+ "rustix",
  "sha2",
  "tempfile",
 ]
@@ -254,6 +255,7 @@ dependencies = [
  "clap",
  "fuser",
  "libc",
+ "rustix",
  "tempfile",
  "tokio",
 ]

@@ -105,6 +105,73 @@ async fn stages_aliases_and_publishes_one_generation() {
 }
 
 #[tokio::test]
+async fn punching_a_complete_sector_rejects_divergent_data_copies() {
+    use std::os::unix::fs::FileExt;
+
+    let (_dir, image) = fixture(&["-d", "dup", "-s", "4096", "-O", "no-holes"]);
+    let disk = File::options().read(true).write(true).open(&image).unwrap();
+    let mut sector = [0; 4096];
+    let first = (0..disk.metadata().unwrap().len())
+        .step_by(4096)
+        .find(|&at| {
+            disk.read_exact_at(&mut sector, at).unwrap();
+            sector == [7; 4096]
+        })
+        .unwrap();
+    disk.write_all_at(&[8], first + 4096).unwrap();
+    drop(disk);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"large").unwrap();
+    let before = tx.metadata(file).unwrap();
+    assert_eq!(
+        tx.punch_hole(file, 4096, 4096).await,
+        Err(WriteError::Base(Error::Corrupt))
+    );
+    assert_eq!(tx.metadata(file).unwrap(), before);
+}
+
+#[tokio::test]
+async fn sparse_runs_survive_partial_punch_truncate_and_reextension() {
+    let (_dir, image) = fixture(&["-O", "no-holes", "-s", "4096"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"hello").unwrap();
+    let tail = 1_u64 << 34;
+    tx.write(file, tail, &[9; 16384]).await.unwrap();
+    tx.write(file, tail / 2, b"middle").await.unwrap();
+    tx.punch_hole(file, tail + 7, 12289).await.unwrap();
+    assert_eq!(tx.metadata(file).unwrap().allocated, 4 * 4096);
+    let mut edge = [0xff; 12];
+    tx.read(file, tail + 12286, &mut edge).await.unwrap();
+    assert_eq!(edge, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 9]);
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"alias").unwrap();
+    assert_eq!(tx.metadata(file).unwrap().allocated, 4 * 4096);
+    tx.read(file, tail - 1, &mut edge).await.unwrap();
+    assert_eq!(edge, [0, 9, 9, 9, 9, 9, 9, 9, 0, 0, 0, 0]);
+    tx.set_len(file, tail / 2 + 3).await.unwrap();
+    tx.set_len(file, tail + 16384).await.unwrap();
+    tx.write(file, tail + 1, b"new").await.unwrap();
+    tx.read(file, tail / 2, &mut edge).await.unwrap();
+    assert_eq!(&edge, b"mid\0\0\0\0\0\0\0\0\0");
+    tx.commit().await.unwrap();
+    check(&image);
+    let volume = Volume::open_image(&image).await.unwrap();
+    let id = volume.lookup(volume.root(), b"hello").await.unwrap();
+    assert_eq!(volume.metadata(id).await.unwrap().allocated, 3 * 4096);
+    assert_eq!(volume.read_bytes(id, 0, 6).await.unwrap(), &b"hello\0"[..]);
+    assert_eq!(
+        volume.read_bytes(id, tail, 5).await.unwrap(),
+        &b"\0new\0"[..]
+    );
+    assert_eq!(
+        volume.read_bytes(id, tail + 12288, 4).await.unwrap(),
+        &[0; 4][..]
+    );
+}
+
+#[tokio::test]
 async fn abort_and_failed_planning_leave_the_image_identical() {
     let (_dir, image) = fixture(&[]);
     let hash = || {
@@ -127,7 +194,7 @@ async fn abort_and_failed_planning_leave_the_image_identical() {
     assert_eq!(before, hash());
     let mut tx = Transaction::open_image(&image).await.unwrap();
     let file = tx.base().lookup(root, b"hello").await.unwrap();
-    tx.set_len(file, 8 << 20).await.unwrap();
+    tx.write(file, 0, &vec![1; 8 << 20]).await.unwrap();
     assert_eq!(tx.commit().await, Err(WriteError::NoSpace));
     assert_eq!(before, hash());
 }
@@ -362,6 +429,7 @@ async fn splits_and_reopens_multileaf_trees() {
         tx.write(id, 0, &[i; 256]).await.unwrap();
     }
     let id = tx.base().lookup(root, b"large").await.unwrap();
+    tx.write(id, 0, &vec![1; 3 << 20]).await.unwrap();
     tx.write(id, 3 << 20, b"end").await.unwrap();
     tx.commit().await.unwrap();
     check(&image);

@@ -60,7 +60,8 @@ file in the initramfs. Linux mounts a separate virtual disk read-write. Both
 profiles group edits into batches of up to 12 operations.
 
 - `fuzz-write` creates and edits files across 16 names. The trace includes
-  overwrites, extension, truncation, zero-length writes and aborts. Offsets
+  overwrites, sparse extension, truncation, hole punching, zero-length writes
+  and aborts. Offsets
   and lengths sample inline, sector and stripe boundaries.
 - `fuzz-namespace` keeps at most 32 live names below the root. It creates
   nested directories, edits regular files through different names, adds hard

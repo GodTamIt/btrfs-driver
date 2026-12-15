@@ -118,8 +118,9 @@ nix develop path:./nix -c just test-block-write "$scratch/guest"
 
 Linux populates the virtual disk. The exclusive FUSE open must fail while it
 is mounted. After unmount, the guest writes through both names of a hard link,
-releases the device, sets it read-only, runs a full checksum check, then
-compares both files after a native Linux Btrfs remount.
+creates a sparse file, moves it and makes hard and symbolic links. It releases
+the device, sets it read-only and runs a full checksum check. A native Linux
+Btrfs remount verifies file contents, link count and sparse allocation.
 
 ### Windows
 

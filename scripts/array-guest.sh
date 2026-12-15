@@ -78,6 +78,13 @@ if [ "$profile" = fuse-write ]; then
     [ "$(cat /mnt/file)" = 'updated data' ]
     truncate -s 8193 /mnt/file
     printf X | dd of=/mnt/alias bs=1 seek=8192 conv=notrunc,fsync
+    mkdir /mnt/work
+    printf 'head' > /mnt/work/draft
+    printf 'tail' | dd of=/mnt/work/draft bs=1 seek=16777216 conv=notrunc,fsync
+    ln /mnt/work/draft /mnt/copy
+    mv /mnt/work/draft /mnt/saved
+    rmdir /mnt/work
+    ln -s saved /mnt/symlink
     umount /mnt
     wait "$server"
     blockdev --setro /dev/vda
@@ -88,6 +95,15 @@ if [ "$profile" = fuse-write ]; then
     printf X >> /expected
     cmp /expected /mnt/file
     cmp /expected /mnt/alias
+    printf 'head' > /expected
+    truncate -s 16777216 /expected
+    printf 'tail' >> /expected
+    cmp /expected /mnt/saved
+    cmp /expected /mnt/copy
+    cmp /expected /mnt/symlink
+    [ "$(stat -c %h /mnt/saved)" = 2 ]
+    [ "$(stat -c %b /mnt/saved)" = 16 ]
+    [ ! -e /mnt/work ]
     umount /mnt
     printf 'VERIFIED %s\n' "$profile"
     exit 0

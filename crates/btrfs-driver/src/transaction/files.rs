@@ -19,13 +19,13 @@ use super::{
 };
 use crate::{Error, Kind, Metadata, extent::Extents, file::Data, storage::Logical, tree::Store};
 
-/// An overlay covers a contiguous interval of whole original extents. The
-/// visible bytes stop at EOF, even when a truncation retires a longer suffix.
+/// The retirement interval covers whole original extents. Gaps between
+/// staged runs inside it are zero, not references to the original data.
 pub(super) struct Edit {
     pub(super) range: Range<u64>,
     pub(super) size: u64,
     pub(super) allocated: u64,
-    pub(super) bytes: Vec<u8>,
+    pub(super) runs: BTreeMap<u64, Vec<u8>>,
 }
 
 /// Keep a later small overwrite from having to stage a large file in full.
@@ -33,8 +33,79 @@ const RUN: usize = 128 << 10;
 
 impl Edit {
     pub(super) fn items(&self) -> usize {
-        self.bytes.len().div_ceil(RUN)
+        self.runs
+            .values()
+            .map(|bytes| bytes.len().div_ceil(RUN))
+            .sum()
     }
+
+    /// Copies only staged bytes, clearing leading, interior and trailing holes.
+    pub(super) fn read(&self, offset: u64, out: &mut [u8]) {
+        let end = offset + out.len() as u64;
+        let mut filled = 0;
+        for (&start, bytes) in self.runs.range(..end) {
+            let stop = (start + bytes.len() as u64).min(end);
+            if stop <= offset {
+                continue;
+            }
+            let from = start.max(offset);
+            let begin = (from - offset) as usize;
+            out[filled..begin].fill(0);
+            filled = (stop - offset) as usize;
+            out[begin..filled]
+                .copy_from_slice(&bytes[(from - start) as usize..(stop - start) as usize]);
+        }
+        out[filled..].fill(0);
+    }
+}
+
+/// Sectors omitted entirely from the replacement, including a partial
+/// final sector if all its visible bytes are punched.
+pub(super) fn discarded(hole: &Range<u64>, size: u64, sector: u64) -> Range<u64> {
+    let end = if hole.end >= size {
+        size
+    } else {
+        hole.end - hole.end % sector
+    };
+    hole.start.next_multiple_of(sector)..end
+}
+
+/// Coalesces sector ranges before charging the staging budget. A punch
+/// removes whole sectors; the caller clears any remaining edge bytes.
+pub(super) fn regions(
+    mut data: Vec<Range<u64>>,
+    size: u64,
+    sector: u64,
+    hole: Option<Range<u64>>,
+) -> Vec<Range<u64>> {
+    data.sort_unstable_by_key(|r| r.start);
+    let mut result: Vec<Range<u64>> = Vec::new();
+    let mut append = |range: Range<u64>| {
+        if range.is_empty() {
+            return;
+        }
+        if let Some(last) = result.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            result.push(range);
+        }
+    };
+    let gap = hole.map(|h| discarded(&h, size, sector));
+    for range in data {
+        let start = range.start - range.start % sector;
+        let end = range.end.min(size).next_multiple_of(sector).min(size);
+        if let Some(gap) = &gap
+            && !gap.is_empty()
+        {
+            append(start..end.min(gap.start));
+            append(start.max(gap.end)..end);
+        } else {
+            append(start..end);
+        }
+    }
+    result
 }
 
 pub(super) fn inode_key(number: u64) -> (u64, u8, u64) {
@@ -209,8 +280,17 @@ impl Catalog {
         mut range: Range<u64>,
         size: u64,
         sector: u64,
-    ) -> Result<Edit> {
+        previous: Option<&Edit>,
+    ) -> Result<(Edit, Vec<Range<u64>>)> {
         let inode = self.inode(number)?;
+        let mut data = Vec::new();
+        if let Some(prior) = previous {
+            range.start = range.start.min(prior.range.start);
+            range.end = range.end.max(prior.range.end);
+            for (&start, bytes) in &prior.runs {
+                data.push(start..start + bytes.len() as u64);
+            }
+        }
         if size <= super::INLINE as u64 {
             range.start = 0;
             range.end = range.end.max(inode.size.get()).max(size);
@@ -240,26 +320,24 @@ impl Catalog {
             range.end = range.end.max(end);
             if charged {
                 retained = retained.checked_sub(len).ok_or(Error::Corrupt)?;
+                if !previous.is_some_and(|prior| prior.range.contains(&start)) {
+                    data.push(start..end);
+                }
             }
         }
-        let len = range
-            .end
-            .min(size)
-            .checked_sub(range.start)
-            .ok_or(Error::Corrupt)?;
-        let charge = if size <= super::INLINE as u64 {
-            len
-        } else {
-            len.checked_next_multiple_of(sector)
-                .ok_or(WriteError::NoSpace)?
-        };
-        let allocated = retained.checked_add(charge).ok_or(WriteError::NoSpace)?;
-        Ok(Edit {
-            range,
-            size,
-            allocated,
-            bytes: Vec::new(),
-        })
+        if !self.no_holes {
+            data.clear();
+            data.push(range.clone());
+        }
+        Ok((
+            Edit {
+                range,
+                size,
+                allocated: retained,
+                runs: BTreeMap::new(),
+            },
+            data,
+        ))
     }
 
     /// Retires data only in the new allocation map. The old root still owns
@@ -311,7 +389,6 @@ impl Catalog {
         edit: Edit,
         time: Time,
     ) -> Result<()> {
-        let start = edit.range.start;
         self.retire_data(number, store.sector, edit.range)?;
         let extent = |offset| (number, KeyType::ExtentData as u8, offset);
         let generation = self.generation() + 1;
@@ -319,21 +396,25 @@ impl Catalog {
         touch(&mut inode, time, generation)?;
         inode.size = edit.size.into();
         inode.nbytes = edit.allocated.into();
-        if !edit.bytes.is_empty() && edit.size <= super::INLINE as u64 {
-            let header = FileExtentItemHeader {
-                generation: generation.into(),
-                ram_bytes: inode.size,
-                compression: CompressionType::None,
-                encryption: 0,
-                other_encoding: 0.into(),
-                extent_type: FileExtentType::Inline,
-            };
-            self.files
-                .insert(extent(0), [header.as_bytes(), &edit.bytes].concat());
-        } else {
+        for (start, mut bytes) in edit.runs {
+            if edit.size <= super::INLINE as u64 {
+                if start != 0 || bytes.len() as u64 != edit.size {
+                    return Err(Error::Corrupt.into());
+                }
+                let header = FileExtentItemHeader {
+                    generation: generation.into(),
+                    ram_bytes: inode.size,
+                    compression: CompressionType::None,
+                    encryption: 0,
+                    other_encoding: 0.into(),
+                    extent_type: FileExtentType::Inline,
+                };
+                self.files
+                    .insert(extent(0), [header.as_bytes(), &bytes].concat());
+                continue;
+            }
             // Only the final run needs padding. Keep all runs and replicas
             // backed by the staged allocation until the worker finishes.
-            let mut bytes = edit.bytes;
             let padded = bytes.len().next_multiple_of(store.sector as usize);
             bytes
                 .try_reserve_exact(padded - bytes.len())

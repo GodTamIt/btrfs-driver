@@ -224,8 +224,10 @@ mount, it cannot choose a preferred history when replicas differ.
 
 The transaction owns one replacement interval per edited inode, separate
 from verified cached blocks. It extends each interval to cover whole original
-extent references. Unrelated data, checksums and allocation references stay
-in place. Filesystem and checksum trees retain verified leaves whose complete
+extent references. Inside each interval, staged runs override the original
+data and intervening gaps read as zeros. On `NO_HOLES` volumes only retained
+and written sectors need staging. Unrelated data, checksums and allocation
+references stay in place. Filesystem and checksum trees retain verified leaves whose complete
 key and payload sequences are unchanged. Parent pointers retain their original
 generations for those children. The new root and changed leaves are written
 elsewhere.

@@ -376,6 +376,20 @@ impl Mount {
         self.change(async |tx| tx.set_len(id, len).await).await
     }
 
+    /// Commits a hole without changing the file length.
+    ///
+    /// # Errors
+    /// See [`Transaction::punch_hole`] and [`Transaction::commit`].
+    pub async fn punch_hole(
+        &self,
+        id: InodeId,
+        offset: u64,
+        len: u64,
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.punch_hole(id, offset, len).await)
+            .await
+    }
+
     /// Creates and commits an empty regular file with the low nine permission bits.
     ///
     /// # Errors

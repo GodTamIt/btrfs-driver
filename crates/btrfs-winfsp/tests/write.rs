@@ -143,8 +143,8 @@ fn edit(root: &Path) -> Result<()> {
     writer.write_all(b"XY")?;
     let mut append = fs::File::options().append(true).open(&path)?;
     append.write_all(b"!")?;
-    // A failed extension beyond the writer's staging limit preserves the file.
-    assert!(writer.set_len(1 << 30).is_err());
+    // The EOF fits, but its rounded Windows allocation size does not.
+    assert!(writer.set_len(i64::MAX as u64).is_err());
     writer.sync_all()?;
     assert_eq!(reader.metadata()?.len(), EXPECTED.len() as u64);
     assert_ne!(

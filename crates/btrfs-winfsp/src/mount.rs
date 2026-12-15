@@ -1,6 +1,8 @@
 use std::{ffi::c_void, io, sync::Arc};
 
-use btrfs_driver::{Error, InodeId, Kind, Metadata, Mount, OpenOptions, Timestamp, priority};
+use btrfs_driver::{
+    Error, InodeId, Kind, Metadata, Mount, OpenOptions, Timestamp, WritePosition, priority,
+};
 use tokio::{
     runtime::{self, Runtime},
     sync::Mutex,
@@ -548,6 +550,7 @@ impl FileSystemContext for Btrfs {
                     return Ok(());
                 }
             }
+            allocation_size(size)?;
             self.volume
                 .set_len(handle.node.id, size)
                 .await
@@ -595,6 +598,20 @@ impl AsyncFileSystemContext for Btrfs {
             .access
             .position(offset, write_to_eof, constrained_io)?;
         let _guard = self.mutation.lock().await;
+        if !buffer.is_empty() {
+            let start = match position {
+                Some(WritePosition::Offset(at)) => Some(at),
+                Some(WritePosition::Append) => Some(self.current_info(handle).await?.file_size),
+                Some(WritePosition::Within(_)) | None => None,
+            };
+            if let Some(start) = start {
+                allocation_size(
+                    start
+                        .checked_add(buffer.len() as u64)
+                        .ok_or(STATUS_FILE_TOO_LARGE)?,
+                )?;
+            }
+        }
         let count = match position {
             Some(position) => self
                 .volume
@@ -660,16 +677,21 @@ fn file_time(time: Timestamp) -> u64 {
     ticks.clamp(0, i128::from(i64::MAX)) as u64
 }
 
+/// A sparse EOF can fit in a signed file size but overflow its rounded
+/// Windows allocation size. Check both before publishing an extension.
+fn allocation_size(size: u64) -> Result<u64> {
+    size.checked_next_multiple_of(u64::from(SECTOR_SIZE))
+        .filter(|&bytes| bytes <= i64::MAX as u64)
+        .ok_or_else(|| STATUS_FILE_TOO_LARGE.into())
+}
+
 fn file_info(id: InodeId, metadata: Metadata) -> Result<FileInfo> {
     let (attributes, size) = match metadata.kind {
         Kind::Directory => (FILE_ATTRIBUTE_DIRECTORY, 0),
         Kind::File | Kind::Special(_) => (FILE_ATTRIBUTE_READONLY, metadata.size),
         Kind::Symlink => (FILE_ATTRIBUTE_REPARSE_POINT, 0),
     };
-    let allocation_size = size
-        .checked_next_multiple_of(u64::from(SECTOR_SIZE))
-        .filter(|&bytes| bytes <= i64::MAX as u64)
-        .ok_or(STATUS_FILE_TOO_LARGE)?;
+    let allocation_size = allocation_size(size)?;
     Ok(FileInfo {
         file_attributes: attributes.0,
         reparse_tag: if metadata.kind == Kind::Symlink {

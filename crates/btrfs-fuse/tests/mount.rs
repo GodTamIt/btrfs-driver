@@ -18,6 +18,7 @@ use std::{
 };
 
 use btrfs_conformance::{Result, check_images, generate, test_mounts};
+use rustix::fs::{FallocateFlags, fallocate};
 
 const POLL: Duration = Duration::from_millis(20);
 
@@ -123,10 +124,24 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         append.write_all(b" data")?;
         append.sync_all()?;
         assert_eq!(file.metadata()?.len(), 8);
-        assert_eq!(
-            file.set_len(9 << 20).unwrap_err().raw_os_error(),
-            Some(libc::ENOSPC)
-        );
+        file.set_len(1 << 30)?;
+        assert_eq!(reader.metadata()?.len(), 1 << 30);
+        assert!(reader.metadata()?.blocks() <= 8);
+        reader.read_exact_at(&mut buf, (1 << 30) - 5)?;
+        assert_eq!(buf, [0; 5]);
+        file.set_len(8)?;
+        let sparse = root.join("sparse-write");
+        let data = File::create_new(&sparse)?;
+        data.write_all_at(&[0xab; 12288], 1 << 30)?;
+        fallocate(
+            &data,
+            FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+            (1 << 30) + 4096,
+            4096,
+        )?;
+        assert_eq!(data.metadata()?.blocks(), 16);
+        data.read_exact_at(&mut buf, (1 << 30) + 4094)?;
+        assert_eq!(buf, [0xab, 0xab, 0, 0, 0]);
         assert_eq!(fs::read(&path)?, b"new data");
         assert!(backing.try_lock_shared().is_err());
 
@@ -188,6 +203,11 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         assert_eq!(fs::read_link(root.join("alias"))?, Path::new("saved"));
         assert_eq!(fs::read(root.join("alias"))?, b"draft done");
         assert!(!root.join("work").try_exists()?);
+        let data = File::open(root.join("sparse-write"))?;
+        assert_eq!(data.metadata()?.len(), (1 << 30) + 12288);
+        let mut edge = [0; 4];
+        data.read_exact_at(&mut edge, (1 << 30) + 8190)?;
+        assert_eq!(edge, [0, 0, 0xab, 0xab]);
         let value = Command::new("getfattr")
             .args(["--only-values", "-n", "user.note"])
             .arg(root.join("hello.txt"))

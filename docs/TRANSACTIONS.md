@@ -82,10 +82,17 @@ Use `tx.lookup(parent, name)` and `tx.entries(parent)` for the staged directory.
 `tx.base()` observes the original generation. `tx.read` sees staged data,
 including changes made through another hard link. An inode handle survives a
 rename; removing its last name invalidates the handle in that transaction.
-A write beyond EOF fills the gap with zeros. Truncation discards the removed bytes even if the file is
-extended again. The writer stores short files inline and larger files as
-uncompressed, checksummed runs of up to 128 KiB. An edit can materialize
-holes within the modified interval. Unrelated extents keep their addresses.
+A write beyond EOF leaves a gap that reads as zeros. Truncation discards the
+removed bytes even if the file is extended again. The writer stores short
+payloads inline and larger ones as checksummed runs of up to 128 KiB.
+Unrelated extents keep their addresses.
+
+On `NO_HOLES` filesystems, sparse extension leaves whole intervening sectors
+unallocated. Use `tx.punch_hole(id, offset, len)` or FUSE `fallocate` with
+`PUNCH_HOLE | KEEP_SIZE` to clear bytes without changing EOF. The writer
+omits fully cleared sectors and rewrites retained data at the edges. A punch
+past EOF has no effect. Without `NO_HOLES`, extension materializes the gap
+and hole punching is unsupported.
 
 Call `tx.abort()` or drop the uncommitted transaction to discard all edits.
 A failed staging operation does not discard earlier successful operations.
@@ -122,9 +129,9 @@ is bounded to 8 MiB per transaction, separately from staged file data.
   reservations. A layout that cannot stabilize fails before writing.
   The editor admits at most 65,536 items per tree and 65,536 checksummed
   sectors. These limits also apply to the new generation.
-- Stage at most 8 MiB of replacement bytes per transaction. The budget is
-  for one contiguous window per edited file, not the entire file. It includes
-  unchanged bytes within touched extents and gaps between disjoint edits.
+- Stage at most 8 MiB of replacement bytes per transaction. The budget covers
+  data in the interval between the first and last edit to each file, including
+  retained bytes of touched extents, but excludes implicit whole-sector holes.
   A small write within a large original extent can exceed the budget. A
   truncation need not stage data past the new EOF. Each new data run needs
   contiguous free space, and new metadata must fit before old space is freed.

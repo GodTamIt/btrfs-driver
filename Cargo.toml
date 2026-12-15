@@ -45,6 +45,7 @@ sha2 = "0.10"
 plist = { version = "1.10", default-features = false }
 fuser = "0.20"
 libc = "0.2"
+rustix = { version = "1.1", features = ["fs"] }
 io-uring = "0.7.17"
 winfsp = { version = "0.13.2", default-features = false }
 windows = "0.61"

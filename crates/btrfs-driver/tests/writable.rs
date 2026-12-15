@@ -57,7 +57,10 @@ async fn concurrent_appends_use_the_committed_eof_and_keep_existing_handles() {
         mount.write(alias, WritePosition::Within(5), b"1234").await,
         Ok(2)
     );
-    assert_eq!(mount.set_len(file, 1 << 30).await, Err(WriteError::NoSpace));
+    assert_eq!(
+        mount.set_len(file, u64::MAX).await,
+        Err(WriteError::NoSpace)
+    );
     assert_eq!(mount.metadata(alias).await.unwrap().size, 7);
     mount.sync().await.unwrap();
     drop(mount);

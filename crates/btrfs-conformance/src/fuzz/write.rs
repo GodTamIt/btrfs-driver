@@ -7,6 +7,7 @@ use std::{
 
 use btrfs_conformance::Result;
 use btrfs_driver::{Error, InodeId, Transaction, Volume};
+use rustix::fs::{FallocateFlags, fallocate};
 
 use super::Rng;
 
@@ -18,6 +19,7 @@ pub(super) use namespace::run as run_namespace;
 enum Edit {
     Write { offset: u64, len: usize, seed: u64 },
     Truncate(u64),
+    Punch { offset: u64, len: u64 },
 }
 
 impl Edit {
@@ -34,14 +36,17 @@ impl Edit {
             131072,
             rng.0 % 131072,
         ]);
-        if rng.next().is_multiple_of(4) {
-            Self::Truncate(boundary)
-        } else {
-            Self::Write {
+        match rng.next() % 8 {
+            0 | 4 => Self::Truncate(boundary),
+            1 => Self::Punch {
+                offset: boundary,
+                len: rng.pick(&[1, 4095, 4096, 8193, 65536]),
+            },
+            _ => Self::Write {
                 offset: boundary,
                 len: rng.pick(&[0, 1, 37, 2048, 4095, 4096, 16385, 65537]),
                 seed: rng.next(),
-            }
+            },
         }
     }
 
@@ -61,6 +66,7 @@ impl Edit {
                 tx.write(id, offset, &Self::payload(len, seed)).await?
             }
             Self::Truncate(len) => tx.set_len(id, len).await?,
+            Self::Punch { offset, len } => tx.punch_hole(id, offset, len).await?,
         }
         Ok(())
     }
@@ -71,6 +77,12 @@ impl Edit {
                 file.write_all_at(&Self::payload(len, seed), offset)?
             }
             Self::Truncate(len) => file.set_len(len)?,
+            Self::Punch { offset, len } => fallocate(
+                file,
+                FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+                offset,
+                len,
+            )?,
         }
         Ok(())
     }

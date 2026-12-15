@@ -31,6 +31,8 @@ pub(super) struct Catalog {
     pub(super) checksums: BTreeMap<u64, Vec<u8>>,
     pub(super) allocation: Allocation,
     pub(super) separate_groups: bool,
+    /// Whether gaps need no explicit extent record.
+    pub(super) no_holes: bool,
 }
 
 impl Catalog {
@@ -256,6 +258,7 @@ impl Catalog {
             checksums,
             allocation: live,
             separate_groups,
+            no_holes: sb.incompat_flags.get() & IncompatFlags::NO_HOLES.bits() != 0,
         })
     }
 }

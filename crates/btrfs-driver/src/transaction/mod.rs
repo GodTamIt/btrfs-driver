@@ -12,6 +12,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt,
+    ops::Range,
     path::Path,
 };
 
@@ -111,6 +112,12 @@ pub struct Transaction {
     base: std::sync::Arc<Volume>,
     catalog: Catalog,
     edits: BTreeMap<u64, files::Edit>,
+}
+
+enum Change<'a> {
+    Write(Cow<'a, [u8]>),
+    Resize,
+    Punch,
 }
 
 impl Transaction {
@@ -246,8 +253,7 @@ impl Transaction {
             return Err(Error::Corrupt.into());
         }
         if left < right {
-            let from = (left - edit.range.start) as usize;
-            out[before..after].copy_from_slice(&edit.bytes[from..from + after - before]);
+            edit.read(left, &mut out[before..after]);
         }
         if after != len
             && self
@@ -279,66 +285,144 @@ impl Transaction {
         Ok(metadata)
     }
 
-    /// Merge touching or disjoint edits into one verified replacement window.
-    /// Do not disturb the previous overlay until all source reads succeed.
-    async fn stage(
-        &mut self,
-        id: InodeId,
-        start: u64,
-        end: u64,
-        input: Option<Cow<'_, [u8]>>,
-    ) -> Result<()> {
-        let truncate = input.is_none();
+    /// Plan the complete replacement before changing any staged bytes. A
+    /// truncation can retire a large suffix without allocating its contents.
+    async fn stage(&mut self, id: InodeId, mut at: Range<u64>, change: Change<'_>) -> Result<()> {
         let number = self.number(id)?;
         let meta = self.writable_file(id)?;
-        let size = if truncate { end } else { end.max(meta.size) };
+        let size = match change {
+            Change::Write(_) => at.end.max(meta.size),
+            Change::Resize => at.end,
+            Change::Punch => {
+                if !self.catalog.no_holes {
+                    return Err(WriteError::Unsupported);
+                }
+                at.end = at.end.min(meta.size);
+                if at.is_empty() {
+                    return Ok(());
+                }
+                meta.size
+            }
+        };
         if size > i64::MAX as u64 {
             return Err(WriteError::NoSpace);
         }
-        let mut range = start.min(meta.size)..if truncate { meta.size.max(end) } else { end };
+        let sector = self.base.data.store.sector;
         let previous = self.edits.get(&number);
-        if let Some(prior) = previous {
-            range.start = range.start.min(prior.range.start);
-            range.end = range.end.max(prior.range.end);
+        let end = if matches!(change, Change::Resize) {
+            meta.size.max(size)
+        } else {
+            at.end
+        };
+        let (mut edit, mut data) = self.catalog.replacement(
+            number,
+            at.start.min(meta.size)..end,
+            size,
+            sector,
+            previous,
+        )?;
+        let punch = matches!(change, Change::Punch).then_some(at.clone());
+        if let Some(hole) = &punch {
+            // Surviving edges are verified when staged. Verify the discarded
+            // sectors too, without reading across potentially enormous gaps.
+            let gap = files::discarded(hole, size, sector);
+            for run in &data {
+                if previous.is_some_and(|edit| edit.range.contains(&run.start)) {
+                    continue;
+                }
+                let mut pos = run.start.max(gap.start);
+                let end = run.end.min(gap.end);
+                while pos < end {
+                    let len = (end - pos).min(128 << 10) as usize;
+                    if self.base.read_bytes(id, pos, len).await?.len() != len {
+                        return Err(Error::Corrupt.into());
+                    }
+                    pos += len as u64;
+                }
+            }
         }
-        let mut edit =
-            self.catalog
-                .replacement(number, range, size, self.base.data.store.sector)?;
-        let len = usize::try_from(edit.range.end.min(size) - edit.range.start)
-            .map_err(|_| WriteError::NoSpace)?;
+        let mut input = match change {
+            Change::Write(bytes) => {
+                data.push(at.clone());
+                Some(bytes)
+            }
+            _ => None,
+        };
         let other: usize = self
             .edits
             .iter()
             .filter(|(n, _)| **n != number)
-            .map(|(_, e)| e.bytes.capacity())
+            .flat_map(|(_, edit)| edit.runs.values())
+            .map(Vec::capacity)
             .sum();
-        if len > LIMIT.saturating_sub(other) {
-            return Err(WriteError::NoSpace);
-        }
-        let expected = meta.size.saturating_sub(edit.range.start).min(len as u64) as usize;
-        let reuse = matches!(&input, Some(Cow::Owned(data)) if data.len() == len && data.capacity() <= LIMIT - other);
-        // Verify the old bytes even for a complete overwrite: a writable
-        // generation must not silently choose between divergent replicas.
-        let reserve = if reuse { expected } else { len };
-        edit.bytes
-            .try_reserve_exact(reserve)
-            .map_err(|_| WriteError::NoSpace)?;
-        edit.bytes.resize(reserve, 0);
-        if expected != 0
-            && self
-                .read(id, edit.range.start, &mut edit.bytes[..expected])
-                .await?
-                != expected
-        {
-            return Err(Error::Corrupt.into());
-        }
-        if let Some(input) = input {
-            if reuse {
-                edit.bytes = input.into_owned();
-            } else {
-                let from = (start - edit.range.start) as usize;
-                edit.bytes[from..from + input.len()].copy_from_slice(&input);
+        let mut available = LIMIT.saturating_sub(other);
+        for range in files::regions(data, size, sector, punch.clone()) {
+            let len = usize::try_from(range.end - range.start).map_err(|_| WriteError::NoSpace)?;
+            if len > available {
+                return Err(WriteError::NoSpace);
             }
+            let expected = meta.size.saturating_sub(range.start).min(len as u64) as usize;
+            let mut bytes = if range == at && input.is_some() && previous.is_none() {
+                // Even a complete overwrite must not mask a replica mismatch.
+                if expected != 0
+                    && self.base.read_bytes(id, range.start, expected).await?.len() != expected
+                {
+                    return Err(Error::Corrupt.into());
+                }
+                let bytes = input.take().ok_or(Error::Corrupt)?;
+                match bytes {
+                    Cow::Owned(v) if v.capacity() <= available => v,
+                    data => data.as_ref().to_vec(),
+                }
+            } else {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(len)
+                    .map_err(|_| WriteError::NoSpace)?;
+                bytes.resize(expected, 0);
+                if expected != 0 && self.read(id, range.start, &mut bytes).await? != expected {
+                    return Err(Error::Corrupt.into());
+                }
+                if let Some(data) = &input
+                    && range.contains(&at.start)
+                {
+                    let from = (at.start - range.start) as usize;
+                    let stop = from + data.len();
+                    if stop > len {
+                        return Err(Error::Corrupt.into());
+                    }
+                    if stop >= expected {
+                        bytes.resize(from, 0);
+                        bytes.extend_from_slice(data);
+                    } else {
+                        bytes[from..stop].copy_from_slice(data);
+                    }
+                    input = None;
+                }
+                bytes.resize(len, 0);
+                bytes
+            };
+            if let Some(hole) = &punch {
+                let from = hole.start.clamp(range.start, range.end) - range.start;
+                let to = hole.end.clamp(range.start, range.end) - range.start;
+                bytes[from as usize..to as usize].fill(0);
+            }
+            let charge = if size <= INLINE as u64 {
+                len as u64
+            } else {
+                (len as u64).next_multiple_of(sector)
+            };
+            edit.allocated = edit
+                .allocated
+                .checked_add(charge)
+                .ok_or(WriteError::NoSpace)?;
+            available = available
+                .checked_sub(bytes.capacity())
+                .ok_or(WriteError::NoSpace)?;
+            edit.runs.insert(range.start, bytes);
+        }
+        if input.is_some() {
+            return Err(Error::Corrupt.into());
         }
         self.check_items(
             edit.items()
@@ -372,7 +456,7 @@ impl Transaction {
         let end = offset
             .checked_add(bytes.len() as u64)
             .ok_or(WriteError::InvalidInput)?;
-        self.stage(id, offset, end, Some(bytes)).await
+        self.stage(id, offset..end, Change::Write(bytes)).await
     }
 
     /// Changes the file length. A subsequent extension reads as zeros, even
@@ -381,7 +465,22 @@ impl Transaction {
     /// # Errors
     /// See [`Self::write`].
     pub async fn set_len(&mut self, id: InodeId, len: u64) -> Result<()> {
-        self.stage(id, len, len, None).await
+        self.stage(id, len..len, Change::Resize).await
+    }
+
+    /// Clears the byte range without changing EOF. Fully covered sectors
+    /// become holes. Partial sectors keep their other bytes. A range starting
+    /// at or beyond EOF is a no-op.
+    ///
+    /// # Errors
+    /// Rejects an empty or overflowing range and filesystems without
+    /// `NO_HOLES`. See [`Self::write`] for file and staging restrictions.
+    pub async fn punch_hole(&mut self, id: InodeId, offset: u64, len: u64) -> Result<()> {
+        let end = offset
+            .checked_add(len)
+            .filter(|&end| end > offset)
+            .ok_or(WriteError::InvalidInput)?;
+        self.stage(id, offset..end, Change::Punch).await
     }
 
     /// Discards every reservation and staged edit without writing to the image.
