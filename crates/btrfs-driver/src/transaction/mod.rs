@@ -9,6 +9,7 @@ mod files;
 mod names;
 mod reflink;
 mod scrub;
+mod shared;
 mod subvolumes;
 mod trees;
 
@@ -95,7 +96,7 @@ pub(crate) struct HandleHistory {
 
 /// An exclusive, copy-on-write transaction on a complete set of disposable images.
 ///
-/// Use a clean, unmounted filesystem without shared metadata blocks or
+/// Use a clean, unmounted filesystem without shared internal nodes or
 /// shared or sliced preallocation. The selected root must be writable. Other
 /// subvolumes are validated but not selected for edits. The writer requires
 /// skinny metadata and an extent-based free space tree. Allocations use existing groups and require complete

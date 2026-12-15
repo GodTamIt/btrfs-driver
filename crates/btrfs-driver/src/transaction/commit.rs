@@ -264,7 +264,10 @@ impl Catalog {
             root.generation_v2 = generation.into();
             root.level = tree.level;
             root.bytes_used = ((reservations[&owner].len() * node) as u64).into();
-            if super::subvolumes::filesystem(owner) {
+            // Privatizing an unchanged snapshot is not a content change.
+            if owner == selected
+                || super::subvolumes::filesystem(owner) && root.otransid.get() == generation
+            {
                 root.ctransid = generation.into();
                 root.ctime = time;
             }
@@ -541,9 +544,29 @@ impl super::Transaction {
         if !History::agrees(&predicted, &catalog.primary) || old.root == sb.root {
             return Err(Error::Corrupt.into());
         }
-        // The old roots must still be valid: no later transaction could have
-        // reused their blocks between two superblock writes in this commit.
-        Box::pin(Catalog::load(previous, &old, store, FS_TREE_OBJECTID)).await?;
+        // A deleted-source snapshot proves inherited blocks against its own
+        // generation's extent tree. The new one may have retired all of them.
+        let old_records = leases
+            .iter()
+            .map(|(&id, device)| {
+                Ok((
+                    *store.storage.members.item(id)?,
+                    Box::new(device.clone()) as Box<dyn ReadDevice>,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let old_members = Members::from_items(&old, old_records)?;
+        let old_volume =
+            Box::pin(OpenOptions::new().assemble(old_members, old, ReadMode::RequireAgreement))
+                .await?;
+        Box::pin(Catalog::load(
+            previous,
+            &old,
+            &old_volume.data.store,
+            FS_TREE_OBJECTID,
+        ))
+        .await?;
+        drop(old_volume);
         super::ScrubReport::verify(&volume, &mut catalog).await?;
         let mut plan = Plan {
             members: leases.keys().copied().collect(),

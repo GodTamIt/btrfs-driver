@@ -55,7 +55,11 @@ struct Expected {
 
 enum Block {
     Node(Box<[KeyPointer]>),
-    Leaf { items: Box<[Item]>, body: Arc<[u8]> },
+    Leaf {
+        owner: u64,
+        items: Box<[Item]>,
+        body: Arc<[u8]>,
+    },
 }
 
 /// A lookup pins the verified leaf's packed bytes, even after eviction, but
@@ -182,6 +186,7 @@ impl Expected {
                 item.offset = (item.offset.get() - end as u32).into();
             }
             Ok(Block::Leaf {
+                owner,
                 items: items.into_boxed_slice(),
                 body: body[end..].into(),
             })
@@ -428,12 +433,25 @@ impl OriginalLeaf {
         order(self.pointer.key)
     }
 
+    /// The on-disk owner can be an ancestor, not the tree we walked. Use
+    /// the actual inclusive key bounds, not the parent's separator interval.
+    pub(crate) fn identity(&self) -> Result<(u64, Order, Order)> {
+        let Block::Leaf { owner, items, .. } = &*self.block else {
+            return Err(Error::Corrupt);
+        };
+        Ok((
+            *owner,
+            self.first(),
+            order(items.last().ok_or(Error::Corrupt)?.key),
+        ))
+    }
+
     /// Compares a complete proposed replacement, including item order.
     pub(crate) fn matches<'a>(
         &self,
         proposed: impl Iterator<Item = (&'a Order, &'a Vec<u8>)>,
     ) -> bool {
-        let Block::Leaf { items, body } = &*self.block else {
+        let Block::Leaf { items, body, .. } = &*self.block else {
             return false;
         };
         items
@@ -586,7 +604,7 @@ impl Tree {
                         pending.push((expected.child(pointers, i), Some(pointer)));
                     }
                 }
-                Block::Leaf { items, body } => {
+                Block::Leaf { items, body, .. } => {
                     for item in items {
                         visit(order(item.key), &body[payload_range(item)])?;
                     }
@@ -628,7 +646,7 @@ impl Tree {
                     }
                     expected = expected.child(pointers, limit - 1);
                 }
-                Block::Leaf { items, body } => {
+                Block::Leaf { items, body, .. } => {
                     let limit = items.partition_point(|i| order(i.key) <= key);
                     return Ok(items[..limit].last().map(|item| {
                         let payload = Payload {
@@ -698,7 +716,7 @@ impl Tree {
                     }
                 }
             }
-            Block::Leaf { items, body } => {
+            Block::Leaf { items, body, .. } => {
                 let limit = items.partition_point(|i| order(i.key) <= end);
                 let first = items.partition_point(|i| order(i.key) < start);
                 for item in &items[first..limit] {

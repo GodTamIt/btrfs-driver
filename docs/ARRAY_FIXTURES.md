@@ -134,5 +134,5 @@ reads from each redundant member in turn and all pairs of RAID6 members
 without changing the images:
 
 ```sh
-BTRFS_ARRAYS="$scratch/all" cargo test --locked -p btrfs-driver --test arrays -- --ignored
+BTRFS_ARRAYS="$scratch/all" cargo test --locked -p btrfs-driver --test arrays --test write_rejection -- --ignored
 ```

@@ -118,12 +118,21 @@ if [ "$profile" = fuse-subvolume ]; then
     btrfs subvolume create /mnt/source
     yes 'snapshot bytes' | head -c 131072 > /original
     cp /original /mnt/source/data
+    mkdir /mnt/source/files
+    for i in $(seq 1 48); do
+        printf '%01200d' "$i" > "/mnt/source/files/$i"
+    done
+    cp /original /mnt/source/other
     btrfs subvolume snapshot -r /mnt/source /mnt/protected
     btrfs subvolume snapshot /mnt/source /mnt/branch
+    # Force a COW of the leaf holding the source's file extent item.
+    dd if=/original of=/mnt/source/data bs=131072 conv=notrunc,fsync
     branch=$(btrfs inspect-internal rootid /mnt/branch)
     protected=$(btrfs inspect-internal rootid /mnt/protected)
     btrfs subvolume set-default "$branch" /mnt
     umount /mnt
+    btrfs inspect-internal dump-tree -t extent /dev/vda > /before
+    grep 'shared data backref parent' /before
     if btrfs-fuse --write /dev/vda /mnt "$protected"; then exit 1; fi
     start_fuse /dev/vda
     cmp /original /mnt/data
@@ -144,6 +153,9 @@ if [ "$profile" = fuse-subvolume ]; then
     btrfs inspect-internal dump-tree -t 5 /dev/vda > /tree
     grep '^node .* level 2 ' /tree
     mount -t btrfs -o nodiscard,noatime,subvolid=5 /dev/vda /mnt
+    cmp /original /mnt/protected/other
+    cmp /original /mnt/branch/other
+    cmp /original /mnt/source/other
     [ "$(cat /mnt/deep/170)" = changed ]
     [ "$(cat /mnt/deep/320)" = "$(printf '%01800d' 320)" ]
     [ ! -e /mnt/rust ]

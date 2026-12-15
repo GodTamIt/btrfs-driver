@@ -106,7 +106,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Extended attributes            | 🟡     | Read, set and remove binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes).            |
 | Permissions and ACLs           | 🟡     | Edit access and default ACLs offline and through FUSE. Inherit default ACLs at creation. Credential or SID enforcement is read-only.                        |
 | Subvolumes                     | 🟡     | Select and move roots via Rust or FUSE. [Create, delete and change defaults or read-only flags](docs/TRANSACTIONS.md#subvolumes-and-snapshots) via Rust.                          |
-| Snapshots                      | 🟡     | Create read-only and writable snapshots with private metadata and shared data. Read deleted-source trees and nested stubs. No shared metadata writes.             |
+| Snapshots                      | 🟡     | Create snapshots and edit writable branches with shared leaves, including deleted-source snapshots. No shared internal-node writes.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Grow and shrink multilevel trees. Retain unchanged filesystem and checksum leaves.                                         |
 | Mounted writes                 | 🟡     | File and directory creation, rename and removal on all adapters, with host-specific restrictions. One commit per mutation; 8 MiB staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No cross-root moves.                    |

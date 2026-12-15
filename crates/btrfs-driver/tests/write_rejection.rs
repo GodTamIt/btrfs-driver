@@ -4,8 +4,9 @@
 use std::{fs::File, os::unix::fs::FileExt, process::Command};
 
 use btrfs_diskformat::{
-    AllocationType, ChunkDynamic, Header, InodeItem, Item, Key, KeyType, RootItem, SuperBlock,
-    constants::{CSUM_SIZE, FS_TREE_OBJECTID, PRIMARY_SUPERBLOCK_ADDR},
+    AllocationType, ChunkDynamic, ExtentInlineRefHeader, ExtentInlineRefType, ExtentItem, Header,
+    InodeItem, Item, Key, KeyType, RootItem, SharedDataRef, SuperBlock,
+    constants::{CSUM_SIZE, EXTENT_TREE_OBJECTID, FS_TREE_OBJECTID, PRIMARY_SUPERBLOCK_ADDR},
 };
 use btrfs_driver::{Error, SuperblockLocation, Transaction, WriteError};
 use crc::{CRC_32_ISCSI, Crc};
@@ -76,6 +77,10 @@ impl Image {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        Self::load(file).await
+    }
+
+    async fn load(file: NamedTempFile) -> Self {
         Transaction::open_image(file.path()).await.unwrap().abort();
 
         let bytes = read(
@@ -109,8 +114,13 @@ impl Image {
             file.write_all_at(&leaf, offset).unwrap();
         }
 
-        let leaves = self.chunks.into_iter().chain(self.roots);
-        let before: Vec<_> = SuperblockLocation::candidates(CAPACITY)
+        let capacity = file.metadata().unwrap().len();
+        let leaves = self
+            .chunks
+            .into_iter()
+            .chain(self.roots)
+            .chain(offsets.iter().copied());
+        let before: Vec<_> = SuperblockLocation::candidates(capacity)
             .map(|sb| (sb.byte_offset(), SuperblockLocation::BYTE_LEN))
             .chain(leaves.map(|at| (at, NODE)))
             .map(|(at, len)| (at, read(file, at, len)))
@@ -123,13 +133,64 @@ impl Image {
             ),
             "unexpected result: {error:?}"
         );
-        assert_eq!(file.metadata().unwrap().len(), CAPACITY);
+        assert_eq!(file.metadata().unwrap().len(), capacity);
         for (at, bytes) in before {
             assert!(
                 read(file, at, bytes.len()) == bytes,
                 "metadata changed at {at}"
             );
         }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the Linux snapshot image in BTRFS_ARRAYS"]
+async fn snapshot_privatization_rejects_misdirected_leaf_and_data_references() {
+    let dir = std::path::PathBuf::from(std::env::var_os("BTRFS_ARRAYS").unwrap());
+    for data in [true, false] {
+        let file = NamedTempFile::new().unwrap();
+        std::fs::copy(dir.join("snapshot.img"), file.path()).unwrap();
+        let image = Image::load(file).await;
+        let file = image.file.as_file();
+        let mut roots = read(file, image.roots[0], NODE);
+        let (_, bytes) = item(&mut roots, |key, _| {
+            key.objectid.get() == EXTENT_TREE_OBJECTID && key.key_type == KeyType::RootItem as u8
+        });
+        let extent = RootItem::read_from_bytes(bytes).unwrap();
+        let mut chunks = read(file, image.chunks[0], NODE);
+        let (key, metadata) = chunk(&mut chunks, AllocationType::METADATA);
+        let addresses = copies(extent.bytenr.get(), key, metadata);
+        image
+            .reject(&addresses, |leaf| {
+                let kind = if data {
+                    KeyType::ExtentItem
+                } else {
+                    KeyType::MetadataItem
+                };
+                let (_, bytes) = item(leaf, |key, bytes| {
+                    key.key_type == kind as u8
+                        && ExtentItem::read_from_prefix(bytes).unwrap().0.refs.get() > 1
+                });
+                let at = bytes.len()
+                    - size_of::<ExtentInlineRefHeader>()
+                    - if data { size_of::<SharedDataRef>() } else { 0 };
+                let (reference, _) =
+                    ExtentInlineRefHeader::try_mut_from_prefix(&mut bytes[at..]).unwrap();
+                if data {
+                    assert!(matches!(
+                        reference.ref_type,
+                        ExtentInlineRefType::SharedDataRef
+                    ));
+                    reference.offset = (reference.offset.get() + NODE as u64).into();
+                } else {
+                    assert!(matches!(
+                        reference.ref_type,
+                        ExtentInlineRefType::TreeBlockRef
+                    ));
+                    reference.offset = 512.into();
+                }
+            })
+            .await;
     }
 }
 

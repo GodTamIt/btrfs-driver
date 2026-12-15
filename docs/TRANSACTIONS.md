@@ -118,8 +118,15 @@ to other roots. Nested roots become empty stubs. Commit pending file data
 and removals before snapshotting the selected tree. The source cannot
 contain unwritten reservations. New trees have a separate 8 MiB staging
 budget for serialized items and require fewer than 256 existing roots.
-The writer does not edit filesystems with shared metadata blocks, including
-many Linux-created snapshots. These management operations are Rust APIs,
+
+When Linux snapshots share leaves, the first mutation repacks the affected
+trees into private metadata blocks. It checks the physical leaf and data
+references first, including parent-address references left by a deleted
+source. This may require extra metadata space even for a small edit. An
+unchanged read-only sibling retains its contents, UUID and change time.
+Shared internal nodes and keyed backreferences remain unsupported.
+
+These management operations are Rust APIs,
 not Linux Btrfs ioctls on the FUSE mount.
 
 ## Edit a file
@@ -275,7 +282,7 @@ applies the caller's umask only when there is no template.
 
 - Supply a device or image exactly the size of the formatted member, with at
   least two matching valid superblocks. A pending log prevents opening.
-- Use clean filesystem trees without quotas, shared metadata blocks,
+- Use clean filesystem trees without quotas, shared internal nodes,
   received roots or relocation in progress. Require skinny
   metadata and an extent-based valid free space tree. Use existing SINGLE,
   DUP, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, RAID5 or RAID6 chunks. System,

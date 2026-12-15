@@ -1,4 +1,4 @@
-//! Reads committed images produced by `scripts/array-fixtures.sh`.
+//! Read committed images from `scripts/array-fixtures.sh` and edit private copies.
 
 use std::{env, path::PathBuf};
 
@@ -147,6 +147,75 @@ fn assembly_rejects_missing_duplicate_and_unrelated_members() {
                 OpenOptions::new().open_paths([&first, &other]).await,
                 Err(Error::Corrupt)
             ));
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux snapshot and deleted-source images in BTRFS_ARRAYS"]
+fn editing_shared_leaves_keeps_sibling_snapshots_and_their_data_intact() {
+    use std::{fs::File, os::unix::fs::FileExt};
+
+    use btrfs_driver::{Mount, SuperblockLocation};
+    block_on(async {
+        for profile in ["snapshot", "deleted"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("private.img");
+            std::fs::copy(image(profile), &path).unwrap();
+            let disk = File::options().read(true).write(true).open(&path).unwrap();
+            let mirror = SuperblockLocation::candidates(disk.metadata().unwrap().len())
+                .nth(1)
+                .unwrap()
+                .byte_offset();
+            let mut previous = [0; SuperblockLocation::BYTE_LEN];
+            disk.read_exact_at(&mut previous, mirror).unwrap();
+            let opts = OpenOptions::new().subvolume(259);
+            let mut tx = opts
+                .clone()
+                .open_transaction(&path)
+                .await
+                .unwrap_or_else(|e| panic!("{profile}: {e}"));
+            let root = tx.base().root();
+            let files = tx.lookup(root, b"files").unwrap();
+            let file = tx.lookup(files, b"511").unwrap();
+            let data = tx.lookup(root, b"payload.bin").unwrap();
+            tx.write(file, 0, b"from rust").await.unwrap();
+            tx.write(data, 4094, b"fork").await.unwrap();
+            let generation = tx.commit().await.unwrap();
+            // Recovery of a deleted-source snapshot needs the old extent tree
+            // to prove ownership of leaves no longer in the new generation.
+            disk.write_all_at(&previous, mirror).unwrap();
+            assert_eq!(Mount::repair_mirrors(&path).await.unwrap(), generation);
+            let result = std::process::Command::new("btrfs")
+                .args(["check", "--readonly", "--check-data-csum"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{profile}: {}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            opts.open_transaction(&path).await.unwrap().abort();
+            let volume = Volume::open_image(&path).await.unwrap();
+            for name in [b"ro".as_slice(), b"rw", b"source"] {
+                if profile == "deleted" && name == b"source" {
+                    continue;
+                }
+                let parent = volume.lookup(volume.root(), name).await.unwrap();
+                let files = volume.lookup(parent, b"files").await.unwrap();
+                let mut expected = payload();
+                let small = if name == b"rw" {
+                    expected[4094..4098].copy_from_slice(b"fork");
+                    b"from rust"
+                } else {
+                    b"file 511\n"
+                };
+                assert_eq!(contents(&volume, files, b"511").await, small);
+                assert!(contents(&volume, parent, b"payload.bin").await == expected);
+            }
         }
     });
 }

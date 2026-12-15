@@ -164,6 +164,7 @@ impl Catalog {
         let mut keys = BTreeMap::new();
         let mut pinned = BTreeMap::<u64, Vec<Order>>::new();
         let mut fs_blocks = 0usize;
+        let mut uses = super::shared::Leaves::default();
         for &(owner, kind, offset) in roots.keys() {
             if kind != KeyType::RootItem as u8 {
                 let supported = match KeyType::try_from(kind) {
@@ -221,11 +222,13 @@ impl Catalog {
                 return Err(WriteError::Unsupported);
             }
             let retain = owner == selected || owner == CSUM_TREE_OBJECTID;
-            let (records, Inventory { blocks, leaves }) = items(&tree, store, retain).await?;
+            let (records, Inventory { blocks, leaves }) =
+                items(&tree, store, retain || filesystem(owner)).await?;
             if item.bytes_used.get() != node * blocks.len() as u64 {
                 return Err(WriteError::Unsupported);
             }
             if filesystem(owner) {
+                uses.record(owner, &leaves)?;
                 fs_blocks += blocks.len();
                 if fs_blocks > super::subvolumes::MAX_FS_BLOCKS {
                     return Err(WriteError::Unsupported);
@@ -234,9 +237,12 @@ impl Catalog {
             for (addr, generation, level) in blocks {
                 let key = (addr.0, KeyType::MetadataItem as u8, u64::from(level));
                 if live.extents.contains_key(&key) {
-                    return Err(WriteError::Unsupported);
+                    if level != 0 || !uses.shared(addr, owner) {
+                        return Err(WriteError::Unsupported);
+                    }
+                } else {
+                    live.metadata(addr, owner, generation, level)?;
                 }
-                live.metadata(addr, owner, generation, level)?;
                 if mutable {
                     retired.push(key);
                 } else if filesystem(owner) || owner == UUID_TREE_OBJECTID {
@@ -276,6 +282,10 @@ impl Catalog {
         }
         let no_holes = sb.incompat_flags.get() & IncompatFlags::NO_HOLES.bits() != 0;
         let checksums = Self::verify_data(&filesystems, sums, &mut live, store, no_holes)?;
+        let rewrite = uses.verify(&filesystems, &live, &mut extents)?;
+        if rewrite.contains(&selected) {
+            original.insert(selected, Vec::new());
+        }
         let mut files = filesystems.remove(&selected).ok_or(Error::NotFound)?;
         let mut names = Names::load(selected, &mut files, sb.generation.get(), &roots)?;
         let attr_bytes = Self::verify_attributes(&files)?;
@@ -283,7 +293,10 @@ impl Catalog {
         for (owner, mut files) in filesystems {
             Self::verify_attributes(&files)?;
             let names = Names::load(owner, &mut files, sb.generation.get(), &roots)?;
-            let blocks = pinned.remove(&owner).ok_or(Error::Corrupt)?;
+            let mut blocks = pinned.remove(&owner).ok_or(Error::Corrupt)?;
+            if rewrite.contains(&owner) {
+                retired.append(&mut blocks);
+            }
             others.insert(
                 owner,
                 Branch {
@@ -338,6 +351,10 @@ impl Catalog {
             if kind == KeyType::MetadataItem as u8 {
                 parity_metadata.include(&store.storage, Logical(address), node, store.sector)?;
             }
+        }
+        if !rewrite.is_empty() {
+            retired.sort_unstable();
+            retired.dedup();
         }
         for key in retired {
             live.extents.remove(&key).ok_or(Error::Corrupt)?;
