@@ -27,10 +27,8 @@ impl Members {
     ) -> Result<(Self, SuperBlock, Vec<DeviceId>)> {
         let mut order = Vec::with_capacity(devices.len());
         let count = devices.len() as u64;
-        let mut members = BTreeMap::new();
-        let mut uuids = HashSet::new();
-        let mut total = 0_u64;
         let mut selected = None;
+        let mut records = Vec::with_capacity(devices.len());
         for device in devices {
             let sb = superblock::select(&*device).await?;
             if sb.num_devices.get() != count {
@@ -58,8 +56,29 @@ impl Members {
             {
                 return Err(Error::Corrupt);
             }
-            let item = sb.dev_item;
-            order.push(DeviceId(item.devid.get()));
+            order.push(DeviceId(sb.dev_item.devid.get()));
+            records.push((sb.dev_item, device));
+        }
+        let sb = selected.ok_or(Error::NotFound)?;
+        Ok((Self::from_items(&sb, records)?, sb, order))
+    }
+
+    /// Attaches one validated device record per lease. The caller must first
+    /// establish a common generation or a recoverable publication prefix.
+    pub(crate) fn from_items(
+        sb: &SuperBlock,
+        records: Vec<(DevItem, Box<dyn ReadDevice>)>,
+    ) -> Result<Self> {
+        if records.len() as u64 != sb.num_devices.get() {
+            return Err(Error::Unsupported);
+        }
+        let mut members = BTreeMap::new();
+        let mut uuids = HashSet::new();
+        let mut total = 0_u64;
+        for (item, device) in records {
+            if item.fsid != sb.fsid {
+                return Err(Error::Corrupt);
+            }
             total = total
                 .checked_add(item.total_bytes.get())
                 .ok_or(Error::Corrupt)?;
@@ -71,11 +90,10 @@ impl Members {
                 return Err(Error::Corrupt);
             }
         }
-        let sb = selected.ok_or(Error::NotFound)?;
         if sb.total_bytes.get() != total {
             return Err(Error::Corrupt);
         }
-        Ok((Self(members), sb, order))
+        Ok(Self(members))
     }
 
     /// Returns the number of independently identified members.

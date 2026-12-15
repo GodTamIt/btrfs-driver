@@ -179,6 +179,56 @@ async fn incomplete_duplicate_and_divergent_sets_never_publish() {
     assert_eq!(mirrors(&paths), torn);
 }
 
+#[tokio::test]
+async fn recovery_accepts_only_complete_prefixes_in_device_and_mirror_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = format(dir.path(), "raid1c3", 3);
+    let before = mirrors(&paths);
+    let mut tx = Transaction::open_images(paths.iter().rev()).await.unwrap();
+    let file = tx
+        .create_file(tx.base().root(), b"recover", 1, 1, 0o600)
+        .await
+        .unwrap();
+    tx.set_label("after").unwrap();
+    tx.write(file, 0, &[0x55; 8192]).await.unwrap();
+    let generation = tx.commit().await.unwrap();
+    let after = mirrors(&paths);
+    let restore = |index: usize, bytes: &[u8]| {
+        let member = index / 2;
+        let offset = SuperblockLocation::candidates(256 << 20)
+            .nth(index % 2)
+            .unwrap()
+            .byte_offset();
+        File::options()
+            .write(true)
+            .open(&paths[member])
+            .unwrap()
+            .write_all_at(bytes, offset)
+            .unwrap();
+    };
+    // mirrors() is device-major. Publication updates all primaries before
+    // any secondary and uses ascending device IDs at each location.
+    let order = [0, 2, 4, 1, 3, 5];
+    for cut in 1..order.len() {
+        for &index in &order[cut..] {
+            restore(index, &before[index]);
+        }
+        assert!(Transaction::open_images(&paths).await.is_err());
+        assert_eq!(
+            Mount::repair_paths(paths.iter().rev()).await.unwrap(),
+            generation
+        );
+        assert_eq!(mirrors(&paths), after);
+    }
+    // Every member independently has a new primary, but the secondaries are
+    // out of order. A per-member recovery would silently accept this layout.
+    restore(1, &before[1]);
+    let invalid = mirrors(&paths);
+    assert!(Mount::repair_paths(&paths).await.is_err());
+    assert!(Mount::repair_paths(&paths[..2]).await.is_err());
+    assert_eq!(mirrors(&paths), invalid);
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Event {
     Write(usize, u64),
@@ -287,6 +337,10 @@ async fn every_member_flushes_before_the_first_root_and_partial_publication_fenc
             assert_eq!(mount.metadata(mount.root()).await, Err(Error::Io));
             drop(mount);
             assert!(Transaction::open_images(&paths).await.is_err());
+            let generation = Mount::repair_paths(paths.iter().rev()).await.unwrap();
+            assert_eq!(Mount::repair_paths(&paths).await.unwrap(), generation);
+            let tx = Transaction::open_images(&paths).await.unwrap();
+            assert!(tx.lookup(tx.base().root(), b"new").is_ok());
         }
     }
 }

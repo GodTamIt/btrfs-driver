@@ -52,6 +52,19 @@ impl Plan {
         Ok(())
     }
 
+    /// Encodes a member's own device record even when the common generation
+    /// was obtained from a different member.
+    fn superblock(&mut self, store: &Store, primary: &[u8], at: Physical) -> Result<()> {
+        let mut bytes = primary.to_vec();
+        let copy = SuperBlock::try_mut_from_bytes(&mut bytes).map_err(|_| Error::Corrupt)?;
+        copy.bytenr = at.offset.into();
+        copy.dev_item = *store.storage.members.item(at.device)?;
+        let (csum, body) = bytes.split_at_mut(CSUM_SIZE);
+        csum.copy_from_slice(&store.checksum.digest(body));
+        self.superblocks.push((at, bytes));
+        Ok(())
+    }
+
     /// Flushes new blocks, then publishes each superblock independently.
     pub(super) fn publish(&self, target: &mut dyn PublicationTarget) -> Result<u64> {
         for (at, bytes) in &self.blocks {
@@ -244,15 +257,14 @@ impl Catalog {
         for (device, item) in store.storage.members.items() {
             plan.members.push(device);
             for location in SuperblockLocation::candidates(item.total_bytes.get()) {
-                let offset = location.byte_offset();
-                let mut bytes = self.primary.clone();
-                let copy =
-                    SuperBlock::try_mut_from_bytes(&mut bytes).map_err(|_| Error::Corrupt)?;
-                copy.bytenr = offset.into();
-                copy.dev_item = *item;
-                let (csum, body) = bytes.split_at_mut(CSUM_SIZE);
-                csum.copy_from_slice(&store.checksum.digest(body));
-                plan.superblocks.push((Physical { device, offset }, bytes));
+                plan.superblock(
+                    store,
+                    &self.primary,
+                    Physical {
+                        device,
+                        offset: location.byte_offset(),
+                    },
+                )?;
             }
         }
         plan.superblocks
@@ -339,6 +351,82 @@ fn backup(sb: &SuperBlock, roots: &Records) -> Result<RootBackup> {
     })
 }
 
+/// An interrupted publication has one prefix of durable new copies in
+/// (mirror location, device ID) order. Never choose by majority.
+#[derive(Default)]
+struct History {
+    generations: BTreeMap<u64, Vec<u8>>,
+    copies: BTreeMap<(u64, DeviceId), u64>,
+}
+
+impl History {
+    // Each member's device record is separately bound to its lease by
+    // Catalog::mirrors and checked against the device and chunk trees.
+    fn agrees(left: &[u8], right: &[u8]) -> bool {
+        let start = std::mem::offset_of!(SuperBlock, flags);
+        let device = std::mem::offset_of!(SuperBlock, dev_item);
+        let end = device + size_of::<btrfs_diskformat::DevItem>();
+        left[start..device] == right[start..device] && left[end..] == right[end..]
+    }
+
+    fn record(&mut self, bytes: Vec<u8>) -> Result<()> {
+        let sb = SuperBlock::try_read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
+        if let Some(other) = self.generations.get(&sb.generation.get()) {
+            if !Self::agrees(other, &bytes) {
+                return Err(Error::Corrupt.into());
+            }
+        } else {
+            if self.generations.len() >= 2 {
+                return Err(Error::Corrupt.into());
+            }
+            self.generations.insert(sb.generation.get(), bytes);
+        }
+        Ok(())
+    }
+
+    fn observe(&mut self, sb: &SuperBlock, primary: Vec<u8>, stale: Vec<Vec<u8>>) -> Result<()> {
+        let id = DeviceId(sb.dev_item.devid.get());
+        let size = sb.dev_item.total_bytes.get();
+        let current = SuperblockLocation::candidates(size)
+            .count()
+            .checked_sub(stale.len())
+            .ok_or(Error::Corrupt)?;
+        for (index, location) in SuperblockLocation::candidates(size).enumerate() {
+            let generation = sb
+                .generation
+                .get()
+                .checked_sub(u64::from(index >= current))
+                .ok_or(Error::Corrupt)?;
+            if self
+                .copies
+                .insert((location.byte_offset(), id), generation)
+                .is_some()
+            {
+                return Err(Error::Corrupt.into());
+            }
+        }
+        self.record(primary)?;
+        if let Some(bytes) = stale.into_iter().next() {
+            self.record(bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the exact suffix that can be published without changing a
+    /// current superblock. A torn or out-of-order history is not repairable.
+    fn stale(&self, generation: u64) -> Result<Vec<Physical>> {
+        let mut stale = Vec::new();
+        for (&(offset, device), &seen) in &self.copies {
+            if seen.checked_add(1) == Some(generation) {
+                stale.push(Physical { device, offset });
+            } else if seen != generation || !stale.is_empty() {
+                return Err(Error::Corrupt.into());
+            }
+        }
+        Ok(stale)
+    }
+}
+
 impl super::Transaction {
     /// Returns the staged filesystem label, or the original display label.
     pub fn label(&self) -> &str {
@@ -366,21 +454,33 @@ impl super::Transaction {
     }
 
     /// Checks both generations and all current data before rewriting any
-    /// stale mirror. Never touch the primary or repair an ambiguous history.
-    pub(crate) async fn repair(device: crate::device::ExclusiveDevice) -> Result<u64> {
-        use crate::{OpenOptions, members::Members, storage::ReadMode};
+    /// stale copy. A stale member may still have its previous primary.
+    pub(crate) async fn repair(devices: Vec<ExclusiveDevice>) -> Result<u64> {
+        use crate::{OpenOptions, ReadDevice, members::Members, storage::ReadMode};
 
-        let (members, sb) = Members::assemble(vec![Box::new(device.clone())]).await?;
-        let (primary, stale) = Catalog::mirrors(&device, &sb).await?;
+        let mut history = History::default();
+        let mut leases = BTreeMap::new();
+        let mut records = Vec::with_capacity(devices.len());
+        for device in devices {
+            let sb = crate::superblock::select(&device).await?;
+            let (primary, stale) = Catalog::mirrors(&device, &sb).await?;
+            history.observe(&sb, primary, stale)?;
+            records.push((sb.dev_item, Box::new(device.clone()) as Box<dyn ReadDevice>));
+            leases.insert(DeviceId(sb.dev_item.devid.get()), device);
+        }
+        let (generation, primary) = history.generations.pop_last().ok_or(Error::NotFound)?;
+        let stale = history.stale(generation)?;
+        let sb = SuperBlock::try_read_from_bytes(&primary).map_err(|_| Error::Corrupt)?;
+        let members = Members::from_items(&sb, records)?;
         let volume = OpenOptions::new()
             .assemble(members, sb, ReadMode::RequireAgreement)
             .await?;
         let store = &volume.data.store;
         let catalog = Box::pin(Catalog::load(primary, &sb, store)).await?;
-        let Some(previous) = stale.first() else {
-            return Ok(sb.generation.get());
+        let Some((_, previous)) = history.generations.pop_last() else {
+            return Ok(generation);
         };
-        let old = SuperBlock::try_read_from_bytes(previous).map_err(|_| Error::Corrupt)?;
+        let old = SuperBlock::try_read_from_bytes(&previous).map_err(|_| Error::Corrupt)?;
         let mut predicted = previous.clone();
         advance(
             &mut predicted,
@@ -392,45 +492,25 @@ impl super::Transaction {
             // field: changed labels require valid UTF-8 and zero padding.
             (old.label != sb.label).then_some(volume.label()),
         )?;
-        let start = std::mem::offset_of!(SuperBlock, flags);
-        if predicted[start..] != catalog.primary[start..] || old.root == sb.root {
+        if !History::agrees(&predicted, &catalog.primary) || old.root == sb.root {
             return Err(Error::Corrupt.into());
         }
         // The old roots must still be valid: no later transaction could have
         // reused their blocks between two superblock writes in this commit.
-        Box::pin(Catalog::load(previous.clone(), &old, store)).await?;
-        let mut sector = vec![0; store.sector as usize];
-        for (address, checksum) in catalog.checksums.sectors() {
-            store
-                .storage
-                .read(address, AllocationType::DATA, &mut sector, |bytes| {
-                    store.checksum.matches(bytes, checksum).then_some(())
-                })
-                .await?;
-        }
-        let id = DeviceId(sb.dev_item.devid.get());
+        Box::pin(Catalog::load(previous, &old, store)).await?;
+        catalog.checksums.verify(&volume.data).await?;
         let mut plan = Plan {
-            members: vec![id],
-            generation: sb.generation.get(),
+            members: leases.keys().copied().collect(),
+            generation,
             ..Plan::default()
         };
-        for mut bytes in stale {
-            let offset = SuperBlock::try_read_from_bytes(&bytes)
-                .map_err(|_| Error::Corrupt)?
-                .bytenr
-                .get();
-            bytes[start..].copy_from_slice(&catalog.primary[start..]);
-            let (sum, body) = bytes.split_at_mut(CSUM_SIZE);
-            sum.copy_from_slice(&store.checksum.digest(body));
-            plan.superblocks
-                .push((Physical { device: id, offset }, bytes));
+        for at in stale {
+            plan.superblock(store, &catalog.primary, at)?;
         }
         drop(volume);
-        ExclusiveDevice::publish(BTreeMap::from([(id, device)]), move |target| {
-            plan.publish(target)
-        })
-        .await
-        .map_err(|_| WriteError::Indeterminate)?
+        ExclusiveDevice::publish(leases, move |target| plan.publish(target))
+            .await
+            .map_err(|_| WriteError::Indeterminate)?
     }
 }
 

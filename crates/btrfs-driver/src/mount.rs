@@ -213,8 +213,23 @@ impl Mount {
     /// history cannot be verified. Treat interruption during publication as
     /// indeterminate. Normal writable opens never perform this operation.
     pub async fn repair_mirrors(path: impl AsRef<Path>) -> std::result::Result<u64, MountError> {
-        let device = ExclusiveDevice::mount(path.as_ref()).await?;
-        Transaction::repair(device)
+        Self::repair_paths([path]).await
+    }
+
+    /// Finishes an interrupted publication on a complete set. The newest
+    /// superblocks must form a prefix in (copy offset, device ID) order,
+    /// followed only by valid copies from the immediately preceding generation.
+    /// The operation never rolls back or elects a history by majority.
+    ///
+    /// # Errors
+    /// See [`Self::repair_mirrors`]. Missing or reordered members of the
+    /// publication sequence, unverifiable roots and inconsistent data are
+    /// rejected before any repair. Input paths may be in any order.
+    pub async fn repair_paths(
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> std::result::Result<u64, MountError> {
+        let devices = ExclusiveDevice::mount_paths(paths).await?;
+        Transaction::repair(devices)
             .await
             .map_err(MountError::Filesystem)
     }

@@ -148,11 +148,6 @@ impl ExclusiveDevice {
         })
     }
 
-    /// Opens only the explicitly requested path. Never scans or dismounts a device.
-    pub(crate) async fn mount(path: &Path) -> std::result::Result<Self, crate::MountError> {
-        Self::mount_with(path, FilePool::new()?).await
-    }
-
     /// Acquires all leases without scanning or retaining a partial set on error.
     pub(crate) async fn mount_paths(
         paths: impl IntoIterator<Item = impl AsRef<Path>>,

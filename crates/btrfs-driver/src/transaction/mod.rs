@@ -168,12 +168,7 @@ impl Transaction {
         if tx.devices.len() > 1 {
             // Identical roots and allocation maps can occur in two forks of
             // one image. A member holding only data could belong to either.
-            let store = &tx.base.data.store;
-            let mut window = vec![0; 128 << 10];
-            for (addr, sums) in tx.catalog.checksums.windows() {
-                let len = sums.len() / store.checksum.width() * store.sector as usize;
-                tx.base.data.read(addr, &mut window[..len]).await?;
-            }
+            tx.catalog.checksums.verify(&tx.base.data).await?;
         }
         Ok(tx)
     }

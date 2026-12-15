@@ -108,13 +108,14 @@ impl Checksums {
         })
     }
 
-    /// Enumerates individual digests for mirror recovery without unpacking them.
-    pub(super) fn sectors(&self) -> impl Iterator<Item = (Logical, &[u8])> {
-        self.runs.iter().flat_map(move |(&addr, run)| {
-            run.chunks_exact(self.algorithm.width())
-                .enumerate()
-                .map(move |(index, sum)| (Logical(addr.0 + index as u64 * self.sector), sum))
-        })
+    /// Checks all live stored bytes with the writer's replica agreement policy.
+    pub(super) async fn verify(&self, data: &crate::file::Data) -> Result<()> {
+        let mut window = vec![0; 128 << 10];
+        for (addr, sums) in self.windows() {
+            let len = sums.len() / self.algorithm.width() * self.sector as usize;
+            data.read(addr, &mut window[..len]).await?;
+        }
+        Ok(())
     }
 
     /// Merges adjacent runs up to the leaf payload limit, splitting only at

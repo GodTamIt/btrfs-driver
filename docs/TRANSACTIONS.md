@@ -275,7 +275,8 @@ After an uncertain result, wait for the exclusive lock to be released, then
 inspect a copy read-only. The reader can recover a generation from a valid
 mirror. The writer refuses divergent mirrors. Publication is not atomic across
 members: interruption can leave valid but different generations on different
-members, preventing ordinary assembly. Single-member repair cannot repair this. A returned flush depends on the
+members, preventing ordinary assembly. Never attempt to repair one member
+of an array in isolation. A returned flush depends on the
 host filesystem and storage honoring the durability request.
 
 ## Scrub and DUP data repair
@@ -316,13 +317,17 @@ async fn recover() -> Result<u64, btrfs_driver::MountError> {
 }
 ```
 
-The primary must be newest. All stale mirrors must be valid and agree at
-exactly the preceding generation. The driver checks both sets of roots and
+For an array, call `Mount::repair_paths` with separate disposable copies of
+**every** member in any order. Publication proceeds by superblock offset,
+then by ascending device ID. The newest copies must form an uninterrupted
+prefix of this order, beginning with the primary on the lowest-numbered
+device. All stale copies, including any stale primaries on other members,
+must be valid and agree at exactly the preceding generation. The driver checks both sets of roots and
 allocation indexes, reproduces the expected superblock transition including
 any canonical zero-padded UTF-8 label change, and
-verifies every current data checksum, including replica agreement. It flushes
-before updating stale secondary copies and flushes each one separately. It
-does not change the primary or increment the generation. A matching set needs
+verifies every current data checksum, including replica agreement. It flushes every member before updating stale copies, preserving each
+device's own identity and flushing each copy separately. It does not change
+any current copy or increment the generation. A matching set needs
 no repair. Torn mirrors, damaged data, unrelated histories and an invalid
 primary are not repaired.
 

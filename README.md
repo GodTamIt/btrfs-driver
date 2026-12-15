@@ -79,7 +79,8 @@ do not establish that an operating system mounted the filesystem.
 
 **All members are required at open.** Array writes use existing chunks via
 FUSE or the Rust API. [Write requirements](docs/TRANSACTIONS.md#eligibility-and-limits)
-apply to every profile. A partial publication can leave the set unusable.
+apply to every profile. [Interrupted publication](docs/TRANSACTIONS.md#interrupted-publication)
+can leave the set unusable.
 The driver checks each candidate against
 the original checksum or metadata constraints. RAID6 double recovery requires
 the requested range to fit one stripe unit; failed multi-sector data reads
@@ -111,7 +112,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No subvolume operations.                    |
 | Space management               | 🟡     | Report and allocate logical free data space in existing chunks. Require skinny metadata and extent-based free space.                       |
 | Reflinks and deduplication     | 🟡     | Whole-file clones offline or via FUSE `copy_file_range`. Offline deduplication of matching whole extents. No sliced-extent edits.                                                            |
-| Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit mirror recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition. |
+| Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition across all members. |
 | Tree log and replay            | ⬜     | A pending log prevents opening. No automatic repair or log replay.                                                                          |
 | Special files and inode flags  | 🟡     | List FIFO, socket, device and NODATASUM metadata. Set regular-file compression hints offline. No device activation or unchecked data reads.                               |
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
