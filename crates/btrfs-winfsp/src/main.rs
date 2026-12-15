@@ -15,7 +15,7 @@ struct Args {
     mountpoint: std::ffi::OsString,
     /// Select a subvolume or snapshot by ID instead of the default.
     subvolume_id: Option<u64>,
-    /// Modify existing regular files on one exclusively held image or volume.
+    /// Modify existing files and directory metadata on one exclusive image or volume.
     #[arg(long, conflicts_with_all = ["act_as", "identity_map", "subvolume_id", "member"])]
     write: bool,
     /// Supply another member of the same filesystem. Repeat for each member.

@@ -22,11 +22,13 @@ truncation and synchronization. WinFsp and FSKit require existing paths.
   claim and checks write protection. This does not stop arbitrary raw writers.
 - [WinFsp](../crates/btrfs-winfsp/README.md): `--write` accepts an image or
   a lockable local volume covering one partition. Whole-disk writes, spanned
-  volumes and forced dismounts are not supported.
+  volumes and forced dismounts are not supported. Access and last-write
+  times can be changed together. Writable EAs map to `user.*` names.
 - [FSKit](../crates/btrfs-fskit/README.md#writable-mounts): `-W` requires one
   writable `FSBlockDeviceResource`. The caller must ensure exclusive use.
   The extension uses synchronous metadata writes and flushes. It has no
-  hardware-cache control or independent exclusive-lock query.
+  hardware-cache control or independent exclusive-lock query. FSKit supports
+  compound ownership, mode, size and time changes and binary `user.*` edits.
 
 The driver uses host mount access as the security boundary. Writable opens
 do not accept fixed Unix credentials, SID mappings or other subvolumes. Never grant access to a writable mount on the assumption

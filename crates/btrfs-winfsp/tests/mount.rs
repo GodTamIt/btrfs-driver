@@ -25,7 +25,8 @@ use windows::{
             STATUS_SUCCESS,
         },
         Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_EA,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+            FILE_WRITE_EA,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -130,6 +131,16 @@ fn check_mount(image: &Path, fixture: Fixture, options: &[&str], restricted: boo
                     return Ok(());
                 }
                 fixture.check_mount(&root)?;
+                if fixture == Fixture::Populated {
+                    let result = fs::OpenOptions::new()
+                        .access_mode(FILE_WRITE_ATTRIBUTES.0)
+                        .open(root.join("hello.txt"))
+                        .and_then(|file| file.set_modified(std::time::UNIX_EPOCH));
+                    assert!(matches!(
+                        result.unwrap_err().kind(),
+                        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                    ));
+                }
                 if fixture == Fixture::Compatibility {
                     let plain = root.join("plain");
                     check_links(&plain)?;

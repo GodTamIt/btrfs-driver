@@ -68,8 +68,16 @@ check durability. On Enter or EOF the host drains pending requests and checks
 for commit failures before releasing the lock. After an I/O failure, inspect a
 copy read-only before retrying: a failed publication may already be visible.
 
+On eligible regular files and directories, `SetFileTime` can set the last
+access and last write times independently or together with 100 ns precision.
+Zero leaves a time unchanged. Both times commit together. A request that also
+sets creation time, change time or Windows file attributes fails as a whole.
+The driver updates change time itself. [User EAs](#extended-attributes) are
+writable on these same objects. Already open handles, including other names
+of a hard-linked file, see committed timestamps and EAs.
+
 Creation, deletion, rename, supersede, preallocation, and changes to security,
-EAs, reparse points, attributes or explicit timestamps are not supported.
+reparse points or Windows file attributes are not supported.
 Applications that save by creating and renaming a temporary file cannot use
 this mode. Writable mounts report free logical data bytes in existing chunks.
 
@@ -101,7 +109,15 @@ names to distinguish an empty value from a missing attribute. Names keep their
 case, but all names in a case-insensitive collision are omitted. Only printable
 ASCII names of at most 255 bytes without Windows EA delimiters are exposed.
 If the complete list exceeds one WinFsp response, the query returns
-`STATUS_EA_TOO_LARGE`. The file remains readable. EA changes are rejected.
+`STATUS_EA_TOO_LARGE`. The file remains readable.
+
+With `--write`, pass one unflagged `FILE_FULL_EA_INFORMATION` record to
+`NtSetEaFile`. A nonempty value sets or replaces a binary `user.*` attribute.
+A zero-length value deletes it; this interface cannot store an empty value.
+Names match without regard to ASCII case. Replacements preserve the stored
+spelling. New names use the lowercase `user.` prefix and retain the supplied
+suffix. Ambiguous names, other namespaces and multi-record edits fail before
+any change. A set that would exceed the WinFsp response limit fails too.
 
 ## Build and run on Windows x64
 
@@ -143,11 +159,12 @@ To check writes separately, keep the same `BTRFS_FIXTURES` and run:
 cargo test --locked -p btrfs-winfsp --test write -- --ignored --nocapture
 ```
 
-This test mounts only a private copy of `populated.img`. It checks locking,
-write and truncate visibility across handles, append, unbuffered I/O, flush,
-denial of namespace and metadata changes, and a read-only reopen after
-unmount. It verifies the original fixtures again afterwards. It does not test
-a real disk or volume.
+This test seeds a hard link on a private copy of `populated.img` and mounts
+only that copy. It checks locking, write and truncate visibility across
+handles, append, unbuffered I/O, flush, timestamp and binary EA edits across
+aliases and on a directory, rejection of unsupported compound requests and
+namespace changes, and a read-only reopen after unmount. It verifies the
+original fixtures again afterwards. It does not test a real disk or volume.
 
 ## Manual drive-letter mount
 

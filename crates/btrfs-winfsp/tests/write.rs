@@ -6,27 +6,29 @@ use std::{
     env, fs,
     io::{Read, Seek, SeekFrom, Write},
     os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::{FileTimesExt, MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use btrfs_conformance::{Result, check_images};
-use btrfs_driver::Volume;
+use btrfs_driver::{Mount, Timestamp, Volume};
 use tokio::runtime::Runtime;
 use windows::{
     Wdk::Storage::FileSystem::{
-        FILE_DIRECTORY_INFORMATION, FileDirectoryInformation, NtQueryDirectoryFile, NtSetEaFile,
+        FILE_DIRECTORY_INFORMATION, FILE_EA_INFORMATION, FileDirectoryInformation,
+        FileEaInformation, NtQueryDirectoryFile, NtQueryEaFile, NtQueryInformationFile,
+        NtSetEaFile,
     },
     Win32::{
-        Foundation::{HANDLE, STATUS_ACCESS_DENIED, STATUS_SUCCESS},
+        Foundation::{HANDLE, NTSTATUS, STATUS_SUCCESS},
         Storage::FileSystem::{
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
-            FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH,
+            FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -49,17 +51,49 @@ fn write_and_reopen() -> Result<()> {
         &mut fs::File::open(source)?,
         &mut fs::File::create_new(&image)?,
     )?;
+    // Seed an alias on the private copy. WinFsp does not create names.
+    let runtime = Runtime::new()?;
+    runtime.block_on(async {
+        let mount = Mount::open_path(&image).await?;
+        let file = mount.lookup(mount.root(), b"hello.txt").await?;
+        mount.hard_link(file, mount.root(), b"alias").await?;
+        Result::Ok(())
+    })?;
     let point = temp.path().join("mount");
     if let Err(e) = mount_and_edit(&image, &point) {
         return Err(format!("{e}; test directory retained at {}", temp.keep().display()).into());
     }
 
-    Runtime::new()?.block_on(async {
+    runtime.block_on(async {
         let volume = Volume::open_image(&image).await?;
         let file = volume.lookup(volume.root(), b"hello.txt").await?;
         let mut data = [0; EXPECTED.len() + 1];
         let n = volume.read(file, 0, &mut data).await?;
         assert_eq!(&data[..n], EXPECTED);
+        assert_eq!(volume.lookup(volume.root(), b"alias").await?, file);
+        let directory = volume.lookup(volume.root(), b"empty").await?;
+        for id in [file, directory] {
+            let meta = volume.metadata(id).await?;
+            assert_eq!(
+                meta.accessed,
+                Timestamp {
+                    seconds: -1,
+                    nanos: 999_999_900
+                }
+            );
+            assert_eq!(
+                meta.modified,
+                Timestamp {
+                    seconds: 42,
+                    nanos: 700
+                }
+            );
+            assert_eq!(volume.list_xattrs(id).await?, [b"user.fixture"]);
+            assert_eq!(
+                volume.get_xattr(id, b"user.fixture").await?,
+                Some(vec![0, 0xff, 1])
+            );
+        }
         let zero = volume.lookup(volume.root(), b"zero").await?;
         let mut sector = [0; 4096];
         assert_eq!(volume.read(zero, 0, &mut sector).await?, sector.len());
@@ -134,8 +168,6 @@ fn edit(root: &Path) -> Result<()> {
 
     let mut writer = fs::File::options().write(true).truncate(true).open(&path)?;
     assert_eq!(reader.metadata()?.len(), 0);
-    assert!(writer.set_modified(std::time::UNIX_EPOCH).is_err());
-    deny_ea_change(&writer);
     writer.write_all(b"abcd")?;
     writer.set_len(2)?;
     writer.set_len(4)?;
@@ -160,6 +192,8 @@ fn edit(root: &Path) -> Result<()> {
         .find(|e| e.file_name() == "hello.txt")
         .ok_or("missing file")?;
     assert_eq!(listed.metadata()?.len(), EXPECTED.len() as u64);
+    edit_metadata(&path, &root.join("alias"))?;
+    edit_metadata(&root.join("empty"), &root.join("empty"))?;
 
     let directory = fs::File::options()
         .read(true)
@@ -229,20 +263,109 @@ fn next_entry(directory: &fs::File, restart: bool) -> Result<(String, u64)> {
     ))
 }
 
-fn deny_ea_change(writer: &fs::File) {
+fn edit_metadata(path: &Path, alias: &Path) -> Result<()> {
+    let reader = fs::File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(alias)?;
+    let writer = fs::File::options()
+        .access_mode((FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)?;
+    let accessed = UNIX_EPOCH - Duration::from_nanos(100);
+    let modified = UNIX_EPOCH + Duration::new(42, 700);
+    writer.set_times(
+        fs::FileTimes::new()
+            .set_accessed(accessed)
+            .set_modified(UNIX_EPOCH),
+    )?;
+    assert_eq!(reader.metadata()?.modified()?, UNIX_EPOCH);
+    writer.set_modified(modified)?;
+    let unsupported = fs::FileTimes::new()
+        .set_created(UNIX_EPOCH)
+        .set_modified(UNIX_EPOCH);
+    assert!(writer.set_times(unsupported).is_err());
+    assert_eq!(reader.metadata()?.accessed()?, accessed);
+    assert_eq!(reader.metadata()?.modified()?, modified);
+
+    let security = b"\0\0\0\0\0\x0a\x01\0security.x\0x";
+    let pair = b"\x10\0\0\0\0\x06\x01\0user.a\0x\0\0\0\0\0\x06\x01\0user.b\0y";
+    assert_ne!(set_ea(&writer, security), STATUS_SUCCESS);
+    assert_ne!(set_ea(&writer, pair), STATUS_SUCCESS);
+    assert_eq!(ea_size(&reader), 0);
+    let create = b"\0\0\0\0\0\x0c\x01\0user.fixture\0\x7f";
+    assert_eq!(set_ea(&writer, create), STATUS_SUCCESS);
+    check_ea(&reader, b"\x7f");
+    let delete = b"\0\0\0\0\0\x0c\0\0user.FIXTURE\0";
+    assert_eq!(set_ea(&writer, delete), STATUS_SUCCESS);
+    assert_eq!(ea_size(&reader), 0);
+    assert_eq!(set_ea(&writer, create), STATUS_SUCCESS);
+    let replace = b"\0\0\0\0\0\x0c\x03\0user.Fixture\0\0\xff\x01";
+    assert_eq!(set_ea(&writer, replace), STATUS_SUCCESS);
+    check_ea(&reader, b"\0\xff\x01");
+    Ok(())
+}
+
+fn set_ea(writer: &fs::File, bytes: &[u8]) -> NTSTATUS {
     #[repr(align(4))]
-    struct Record([u8; 22]);
-    let ea = Record(*b"\0\0\0\0\0\x0c\x01\0user.fixture\0\x7f");
+    struct Record([u8; 64]);
+    let mut ea = Record([0; 64]);
+    ea.0[..bytes.len()].copy_from_slice(bytes);
     // SAFETY: The synchronous handle and aligned FILE_FULL_EA_INFORMATION
-    // record remain valid until the NT call completes.
+    // records remain valid until the NT call completes.
     #[allow(unsafe_code)]
-    let status = unsafe {
+    unsafe {
         NtSetEaFile(
             HANDLE(writer.as_raw_handle()),
             &mut IO_STATUS_BLOCK::default(),
             ea.0.as_ptr().cast(),
-            ea.0.len() as u32,
+            bytes.len() as u32,
+        )
+    }
+}
+
+fn ea_size(reader: &fs::File) -> u32 {
+    let mut info = FILE_EA_INFORMATION::default();
+    // SAFETY: The synchronous request uses a live, correctly sized output record.
+    #[allow(unsafe_code)]
+    let status = unsafe {
+        NtQueryInformationFile(
+            HANDLE(reader.as_raw_handle()),
+            &mut IO_STATUS_BLOCK::default(),
+            (&raw mut info).cast(),
+            size_of::<FILE_EA_INFORMATION>() as u32,
+            FileEaInformation,
         )
     };
-    assert_eq!(status, STATUS_ACCESS_DENIED);
+    assert_eq!(status, STATUS_SUCCESS);
+    info.EaSize
+}
+
+fn check_ea(reader: &fs::File, value: &[u8]) {
+    assert_eq!(ea_size(reader), 17 + value.len() as u32);
+    #[repr(align(4))]
+    struct Record([u8; 64]);
+    let mut ea = Record([0; 64]);
+    let mut io = IO_STATUS_BLOCK::default();
+    // SAFETY: The synchronous handle and aligned output buffers live through the call.
+    #[allow(unsafe_code)]
+    let status = unsafe {
+        NtQueryEaFile(
+            HANDLE(reader.as_raw_handle()),
+            &mut io,
+            ea.0.as_mut_ptr().cast(),
+            ea.0.len() as u32,
+            false,
+            None,
+            0,
+            None,
+            true,
+        )
+    };
+    assert_eq!(status, STATUS_SUCCESS);
+    let record = &ea.0[..io.Information];
+    assert_eq!(&record[..6], b"\0\0\0\0\0\x0c");
+    assert_eq!(&record[6..8], &(value.len() as u16).to_le_bytes());
+    assert_eq!(&record[8..21], b"user.fixture\0");
+    assert_eq!(&record[21..21 + value.len()], value);
 }

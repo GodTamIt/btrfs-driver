@@ -1,4 +1,4 @@
-use btrfs_driver::{Kind, WriteError, WritePosition};
+use btrfs_driver::{Kind, SetAttributes, Timestamp, WriteError, WritePosition};
 use windows::{
     Wdk::Storage::FileSystem::FILE_DELETE_ON_CLOSE,
     Win32::{
@@ -7,15 +7,14 @@ use windows::{
             STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED,
             STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
         },
-        Storage::FileSystem::{FILE_APPEND_DATA, FILE_WRITE_DATA},
+        Storage::FileSystem::{FILE_APPEND_DATA, FILE_WRITE_DATA, INVALID_FILE_ATTRIBUTES},
     },
 };
 use winfsp::Result;
 
 use super::status;
 
-/// Data rights on one open handle. FILE_GENERIC_WRITE includes EA and attribute
-/// rights too; reject those operations separately, not the entire open.
+/// Data rights on one open handle, independent of the EA and attribute rights.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Access {
     ReadOnly,
@@ -70,6 +69,38 @@ impl Access {
     }
 }
 
+/// WinFsp uses zero for omitted times and INVALID_FILE_ATTRIBUTES for an
+/// omitted attribute mask. Reject the whole request if any field is unsupported.
+pub(super) fn basic_attributes(
+    attributes: u32,
+    created: u64,
+    accessed: u64,
+    modified: u64,
+    changed: u64,
+) -> Result<SetAttributes> {
+    if attributes != INVALID_FILE_ATTRIBUTES || created != 0 || changed != 0 {
+        return Err(STATUS_NOT_SUPPORTED.into());
+    }
+    Ok(SetAttributes {
+        accessed: timestamp(accessed)?,
+        modified: timestamp(modified)?,
+        ..SetAttributes::default()
+    })
+}
+
+fn timestamp(ticks: u64) -> Result<Option<Timestamp>> {
+    if ticks == 0 {
+        return Ok(None);
+    }
+    if ticks > i64::MAX as u64 {
+        return Err(STATUS_INVALID_PARAMETER.into());
+    }
+    Ok(Some(Timestamp {
+        seconds: (ticks / 10_000_000) as i64 - 11_644_473_600,
+        nanos: (ticks % 10_000_000) as u32 * 100,
+    }))
+}
+
 /// Publication failures are I/O errors, not a reason to retry a write.
 pub(super) fn write_status(error: WriteError) -> NTSTATUS {
     match error {
@@ -88,6 +119,43 @@ mod tests {
     use windows::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, FILE_READ_DATA};
 
     use super::*;
+
+    #[test]
+    fn sets_only_requested_times_and_preserves_pre_epoch_fractions() {
+        let epoch = 116_444_736_000_000_000;
+        let attrs = basic_attributes(INVALID_FILE_ATTRIBUTES, 0, epoch - 1, epoch + 1, 0).unwrap();
+        assert_eq!(
+            attrs.accessed.unwrap(),
+            Timestamp {
+                seconds: -1,
+                nanos: 999_999_900
+            }
+        );
+        assert_eq!(
+            attrs.modified.unwrap(),
+            Timestamp {
+                seconds: 0,
+                nanos: 100
+            }
+        );
+        assert_eq!(timestamp(0).unwrap(), None);
+        for ticks in [1, epoch - 1, epoch, i64::MAX as u64] {
+            assert_eq!(
+                super::super::file_time(timestamp(ticks).unwrap().unwrap()),
+                ticks
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_unsupported_fields_even_alongside_valid_times() {
+        let omit = INVALID_FILE_ATTRIBUTES;
+        for (mask, created, changed) in [(0x1, 0, 0), (omit, 1, 0), (omit, 0, 1)] {
+            assert!(basic_attributes(mask, created, 1, 2, changed).is_err());
+        }
+        assert!(basic_attributes(omit, 0, 1, u64::MAX, 0).is_err());
+        assert!(basic_attributes(omit, 0, 1 << 63, 1, 0).is_err());
+    }
 
     #[test]
     fn distinguishes_capacity_and_publication_failures() {
