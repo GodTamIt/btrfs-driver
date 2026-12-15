@@ -281,7 +281,7 @@ impl Catalog {
         if actual != len {
             return Err(Error::Corrupt.into());
         }
-        extents.into_bytes(data, offset, len).await?;
+        extents.read_bytes(data, offset, len).await?;
         Ok(())
     }
 

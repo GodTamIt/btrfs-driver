@@ -1,10 +1,13 @@
+use std::sync::Mutex;
+
 use btrfs_diskformat::{AllocationType, KeyType, constants::EXTENT_CSUM_OBJECTID};
+use bytes::Bytes;
 use futures_lite::future::try_zip;
 
 use crate::{
     Error, Result,
     storage::Logical,
-    tree::{Payload, Store, Tree},
+    tree::{Store, Tree},
 };
 
 /// Logical data reads verified against the selected checksum tree.
@@ -13,10 +16,27 @@ pub(crate) struct Data {
     pub(crate) store: Store,
     /// Packed runs of sector checksums, keyed by logical address.
     pub(crate) checksums: Tree,
+    runs: Option<Mutex<Vec<Run>>>,
+}
+
+/// A checksum item whose length and both neighbors have already been checked.
+struct Run {
+    base: u64,
+    bytes: Bytes,
 }
 
 impl Data {
     const WINDOW: usize = 128 << 10;
+
+    /// Each pinned run can keep a whole leaf live, including after eviction.
+    pub(crate) fn new(store: Store, checksums: Tree, capacity: u64) -> Self {
+        let count = (capacity / u64::from(store.node_size)).min(8) as usize;
+        Self {
+            store,
+            checksums,
+            runs: (count > 0).then(|| Mutex::new(Vec::with_capacity(count))),
+        }
+    }
 
     /// Reads at most two 128 KiB windows concurrently. Interior windows start
     /// on sector boundaries so adjacent reads never need the same sector.
@@ -86,7 +106,19 @@ impl Data {
     }
 
     /// Pins a verified checksum run and locates its first requested digest.
-    async fn sums(&self, start: Logical) -> Result<(Payload<'_>, usize)> {
+    async fn sums(&self, start: Logical) -> Result<(Bytes, usize)> {
+        let width = self.store.checksum.width();
+        if let Some(runs) = &self.runs {
+            let runs = runs.lock().map_err(|_| Error::Io)?;
+            for run in runs.iter().rev() {
+                if let Some(at) = start.0.checked_sub(run.base) {
+                    let index = at / self.store.sector;
+                    if index < (run.bytes.len() / width) as u64 {
+                        return Ok((run.bytes.clone(), index as usize * width));
+                    }
+                }
+            }
+        }
         let key = (EXTENT_CSUM_OBJECTID, KeyType::ExtentCsum as u8, start.0);
         let ((owner, kind, base), sums) = self
             .checksums
@@ -99,9 +131,21 @@ impl Data {
         self.check_run(base, sums.len()).await?;
         let index =
             usize::try_from((start.0 - base) / self.store.sector).map_err(|_| Error::Corrupt)?;
-        let width = self.store.checksum.width();
         if index >= sums.len() / width {
             return Err(Error::Corrupt);
+        }
+        let sums = sums.share();
+        if let Some(runs) = &self.runs {
+            let mut runs = runs.lock().map_err(|_| Error::Io)?;
+            if !runs.iter().any(|run| run.base == base) {
+                if runs.len() == runs.capacity() {
+                    runs.remove(0);
+                }
+                runs.push(Run {
+                    base,
+                    bytes: sums.clone(),
+                });
+            }
         }
         Ok((sums, index * width))
     }

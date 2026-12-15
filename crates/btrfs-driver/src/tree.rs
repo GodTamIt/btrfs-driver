@@ -79,16 +79,23 @@ enum Block {
     Leaf {
         owner: u64,
         items: Box<[Item]>,
-        body: Arc<[u8]>,
+        body: bytes::Bytes,
     },
 }
 
 /// A lookup pins the verified leaf's packed bytes, even after eviction, but
 /// the item can only be used within the originating store's generation.
 pub(crate) struct Payload<'store> {
-    body: Arc<[u8]>,
+    body: bytes::Bytes,
     range: Range<usize>,
     store: PhantomData<&'store Store>,
+}
+
+impl Payload<'_> {
+    /// Pin a packed checksum item in its generation's data reader.
+    pub(crate) fn share(self) -> bytes::Bytes {
+        self.body.slice(self.range)
+    }
 }
 
 impl Deref for Payload<'_> {
@@ -240,7 +247,7 @@ impl Expected {
             Ok(Block::Leaf {
                 owner,
                 items: items.into_boxed_slice(),
-                body: body[end..].into(),
+                body: bytes::Bytes::copy_from_slice(&body[end..]),
             })
         }
     }

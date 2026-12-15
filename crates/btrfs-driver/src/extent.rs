@@ -1,6 +1,8 @@
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use btrfs_diskformat::{CompressionType, FileExtentItem, FileExtentItemHeader, FileExtentType};
+use bytes::Bytes;
+use moka::future::Cache;
 use zerocopy::TryFromBytes;
 
 use crate::{Codec, Decoded, Error, Result, compression::Codecs, file::Data, storage::Logical};
@@ -9,7 +11,7 @@ use crate::{Codec, Decoded, Error, Result, compression::Codecs, file::Data, stor
 const MAX_COMPRESSED: u64 = 128 << 10;
 
 enum Source {
-    Inline(Vec<u8>),
+    Inline(Bytes),
     Disk(Logical),
     Compressed {
         addr: Logical,
@@ -40,12 +42,44 @@ pub(crate) struct Encoded {
     pub(crate) visible: u64,
 }
 
+/// Immutable compressed allocations can be shared across slices and files.
+/// The generation, source sector size and decoder set are fixed by the volume.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct Frame {
+    addr: Logical,
+    stored: usize,
+    ram: usize,
+    codec: u8,
+}
+
+/// Bounded decoded data, never carried over a mounted publication.
+pub(crate) struct Frames {
+    cache: Cache<Frame, Bytes>,
+    loads: crate::priority::Loads<Frame>,
+}
+
+impl Frames {
+    /// Charge whole decoded frames, not just the slices requested by callers.
+    pub(crate) fn new(capacity: u64) -> Option<Arc<Self>> {
+        (capacity >= MAX_COMPRESSED).then(|| {
+            Arc::new(Self {
+                cache: Cache::builder()
+                    .max_capacity(capacity)
+                    .weigher(|key: &Frame, _| key.ram as u32)
+                    .build(),
+                loads: crate::priority::Loads::new(),
+            })
+        })
+    }
+}
+
 /// Ordered, non-overlapping ranges in one file. Gaps are implicit holes.
 #[derive(Default)]
 pub(crate) struct Extents {
     items: Vec<Extent>,
     codecs: Codecs,
     range: Option<Range<u64>>,
+    frames: Option<Arc<Frames>>,
     end: u64,
     allocated: u64,
 }
@@ -58,6 +92,41 @@ impl Extents {
             range: Some(range),
             ..Self::default()
         }
+    }
+
+    /// Only publish a range after validating the complete allocation total.
+    /// A mapping intersecting an edge also proves the rest of that mapping.
+    pub(crate) fn cache_window(&mut self, size: u64, frames: Option<&Arc<Frames>>) {
+        self.frames = frames.cloned();
+        if let Some(range) = &mut self.range {
+            if let Some(first) = self.items.first() {
+                range.start = range.start.min(first.start);
+            }
+            if let Some(last) = self.items.last() {
+                range.end = range.end.max(last.end.min(size));
+            }
+        }
+    }
+
+    /// Whether the retained records answer the full request without reading
+    /// the tree, including implicit holes between mappings.
+    pub(crate) fn covers(&self, offset: u64, len: usize) -> bool {
+        self.range.as_ref().is_some_and(|range| {
+            offset >= range.start
+                && offset
+                    .checked_add(len as u64)
+                    .is_some_and(|end| end <= range.end)
+        })
+    }
+
+    /// Bound the charge for holding a file's last window in the volume.
+    pub(crate) fn weight(&self) -> u32 {
+        let inline = match self.items.first().map(|e| &e.source) {
+            Some(Source::Inline(bytes)) => bytes.len(),
+            _ => 0,
+        };
+        u32::try_from(size_of::<Self>() + self.items.capacity() * size_of::<Extent>() + inline)
+            .unwrap_or(u32::MAX)
     }
 
     /// Decodes an inline link. Some formatters include a terminating NUL
@@ -74,9 +143,10 @@ impl Extents {
         }
         let mut extents = Self::for_range(0..stored, codecs);
         extents.push(0, stored, bytes, sector)?;
-        let Source::Inline(mut target) = extents.items.pop().ok_or(Error::Corrupt)?.source else {
+        let Source::Inline(bytes) = extents.items.pop().ok_or(Error::Corrupt)?.source else {
             return Err(Error::Corrupt);
         };
+        let mut target: Vec<u8> = bytes.into();
         if stored != size && target.pop() != Some(0) || target.contains(&0) {
             return Err(Error::Corrupt);
         }
@@ -127,7 +197,7 @@ impl Extents {
                     }
                     .decode(inline, 1, &self.codecs)?
                 };
-                (len, Source::Inline(contents))
+                (len, Source::Inline(contents.into()))
             }
             FileExtentType::Regular | FileExtentType::Prealloc => {
                 let item =
@@ -156,19 +226,18 @@ impl Extents {
     /// Do not transmit hidden parts of an allocation or nonzero padding.
     /// A sliced mapping can contain unrelated data from a different file.
     pub(crate) async fn encoded(&self, data: &Data, offset: u64) -> Result<Option<Encoded>> {
-        let [
-            Extent {
-                start,
-                end,
-                source:
-                    Source::Compressed {
-                        addr,
-                        stored,
-                        encoding,
-                        slice,
-                    },
-            },
-        ] = self.items.as_slice()
+        let index = self.items.partition_point(|extent| extent.end <= offset);
+        let Some(Extent {
+            start,
+            end,
+            source:
+                Source::Compressed {
+                    addr,
+                    stored,
+                    encoding,
+                    slice,
+                },
+        }) = self.items.get(index)
         else {
             return Ok(None);
         };
@@ -209,49 +278,90 @@ impl Extents {
         self.allocated
     }
 
+    /// A cache miss reads and verifies all stored bytes before decoding. An
+    /// error or cancelled load must not supply data to a later request.
+    async fn decoded(
+        &self,
+        addr: Logical,
+        stored: usize,
+        encoding: &Encoding,
+        input: impl Future<Output = Result<Bytes>>,
+    ) -> Result<Bytes> {
+        let load = async {
+            let input = input.await?;
+            encoding
+                .decode(&input, encoding.sector, &self.codecs)
+                .map(Bytes::from)
+        };
+        let Some(frames) = &self.frames else {
+            return load.await;
+        };
+        let key = Frame {
+            addr,
+            stored,
+            ram: encoding.ram,
+            codec: encoding.codec as u8,
+        };
+        // Keep the single-flight initializer, including the two-window
+        // device read, out of each enclosing stream or transaction future.
+        if let Some(bytes) = frames.cache.get(&key).await {
+            return Ok(bytes);
+        }
+        let mut interest = frames.loads.join(&key);
+        let init = interest.load(Box::pin(load));
+        let bytes = Box::pin(frames.cache.try_get_with(key, init))
+            .await
+            .map_err(|e| *e)?;
+        interest.published();
+        Ok(bytes)
+    }
+
     /// Transfers the single source buffer when it covers the clipped request.
     /// Slices of a compressed extent refer to decoded, not physical, offsets.
-    pub(crate) async fn into_bytes(
-        mut self,
+    pub(crate) async fn read_bytes(
+        &self,
         data: &Data,
         offset: u64,
         len: usize,
     ) -> Result<bytes::Bytes> {
-        use bytes::Bytes;
         if len == 0 {
             return Ok(Bytes::new());
         }
         let end = offset.checked_add(len as u64).ok_or(Error::Corrupt)?;
-        if let [extent] = self.items.as_mut_slice()
+        let index = self.items.partition_point(|extent| extent.end <= offset);
+        if let Some(extent) = self.items.get(index)
             && extent.start <= offset
             && end <= extent.end
         {
             let skip = offset - extent.start;
-            match &mut extent.source {
+            match &extent.source {
                 Source::Disk(addr) => {
                     if let Some(bytes) = data.read_single(Logical(addr.0 + skip), len).await? {
                         return Ok(bytes);
                     }
                 }
-                Source::Inline(bytes) => {
-                    return Ok(
-                        Bytes::from(std::mem::take(bytes)).slice(skip as usize..end as usize)
-                    );
-                }
+                Source::Inline(bytes) => return Ok(bytes.slice(skip as usize..end as usize)),
                 Source::Compressed {
                     addr,
                     stored,
                     encoding,
                     slice,
                 } => {
-                    if let Some(input) = data.read_single(*addr, *stored).await? {
-                        let decoded = encoding.decode(&input, encoding.sector, &self.codecs)?;
-                        let start = slice.start + skip as usize;
-                        if slice.end > decoded.len() || start + len > slice.end {
-                            return Err(Error::Corrupt);
-                        }
-                        return Ok(Bytes::from(decoded).slice(start..start + len));
+                    let decoded = self
+                        .decoded(*addr, *stored, encoding, async {
+                            if let Some(input) = data.read_single(*addr, *stored).await? {
+                                return Ok(input);
+                            }
+                            let mut bytes = vec![0; *stored];
+                            data.read(*addr, &mut bytes).await?;
+                            Ok(bytes.into())
+                        })
+                        .await?;
+                    let start = slice.start + skip as usize;
+                    if slice.end > decoded.len() || start + len > slice.end {
+                        return Err(Error::Corrupt);
                     }
+                    return Ok(decoded.slice(start..start + len));
                 }
                 Source::Prealloc | Source::Hole => (),
             }
@@ -286,7 +396,7 @@ impl Extents {
         // A reflink or partial overwrite can leave several slices of one
         // compressed allocation. Keep just the last stream for this read.
         let mut previous = None;
-        let mut decoded = Vec::new();
+        let mut decoded = Bytes::new();
         let first = self.items.partition_point(|extent| extent.end <= offset);
         for extent in self.items[first..]
             .iter()
@@ -310,9 +420,13 @@ impl Extents {
                 } => {
                     let stream = (*addr, *stored, encoding);
                     if previous != Some(stream) {
-                        let mut input = vec![0; *stored];
-                        read(data, *addr, &mut input).await?;
-                        decoded = encoding.decode(&input, encoding.sector, &self.codecs)?;
+                        decoded = self
+                            .decoded(*addr, *stored, encoding, async {
+                                let mut input = vec![0; *stored];
+                                read(data, *addr, &mut input).await?;
+                                Ok(input.into())
+                            })
+                            .await?;
                         previous = Some(stream);
                     }
                     let bytes = decoded.get(slice.clone()).ok_or(Error::Corrupt)?;

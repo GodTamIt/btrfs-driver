@@ -538,7 +538,7 @@ impl Transaction {
                 // Inline prefixes, unaligned ranges and staged destinations
                 // need a byte copy instead of a shared extent reference.
                 let bytes = extents
-                    .into_bytes(&self.base.data, offset, len)
+                    .read_bytes(&self.base.data, offset, len)
                     .await
                     .map_err(WriteError::from)?;
                 return Ok(self.write_input(dst, to, Cow::Owned(bytes.into())).await?);
@@ -548,7 +548,7 @@ impl Transaction {
         let data = &self.base.data;
         if len <= 128 << 10 {
             extents
-                .into_bytes(data, offset, len)
+                .read_bytes(data, offset, len)
                 .await
                 .map_err(WriteError::from)?;
             return Ok(());

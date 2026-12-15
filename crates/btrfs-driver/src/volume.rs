@@ -1,13 +1,17 @@
-use std::{ops::Range, sync::atomic::Ordering};
+use std::{
+    ops::Range,
+    sync::{Arc, atomic::Ordering},
+};
 
 use btrfs_diskformat::{
     IncompatFlags, KeyType,
     constants::{CSUM_TREE_OBJECTID, FS_TREE_OBJECTID},
 };
+use moka::future::Cache;
 
 use crate::{
     Credentials, Entry, Error, InodeId, Kind, Metadata, ReadDevice, Result,
-    extent::Extents,
+    extent::{Extents, Frames},
     file::Data,
     members::Members,
     namespace::Namespace,
@@ -163,7 +167,9 @@ impl OpenOptions {
     }
 
     /// Sets the target cache capacity in bytes of tree blocks. Zero disables
-    /// caching. Eviction is best-effort and does not revoke active reads.
+    /// caching. In addition to tree blocks, a volume may retain eight packed
+    /// checksum items, up to 2 MiB of extent windows and up to 4 MiB of
+    /// decoded frames. Eviction is best-effort and does not revoke active reads.
     #[must_use]
     pub fn cache_bytes(mut self, bytes: u64) -> Self {
         self.capacity = bytes;
@@ -249,7 +255,14 @@ impl OpenOptions {
             total_bytes: sb.total_bytes.get(),
             namespace,
             credential: self.credential,
-            data: Data { store, checksums },
+            data: Data::new(store, checksums, self.capacity),
+            frames: Frames::new((self.capacity / 8).min(4 << 20)),
+            windows: (self.capacity >= 65536).then(|| {
+                Cache::builder()
+                    .max_capacity((self.capacity / 16).min(2 << 20))
+                    .weigher(|_, extents: &Arc<Extents>| extents.weight())
+                    .build()
+            }),
         })
     }
 }
@@ -261,6 +274,8 @@ impl OpenOptions {
 /// the volume is dropped.
 pub struct Volume {
     uuid: [u8; 16],
+    windows: Option<Cache<InodeId, Arc<Extents>>>,
+    frames: Option<Arc<Frames>>,
     /// The quota tree must agree with the superblock's accounting mode.
     pub(crate) simple_quota: bool,
     label: String,
@@ -552,7 +567,7 @@ impl Volume {
     /// ```
     pub async fn read_bytes(&self, id: InodeId, offset: u64, len: usize) -> Result<bytes::Bytes> {
         let (extents, len) = self.file_range(id, offset, len).await?;
-        extents.into_bytes(&self.data, offset, len).await
+        extents.read_bytes(&self.data, offset, len).await
     }
 
     /// Finds the first matching byte at or after `offset` without reading
@@ -587,19 +602,34 @@ impl Volume {
         })
     }
 
-    /// Validates file data access and retains only intersecting extent items.
+    /// Checks access even on a hit. A retained window belongs to exactly
+    /// one immutable generation, including its EOF and checksum policy.
     pub(crate) async fn file_range(
         &self,
         id: InodeId,
         offset: u64,
         len: usize,
-    ) -> Result<(Extents, usize)> {
+    ) -> Result<(Arc<Extents>, usize)> {
+        if let Some(windows) = &self.windows
+            && let Some(extents) = windows.get(&id).await
+            && extents.covers(offset, len)
+        {
+            self.check_read(id).await?;
+            return Ok((extents, len));
+        }
         let (extents, count) = self.walk_file(id, offset, Some(len), |_| true).await?;
+        let extents = Arc::new(extents);
+        if count != 0
+            && count <= 1 << 20
+            && let Some(windows) = &self.windows
+        {
+            windows.insert(id, extents.clone()).await;
+        }
         Ok((extents, count as usize))
     }
 
-    /// Read requests retain only intersecting items. A seek streams the
-    /// remaining map through the visitor without retaining individual items.
+    /// Reads retain a bounded window of mappings around the requested range.
+    /// A seek streams the map without retaining individual items.
     async fn walk_file(
         &self,
         id: InodeId,
@@ -625,12 +655,18 @@ impl Volume {
         }
         let key = |start| (object.number, KeyType::ExtentData as u8, start);
         let end = offset + len;
-        let keep = if count.is_some() { offset..end } else { 0..0 };
+        // Only a complete pass can distinguish a hole from a missing extent.
+        // Keep nearby mappings from that pass without issuing extra reads.
+        let verified = object.verified_extents.load(Ordering::Relaxed);
+        let keep = match count {
+            None => 0..0,
+            Some(_) if !verified && self.windows.is_some() => {
+                offset..metadata.size.min(end.max(offset.saturating_add(1 << 20)))
+            }
+            Some(_) => offset..end,
+        };
         let mut extents = Extents::for_range(keep, &store.codecs);
         let tree = object.tree();
-        // Only a complete pass can distinguish a hole from a missing extent.
-        // The device is immutable, so later reads need only the requested range.
-        let verified = object.verified_extents.load(Ordering::Relaxed);
         let mut searching = true;
         let mut record = |start, bytes: &[u8]| -> Result<bool> {
             if let Some(written) = extents.record(start, metadata.size, bytes, store.sector)?
@@ -661,6 +697,9 @@ impl Volume {
                 return Err(Error::Corrupt);
             }
             object.verified_extents.store(true, Ordering::Relaxed);
+        }
+        if count.is_some() {
+            extents.cache_window(metadata.size, self.frames.as_ref());
         }
         Ok((extents, len))
     }

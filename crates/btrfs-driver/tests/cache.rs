@@ -139,6 +139,48 @@ async fn traced(path: &Path, capacity: u64) -> (Volume, Arc<Trace>) {
 }
 
 #[tokio::test]
+async fn decoded_frames_survive_small_alias_reads_but_not_a_publication() {
+    use btrfs_driver::{Mount, Transaction, WritePosition};
+    let dir = tempdir().unwrap();
+    let path = format(dir.path(), 1, "");
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.lookup(root, b"0").unwrap();
+    tx.hard_link(file, root, b"alias").unwrap();
+    tx.set_compression(file, true).unwrap();
+    tx.write(file, 0, &vec![7; 128 << 10]).await.unwrap();
+    tx.write(file, 128 << 10, &vec![8; 128 << 10])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let trace = Arc::new(Trace::default());
+    let device = File::options().read(true).write(true).open(&path).unwrap();
+    let mount = Mount::open_device(Device(device, trace.clone()))
+        .await
+        .unwrap();
+    let file = mount.lookup(root, b"0").await.unwrap();
+    let alias = mount.lookup(root, b"alias").await.unwrap();
+    let old = mount.read_bytes(file, 12, 8).await.unwrap();
+    trace.fail.store(true, Relaxed);
+    let mut buf = [0; 8];
+    assert_eq!(mount.read(alias, 8192, &mut buf).await, Ok(8));
+    assert_eq!(buf, [7; 8]);
+    assert_eq!(mount.read_bytes(file, 128 << 10, 8).await, Err(Error::Io));
+    trace.fail.store(false, Relaxed);
+    assert_eq!(mount.read(file, (128 << 10) - 4, &mut buf).await, Ok(8));
+    assert_eq!(buf, [7, 7, 7, 7, 8, 8, 8, 8]);
+    mount
+        .write(alias, WritePosition::Offset(12), b"replaced")
+        .await
+        .unwrap();
+    assert_eq!(
+        &mount.read_bytes(file, 12, 8).await.unwrap()[..],
+        b"replaced"
+    );
+    assert_eq!(&old[..], &[7; 8]);
+}
+
+#[tokio::test]
 async fn shared_miss_recovers_from_cancellation_and_io_failure() {
     let dir = tempdir().unwrap();
     let path = format(dir.path(), 300, "");

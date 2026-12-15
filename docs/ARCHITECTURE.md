@@ -193,9 +193,11 @@ protected by a mount policy.
 ## File reads
 
 `Volume::read` clips the request to the file length. The first nonempty read
-validates the file's extent order and allocation total, retaining only records
-that intersect the request. Later reads locate the preceding extent and scan
-through the requested end. Inline bytes are covered by the leaf checksum.
+validates the file's extent order and allocation total. It keeps mappings
+covering the request and up to a 1 MiB window from that scan. Each file can
+retain one recent window within a shared 2 MiB budget. A hit checks caller
+access but skips the inode and extent walks. A miss locates the preceding
+extent and scans through the requested end. Inline bytes are covered by the leaf checksum.
 Holes and unwritten preallocation require no file data I/O.
 `Volume::seek` streams the extent map without retaining matching runs. The
 first seek validates the full map. Later searches can stop at the first match
@@ -205,8 +207,11 @@ reservations count as holes.
 Compressed extents require all stored sectors, including padding. The decoder
 bounds the input and decoded lengths to 128 KiB and applies the extent's
 slice offset to decoded bytes. Independent file ranges may refer to different
-slices of one stored extent. A read reuses its most recently decoded stream
-when the logical address, stored length, codec and decoding bounds all match.
+slices of one stored extent. Readers share verified decoded frames when
+the logical address, stored length, codec and decoding bounds match. The
+volume charges up to 4 MiB of whole frames, not the sizes of the slices.
+Neither decoded bytes nor extent windows cross a publication. Setting the
+tree cache capacity to zero disables both.
 
 `Compression` decodes one complete stream into a caller-sized slice. Install an
 implementation per format with `OpenOptions::compression`. The built-in `Codec`
@@ -224,7 +229,9 @@ truncation. A decoder error never selects a different codec.
 
 For a stored extent, `Data` reads up to two 128 KiB ranges concurrently.
 Each range covers complete sectors. Adjacent sectors in one checksum item
-can share a device request. Each sector must pass its own checksum check.
+can share a device request. Up to eight checksum items remain pinned after
+checking their lengths and neighboring runs. They are valid only in the same
+generation. Each sector must still pass its own checksum check.
 
 `Storage` checks allocation class and chunk bounds. A striped read splits at
 stripe boundaries. DUP and RAID1 variants retry the other copies. RAID10
