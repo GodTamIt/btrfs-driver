@@ -493,16 +493,25 @@ impl Volume {
             .transpose()
     }
 
-    /// Lists `user.*` attribute names in bytewise order, without trailing NULs.
-    pub async fn list_xattrs(&self, id: InodeId) -> Result<Vec<Vec<u8>>> {
+    /// Returns all `user.*` names and binary values in one tree walk. The
+    /// result owns the bytes, including empty values, in bytewise name order.
+    ///
+    /// # Errors
+    /// Rejects stale handles, denied reads and malformed attribute records.
+    pub async fn user_xattrs(
+        &self,
+        id: InodeId,
+    ) -> Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>> {
         self.check_read(id).await?;
-        Ok(self
-            .namespace
+        self.namespace
             .object(id)?
             .attributes(&self.data.store, None)
-            .await?
-            .into_keys()
-            .collect())
+            .await
+    }
+
+    /// Lists `user.*` attribute names in bytewise order, without trailing NULs.
+    pub async fn list_xattrs(&self, id: InodeId) -> Result<Vec<Vec<u8>>> {
+        Ok(self.user_xattrs(id).await?.into_keys().collect())
     }
 
     /// Reads one `user.*` attribute. A missing or unexposed name returns `None`;

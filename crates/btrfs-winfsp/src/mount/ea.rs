@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 
-use btrfs_driver::{Error, InodeId, Volume, XattrEdit};
+use btrfs_driver::{Error, InodeId, XattrEdit};
 use windows::Win32::Foundation::{
     STATUS_BUFFER_TOO_SMALL, STATUS_EA_LIST_INCONSISTENT, STATUS_EA_TOO_LARGE,
-    STATUS_FILE_CORRUPT_ERROR, STATUS_INVALID_EA_NAME, STATUS_NONEXISTENT_EA_ENTRY,
-    STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
+    STATUS_INVALID_EA_NAME, STATUS_NONEXISTENT_EA_ENTRY, STATUS_NOT_SUPPORTED,
+    STATUS_OBJECT_NAME_COLLISION,
 };
 use winfsp::{
     Result,
@@ -22,17 +22,17 @@ type Names<'a> = BTreeMap<Vec<u8>, Attribute<'a>>;
 #[derive(Debug)]
 enum Attribute<'a> {
     Ambiguous,
-    Stored(Vec<u8>),
+    Stored(Vec<u8>, Vec<u8>),
     Edited(Vec<u8>, &'a [u8]),
 }
 
 impl Attribute<'_> {
-    /// The name and optional replacement value in the resulting Windows list.
-    fn projected(&self) -> Option<(&[u8], Option<&[u8]>)> {
+    /// Only a new zero-length value means delete. Stored empty EAs still count.
+    fn projected(&self) -> Option<(&[u8], &[u8])> {
         match self {
             Self::Ambiguous | Self::Edited(_, []) => None,
-            Self::Stored(name) => Some((name, None)),
-            Self::Edited(name, value) => Some((name, Some(value))),
+            Self::Stored(name, value) => Some((name, value)),
+            Self::Edited(name, value) => Some((name, value)),
         }
     }
 
@@ -54,14 +54,14 @@ fn visible(name: &[u8]) -> bool {
             .all(|b| (b' '..=b'~').contains(b) && !br#"\/:*?"<>|,+=[];"#.contains(b))
 }
 
-fn unique_names<'a>(names: Vec<Vec<u8>>) -> Names<'a> {
+fn unique_names<'a>(names: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) -> Names<'a> {
     let mut unique = Names::new();
-    for name in names {
+    for (name, value) in names {
         if visible(&name) {
             unique
                 .entry(name.to_ascii_uppercase())
                 .and_modify(|entry| *entry = Attribute::Ambiguous)
-                .or_insert(Attribute::Stored(name));
+                .or_insert(Attribute::Stored(name, value));
         }
     }
     unique
@@ -97,7 +97,7 @@ fn project<'a>(mut names: Names<'a>, mut buffer: &'a [u8]) -> Result<Names<'a>> 
         let name = match names.remove(&key) {
             Some(Attribute::Ambiguous) => return Err(STATUS_OBJECT_NAME_COLLISION.into()),
             Some(Attribute::Edited(..)) => return Err(STATUS_EA_LIST_INCONSISTENT.into()),
-            Some(Attribute::Stored(existing)) => existing,
+            Some(Attribute::Stored(existing, _)) => existing,
             None if value.is_empty() => return Err(STATUS_NONEXISTENT_EA_ENTRY.into()),
             None => {
                 let mut name = name.to_vec();
@@ -130,13 +130,12 @@ impl Btrfs {
         {
             return Ok(size);
         }
-        let view = self.volume.pin().await.map_err(status)?;
-        let names = match view.list_xattrs(id).await {
+        let names = match self.volume.user_xattrs(id).await {
             // A directory may be readable even when a child's attributes aren't.
             Err(Error::PermissionDenied) => return Ok(0),
             result => unique_names(result.map_err(status)?),
         };
-        let size = Eas::collect(&view, id, &names, None).await?.packed_size;
+        let size = Eas::collect(&names, None).packed_size;
         if let Some(cache) = &self.lookups {
             cache.sizes.insert(id, size);
         }
@@ -145,9 +144,8 @@ impl Btrfs {
 
     /// Query the complete list from one generation, including empty values.
     pub(super) async fn query_eas(&self, id: InodeId, buffer: &mut [u8]) -> Result<u32> {
-        let view = self.volume.pin().await.map_err(status)?;
-        let names = unique_names(view.list_xattrs(id).await.map_err(status)?);
-        let eas = Eas::collect(&view, id, &names, Some(buffer)).await?;
+        let names = unique_names(self.volume.user_xattrs(id).await.map_err(status)?);
+        let eas = Eas::collect(&names, Some(buffer));
         eas.check_size()?;
         if eas.size > buffer.len() {
             return Err(STATUS_BUFFER_TOO_SMALL.into());
@@ -157,11 +155,9 @@ impl Btrfs {
 
     /// The caller serializes case resolution, commit and size publication.
     pub(super) async fn edit_eas(&self, id: InodeId, buffer: &[u8]) -> Result<u32> {
-        let view = self.volume.pin().await.map_err(status)?;
-        let names = unique_names(view.list_xattrs(id).await.map_err(status)?);
+        let names = unique_names(self.volume.user_xattrs(id).await.map_err(status)?);
         let names = project(names, buffer)?;
-        let eas = Eas::collect(&view, id, &names, None).await?;
-        drop(view);
+        let eas = Eas::collect(&names, None);
         let edits: Vec<_> = names.values().filter_map(Attribute::edit).collect();
         // A delete-only request can shrink an already oversized list in stages.
         if edits.iter().any(|edit| edit.value.is_some()) {
@@ -184,32 +180,15 @@ struct Eas {
 }
 
 impl Eas {
-    /// Read stored values from the same generation that supplied their names.
-    async fn collect(
-        view: &Volume,
-        id: InodeId,
-        names: &Names<'_>,
-        mut output: Option<&mut [u8]>,
-    ) -> Result<Eas> {
+    fn collect(names: &Names<'_>, mut output: Option<&mut [u8]>) -> Self {
         let mut eas = Eas::default();
         let mut names = names.values();
         let mut next = names.find_map(Attribute::projected);
-        while let Some((name, replacement)) = next {
+        while let Some((name, value)) = next {
             next = names.find_map(Attribute::projected);
-            let stored;
-            let value = if let Some(value) = replacement {
-                value
-            } else {
-                stored = view
-                    .get_xattr(id, name)
-                    .await
-                    .map_err(status)?
-                    .ok_or(STATUS_FILE_CORRUPT_ERROR)?;
-                &stored
-            };
             eas.push(name, value, next.is_none(), output.as_deref_mut());
         }
-        Ok(eas)
+        eas
     }
 
     fn check_size(&self) -> Result<()> {
@@ -261,13 +240,13 @@ mod tests {
         .map(|s| s.as_bytes().to_vec())
         .to_vec();
         names.push(vec![b'x'; 256]);
-        let names = unique_names(names);
+        let names = unique_names(names.into_iter().map(|name| (name, Vec::new())));
         assert_eq!(
             names
                 .values()
                 .filter_map(Attribute::projected)
                 .collect::<Vec<_>>(),
-            [(b"user.Binary".as_slice(), None)]
+            [(b"user.Binary".as_slice(), b"".as_slice())]
         );
         let remove = b"\0\0\0\0\0\x06\0\0user.a\0";
         assert_eq!(
@@ -279,9 +258,9 @@ mod tests {
     #[test]
     fn projects_mixed_edits_with_existing_spellings_and_untouched_names() {
         let names = unique_names(vec![
-            b"user.Name".to_vec(),
-            b"user.Delete".to_vec(),
-            b"user.keep".to_vec(),
+            (b"user.Name".to_vec(), b"before".to_vec()),
+            (b"user.Delete".to_vec(), b"remove".to_vec()),
+            (b"user.keep".to_vec(), b"stored".to_vec()),
         ]);
         let mut buffer = [0xaa; 96];
         let mut eas = Eas::default();
@@ -315,9 +294,9 @@ mod tests {
                 .filter_map(Attribute::projected)
                 .collect::<Vec<_>>(),
             [
-                (b"user.keep".as_slice(), None),
-                (b"user.Name".as_slice(), Some(b"\0\xff".as_slice())),
-                (b"user.New".as_slice(), Some(b"x".as_slice())),
+                (b"user.keep".as_slice(), b"stored".as_slice()),
+                (b"user.Name".as_slice(), b"\0\xff".as_slice()),
+                (b"user.New".as_slice(), b"x".as_slice()),
             ]
         );
     }
@@ -329,7 +308,7 @@ mod tests {
             let mut eas = Eas::default();
             eas.push(b"user.A", value, false, Some(&mut buffer));
             eas.push(b"USER.a", b"y", true, Some(&mut buffer));
-            let names = unique_names(vec![b"user.a".to_vec()]);
+            let names = unique_names([(b"user.a".to_vec(), b"old".to_vec())]);
             assert_eq!(
                 project(names, &buffer).unwrap_err().to_ntstatus(),
                 STATUS_EA_LIST_INCONSISTENT.0

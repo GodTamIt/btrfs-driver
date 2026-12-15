@@ -432,6 +432,7 @@ impl Mount {
         compression_property(id: InodeId) -> Option<crate::CompressionProperty>;
         get_xattr(id: InodeId, name: &[u8]) -> Option<Vec<u8>>;
         list_xattrs(id: InodeId) -> Vec<Vec<u8>>;
+        user_xattrs(id: InodeId) -> BTreeMap<Vec<u8>, Vec<u8>>;
         acl(id: InodeId, kind: AclKind) -> Option<Vec<u8>>;
         checked_acl(id: InodeId, kind: AclKind) -> Option<Vec<u8>>;
         permissions(id: InodeId, user: &Credentials) -> Permissions;
