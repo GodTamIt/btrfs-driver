@@ -110,7 +110,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Grow and shrink multilevel trees. Retain unchanged filesystem and checksum leaves.                                         |
 | Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. One commit per mutation; 8 MiB data staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No cross-root moves.                    |
-| Space management               | 🟡     | Report free space. [Grow data, metadata and mixed groups](docs/TRANSACTIONS.md#chunk-growth) on single devices and complete arrays.                       |
+| Space management               | 🟡     | Check and write free-space extents and bitmaps. [Grow data, metadata and mixed groups](docs/TRANSACTIONS.md#chunk-growth) on single devices and arrays.                       |
 | Reflinks and deduplication     | 🟡     | Clone aligned ranges via Rust or FUSE `copy_file_range`. Verify and deduplicate ranges via Rust. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |
 | Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition across all members. |
 | Tree log and replay            | ⬜     | A pending log prevents opening. No automatic repair or log replay.                                                                          |

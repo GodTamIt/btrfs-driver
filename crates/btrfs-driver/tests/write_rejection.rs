@@ -276,6 +276,41 @@ async fn leaf_level_drop_progress_and_future_snapshot_sources_prevent_writes() {
 }
 
 #[tokio::test]
+async fn a_forged_free_bit_cannot_reassign_a_live_sector() {
+    let image = Image::new().await;
+    let mut tx = Transaction::open_image(image.file.path()).await.unwrap();
+    let root = tx.base().root();
+    for n in 0..96 {
+        let file = tx
+            .create_file(root, format!("file-{n}").as_bytes(), 1, 2, 0o600)
+            .await
+            .unwrap();
+        tx.write(file, 0, &[0x74; 4096]).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(image.file.path()).await.unwrap();
+    for n in (1..96).step_by(2) {
+        tx.unlink(root, format!("file-{n}").as_bytes()).unwrap();
+    }
+    tx.commit().await.unwrap();
+    Transaction::open_image(image.file.path())
+        .await
+        .unwrap()
+        .abort();
+    let leaves = image.tree_leaves(btrfs_diskformat::constants::FREE_SPACE_TREE_OBJECTID);
+    image
+        .reject(&leaves, |leaf| {
+            let (_, bits) = item(leaf, |key, _| {
+                key.key_type == KeyType::FreeSpaceBitmap as u8
+            });
+            let byte = bits.iter_mut().find(|v| **v != 0 && **v != 255).unwrap();
+            // Keep the popcount unchanged while making one occupied sector free.
+            *byte = byte.rotate_left(1);
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn an_orphan_marker_is_not_authority_to_reap_a_linked_inode() {
     let image = Image::new().await;
     let mount = btrfs_driver::Mount::open_path(image.file.path())

@@ -293,7 +293,10 @@ applies the caller's umask only when there is no template.
   least two matching valid superblocks. A pending log prevents opening.
 - Use clean filesystem trees without quotas, shared internal nodes,
   received roots or relocation in progress. Require skinny
-  metadata and an extent-based valid free space tree. Use SINGLE,
+  metadata and a valid free space tree. Each block group may use extents or
+  bitmaps. The driver reconstructs the free intervals from live allocations
+  and checks all bitmap bits before admitting edits. It publishes the smaller
+  representation for each group. Use SINGLE,
   DUP, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, RAID5 or RAID6 chunks. System,
   metadata and data profiles can differ.
   The block group index can be separate or part of the extent tree.

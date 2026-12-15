@@ -161,7 +161,8 @@ impl Layout {
                 EXTENT_TREE_OBJECTID,
                 TreeImage::pack(allocation.extents, node)?,
             );
-            trees.insert(FREE_SPACE_TREE_OBJECTID, TreeImage::pack(free, node)?);
+            let space = super::space::encode(free, store.sector, None)?;
+            trees.insert(FREE_SPACE_TREE_OBJECTID, TreeImage::pack(space, node)?);
             if trees.values().map(Vec::len).eq(shape) {
                 return Ok(Some(Self { reservations, used }));
             }

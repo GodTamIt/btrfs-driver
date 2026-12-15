@@ -360,10 +360,13 @@ impl Catalog {
                 }
             }
         }
-        if extents != live.extents || free != space || used != sb.bytes_used.get() {
+        if extents != live.extents || used != sb.bytes_used.get() {
             return Err(Error::Corrupt.into());
         }
         live.initialize(&store.storage, &free)?;
+        if super::space::encode(free, store.sector, Some(&space))? != space {
+            return Err(Error::Corrupt.into());
+        }
         let mut parity_metadata = crate::storage::ParityRows::default();
         for &(address, kind, _) in live.extents.keys() {
             if kind == KeyType::MetadataItem as u8 {

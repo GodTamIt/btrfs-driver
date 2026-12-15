@@ -220,6 +220,14 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ]; then
     printf 'original' > /busy/file
     ln /busy/file /busy/alias
     fallocate -l 16384 /busy/reserved
+    if [ "$profile" = fuse-write ]; then
+        mkdir /busy/fragmented
+        for i in $(seq 1 128); do
+            dd if=/dev/zero of="/busy/fragmented/$i" bs=4096 count=1 conv=fsync 2>/dev/null
+        done
+        sync
+        for i in $(seq 1 2 127); do rm "/busy/fragmented/$i"; done
+    fi
     awk 'BEGIN {for (i=0; i<8192; i++) printf "%015d\n", i}' > /slices
     dd if=/slices of=/busy/sliced bs=131072 conv=fsync
     printf 'Linux' | dd of=/busy/sliced bs=1 seek=40960 conv=notrunc,fsync
@@ -233,8 +241,16 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ]; then
     done
     if btrfs-fuse --write /dev/vda /mnt; then exit 1; fi
     umount /busy
+    if [ "$profile" = fuse-write ]; then
+        btrfs inspect-internal dump-tree -t free-space /dev/vda > /space
+        grep 'FREE_SPACE_BITMAP' /space
+    fi
     btrfs inspect-internal dump-tree -t chunk /dev/vda > /oldchunks
     start_fuse /dev/vda
+    if [ "$profile" = fuse-write ]; then
+        printf 'bitmap' > /mnt/fragmented/2
+        rm /mnt/fragmented/4
+    fi
     cmp /slices /mnt/sliced
     printf 'Rust' | dd of=/mnt/sliced bs=1 seek=53248 conv=notrunc,fsync
     printf 'Rust' | dd of=/slices bs=1 seek=53248 conv=notrunc
@@ -290,6 +306,11 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ]; then
     mount -t btrfs -o ro,noatime /dev/vda /mnt
     cmp /slices /mnt/sliced
     cmp /grown /mnt/grown
+    if [ "$profile" = fuse-write ]; then
+        [ "$(cat /mnt/fragmented/2)" = bitmap ]
+        [ ! -e /mnt/fragmented/4 ]
+        [ "$(stat -c %s /mnt/fragmented/128)" = 4096 ]
+    fi
     cmp /pattern /mnt/compressed
     cmp /pattern /mnt/zstd
     cmp /pattern /mnt/lzo

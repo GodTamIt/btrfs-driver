@@ -1279,6 +1279,43 @@ async fn filesystem_tree_grows_past_one_pointer_block_and_collapses_after_deleti
 }
 
 #[tokio::test]
+async fn fragmented_groups_switch_to_bitmaps_and_back_after_coalescing() {
+    let (_dir, image) = fixture(&["-s", "4096", "-d", "dup"]);
+    let bitmap_count = || {
+        let tree = Command::new("btrfs")
+            .args(["inspect-internal", "dump-tree", "-t", "free-space"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(tree.status.success());
+        String::from_utf8_lossy(&tree.stdout)
+            .matches("FREE_SPACE_BITMAP")
+            .count()
+    };
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    for n in 0..300 {
+        let id = tx
+            .create_file(root, format!("data{n}").as_bytes(), 1, 2, 0o600)
+            .await
+            .unwrap();
+        tx.write(id, 0, &[n as u8; 4096]).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    for parity in [0, 1] {
+        let mut tx = Transaction::open_image(&image).await.unwrap();
+        for n in (parity..300).step_by(2) {
+            tx.unlink(root, format!("data{n}").as_bytes()).unwrap();
+        }
+        tx.commit().await.unwrap();
+        check(&image);
+        assert_eq!(bitmap_count() > 0, parity == 0);
+    }
+    let tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(tx.entries(root).unwrap().len(), 4);
+}
+
+#[tokio::test]
 async fn allocation_trees_grow_and_shrink_on_four_kib_nodes() {
     let (_dir, image) = fixture(&["-s", "4096", "-n", "4096"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();
