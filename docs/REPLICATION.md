@@ -41,6 +41,46 @@ data. The receiver can create symlinks and special files and set ownership.
   handles and outstanding hard-link names use memory proportional to the
   namespace. File data does not accumulate in the driver.
 
+## Atomic receive
+
+`Transaction::receive` consumes a clean offline transaction and a
+`futures_io` reader containing a single standalone v1 stream. The first
+command names a new subvolume under the supplied directory. No path in the
+stream resolves outside that tree or follows a symlink. Stream commands
+can create symlinks and special inode metadata. Use only trusted streams
+and keep the target offline until the operation returns.
+
+```rust
+use btrfs_driver::{ReceiveError, Transaction};
+use futures_lite::io::AsyncRead;
+
+async fn import(input: &mut (impl AsyncRead + Unpin)) -> Result<u64, ReceiveError> {
+    let tx = Transaction::open_image("receiver.img").await?;
+    let root = tx.base().root();
+    tx.receive(root, input).await
+}
+```
+
+The receiver verifies each command's CRC and field layout. It restores
+source permissions independently of the parent directory's default ACL.
+The entire subvolume, received UUID index, source transaction ID and
+read-only flag become visible in one commit after `END` and EOF. The
+return value is the new local tree ID. Cancellation before publication
+changes nothing. Once submitted, the usual [publication failure
+rules](TRANSACTIONS.md#publication-and-failures) apply.
+
+- Maximum input: 64 MiB of commands, 262,144 commands and the editor's
+  [transaction limits](TRANSACTIONS.md#eligibility-and-limits), including
+  8 MiB of staged file contents. Sparse holes do not count as data.
+- Only one received root per source UUID is supported. A writable snapshot
+  of the received tree can be edited without removing the original's
+  read-only flag. Re-sending the received root preserves the source identity.
+- Same-stream clones are materialized from staged contents. External clone
+  sources, incremental streams, encoded writes, set-ID modes, security
+  attributes and quotas carried by the sender are not supported. An explicit
+  compression property requires a regular file and a codec enabled on the
+  receiving filesystem. The destination's own quotas still apply.
+
 ## Linux interoperability
 
 Run `nix develop path:./nix -c just test-send NEW_DIRECTORY` with the
@@ -48,6 +88,8 @@ Run `nix develop path:./nix -c just test-send NEW_DIRECTORY` with the
 file, hard and symbolic links, binary attributes, ACLs and special files in a
 read-only snapshot. The driver emits a stream from the unmounted virtual
 disk. `btrfs receive` applies it to a second disposable filesystem mounted
-`nodev`. The guest checks the destination with `btrfs check --readonly
---check-data-csum`, remounts it read-only and compares identities, contents,
+`nodev`. In the opposite direction, Linux emits a stream with `btrfs send
+--proto 1`. Rust imports it into a new image on a third virtual disk.
+The guest checks both destinations with `btrfs check --readonly
+--check-data-csum`, remounts them read-only and compares identities, contents,
 link counts, permissions, attributes and special inode types.

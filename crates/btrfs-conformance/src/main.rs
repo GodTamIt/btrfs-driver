@@ -15,6 +15,24 @@ fn main() -> Result<()> {
         return btrfs_conformance::check_members(&args.collect::<Vec<_>>());
     }
     #[cfg(target_os = "linux")]
+    if action == "guest-receive" && args.len() == 0 {
+        if !std::fs::read_to_string("/proc/cmdline")?
+            .trim_end()
+            .ends_with(" -- send 3")
+        {
+            return Err("expected the private replication guest".into());
+        }
+        return futures_lite::future::block_on(async {
+            let tx = btrfs_driver::Transaction::open_image("/tmp/work.img").await?;
+            let root = tx.base().root();
+            let source = std::io::BufReader::new(std::fs::File::open("/tmp/linux.stream")?);
+            let mut input = futures_lite::io::AssertAsync::new(source);
+            let id = tx.receive(root, &mut input).await?;
+            println!("Received tree {id}");
+            Ok(())
+        });
+    }
+    #[cfg(target_os = "linux")]
     if action == "send-stream" {
         let (Some(source), Some(id), Some(name), None) =
             (args.next(), args.next(), args.next(), args.next())

@@ -33,7 +33,7 @@ start_fuse() {
 }
 
 if [ "$profile" = send ]; then
-    [ "$count" = 2 ] && [ -b /dev/vdb ] || exit 1
+    [ "$count" = 3 ] && [ -b /dev/vdc ] || exit 1
     mkfs.btrfs -K /dev/vda
     mkfs.btrfs -K /dev/vdb
     mount -t btrfs -o nodiscard,nodev,noatime,compress-force=zstd /dev/vda /mnt
@@ -55,9 +55,10 @@ if [ "$profile" = send ]; then
     cp /mnt/source/alias /expected
     btrfs subvolume create /mnt/source/nested
     printf ignored > /mnt/source/nested/file
-    btrfs subvolume snapshot -r /mnt/source /mnt/frozen
-    frozen=$(btrfs inspect-internal rootid /mnt/frozen)
-    btrfs subvolume show /mnt/frozen > /source-info
+    btrfs subvolume snapshot -r /mnt/source /mnt/backup
+    frozen=$(btrfs inspect-internal rootid /mnt/backup)
+    btrfs subvolume show /mnt/backup > /source-info
+    btrfs send --proto 1 -f /tmp/linux.stream /mnt/backup
     umount /mnt
     blockdev --setro /dev/vda
     btrfs-conformance send-stream /dev/vda "$frozen" backup > /tmp/stream
@@ -65,29 +66,36 @@ if [ "$profile" = send ]; then
     mount -t btrfs -o nodiscard,nodev,noatime /dev/vdb /mnt
     btrfs receive -f /tmp/stream /mnt
     umount /mnt
-    blockdev --setro /dev/vdb
-    btrfs check --readonly --check-data-csum /dev/vdb
-    mount -t btrfs -o ro,nodev,noatime /dev/vdb /mnt
-    btrfs subvolume show /mnt/backup > /received-info
-    [ "$(awk '$1 == "UUID:" { print $2 }' /source-info)" = "$(awk '$1 == "Received" && $2 == "UUID:" {print $3}' /received-info)" ]
-    btrfs property get /mnt/backup ro | grep -q '^ro=true$'
-    cmp /expected /mnt/backup/alias
-    cmp /expected /mnt/backup/link
-    [ "$(readlink /mnt/backup/link)" = dir/file ]
-    [ "$(stat -c %i /mnt/backup/alias)" = "$(stat -c %i /mnt/backup/dir/file)" ]
-    [ "$(stat -c %u:%g:%h /mnt/backup/alias)" = 123:124:2 ]
-    [ "$(stat -c %b /mnt/backup/alias)" -lt 1024 ]
-    [ -p /mnt/backup/fifo ] && [ -c /mnt/backup/char ] || exit 1
-    [ "$(stat -c %t:%T /mnt/backup/char)" = 1ff:1001 ]
-    [ ! -e /mnt/backup/nested ]
-    getfacl -cnE /mnt/backup/alias > /received-acl
-    getfacl -cnE /mnt/backup/dir > /received-default
-    cmp /acl /received-acl
-    cmp /default /received-default
-    printf '\377\000\177' > /binary
-    getfattr --only-values -n user.binary /mnt/backup/dir/file > /received-binary
-    cmp /binary /received-binary
-    umount /mnt
+    truncate -s 256M /tmp/work.img
+    mkfs.btrfs -K /tmp/work.img
+    btrfs-conformance guest-receive
+    dd if=/tmp/work.img of=/dev/vdc bs=1M conv=fsync
+    rm /tmp/work.img
+    for disk in /dev/vdb /dev/vdc; do
+        blockdev --setro "$disk"
+        btrfs check --readonly --check-data-csum "$disk"
+        mount -t btrfs -o ro,nodev,noatime "$disk" /mnt
+        btrfs subvolume show /mnt/backup > /received-info
+        [ "$(awk '$1 == "UUID:" { print $2 }' /source-info)" = "$(awk '$1 == "Received" && $2 == "UUID:" {print $3}' /received-info)" ]
+        btrfs property get /mnt/backup ro | grep -q '^ro=true$'
+        cmp /expected /mnt/backup/alias
+        cmp /expected /mnt/backup/link
+        [ "$(readlink /mnt/backup/link)" = dir/file ]
+        [ "$(stat -c %i /mnt/backup/alias)" = "$(stat -c %i /mnt/backup/dir/file)" ]
+        [ "$(stat -c %u:%g:%h /mnt/backup/alias)" = 123:124:2 ]
+        [ "$(stat -c %b /mnt/backup/alias)" -lt 1024 ]
+        [ -p /mnt/backup/fifo ] && [ -c /mnt/backup/char ] || exit 1
+        [ "$(stat -c %t:%T /mnt/backup/char)" = 1ff:1001 ]
+        [ ! -e /mnt/backup/nested ]
+        getfacl -cnE /mnt/backup/alias > /received-acl
+        getfacl -cnE /mnt/backup/dir > /received-default
+        cmp /acl /received-acl
+        cmp /default /received-default
+        printf '\377\000\177' > /binary
+        getfattr --only-values -n user.binary /mnt/backup/dir/file > /received-binary
+        cmp /binary /received-binary
+        umount /mnt
+    done
     printf 'VERIFIED %s\n' "$profile"
     exit 0
 fi

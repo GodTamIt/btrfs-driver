@@ -1,14 +1,16 @@
 //! Independent parsing by btrfs-progs on disposable read-only snapshots.
 #![cfg(target_os = "linux")]
 
-use std::{fs::File, process::Command};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-use btrfs_driver::{OpenOptions, SendError, Transaction, Volume};
+use btrfs_driver::{OpenOptions, ReceiveError, SendError, Transaction, Volume, WriteError};
 
-#[tokio::test]
-async fn full_stream_preserves_raw_paths_aliases_and_sparse_boundaries() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("disk.img");
+fn image(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
     File::create_new(&path).unwrap().set_len(256 << 20).unwrap();
     assert!(
         Command::new("mkfs.btrfs")
@@ -18,6 +20,13 @@ async fn full_stream_preserves_raw_paths_aliases_and_sparse_boundaries() {
             .unwrap()
             .success()
     );
+    path
+}
+
+#[tokio::test]
+async fn full_stream_preserves_raw_paths_aliases_and_sparse_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = image(dir.path(), "disk.img");
     let mut tx = Transaction::open_image(&path).await.unwrap();
     let root = tx.base().root();
     let folder = tx.create_dir(root, b"dir", 12, 34, 0o750).unwrap();
@@ -31,7 +40,8 @@ async fn full_stream_preserves_raw_paths_aliases_and_sparse_boundaries() {
         .await
         .unwrap();
     tx.set_xattr(file, b"user.note", b"\0\xff").unwrap();
-    tx.set_compression(file, true).unwrap();
+    tx.set_compression_codec(file, Some(btrfs_driver::Codec::Zlib))
+        .unwrap();
     tx.write(file, 1 << 30, &vec![b'f'; 131072]).await.unwrap();
     tx.set_len(file, 2 << 30).await.unwrap();
     tx.create_subvolume(root, b"not-sent", 12, 34, 0o700)
@@ -71,7 +81,7 @@ async fn full_stream_preserves_raw_paths_aliases_and_sparse_boundaries() {
         &[0, 0, 0, 0, 21, 0, 0x50, 0x6c, 0xc9, 0x9d]
     );
     let stream = dir.path().join("backup.stream");
-    std::fs::write(&stream, out).unwrap();
+    std::fs::write(&stream, &out).unwrap();
     let dump = Command::new("btrfs")
         .args(["receive", "--dump", "-f"])
         .arg(stream)
@@ -94,4 +104,193 @@ async fn full_stream_preserves_raw_paths_aliases_and_sparse_boundaries() {
         assert!(text.contains(word), "{word} missing from {text}");
     }
     assert!(!text.contains("not-sent"));
+    let receiver = image(dir.path(), "receiver.img");
+    let generation = Transaction::open_image(&receiver)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+    let mut damaged = out.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    for bad in [
+        &damaged[..],
+        &out[..last],
+        &[out.as_slice(), b"extra"].concat(),
+    ] {
+        let tx = Transaction::open_image(&receiver).await.unwrap();
+        assert!(tx.receive(root, &mut &bad[..]).await.is_err());
+        let tx = Transaction::open_image(&receiver).await.unwrap();
+        assert!(tx.entries(root).unwrap().is_empty());
+        assert_eq!(tx.commit().await.unwrap(), generation);
+    }
+    let tx = Transaction::open_image(&receiver).await.unwrap();
+    let received = tx.receive(root, &mut out.as_slice()).await.unwrap();
+    let tx = Transaction::open_image(&receiver).await.unwrap();
+    assert_eq!(tx.subvolume_id(root, b"backup").unwrap(), received);
+    assert!(matches!(
+        tx.receive(root, &mut out.as_slice()).await,
+        Err(ReceiveError::Write(WriteError::Exists))
+    ));
+    let target = OpenOptions::new()
+        .subvolume(received)
+        .open_image(&receiver)
+        .await
+        .unwrap();
+    let file = target.lookup(root, b"alias").await.unwrap();
+    assert_eq!(target.metadata(file).await.unwrap().nlink, 2);
+    assert_eq!(target.metadata(file).await.unwrap().size, 2 << 30);
+    assert_eq!(
+        target.read_bytes(file, 1 << 30, 131072).await.unwrap()[..],
+        vec![b'f'; 131072]
+    );
+    let mut roundtrip = Vec::new();
+    target.send(b"backup", &mut roundtrip).await.unwrap();
+    assert_eq!(roundtrip[17..65], out[17..65]);
+    assert!(roundtrip.windows(17).any(|v| v == b"btrfs.compression"));
+    assert!(
+        Command::new("btrfs")
+            .args(["check", "--readonly", "--check-data-csum"])
+            .arg(receiver)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+// Build independent v1 commands with the reference CRC implementation. Bad
+// path tests must reach path validation rather than fail the checksum.
+fn command(out: &mut Vec<u8>, kind: u16, fields: &[(u16, &[u8])]) {
+    let start = out.len();
+    out.extend_from_slice(&[0; 10]);
+    for &(tag, data) in fields {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&u16::try_from(data.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    let frame = &mut out[start..];
+    let len = (frame.len() - 10) as u32;
+    frame[..4].copy_from_slice(&len.to_le_bytes());
+    frame[4..6].copy_from_slice(&kind.to_le_bytes());
+    const PROTOCOL: crc::Algorithm<u32> = crc::Algorithm {
+        init: 0,
+        xorout: 0,
+        ..crc::CRC_32_ISCSI
+    };
+    let sum = crc::Crc::<u32>::new(&PROTOCOL).checksum(frame);
+    frame[6..10].copy_from_slice(&sum.to_le_bytes());
+}
+
+fn start() -> Vec<u8> {
+    let mut out = b"btrfs-stream\0\x01\0\0\0".to_vec();
+    command(
+        &mut out,
+        1,
+        &[(15, b"imported"), (1, &[37; 16]), (2, &0u64.to_le_bytes())],
+    );
+    out
+}
+
+#[tokio::test]
+async fn receiver_never_follows_paths_or_inherits_destination_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = image(dir.path(), "receive.img");
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for tag in [1u16, 4, 32] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&[0, 0, 255, 255, 255, 255]);
+    }
+    tx.set_default_acl(root, Some(&acl)).unwrap();
+    tx.commit().await.unwrap();
+    let mut stream = start();
+    command(
+        &mut stream,
+        8,
+        &[(15, b"jump"), (3, &257u64.to_le_bytes()), (17, b"..")],
+    );
+    for name in [b"jump/bad".as_slice(), b"/bad", b"../bad", b"dir//bad"] {
+        let mut bad = stream.clone();
+        command(&mut bad, 3, &[(15, name), (3, &258u64.to_le_bytes())]);
+        command(&mut bad, 21, &[]);
+        let tx = Transaction::open_image(&path).await.unwrap();
+        assert!(tx.receive(root, &mut bad.as_slice()).await.is_err());
+    }
+    command(&mut stream, 6, &[(15, b"pipe"), (3, &258u64.to_le_bytes())]);
+    command(
+        &mut stream,
+        7,
+        &[(15, b"socket"), (3, &259u64.to_le_bytes())],
+    );
+    command(
+        &mut stream,
+        5,
+        &[
+            (15, b"dev"),
+            (5, &0o020644u64.to_le_bytes()),
+            (8, &0x101ff01u64.to_le_bytes()),
+        ],
+    );
+    command(&mut stream, 21, &[]);
+    let tx = Transaction::open_image(&path).await.unwrap();
+    assert!(
+        futures_lite::future::poll_once(tx.receive(root, &mut stream.as_slice()))
+            .await
+            .is_none()
+    );
+    let tx = Transaction::open_image(&path).await.unwrap();
+    assert!(tx.entries(root).unwrap().is_empty());
+    let tree = tx.receive(root, &mut stream.as_slice()).await.unwrap();
+    let volume = OpenOptions::new()
+        .subvolume(tree)
+        .open_image(&path)
+        .await
+        .unwrap();
+    assert_eq!(volume.metadata(root).await.unwrap().mode, 0o040700);
+    let device = volume.lookup(root, b"dev").await.unwrap();
+    assert_eq!(volume.metadata(device).await.unwrap().mode, 0o020644);
+    assert_eq!(volume.entries(root).await.unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn coalesced_writes_count_payload_not_spare_vector_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = image(dir.path(), "receive.img");
+    let mut stream = start();
+    let len = 7 << 19;
+    for (ino, name) in [(257u64, b"first".as_slice()), (258, b"second")] {
+        command(&mut stream, 3, &[(15, name), (3, &ino.to_le_bytes())]);
+        let data = vec![ino as u8; 48 << 10];
+        for offset in (0..len).step_by(data.len()) {
+            command(
+                &mut stream,
+                15,
+                &[
+                    (15, name),
+                    (18, &(offset as u64).to_le_bytes()),
+                    (19, &data[..data.len().min(len - offset)]),
+                ],
+            );
+        }
+    }
+    command(&mut stream, 21, &[]);
+    let tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let tree = tx.receive(root, &mut stream.as_slice()).await.unwrap();
+    let result = OpenOptions::new()
+        .subvolume(tree)
+        .open_image(path)
+        .await
+        .unwrap();
+    for (name, byte) in [(b"first".as_slice(), 1), (b"second", 2)] {
+        let file = result.lookup(root, name).await.unwrap();
+        assert_eq!(result.metadata(file).await.unwrap().size, len as u64);
+        assert_eq!(
+            result.read_bytes(file, len as u64 - 1, 1).await.unwrap()[..],
+            [byte]
+        );
+    }
 }

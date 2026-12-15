@@ -214,7 +214,9 @@ rejects them.
 Mounted and offline edits honor `COMPRESS` on regular files. An explicit
 `zlib`, `zstd` or `lzo` property selects the encoder. Without a property,
 the writer prefers Zstandard, then LZO, then zlib. Zstandard and LZO require
-the corresponding filesystem feature to be enabled already. Runs that cannot
+the corresponding filesystem feature to be enabled already. Use
+`tx.set_compression_codec(id, Some(codec))` to install an explicit regular-file
+property or `None` to remove one. Runs that cannot
 save a full sector stay uncompressed. New inline items are uncompressed.
 Edits to compressed slices verify the full stored stream and rewrite the
 intersected file extent, not the other slices of the same allocation.
@@ -367,7 +369,8 @@ applies the caller's umask only when there is no template.
 - Supply a device or image exactly the size of the formatted member, with at
   least two matching valid superblocks. A pending log prevents opening.
 - Use clean filesystem trees without shared internal nodes,
-  received roots or relocation in progress. Both legacy and skinny metadata
+  writable received roots or relocation in progress. [Received roots](REPLICATION.md)
+  must be read-only with unique received UUIDs. Both legacy and skinny metadata
   extents are supported, including retained legacy records after an upgrade.
   Use a valid free space tree or a filesystem with the space cache disabled.
   With no cache, the verified extent and block group indexes determine the

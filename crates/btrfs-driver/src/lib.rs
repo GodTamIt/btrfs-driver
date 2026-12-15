@@ -53,7 +53,9 @@ pub use namespace::{DeviceNumber, Entry, InodeId, Kind, Metadata, Special, Times
 pub use quota::{Qgroup, QgroupId, Quotas};
 pub use send::SendError;
 pub use superblock::SuperblockLocation;
-pub use transaction::{ScrubReport, SetAttributes, Transaction, WriteError, XattrEdit};
+pub use transaction::{
+    ReceiveError, ScrubReport, SetAttributes, Transaction, WriteError, XattrEdit,
+};
 pub use volume::{OpenOptions, SeekKind, Volume};
 
 /// An error returned by a device or filesystem operation.

@@ -32,6 +32,12 @@ pub(crate) fn uuid_key(uuid: [u8; 16]) -> Order {
     (bits as u64, KeyType::UuidSubvol as u8, (bits >> 64) as u64)
 }
 
+/// Received identities occupy a separate key space from local UUIDs.
+pub(crate) fn received_key(uuid: [u8; 16]) -> Order {
+    let (lo, _, hi) = uuid_key(uuid);
+    (lo, KeyType::UuidReceivedSubvol as u8, hi)
+}
+
 fn order(key: Key) -> Order {
     (key.objectid.get(), key.key_type, key.offset.get())
 }

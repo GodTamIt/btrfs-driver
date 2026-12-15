@@ -127,7 +127,7 @@ for profile in "$@"; do
             images=("$profile.img") ;;
         send)
             [[ -n $reader && $# == 1 ]] || { printf 'Run send separately\n' >&2; exit 1; }
-            images=(source.img receiver.img) ;;
+            images=(source.img receiver.img imported.img) ;;
         bench)
             [[ -n $bench ]] || { printf 'Run bench separately\n' >&2; exit 1; }
             images=(kernel.img fuse.img)

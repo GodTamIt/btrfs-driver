@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use btrfs_diskformat::{DirItem, IncompatFlags, KeyType, Time};
+use btrfs_diskformat::{DirItem, IncompatFlags, InodeFlags, KeyType, Time};
 use zerocopy::IntoBytes;
 
 use super::{
@@ -273,6 +273,9 @@ impl Transaction {
         mode: u32,
         files: &mut Records,
     ) -> Result<u32> {
+        if self.receiving {
+            return Ok(mode);
+        }
         let Some(bytes) = self.default_acl(parent)? else {
             return Ok(mode);
         };
@@ -302,7 +305,7 @@ impl Transaction {
     ) -> Result<(u32, Vec<Bucket>)> {
         let mut buckets = Vec::new();
         let kind = mode & 0o170000;
-        if kind == 0o120000 {
+        if self.receiving || kind == 0o120000 {
             return Ok((mode, buckets));
         }
         let Some(bytes) = self.default_acl(parent)? else {
@@ -444,6 +447,48 @@ impl Transaction {
     pub fn remove_xattr(&mut self, id: InodeId, name: &[u8]) -> Result<()> {
         user(name)?;
         self.attribute(id, name, None, None)
+    }
+
+    /// Sets a regular file's explicit compression property for future writes.
+    /// `None` removes the property and clears the compression hint. Existing
+    /// data is not rewritten.
+    ///
+    /// # Errors
+    /// Rejects protected inodes and codecs not enabled on this filesystem.
+    /// Removing a missing property returns a base [`Error::NotFound`].
+    pub fn set_compression_codec(&mut self, id: InodeId, codec: Option<Codec>) -> Result<()> {
+        self.writable_file(id)?;
+        let number = self.number(id)?;
+        let value: Option<&[u8]> = match codec {
+            Some(Codec::Zlib) => Some(b"zlib"),
+            Some(Codec::Zstd)
+                if self
+                    .catalog
+                    .compression
+                    .contains(IncompatFlags::COMPRESS_ZSTD) =>
+            {
+                Some(b"zstd")
+            }
+            Some(Codec::Lzo)
+                if self
+                    .catalog
+                    .compression
+                    .contains(IncompatFlags::COMPRESS_LZO) =>
+            {
+                Some(b"lzo")
+            }
+            None => None,
+            _ => return Err(WriteError::Unsupported),
+        };
+        let mut inode = self.catalog.changed(number, now()?)?;
+        let mut flags = InodeFlags::from_bits_retain(inode.flags.get());
+        flags.set(InodeFlags::COMPRESS, codec.is_some());
+        flags.remove(InodeFlags::NO_COMPRESS);
+        inode.flags = flags.bits().into();
+        self.bucket(number, b"btrfs.compression", value)?
+            .apply(&mut self.catalog);
+        self.catalog.save(number, inode);
+        Ok(())
     }
 
     fn attribute(

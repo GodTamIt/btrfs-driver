@@ -7,12 +7,19 @@ use rscrypto::{Checksum as _, Crc32C};
 use super::{Result, SendError};
 use crate::Timestamp;
 
-const STREAM: &[u8] = b"btrfs-stream\0\x01\x00\x00\x00";
-const HEADER: usize = 10;
+/// Complete stream descriptor, including the terminating NUL and version.
+pub(crate) const STREAM: &[u8] = b"btrfs-stream\0\x01\x00\x00\x00";
+/// Payload length, command ID and CRC32C.
+pub(crate) const HEADER: usize = 10;
 
-#[derive(Clone, Copy)]
+/// Supported v1 operations, identified by their wire numbers.
+#[derive(Clone, Copy, PartialEq, Eq, zerocopy::TryFromBytes)]
+#[expect(
+    dead_code,
+    reason = "receive-only commands are constructed by validating wire discriminants"
+)]
 #[repr(u16)]
-pub(super) enum Command {
+pub(crate) enum Command {
     Subvolume = 1,
     File = 3,
     Directory = 4,
@@ -20,9 +27,14 @@ pub(super) enum Command {
     Fifo = 6,
     Socket = 7,
     Symlink = 8,
+    Rename = 9,
     Link = 10,
+    Unlink = 11,
+    Rmdir = 12,
     SetXattr = 13,
+    RemoveXattr = 14,
     Write = 15,
+    Clone = 16,
     Truncate = 17,
     Chmod = 18,
     Chown = 19,
@@ -30,9 +42,10 @@ pub(super) enum Command {
     End = 21,
 }
 
+/// Command field IDs for the bounded v1 TLV table.
 #[derive(Clone, Copy)]
 #[repr(u16)]
-pub(super) enum Attr {
+pub(crate) enum Attr {
     Uuid = 1,
     Transid = 2,
     Inode = 3,
@@ -47,9 +60,24 @@ pub(super) enum Attr {
     XattrName = 13,
     XattrData = 14,
     Path = 15,
+    To = 16,
     Link = 17,
     Offset = 18,
     Data = 19,
+    CloneUuid = 20,
+    CloneTransid = 21,
+    ClonePath = 22,
+    CloneOffset = 23,
+    CloneLength = 24,
+}
+
+/// The protocol starts with a raw zero register and stores the uncomplemented
+/// CRC of the header (checksum field zeroed), TLVs and any separate payload.
+pub(crate) fn checksum(frame: &[u8], payload: &[u8]) -> u32 {
+    let mut crc = Crc32C::with_initial(u32::MAX);
+    crc.update(frame);
+    crc.update(payload);
+    !crc.finalize()
 }
 
 pub(super) fn time(stamp: Timestamp) -> [u8; 12] {
@@ -95,12 +123,8 @@ impl<'a, W: AsyncWrite + Unpin + ?Sized> Stream<'a, W> {
         }
         self.frame[..4].copy_from_slice(&((size - HEADER) as u32).to_le_bytes());
         self.frame[4..6].copy_from_slice(&(cmd as u16).to_le_bytes());
-        // Unlike block checksums the send protocol starts with a raw zero
-        // register and stores the uncomplemented CRC, including the header.
-        let mut crc = Crc32C::with_initial(u32::MAX);
-        crc.update(&self.frame);
-        crc.update(payload);
-        self.frame[6..10].copy_from_slice(&(!crc.finalize()).to_le_bytes());
+        let crc = checksum(&self.frame, payload);
+        self.frame[6..10].copy_from_slice(&crc.to_le_bytes());
         self.sink.write_all(&self.frame).await?;
         self.sink.write_all(payload).await?;
         Ok(())

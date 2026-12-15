@@ -11,6 +11,7 @@ mod holes;
 mod metadata;
 mod names;
 mod quotas;
+mod receive;
 mod reflink;
 mod scrub;
 mod shared;
@@ -31,6 +32,7 @@ use btrfs_diskformat::Time;
 use self::trees::Catalog;
 pub use self::{
     attributes::{SetAttributes, XattrEdit},
+    receive::ReceiveError,
     scrub::ScrubReport,
 };
 use crate::{
@@ -135,6 +137,9 @@ pub struct Transaction {
     devices: BTreeMap<DeviceId, ExclusiveDevice>,
     base: std::sync::Arc<Volume>,
     catalog: Catalog,
+    /// Receive restores source ACL records explicitly, independent of the
+    /// destination's child creation policy. Only a consuming receive sets this.
+    receiving: bool,
     edits: BTreeMap<u64, files::Edit>,
 }
 
@@ -219,6 +224,7 @@ impl Transaction {
             devices: ids.into_iter().zip(images).collect(),
             base: std::sync::Arc::new(base),
             catalog,
+            receiving: false,
             edits: BTreeMap::new(),
         })
     }

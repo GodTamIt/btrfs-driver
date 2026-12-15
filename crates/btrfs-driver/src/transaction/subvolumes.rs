@@ -20,7 +20,7 @@ use super::{
 use crate::{
     Error, InodeId, Kind, Volume,
     namespace::{Record, name_hash},
-    tree::{Order, uuid_key},
+    tree::{Order, received_key, uuid_key},
 };
 
 /// Bound the aggregate number of retained tree blocks at open and publication.
@@ -77,6 +77,14 @@ impl Subvolumes {
                 || self.uuids.get(&key).map(Vec::as_slice) != Some(&id.to_le_bytes()[..])
             {
                 return Err(Error::Corrupt.into());
+            }
+            if item.received_uuid != [0; 16] {
+                let key = received_key(item.received_uuid);
+                if !uuids.insert(key)
+                    || self.uuids.get(&key).map(Vec::as_slice) != Some(&id.to_le_bytes()[..])
+                {
+                    return Err(WriteError::Unsupported);
+                }
             }
             let names = self.names(selected, id)?;
             for (parent, name, link) in names.roots() {
@@ -431,6 +439,9 @@ impl Transaction {
         if item.flags.get() == u64::from(read_only) {
             return Ok(());
         }
+        if item.received_uuid != [0; 16] {
+            return Err(WriteError::Unsupported);
+        }
         item.flags = u64::from(read_only).into();
         item.ctransid = (self.catalog.generation() + 1).into();
         item.ctime = now()?;
@@ -507,6 +518,12 @@ impl Transaction {
         catalog.subvolumes.removed.push(branch);
         catalog.subvolumes.keys.remove(&id);
         catalog.subvolumes.uuids.remove(&uuid_key(item.uuid));
+        if item.received_uuid != [0; 16] {
+            catalog
+                .subvolumes
+                .uuids
+                .remove(&received_key(item.received_uuid));
+        }
         catalog.subvolumes.uuid_dirty = true;
         catalog.roots.remove(&key);
         catalog

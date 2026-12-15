@@ -214,6 +214,9 @@ impl Catalog {
                     || item.root_dirid.get() != FIRST_FREE_OBJECTID
                     || item.flags.get() > 1
                     || item.received_uuid != [0; 16]
+                        && (item.flags.get() != 1
+                            || item.rtransid.get() == 0
+                            || item.rtransid.get() > sb.generation.get())
                     || item.otransid.get() > sb.generation.get()
                     || item.last_snapshot.get() > sb.generation.get()
                     || owner == FS_TREE_OBJECTID && (offset != 0 || item.parent_uuid != [0; 16])

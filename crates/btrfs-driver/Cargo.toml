@@ -23,7 +23,7 @@ zlib-rs.workspace = true
 moka.workspace = true
 zenzstd.workspace = true
 sha2.workspace = true
-zerocopy.workspace = true
+zerocopy = { workspace = true, features = ["derive"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 btrfs-block-device.workspace = true

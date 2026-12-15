@@ -1,6 +1,6 @@
 //! Full, standalone sends of immutable filesystem trees.
 
-mod wire;
+pub(crate) mod wire;
 
 use std::{collections::BTreeMap, fmt, io};
 
