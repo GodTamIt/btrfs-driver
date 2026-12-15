@@ -15,6 +15,10 @@ fn main() -> Result<()> {
         return btrfs_conformance::check_members(&args.collect::<Vec<_>>());
     }
     #[cfg(target_os = "linux")]
+    if action == "guest-simple-quotas" && args.len() == 0 {
+        return futures_lite::future::block_on(guest_simple_quotas());
+    }
+    #[cfg(target_os = "linux")]
     if action == "guest-snapshots" && args.len() == 0 {
         return futures_lite::future::block_on(guest_snapshots());
     }
@@ -62,19 +66,44 @@ fn main() -> Result<()> {
     }
 }
 
-/// Exercise both default-root changes and COW before handing the disk back to Linux.
 #[cfg(target_os = "linux")]
-async fn guest_snapshots() -> Result<()> {
-    use btrfs_driver::{Mount, OpenOptions, WritePosition};
+fn guest_disk(profile: &str) -> Result<&'static str> {
     if !std::fs::read_to_string("/proc/cmdline")?
         .trim_end()
-        .ends_with(" -- fuse-subvolume 1")
+        .ends_with(&format!(" -- {profile} 1"))
         || std::fs::read_to_string("/proc/mounts")?
             .lines()
             .any(|line| line.starts_with("/dev/vda "))
     {
-        return Err("expected the private subvolume guest and an unmounted virtual disk".into());
+        return Err("expected the private guest and an unmounted virtual disk".into());
     }
+    Ok("/dev/vda")
+}
+
+/// Re-enable allocation-owner accounting with existing files on the disk.
+#[cfg(target_os = "linux")]
+async fn guest_simple_quotas() -> Result<()> {
+    use btrfs_driver::{Mount, WritePosition};
+    let mount = Mount::open_path(guest_disk("fuse-squota")?).await?;
+    mount.set_quotas_enabled(false).await?;
+    if mount.quotas().await?.is_some() {
+        return Err("quota tree survived disable".into());
+    }
+    mount.enable_simple_quotas().await?;
+    let id = mount
+        .create_file(mount.root(), b"charged", 0, 0, 0o644)
+        .await?;
+    mount
+        .write(id, WritePosition::Append, &[0x52; 16384])
+        .await?;
+    Ok(())
+}
+
+/// Exercise both default-root changes and COW before handing the disk back to Linux.
+#[cfg(target_os = "linux")]
+async fn guest_snapshots() -> Result<()> {
+    use btrfs_driver::{Mount, OpenOptions, WritePosition};
+    guest_disk("fuse-subvolume")?;
     let top = OpenOptions::new()
         .subvolume(5)
         .open_writable_paths(["/dev/vda"])

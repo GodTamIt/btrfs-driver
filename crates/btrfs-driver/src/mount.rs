@@ -649,6 +649,14 @@ impl Mount {
         self.change(async |tx| tx.set_quotas_enabled(enabled)).await
     }
 
+    /// Enables simple quota accounting for new allocations only.
+    ///
+    /// # Errors
+    /// See [`Transaction::enable_simple_quotas`] and [`Transaction::commit`].
+    pub async fn enable_simple_quotas(&self) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.enable_simple_quotas()).await
+    }
+
     /// Creates a higher-level quota group.
     ///
     /// # Errors

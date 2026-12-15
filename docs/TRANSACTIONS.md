@@ -265,8 +265,11 @@ and requires exact agreement. Active rescans, inconsistent counters and
 unsupported limit flags prevent a writable open.
 
 Use `set_quotas_enabled(true)` on `Transaction` or `Mount` to enable full
-accounting, including existing allocations. `set_quotas_enabled(false)`
-**removes the entire quota tree**, including all groups and limits.
+accounting, including existing allocations. Use `enable_simple_quotas()`
+instead for allocation-owner accounting starting in the new generation.
+This sets the simple quota incompatibility bit and requires Linux 6.7 or
+later. `set_quotas_enabled(false)` **removes the entire quota tree**,
+including all groups, owner records and limits, in either mode.
 `create_qgroup` and `remove_qgroup` manage higher-level groups. Use
 `set_qgroup_parent(child, parent, assigned)` to change membership. The
 parent must have a higher level, and removal requires an empty group with
@@ -278,12 +281,12 @@ clears the corresponding limit. Lowering a limit below existing usage does
 not remove data. A commit that increases usage above the limit fails with
 `WriteError::QuotaExceeded` before writing. FUSE reports `EDQUOT`.
 
-For existing simple quotas, allocations before the enable generation are
+For simple quotas, allocations before the enable generation are
 exempt. Later data remains charged to its original owner until the last
 reference disappears, even if a snapshot is now its only user. The driver
 checks each owner record against the quota counters and preserves it across
 clones. It cannot delete an owning subvolume while another tree still uses
-its data, or change the accounting mode of a simple-quota volume.
+its data. Disable quotas before enabling a different accounting mode.
 
 For full quotas, each allocation counts once per referencing group, even with multiple
 reflinks or paths through the hierarchy. It is exclusive to a group if all

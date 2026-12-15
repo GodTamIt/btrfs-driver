@@ -16,6 +16,13 @@ pub(super) struct Owners {
 }
 
 impl Owners {
+    pub(super) fn new(since: u64) -> Self {
+        Self {
+            since,
+            data: BTreeMap::new(),
+        }
+    }
+
     /// Strip just the verified owner prefix. Ordinary reference validation
     /// still has to account for the entire remaining extent item.
     pub(super) fn load(

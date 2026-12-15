@@ -474,6 +474,21 @@ if [ "$quota_mode" = quota ] || [ "$quota_mode" = squota ]; then
         fi
         umount /mnt
         btrfs check --readonly --check-data-csum /dev/vda
+        if [ "$quota_mode" = squota ]; then
+            btrfs-conformance guest-simple-quotas
+            btrfs check --readonly --check-data-csum /dev/vda
+            mount -t btrfs -o nodiscard,noatime /dev/vda /mnt
+            btrfs qgroup show --raw -re /mnt > /enabled
+            cat /enabled
+            [ "$(awk '$1 == "0/5" { print $2 }' /enabled)" = 32768 ]
+            [ "$(awk '$1 == "0/258" { print $2 }' /enabled)" = 0 ]
+            rm /mnt/charged
+            btrfs filesystem sync /mnt
+            btrfs qgroup show --raw -re /mnt > /released
+            [ "$(awk '$1 == "0/5" { print $2 }' /released)" = 16384 ]
+            umount /mnt
+            btrfs check --readonly --check-data-csum /dev/vda
+        fi
     fi
     printf 'VERIFIED %s\n' "$profile"
     exit 0

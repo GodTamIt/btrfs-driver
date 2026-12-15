@@ -161,23 +161,29 @@ fn limit(id: QgroupId) -> Order {
 }
 
 impl Accounting {
-    fn new(generation: u64) -> Result<Self> {
+    pub(super) fn simple_since(&self) -> Option<u64> {
+        self.groups.simple_since
+    }
+
+    fn new(generation: u64, simple: bool) -> Result<Self> {
+        let mut flags = QgroupStatusFlags::ON;
+        flags.set(QgroupStatusFlags::SIMPLE_MODE, simple);
         let status = QgroupStatusItem {
             version: 1.into(),
             generation: generation.into(),
-            flags: QgroupStatusFlags::ON.bits().into(),
-            rescan: u64::MAX.into(),
-            enable_gen: 0.into(),
+            flags: flags.bits().into(),
+            rescan: if simple { 0 } else { u64::MAX }.into(),
+            enable_gen: if simple { generation } else { 0 }.into(),
         };
         let records = Records::from([(
             (0, KeyType::QgroupStatus as u8, 0),
             status.as_bytes().to_vec(),
         )]);
-        let groups = Quotas::decode(&records, generation, false)?;
+        let groups = Quotas::decode(&records, generation, simple)?;
         Ok(Self {
             records,
             groups,
-            simple: None,
+            simple: simple.then(|| simple::Owners::new(generation)),
         })
     }
 
@@ -293,7 +299,10 @@ impl Accounting {
             if filesystem(owner) {
                 let mut blocks: usize = TreeImage::levels(leaves.len(), node)?.iter().sum();
                 if let Some(owners) = &self.simple {
-                    blocks -= leaves.iter().filter(|leaf| matches!(leaf,Leaf::Retained(pointer) if pointer.generation.get() < owners.since)).count();
+                    let exempt = leaves.iter().filter(|leaf| {
+                        matches!(leaf, Leaf::Retained(pointer) if pointer.generation.get() < owners.since)
+                    });
+                    blocks -= exempt.count();
                 }
                 counters.add(owner, (blocks * node) as u64)?;
             }
@@ -348,30 +357,47 @@ impl Transaction {
     /// See [`Self::commit`] for placement and accounting limits. This does
     /// not convert simple quotas or repair an inconsistent hierarchy.
     pub fn set_quotas_enabled(&mut self, enabled: bool) -> Result<()> {
-        if self
-            .catalog
-            .quotas
-            .as_ref()
-            .is_some_and(|q| q.simple.is_some())
-        {
-            return Err(WriteError::Unsupported);
-        }
-        if self.catalog.quotas.is_some() == enabled {
-            return Ok(());
-        }
-        let key = (QUOTA_TREE_OBJECTID, KeyType::RootItem as u8, 0);
         if enabled {
-            let generation = self.catalog.generation();
-            let mut quotas = Accounting::new(generation)?;
-            quotas.sync_roots(&self.catalog.subvolumes.keys)?;
-            let mut root = RootItem::new_zeroed();
-            root.refs = 1.into();
-            self.catalog.roots.insert(key, root.as_mut_bytes().to_vec());
-            self.catalog.quotas = Some(quotas);
-        } else {
-            self.catalog.roots.remove(&key);
-            self.catalog.quotas = None;
+            return self.enable_quotas(false);
         }
+        if self.catalog.quotas.take().is_some() {
+            self.catalog
+                .roots
+                .remove(&(QUOTA_TREE_OBJECTID, KeyType::RootItem as u8, 0));
+            self.catalog.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Enables allocation-owner accounting from the next generation. Existing
+    /// allocations are exempt. The compatibility flag requires a reader with
+    /// simple quota support, including Linux 6.7 or later. Disable either quota
+    /// mode with [`Self::set_quotas_enabled`] and `false`.
+    ///
+    /// # Errors
+    /// Rejects an active full hierarchy. See [`Self::commit`] for space limits.
+    pub fn enable_simple_quotas(&mut self) -> Result<()> {
+        self.enable_quotas(true)
+    }
+
+    fn enable_quotas(&mut self, simple: bool) -> Result<()> {
+        if let Some(quotas) = &self.catalog.quotas {
+            return if quotas.simple.is_some() == simple {
+                Ok(())
+            } else {
+                Err(WriteError::Unsupported)
+            };
+        }
+        let generation = self.catalog.generation() + 1;
+        let mut quotas = Accounting::new(generation, simple)?;
+        quotas.sync_roots(&self.catalog.subvolumes.keys)?;
+        let mut root = RootItem::new_zeroed();
+        root.refs = 1.into();
+        self.catalog.roots.insert(
+            (QUOTA_TREE_OBJECTID, KeyType::RootItem as u8, 0),
+            root.as_mut_bytes().to_vec(),
+        );
+        self.catalog.quotas = Some(quotas);
         self.catalog.dirty = true;
         Ok(())
     }

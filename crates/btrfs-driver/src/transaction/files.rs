@@ -315,6 +315,7 @@ impl Catalog {
         live: &mut Allocation,
         store: &Store,
         no_holes: bool,
+        generation: u64,
     ) -> Result<Checksums> {
         let sectors = Checksums::load(sums, store.checksum, store.sector)?;
         let mut remaining = sectors.clone();
@@ -384,6 +385,9 @@ impl Catalog {
                         extents.push(offset, size, bytes, store.sector)?;
                         let (header, _) = FileExtentItemHeader::try_read_from_prefix(bytes)
                             .map_err(|_| Error::Corrupt)?;
+                        if header.generation.get() > generation {
+                            return Err(Error::Corrupt.into());
+                        }
                         if header.extent_type == FileExtentType::Inline {
                             continue;
                         }

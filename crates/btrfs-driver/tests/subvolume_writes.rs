@@ -71,6 +71,60 @@ async fn quota_queries_distinguish_an_absent_tree_from_format_time_accounting() 
 }
 
 #[tokio::test]
+#[ignore = "requires btrfs-progs with simple quota support"]
+async fn enabling_and_disabling_simple_quotas_survive_an_interrupted_publication() {
+    use std::os::unix::fs::FileExt;
+
+    use btrfs_driver::{QgroupId, SuperblockLocation};
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"old", 1, 2, 0o600).await.unwrap();
+    tx.write(file, 0, &[8; 32768]).await.unwrap();
+    tx.commit().await.unwrap();
+    let disk = File::options().read(true).write(true).open(&image).unwrap();
+    let mirror = SuperblockLocation::candidates(disk.metadata().unwrap().len())
+        .nth(1)
+        .unwrap()
+        .byte_offset();
+    for enable in [true, false] {
+        let mut previous = [0; SuperblockLocation::BYTE_LEN];
+        disk.read_exact_at(&mut previous, mirror).unwrap();
+        let mut tx = Transaction::open_image(&image).await.unwrap();
+        if enable {
+            tx.enable_simple_quotas().unwrap();
+            tx.write(file, 4096, b"new").await.unwrap();
+        } else {
+            tx.set_quotas_enabled(false).unwrap();
+        }
+        let generation = tx.commit().await.unwrap();
+        disk.write_all_at(&previous, mirror).unwrap();
+        assert_eq!(Mount::repair_mirrors(&image).await.unwrap(), generation);
+        check(&image);
+        let volume = Volume::open_image(&image).await.unwrap();
+        assert_eq!(
+            volume
+                .read_bytes(volume.lookup(root, b"old").await.unwrap(), 4096, 3)
+                .await
+                .unwrap(),
+            &b"new"[..]
+        );
+        let report = volume.quotas().await.unwrap();
+        if enable {
+            let quotas = report.unwrap();
+            assert_eq!(quotas.simple_since, Some(generation));
+            assert_eq!(
+                quotas.groups[&QgroupId::new(0, 5).unwrap()].referenced,
+                16384 + 4096
+            );
+        } else {
+            assert!(report.is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn overlapping_quota_hierarchies_charge_bytes_once_and_disable_cleanly() {
     use btrfs_driver::QgroupId;
     let dir = tempfile::tempdir().unwrap();

@@ -263,6 +263,7 @@ impl Catalog {
                 trees.insert(owner, TreeImage::pack(branch.files, node)?);
             }
         }
+        let simple_since = self.quotas.as_ref().and_then(|q| q.simple_since());
         if let Some(quotas) = self.quotas {
             let records = quotas.finish(
                 &self.subvolumes.keys,
@@ -380,6 +381,7 @@ impl Catalog {
             root.level,
             used,
             &self.roots,
+            simple_since,
             self.label.as_deref(),
         )?;
         for (device, item) in store.storage.members.items() {
@@ -418,17 +420,25 @@ fn advance(
     level: u8,
     used: u64,
     roots: &Records,
+    simple_since: Option<u64>,
     label: Option<&str>,
 ) -> Result<()> {
     let primary = SuperBlock::try_mut_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
     if let Some(label) = label {
         primary.label = encoded_label(label)?;
     }
-    if super::subvolumes::default_root(roots)? != FS_TREE_OBJECTID {
-        primary.incompat_flags = (primary.incompat_flags.get()
-            | btrfs_diskformat::IncompatFlags::DEFAULT_SUBVOL.bits())
-        .into();
+    use btrfs_diskformat::IncompatFlags;
+    let mut flags = IncompatFlags::from_bits_retain(primary.incompat_flags.get());
+    if !flags.contains(IncompatFlags::SIMPLE_QUOTA)
+        && simple_since.is_some_and(|since| since != primary.generation.get() + 1)
+    {
+        return Err(Error::Corrupt.into());
     }
+    flags.set(IncompatFlags::SIMPLE_QUOTA, simple_since.is_some());
+    if super::subvolumes::default_root(roots)? != FS_TREE_OBJECTID {
+        flags.insert(IncompatFlags::DEFAULT_SUBVOL);
+    }
+    primary.incompat_flags = flags.bits().into();
     if primary.uuid_tree_generation == primary.generation {
         primary.uuid_tree_generation = (primary.generation.get() + 1).into();
     }
@@ -672,6 +682,7 @@ impl super::Transaction {
             sb.root_level,
             sb.bytes_used.get(),
             &catalog.roots,
+            catalog.quotas.as_ref().and_then(|q| q.simple_since()),
             // Re-encode rather than accepting arbitrary differences in the
             // field: changed labels require valid UTF-8 and zero padding.
             (old.label != sb.label).then_some(volume.label()),

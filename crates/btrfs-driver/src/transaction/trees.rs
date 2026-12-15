@@ -313,7 +313,14 @@ impl Catalog {
             return Err(Error::Corrupt.into());
         }
         let no_holes = sb.incompat_flags.get() & IncompatFlags::NO_HOLES.bits() != 0;
-        let checksums = Self::verify_data(&filesystems, sums, &mut live, store, no_holes)?;
+        let checksums = Self::verify_data(
+            &filesystems,
+            sums,
+            &mut live,
+            store,
+            no_holes,
+            sb.generation.get(),
+        )?;
         let quotas = trees
             .remove(&QUOTA_TREE_OBJECTID)
             .map(|records| {
