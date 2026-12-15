@@ -32,7 +32,8 @@ jobs:
           tar -czf compat.tar.gz compat
       - name: Wrap the populated fixture in a fixed virtual disk
         run: |
-          sudo apt-get update -qq
+          # None of these tools depend on the runner's third-party repositories.
+          sudo apt-get -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update -qq
           sudo apt-get install -y --no-install-recommends qemu-utils fdisk
           qemu-img convert -f raw -O vpc -o subformat=fixed,force_size=on fixtures/populated.img fixtures/virtual.vhd
           truncate -s 258M partition.raw
@@ -96,7 +97,7 @@ jobs:
       - name: Install Linux image and mount tools
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
+          sudo apt-get -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update -qq
           sudo apt-get install -y btrfs-progs fuse3 attr acl
       - name: Install WinFsp 2.1
         if: runner.os == 'Windows'
