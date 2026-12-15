@@ -111,13 +111,18 @@ ASCII names of at most 255 bytes without Windows EA delimiters are exposed.
 If the complete list exceeds one WinFsp response, the query returns
 `STATUS_EA_TOO_LARGE`. The file remains readable.
 
-With `--write`, pass one unflagged `FILE_FULL_EA_INFORMATION` record to
-`NtSetEaFile`. A nonempty value sets or replaces a binary `user.*` attribute.
-A zero-length value deletes it; this interface cannot store an empty value.
-Names match without regard to ASCII case. Replacements preserve the stored
-spelling. New names use the lowercase `user.` prefix and retain the supplied
-suffix. Ambiguous names, other namespaces and multi-record edits fail before
-any change. A set that would exceed the WinFsp response limit fails too.
+With `--write` and `FILE_WRITE_EA`, pass one or more unflagged
+`FILE_FULL_EA_INFORMATION` records to `NtSetEaFile`. Align each next record
+to a four-byte boundary and set the last offset to zero. A nonempty value
+sets or replaces a binary `user.*` attribute. A zero-length value deletes an
+existing attribute; this interface cannot store an empty value.
+
+The whole list commits together. Names match without regard to ASCII case.
+Replacements preserve the stored spelling. New names use the lowercase
+`user.` prefix and retain the supplied suffix. Duplicate or ambiguous names,
+other namespaces, malformed records and missing deletions reject the entire
+request. If any record sets a value, the resulting list must fit in one
+WinFsp response. Delete-only requests can shrink an oversized list in stages.
 
 ## Build and run on Windows x64
 
@@ -161,8 +166,8 @@ cargo test --locked -p btrfs-winfsp --test write -- --ignored --nocapture
 
 This test seeds a hard link on a private copy of `populated.img` and mounts
 only that copy. It checks locking, write and truncate visibility across
-handles, append, unbuffered I/O, flush, timestamp and binary EA edits across
-aliases and on a directory, rejection of unsupported compound requests and
+handles, append, unbuffered I/O, flush, timestamp and multi-record binary EA
+edits across aliases and on a directory, rejection of invalid batches and
 namespace changes, and a read-only reopen after unmount. It verifies the
 original fixtures again afterwards. It does not test a real disk or volume.
 

@@ -25,7 +25,7 @@ use windows::{
         NtSetEaFile,
     },
     Win32::{
-        Foundation::{HANDLE, NTSTATUS, STATUS_SUCCESS},
+        Foundation::{HANDLE, NTSTATUS, STATUS_EA_TOO_LARGE, STATUS_SUCCESS},
         Storage::FileSystem::{
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
             FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA,
@@ -288,28 +288,52 @@ fn edit_metadata(path: &Path, alias: &Path) -> Result<()> {
     assert_eq!(reader.metadata()?.accessed()?, accessed);
     assert_eq!(reader.metadata()?.modified()?, modified);
 
-    let security = b"\0\0\0\0\0\x0a\x01\0security.x\0x";
-    let pair = b"\x10\0\0\0\0\x06\x01\0user.a\0x\0\0\0\0\0\x06\x01\0user.b\0y";
-    assert_ne!(set_ea(&writer, security), STATUS_SUCCESS);
-    assert_ne!(set_ea(&writer, pair), STATUS_SUCCESS);
-    assert_eq!(ea_size(&reader), 0);
     let create = b"\0\0\0\0\0\x0c\x01\0user.fixture\0\x7f";
     assert_eq!(set_ea(&writer, create), STATUS_SUCCESS);
-    check_ea(&reader, b"\x7f");
+    check_eas(&reader, &[(b"user.fixture", b"\x7f")]);
     let delete = b"\0\0\0\0\0\x0c\0\0user.FIXTURE\0";
     assert_eq!(set_ea(&writer, delete), STATUS_SUCCESS);
     assert_eq!(ea_size(&reader), 0);
-    assert_eq!(set_ea(&writer, create), STATUS_SUCCESS);
-    let replace = b"\0\0\0\0\0\x0c\x03\0user.Fixture\0\0\xff\x01";
-    assert_eq!(set_ea(&writer, replace), STATUS_SUCCESS);
-    check_ea(&reader, b"\0\xff\x01");
+
+    let pair = b"\x10\0\0\0\0\x06\x01\0user.a\0x\0\0\0\0\0\x0c\x01\0user.fixture\0\x7f";
+    assert_ne!(set_ea(&reader, pair), STATUS_SUCCESS);
+    assert_eq!(ea_size(&reader), 0);
+    assert_eq!(set_ea(&writer, pair), STATUS_SUCCESS);
+    let expected: &[(&[u8], &[u8])] = &[(b"user.a", b"x"), (b"user.fixture", b"\x7f")];
+    check_eas(&reader, expected);
+
+    // Reject each bad second record without replacing the first value.
+    let first = b"\x10\0\0\0\0\x06\x01\0user.a\0z";
+    for bad in [
+        &b"\0\0\0\0\0\x0a\x01\0security.x\0y"[..],
+        b"\0\0\0\0\0\x06\x01\0user.A\0y",
+        b"\0\0\0\0\0\x06\0\0user.b\0",
+    ] {
+        let request = [first.as_slice(), bad].concat();
+        assert_ne!(set_ea(&writer, &request), STATUS_SUCCESS);
+        check_eas(&reader, expected);
+    }
+
+    // Each request fits, but the combined result would exceed one WinFsp response.
+    let large = [0xa5; 8192];
+    let add = [b"\0\0\0\0\0\x06\0\x20user.b\0".as_slice(), &large].concat();
+    assert_eq!(set_ea(&writer, &add), STATUS_SUCCESS);
+    let too_big = [first.as_slice(), b"\0\0\0\0\0\x06\0\x20user.c\0", &large].concat();
+    assert_eq!(set_ea(&writer, &too_big), STATUS_EA_TOO_LARGE);
+    let remove = b"\0\0\0\0\0\x06\0\0user.b\0";
+    assert_eq!(set_ea(&writer, remove), STATUS_SUCCESS);
+    check_eas(&reader, expected);
+
+    let mixed = b"\x10\0\0\0\0\x06\0\0user.A\0\0\0\0\0\0\0\x0c\x03\0user.Fixture\0\0\xff\x01";
+    assert_eq!(set_ea(&writer, mixed), STATUS_SUCCESS);
+    check_eas(&reader, &[(b"user.fixture", b"\0\xff\x01")]);
     Ok(())
 }
 
 fn set_ea(writer: &fs::File, bytes: &[u8]) -> NTSTATUS {
     #[repr(align(4))]
-    struct Record([u8; 64]);
-    let mut ea = Record([0; 64]);
+    struct Record([u8; 8192 + 64]);
+    let mut ea = Record([0; 8192 + 64]);
     ea.0[..bytes.len()].copy_from_slice(bytes);
     // SAFETY: The synchronous handle and aligned FILE_FULL_EA_INFORMATION
     // records remain valid until the NT call completes.
@@ -341,13 +365,14 @@ fn ea_size(reader: &fs::File) -> u32 {
     info.EaSize
 }
 
-fn check_ea(reader: &fs::File, value: &[u8]) {
+fn check_eas(reader: &fs::File, expected: &[(&[u8], &[u8])]) {
     // FileEaInformation adds one ULONG to the nonempty packed size that
     // WinFsp requests from callbacks, even for a single entry.
-    assert_eq!(
-        ea_size(reader),
-        (9 + b"user.fixture".len() + value.len()) as u32
-    );
+    let packed: usize = expected
+        .iter()
+        .map(|(name, value)| 5 + name.len() + value.len())
+        .sum();
+    assert_eq!(ea_size(reader), (4 + packed) as u32);
     #[repr(align(4))]
     struct Record([u8; 64]);
     let mut ea = Record([0; 64]);
@@ -368,9 +393,22 @@ fn check_ea(reader: &fs::File, value: &[u8]) {
         )
     };
     assert_eq!(status, STATUS_SUCCESS);
-    let record = &ea.0[..io.Information];
-    assert_eq!(&record[..6], b"\0\0\0\0\0\x0c");
-    assert_eq!(&record[6..8], &(value.len() as u16).to_le_bytes());
-    assert_eq!(&record[8..21], b"user.fixture\0");
-    assert_eq!(&record[21..21 + value.len()], value);
+    let mut record = &ea.0[..io.Information];
+    for (index, &(name, value)) in expected.iter().enumerate() {
+        let end = 8 + name.len();
+        let size = end + 1 + value.len();
+        let next = u32::from_le_bytes(record[..4].try_into().unwrap()) as usize;
+        assert_eq!(record[4], 0);
+        assert_eq!(usize::from(record[5]), name.len());
+        assert_eq!(&record[6..8], &(value.len() as u16).to_le_bytes());
+        assert_eq!(&record[8..end], name);
+        assert_eq!(record[end], 0);
+        assert_eq!(&record[end + 1..size], value);
+        if index + 1 == expected.len() {
+            assert_eq!(next, 0);
+        } else {
+            assert_eq!(next, size.next_multiple_of(4));
+            record = &record[next..];
+        }
+    }
 }

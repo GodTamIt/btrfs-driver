@@ -1,18 +1,51 @@
 use std::collections::{BTreeMap, HashMap};
 
-use btrfs_driver::{Error, InodeId, XattrMode};
+use btrfs_driver::{Error, InodeId, XattrEdit};
 use windows::Win32::Foundation::{
     STATUS_BUFFER_TOO_SMALL, STATUS_EA_LIST_INCONSISTENT, STATUS_EA_TOO_LARGE,
     STATUS_FILE_CORRUPT_ERROR, STATUS_INVALID_EA_NAME, STATUS_NONEXISTENT_EA_ENTRY,
     STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
 };
-use winfsp::{Result, constants::FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX};
+use winfsp::{
+    Result,
+    constants::{FSP_FSCTL_TRANSACT_REQ_BUFFER_SIZEMAX, FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX},
+};
 
 use super::{Btrfs, status, write_status};
 
 /// Windows compares names without case. Keep ambiguous keys so a write cannot
 /// create a third spelling or silently edit just one of the hidden attributes.
-type Names = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+type Names<'a> = BTreeMap<Vec<u8>, Attribute<'a>>;
+
+/// Keep deleted names until the entire request has been checked for duplicates.
+/// Only the spelling is owned. New values borrow the WinFsp request buffer.
+#[derive(Debug)]
+enum Attribute<'a> {
+    Ambiguous,
+    Stored(Vec<u8>),
+    Edited(Vec<u8>, &'a [u8]),
+}
+
+impl Attribute<'_> {
+    /// The name and optional replacement value in the resulting Windows list.
+    fn projected(&self) -> Option<(&[u8], Option<&[u8]>)> {
+        match self {
+            Self::Ambiguous | Self::Edited(_, []) => None,
+            Self::Stored(name) => Some((name, None)),
+            Self::Edited(name, value) => Some((name, Some(value))),
+        }
+    }
+
+    fn edit(&self) -> Option<XattrEdit<'_>> {
+        let Self::Edited(name, value) = self else {
+            return None;
+        };
+        Some(XattrEdit {
+            name,
+            value: (!value.is_empty()).then_some(*value),
+        })
+    }
+}
 
 fn visible(name: &[u8]) -> bool {
     (1..=255).contains(&name.len())
@@ -21,32 +54,31 @@ fn visible(name: &[u8]) -> bool {
             .all(|b| (b' '..=b'~').contains(b) && !br#"\/:*?"<>|,+=[];"#.contains(b))
 }
 
-fn unique_names(names: Vec<Vec<u8>>) -> Names {
+fn unique_names<'a>(names: Vec<Vec<u8>>) -> Names<'a> {
     let mut unique = Names::new();
     for name in names {
         if visible(&name) {
             unique
                 .entry(name.to_ascii_uppercase())
-                .and_modify(|entry| *entry = None)
-                .or_insert(Some(name));
+                .and_modify(|entry| *entry = Attribute::Ambiguous)
+                .or_insert(Attribute::Stored(name));
         }
     }
     unique
 }
 
-/// One FILE_FULL_EA_INFORMATION record. The value borrows the callback buffer.
-struct Edit<'a> {
-    name: Vec<u8>,
-    value: &'a [u8],
-}
-
-impl<'a> Edit<'a> {
-    fn parse(buffer: &'a [u8]) -> Result<Self> {
+/// Validate a complete FILE_FULL_EA_INFORMATION chain and resolve every name
+/// against one set of stored attributes before publication.
+fn project<'a>(mut names: Names<'a>, mut buffer: &'a [u8]) -> Result<Names<'a>> {
+    if buffer.len() > FSP_FSCTL_TRANSACT_REQ_BUFFER_SIZEMAX {
+        return Err(STATUS_EA_TOO_LARGE.into());
+    }
+    loop {
         let (header, rest) = buffer
             .split_first_chunk::<8>()
             .ok_or(STATUS_EA_LIST_INCONSISTENT)?;
-        // Mount can publish just one EA per commit. Never apply a list prefix.
-        if header[..4] != [0; 4] || header[4] != 0 {
+        let next = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        if header[4] != 0 {
             return Err(STATUS_NOT_SUPPORTED.into());
         }
         let (name, rest) = rest
@@ -58,36 +90,33 @@ impl<'a> Edit<'a> {
             .split_at_checked(len)
             .ok_or(STATUS_EA_LIST_INCONSISTENT)?;
         let size = 9 + name.len() + len;
-        if !padding.is_empty()
-            && (buffer.len() != size.next_multiple_of(4) || padding.iter().any(|&b| b != 0))
-        {
-            return Err(STATUS_EA_LIST_INCONSISTENT.into());
-        }
         if !visible(name) || name.len() <= 5 || !name[..5].eq_ignore_ascii_case(b"user.") {
             return Err(STATUS_INVALID_EA_NAME.into());
         }
-        let mut name = name.to_vec();
-        name[..5].copy_from_slice(b"user.");
-        Ok(Self { name, value })
-    }
-
-    /// Resolve the existing spelling and project the list before publication.
-    fn apply(&mut self, names: &mut Names) -> Result<()> {
-        let key = self.name.to_ascii_uppercase();
-        match names.get(&key) {
-            Some(None) => return Err(STATUS_OBJECT_NAME_COLLISION.into()),
-            Some(Some(existing)) => {
-                self.name.clone_from(existing);
-                if self.value.is_empty() {
-                    names.remove(&key);
-                }
-            }
-            None if self.value.is_empty() => return Err(STATUS_NONEXISTENT_EA_ENTRY.into()),
+        let key = name.to_ascii_uppercase();
+        let name = match names.remove(&key) {
+            Some(Attribute::Ambiguous) => return Err(STATUS_OBJECT_NAME_COLLISION.into()),
+            Some(Attribute::Edited(..)) => return Err(STATUS_EA_LIST_INCONSISTENT.into()),
+            Some(Attribute::Stored(existing)) => existing,
+            None if value.is_empty() => return Err(STATUS_NONEXISTENT_EA_ENTRY.into()),
             None => {
-                names.insert(key, Some(self.name.clone()));
+                let mut name = name.to_vec();
+                name[..5].copy_from_slice(b"user.");
+                name
             }
+        };
+        names.insert(key, Attribute::Edited(name, value));
+        let aligned = size.next_multiple_of(4);
+        if next == 0 {
+            if !padding.is_empty() && (buffer.len() != aligned || padding.iter().any(|&b| b != 0)) {
+                return Err(STATUS_EA_LIST_INCONSISTENT.into());
+            }
+            return Ok(names);
         }
-        Ok(())
+        if next != aligned || next >= buffer.len() {
+            return Err(STATUS_EA_LIST_INCONSISTENT.into());
+        }
+        buffer = &buffer[next..];
     }
 }
 
@@ -102,14 +131,14 @@ impl Btrfs {
             Err(Error::PermissionDenied) => return Ok(0),
             result => unique_names(result.map_err(status)?),
         };
-        Ok(self.eas(id, names, None, None).await?.packed_size)
+        Ok(self.eas(id, &names, None).await?.packed_size)
     }
 
     /// Query the complete list from one generation, including empty values.
     pub(super) async fn query_eas(&self, id: InodeId, buffer: &mut [u8]) -> Result<u32> {
         let _guard = self.mutation.read().await;
         let names = unique_names(self.volume.list_xattrs(id).await.map_err(status)?);
-        let eas = self.eas(id, names, None, Some(buffer)).await?;
+        let eas = self.eas(id, &names, Some(buffer)).await?;
         eas.check_size()?;
         if eas.size > buffer.len() {
             return Err(STATUS_BUFFER_TOO_SMALL.into());
@@ -118,50 +147,46 @@ impl Btrfs {
     }
 
     /// The caller serializes case resolution, commit and size publication.
-    pub(super) async fn edit_ea(&self, id: InodeId, buffer: &[u8]) -> Result<u32> {
-        let mut edit = Edit::parse(buffer)?;
-        let mut names = unique_names(self.volume.list_xattrs(id).await.map_err(status)?);
-        edit.apply(&mut names)?;
-        let eas = self.eas(id, names, Some(&edit), None).await?;
-        if edit.value.is_empty() {
-            self.volume
-                .remove_xattr(id, &edit.name)
-                .await
-                .map_err(write_status)?;
-        } else {
-            // Don't accept a value that makes the resulting list unreadable.
+    pub(super) async fn edit_eas(&self, id: InodeId, buffer: &[u8]) -> Result<u32> {
+        let names = unique_names(self.volume.list_xattrs(id).await.map_err(status)?);
+        let names = project(names, buffer)?;
+        let eas = self.eas(id, &names, None).await?;
+        let edits: Vec<_> = names.values().filter_map(Attribute::edit).collect();
+        // A delete-only request can shrink an already oversized list in stages.
+        if edits.iter().any(|edit| edit.value.is_some()) {
             eas.check_size()?;
-            self.volume
-                .set_xattr(id, &edit.name, edit.value, XattrMode::Set)
-                .await
-                .map_err(write_status)?;
         }
+        self.volume
+            .edit_xattrs(id, &edits)
+            .await
+            .map_err(write_status)?;
         Ok(eas.packed_size)
     }
 
     async fn eas(
         &self,
         id: InodeId,
-        names: Names,
-        edit: Option<&Edit<'_>>,
+        names: &Names<'_>,
         mut output: Option<&mut [u8]>,
     ) -> Result<Eas> {
         let mut eas = Eas::default();
-        let mut names = names.into_values().flatten().peekable();
-        while let Some(name) = names.next() {
+        let mut names = names.values();
+        let mut next = names.find_map(Attribute::projected);
+        while let Some((name, replacement)) = next {
+            next = names.find_map(Attribute::projected);
             let stored;
-            let value = if let Some(edit) = edit.filter(|edit| edit.name == name) {
-                edit.value
+            let value = if let Some(value) = replacement {
+                value
             } else {
                 stored = self
                     .volume
-                    .get_xattr(id, &name)
+                    .get_xattr(id, name)
                     .await
                     .map_err(status)?
                     .ok_or(STATUS_FILE_CORRUPT_ERROR)?;
                 &stored
             };
-            eas.push(&name, value, names.peek().is_none(), output.as_deref_mut());
+            eas.push(name, value, next.is_none(), output.as_deref_mut());
         }
         Ok(eas)
     }
@@ -225,38 +250,106 @@ mod tests {
         .map(|s| s.as_bytes().to_vec())
         .to_vec();
         names.push(vec![b'x'; 256]);
-        let mut names = unique_names(names);
-        let mut edit = Edit::parse(b"\0\0\0\0\0\x06\0\0user.a\0").unwrap();
-        assert!(edit.apply(&mut names).is_err());
+        let names = unique_names(names);
         assert_eq!(
-            names.into_values().flatten().collect::<Vec<_>>(),
-            [b"user.Binary"]
+            names
+                .values()
+                .filter_map(Attribute::projected)
+                .collect::<Vec<_>>(),
+            [(b"user.Binary".as_slice(), None)]
+        );
+        let remove = b"\0\0\0\0\0\x06\0\0user.a\0";
+        assert_eq!(
+            project(names, remove).unwrap_err().to_ntstatus(),
+            STATUS_OBJECT_NAME_COLLISION.0
         );
     }
 
     #[test]
-    fn preserves_the_stored_spelling_for_binary_updates_and_deletes() {
-        let mut names = unique_names(vec![b"user.Name".to_vec()]);
-        let mut edit = Edit::parse(b"\0\0\0\0\0\x09\x02\0USER.name\0\0\xff").unwrap();
-        edit.apply(&mut names).unwrap();
-        assert_eq!(edit.name, b"user.Name");
-        assert_eq!(edit.value, b"\0\xff");
-        assert_eq!(names.len(), 1);
-        let mut delete = Edit::parse(b"\0\0\0\0\0\x09\0\0user.NAME\0").unwrap();
-        delete.apply(&mut names).unwrap();
-        assert_eq!(delete.name, b"user.Name");
-        assert!(names.is_empty());
+    fn projects_mixed_edits_with_existing_spellings_and_untouched_names() {
+        let names = unique_names(vec![
+            b"user.Name".to_vec(),
+            b"user.Delete".to_vec(),
+            b"user.keep".to_vec(),
+        ]);
+        let mut buffer = [0xaa; 96];
+        let mut eas = Eas::default();
+        eas.push(b"USER.name", b"\0\xff", false, Some(&mut buffer));
+        eas.push(b"user.DELETE", b"", false, Some(&mut buffer));
+        eas.push(b"USER.New", b"x", true, Some(&mut buffer));
+        let names = project(names, &buffer[..eas.size]).unwrap();
         assert_eq!(
-            delete.apply(&mut names).unwrap_err().to_ntstatus(),
+            names
+                .values()
+                .filter_map(Attribute::edit)
+                .collect::<Vec<_>>(),
+            [
+                XattrEdit {
+                    name: b"user.Delete",
+                    value: None
+                },
+                XattrEdit {
+                    name: b"user.Name",
+                    value: Some(b"\0\xff")
+                },
+                XattrEdit {
+                    name: b"user.New",
+                    value: Some(b"x")
+                },
+            ]
+        );
+        assert_eq!(
+            names
+                .values()
+                .filter_map(Attribute::projected)
+                .collect::<Vec<_>>(),
+            [
+                (b"user.keep".as_slice(), None),
+                (b"user.Name".as_slice(), Some(b"\0\xff".as_slice())),
+                (b"user.New".as_slice(), Some(b"x".as_slice())),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_case_duplicates_including_after_removal() {
+        for value in [b"".as_slice(), b"x"] {
+            let mut buffer = [0; 32];
+            let mut eas = Eas::default();
+            eas.push(b"user.A", value, false, Some(&mut buffer));
+            eas.push(b"USER.a", b"y", true, Some(&mut buffer));
+            let names = unique_names(vec![b"user.a".to_vec()]);
+            assert_eq!(
+                project(names, &buffer).unwrap_err().to_ntstatus(),
+                STATUS_EA_LIST_INCONSISTENT.0
+            );
+        }
+    }
+
+    #[test]
+    fn offsets_must_reach_the_next_aligned_record_and_end_with_zero() {
+        let pair = b"\x10\0\0\0\0\x06\x01\0user.a\0x\0\0\0\0\0\x06\x01\0user.b\0y";
+        assert_eq!(project(Names::new(), pair).unwrap().len(), 2);
+        for len in 0..pair.len() {
+            assert!(project(Names::new(), &pair[..len]).is_err(), "{len}");
+        }
+        for offset in [0, 4, 15, 17, 20, 32, u32::MAX] {
+            let mut bad = *pair;
+            bad[..4].copy_from_slice(&offset.to_le_bytes());
+            assert!(project(Names::new(), &bad).is_err(), "{offset}");
+        }
+        let missing = b"\x10\0\0\0\0\x06\x01\0user.a\0x\0\0\0\0\0\x06\0\0user.b\0";
+        assert_eq!(
+            project(Names::new(), missing).unwrap_err().to_ntstatus(),
             STATUS_NONEXISTENT_EA_ENTRY.0
         );
     }
 
     #[test]
-    fn refuses_lists_flags_bad_lengths_and_unmapped_names() {
+    fn refuses_flags_bad_lengths_and_unmapped_names() {
         for bad in [
             &b""[..],
-            b"\x10\0\0\0\0\x06\x01\0user.a\0x\0\0\0\0\0\x06\x01\0user.b\0y",
+            b"\x10\0\0\0\0\x06\x01\0user.a\0x\0\0\0\0\0\x0a\x01\0security.x\0y",
             b"\0\0\0\0\x80\x06\x01\0user.a\0x",
             b"\0\0\0\0\0\x07\0\0user.a\0",
             b"\0\0\0\0\0\x06\x01\0user.a\0",
@@ -267,7 +360,7 @@ mod tests {
             b"\0\0\0\0\0\x06\0\0user.\0\0",
             b"\0\0\0\0\0\x0a\0\0security.x\0",
         ] {
-            assert!(Edit::parse(bad).is_err(), "{bad:?}");
+            assert!(project(Names::new(), bad).is_err(), "{bad:?}");
         }
     }
 
@@ -285,6 +378,11 @@ mod tests {
 
     #[test]
     fn oversized_list_never_returns_a_partial_result() {
+        let request = vec![0; FSP_FSCTL_TRANSACT_REQ_BUFFER_SIZEMAX + 1];
+        assert_eq!(
+            project(Names::new(), &request).unwrap_err().to_ntstatus(),
+            STATUS_EA_TOO_LARGE.0
+        );
         let mut eas = Eas::default();
         eas.push(b"user.small", b"value", false, None);
         eas.push(

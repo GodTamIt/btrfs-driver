@@ -474,7 +474,7 @@ impl FileSystemContext for Btrfs {
         self.runtime.block_on(async {
             let mut sizes = self.mutation.write().await;
             let id = handle.node.id;
-            let size = self.edit_ea(id, buffer).await?;
+            let size = self.edit_eas(id, buffer).await?;
             sizes.insert(id, size);
             *info = self.current_info(handle, &sizes).await?;
             Ok(())
