@@ -20,7 +20,7 @@ use windows::{
 };
 use winfsp::{Result, constants::FspTransactKind, filesystem::FileSystemContext};
 
-use super::{Access, Btrfs, Handle, Node, status, visible, write_status};
+use super::{Access, Btrfs, Descriptor, Handle, Node, status, visible, write_status};
 
 /// Hard links share data and EA sizes, but only handles opened through the
 /// same name follow its rename and share its delete disposition.
@@ -224,11 +224,22 @@ impl Btrfs {
 
     /// Resolve the parent without following a reparse point in either endpoint.
     async fn parent<'a>(&self, path: &'a str) -> Result<(InodeId, &'a [u8])> {
+        self.walk_parent(path, |_| ()).await
+    }
+
+    /// Visit every directory requiring search permission, from the root through
+    /// the immediate parent. A top-level name still requires root search.
+    async fn walk_parent<'a>(
+        &self,
+        path: &'a str,
+        mut visit: impl FnMut(InodeId),
+    ) -> Result<(InodeId, &'a [u8])> {
         if path.is_empty() {
             return Err(STATUS_ACCESS_DENIED.into());
         }
         let (prefix, name) = path.rsplit_once('\\').unwrap_or(("", path));
         let mut id = self.volume.root();
+        visit(id);
         for part in prefix.split_terminator('\\') {
             id = self
                 .volume
@@ -241,17 +252,44 @@ impl Btrfs {
                         status(error)
                     }
                 })?;
+            visit(id);
         }
         Ok((id, name.as_bytes()))
     }
 
-    /// WinFsp retries through intermediate reparse points with a literal path.
+    /// Mapped descriptors depend on all ancestors of this name, not just the
+    /// final inode. Collect them in the same walk without consulting the cache.
+    pub(super) async fn resolve_open(&self, path: &str) -> Result<(Node, Option<Descriptor>)> {
+        let Some(mappings) = &self.mappings else {
+            return Ok((self.resolve(path).await?, None));
+        };
+        let mut ancestors = Vec::new();
+        let node = self.lookup_path(path, |id| ancestors.push(id)).await?;
+        let view = self.volume.pin().await.map_err(status)?;
+        let descriptor = mappings.descriptor(&view, &ancestors, node.id).await?;
+        Ok((node, Some(descriptor)))
+    }
+
+    /// Reuse the security callback's lookup on Open, not its access decision.
     pub(super) async fn resolve(&self, path: &str) -> Result<Node> {
+        let Some(cache) = &self.lookups else {
+            return self.lookup_path(path, |_| ()).await;
+        };
+        if let Some(node) = cache.paths.get(path) {
+            return Ok(node);
+        }
+        let node = self.lookup_path(path, |_| ()).await?;
+        cache.paths.insert(path.to_owned(), node.clone());
+        Ok(node)
+    }
+
+    /// WinFsp retries through intermediate reparse points with a literal path.
+    async fn lookup_path(&self, path: &str, visit: impl FnMut(InodeId)) -> Result<Node> {
         if path.is_empty() {
             let root = self.volume.root();
             return self.node(root, root, 0).await;
         }
-        let (parent, name) = self.parent(path).await?;
+        let (parent, name) = self.walk_parent(path, visit).await?;
         let id = self.volume.lookup(parent, name).await.map_err(status)?;
         self.node(id, parent, path.split('\\').count()).await
     }

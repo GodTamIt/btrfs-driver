@@ -1,13 +1,10 @@
 use std::{collections::BTreeMap, ffi::c_void, fs, io, path::Path};
 
-use btrfs_driver::{Credentials, InodeId, Mount, Permissions};
-use widestring::U16CStr;
+use btrfs_driver::{Credentials, InodeId, Mount, Permissions, Volume};
 use windows::{
     Wdk::Storage::FileSystem::FILE_OPEN_FOR_BACKUP_INTENT,
     Win32::{
-        Foundation::{
-            HLOCAL, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_OBJECT_NAME_INVALID,
-        },
+        Foundation::{HLOCAL, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL},
         Security::{
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
@@ -131,33 +128,18 @@ impl Mappings {
         Ok(())
     }
 
-    /// `path` is the literal name already resolved to `id` on the unrestricted
-    /// volume. Hard links to the same inode can have different searchable parents.
+    /// `ancestors` contains every directory traversed to reach `id` by this
+    /// literal path. Only the selected root has no ancestors.
     pub(super) async fn descriptor(
         &self,
-        volume: &Mount,
-        path: &U16CStr,
+        volume: &Volume,
+        ancestors: &[InodeId],
         id: InodeId,
     ) -> Result<Descriptor> {
-        let path = path.to_string().map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
-        let path = path.strip_prefix('\\').ok_or(STATUS_OBJECT_NAME_INVALID)?;
-        let mut names = path.split_terminator('\\').peekable();
-        let mut ancestors = Vec::new();
-        let mut parent = volume.root();
-        while let Some(name) = names.next() {
-            ancestors.push(parent);
-            if names.peek().is_some() {
-                parent = volume
-                    .lookup(parent, name.as_bytes())
-                    .await
-                    .map_err(status)?;
-            }
-        }
-
         // WinFsp skips intermediate access checks for tokens with traverse privilege.
         let mut sddl = String::from(EMPTY);
         'user: for (sid, user) in &self.0 {
-            for &dir in &ancestors {
+            for &dir in ancestors {
                 if !volume.permissions(dir, user).await.map_err(status)?.execute {
                     continue 'user;
                 }
@@ -270,6 +252,61 @@ mod tests {
         assert!(!ordinary_open(intent, true, false));
         assert!(!ordinary_open(intent, false, true));
         assert!(!ordinary_open(intent, true, true));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the populated BTRFS_FIXTURES image"]
+    async fn mapped_aliases_check_all_ancestors() -> btrfs_conformance::Result<()> {
+        use std::{env, path::PathBuf, sync::Arc};
+
+        use btrfs_driver::Transaction;
+
+        let fixtures =
+            PathBuf::from(env::var_os("BTRFS_FIXTURES").ok_or("missing BTRFS_FIXTURES")?);
+        let scratch = tempfile::tempdir()?;
+        let image = scratch.path().join("aliases.img");
+        let source = fixtures.join("populated.img");
+        assert!(source.symlink_metadata()?.is_file());
+        io::copy(
+            &mut fs::File::open(source)?,
+            &mut fs::File::create_new(&image)?,
+        )?;
+        let mut tx = Transaction::open_image(&image).await?;
+        let root = tx.base().root();
+        let file = tx.base().lookup(root, b"hello.txt").await?;
+        let private = tx.create_dir(root, b"private", 1000, 1000, 0o700)?;
+        let nested = tx.create_dir(private, b"nested", 1000, 1000, 0o755)?;
+        tx.hard_link(file, private, b"alias")?;
+        tx.hard_link(file, nested, b"alias")?;
+        tx.commit().await?;
+
+        let server = Btrfs {
+            volume: Arc::new(Mount::from(Volume::open_image(&image).await?)),
+            mutation: Default::default(),
+            runtime: tokio::runtime::Handle::current(),
+            symlink_root: None,
+            mappings: Some(Mappings(Mappings::rows(&format!(
+                "{SID} uid=100123,gid=100123"
+            ))?)),
+            lookups: None,
+            host_cache: false,
+        };
+        let file = server
+            .volume
+            .lookup(server.volume.root(), b"hello.txt")
+            .await?;
+        let empty = Descriptor::from_sddl(EMPTY)?;
+        for name in [
+            "hello.txt",
+            r"private\alias",
+            r"private\nested\alias",
+            "hello.txt",
+        ] {
+            let (node, acl) = server.resolve_open(name).await.unwrap();
+            assert_eq!(node.id, file);
+            assert_eq!(acl.unwrap().0 == empty.0, name != "hello.txt", "{name}");
+        }
+        Ok(())
     }
 
     #[test]

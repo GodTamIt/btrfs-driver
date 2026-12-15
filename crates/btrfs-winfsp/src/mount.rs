@@ -33,16 +33,20 @@ use winfsp::{
     host::{FileSystemHost, VolumeParams},
 };
 
+mod cache;
 mod ea;
 mod link;
 mod namespace;
 mod security;
 mod write;
 
+use cache::Lookups;
 use link::Link;
 use namespace::{State, create_kind, literal};
 use security::{Descriptor, Mappings};
 use write::{Access, basic_attributes, write_status};
+
+use super::ReadCache;
 
 const SECTOR_SIZE: u16 = 4096;
 
@@ -51,6 +55,11 @@ const SECTOR_SIZE: u16 = 4096;
 /// Dropping the host drains pending requests before the final sync. The runtime
 /// and the exclusive lock must outlive the host, including on input errors.
 pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let cache = args.cache();
+    let host_cache = cache == ReadCache::Full;
+    // FileInfoTimeout also governs security, EA and directory information
+    // unless the corresponding WinFsp override is explicitly marked valid.
+    let timeout = if host_cache { u32::MAX } else { 0 };
     let runtime = Runtime::new()?;
     let point = args.mountpoint.as_os_str();
     let mappings = args
@@ -103,8 +112,8 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .max_component_length(255)
         .irp_capacity(100)
         .read_only_volume(!volume.is_writable())
-        .file_info_timeout(0)
-        .dir_info_timeout(0)
+        .file_info_timeout(timeout)
+        .dir_info_timeout(timeout)
         .flush_and_purge_on_cleanup(volume.is_writable())
         // SetDelete must precede the last cleanup; we cannot orphan an open inode.
         .supports_posix_unlink_rename(false)
@@ -126,6 +135,8 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         runtime: runtime.handle().clone(),
         symlink_root: args.symlink_root,
         mappings,
+        lookups: (cache != ReadCache::Off).then(Lookups::default),
+        host_cache,
     };
     let mut host = FileSystemHost::<Btrfs>::new_async(params, context)?;
     host.mount(point)
@@ -159,10 +170,13 @@ struct Btrfs {
     runtime: runtime::Handle,
     symlink_root: Option<String>,
     mappings: Option<Mappings>,
+    lookups: Option<Lookups>,
+    host_cache: bool,
 }
 
 /// Links are relative to this directory entry, not to the first path that
 /// happened to discover the inode.
+#[derive(Clone)]
 struct Node {
     id: InodeId,
     kind: Kind,
@@ -201,13 +215,6 @@ impl Handle {
 }
 
 impl Btrfs {
-    fn descriptor(&self, path: &U16CStr, id: InodeId) -> Result<Option<Descriptor>> {
-        self.mappings
-            .as_ref()
-            .map(|m| self.runtime.block_on(m.descriptor(&self.volume, path, id)))
-            .transpose()
-    }
-
     /// Bypass write-back and stale reads even on a second, read-only handle.
     fn disable_cache(&self) -> Result<()> {
         // SAFETY: Open and Create run synchronously on the dispatcher thread and
@@ -344,17 +351,15 @@ impl FileSystemContext for Btrfs {
     ) -> Result<FileSecurity> {
         let resolved = {
             let _guard = self.mutation.blocking_read();
-            self.runtime.block_on(self.resolve(&literal(path)?))
+            self.runtime.block_on(self.resolve_open(&literal(path)?))
         };
-        let node = match resolved {
+        let (node, acl) = match resolved {
             Err(e) if e.to_ntstatus() == STATUS_NOT_A_DIRECTORY.0 => {
                 return resolve_reparse_points(path).ok_or(e);
             }
             result => result?,
         };
-        let size = self
-            .descriptor(path, node.id)?
-            .map_or(Ok(0), |acl| acl.copy(descriptor))?;
+        let size = acl.map_or(Ok(0), |acl| acl.copy(descriptor))?;
         Ok(FileSecurity {
             reparse: false,
             sz_security_descriptor: size,
@@ -393,7 +398,7 @@ impl FileSystemContext for Btrfs {
             .volume
             .is_writable()
             .then(|| self.mutation.blocking_write());
-        let mut node = self.runtime.block_on(self.resolve(&name))?;
+        let (mut node, descriptor) = self.runtime.block_on(self.resolve_open(&name))?;
         let access = Access::open(
             self.volume.is_writable(),
             node.kind,
@@ -424,8 +429,7 @@ impl FileSystemContext for Btrfs {
         let empty = HashMap::new();
         let sizes = state.as_ref().map_or(&empty, |state| &state.sizes);
         node.info.ea_size = self.runtime.block_on(self.ea_size(node.id, sizes))?;
-        let descriptor = self.descriptor(path, node.id)?;
-        if self.volume.is_writable() && node.kind == Kind::File {
+        if !self.host_cache && node.kind == Kind::File {
             self.disable_cache()?;
         }
         let token = state

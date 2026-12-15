@@ -45,6 +45,24 @@ Each mount uses one Tokio runtime and configures WinFsp for up to 100 pending
 requests. File reads fill WinFsp's buffers directly. The host waits for pending
 callbacks to finish before it unmounts.
 
+## Read-only caching
+
+On unrestricted read-only mounts, `--read-cache full` (the default) allows
+WinFsp to cache file data and information for the lifetime of the mount.
+`--read-cache lookups` keeps only the adapter's bounded caches of exact paths
+and packed EA sizes. `--read-cache off` disables both layers. The driver's
+verified block cache is independent of these settings. Keep the backing
+storage unchanged even with caching off.
+
+`--write`, `--act-as` and `--identity-map` always use zero info timeouts,
+bypass the file cache and do not share adapter lookup results between
+requests. They reject `--read-cache`. Mapped opens check privileges on each
+request and build the DACL from the ancestors of the actual path, including
+when multiple names refer to one inode.
+
+Run the [native benchmark](../../docs/WINDOWS_PERFORMANCE.md) to compare the
+three modes and measure writable mounts on disposable image copies.
+
 ## Writable mounts
 
 `btrfs-winfsp --write IMAGE MOUNTPOINT` **changes the backing storage in place**.
@@ -173,9 +191,12 @@ into `target/fixtures/`. With `TEMP` on NTFS, run this from the workspace root:
 ```powershell
 $env:BTRFS_FIXTURES = (Resolve-Path target/fixtures).Path
 cargo test --locked -p btrfs-winfsp --test mount -- --ignored --nocapture
+cargo test --locked -p btrfs-winfsp --bin btrfs-winfsp mapped_aliases -- --ignored
 ```
 
-The test uses private directory mounts and verifies each image after unmount.
+The mount test uses private directory mounts and verifies each image after
+unmount. `mapped_aliases` checks the DACL for hard links under searchable
+and unsearchable ancestors on a private image copy without mounting it.
 Set `BTRFS_COMPAT` to the absolute path of the [compatibility matrix](../../docs/READ_COMPATIBILITY.md)
 to also check link traversal, dangling links, EA enumeration, write denial and
 mapped access with `FILE_FLAG_BACKUP_SEMANTICS`. Run without backup and restore

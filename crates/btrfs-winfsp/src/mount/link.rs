@@ -10,6 +10,7 @@ const MAX_LINKS: usize = 32;
 const SYMLINK_FLAG_RELATIVE: u32 = 1;
 
 /// A validated, volume-confined target, relative to the actual containing directory.
+#[derive(Clone)]
 pub(super) struct Link {
     target: String,
     /// True only when the final referent is a directory.

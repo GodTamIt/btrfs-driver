@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use btrfs_driver::{Error, InodeId, XattrEdit};
+use btrfs_driver::{Error, InodeId, Volume, XattrEdit};
 use windows::Win32::Foundation::{
     STATUS_BUFFER_TOO_SMALL, STATUS_EA_LIST_INCONSISTENT, STATUS_EA_TOO_LARGE,
     STATUS_FILE_CORRUPT_ERROR, STATUS_INVALID_EA_NAME, STATUS_NONEXISTENT_EA_ENTRY,
@@ -123,22 +123,31 @@ fn project<'a>(mut names: Names<'a>, mut buffer: &'a [u8]) -> Result<Names<'a>> 
 impl Btrfs {
     /// Measure without packing a second copy of every value for file information.
     pub(super) async fn ea_size(&self, id: InodeId, sizes: &HashMap<InodeId, u32>) -> Result<u32> {
-        if let Some(&size) = sizes.get(&id) {
+        if let Some(size) = sizes
+            .get(&id)
+            .copied()
+            .or_else(|| self.lookups.as_ref()?.sizes.get(&id))
+        {
             return Ok(size);
         }
-        let names = match self.volume.list_xattrs(id).await {
+        let view = self.volume.pin().await.map_err(status)?;
+        let names = match view.list_xattrs(id).await {
             // A directory may be readable even when a child's attributes aren't.
             Err(Error::PermissionDenied) => return Ok(0),
             result => unique_names(result.map_err(status)?),
         };
-        Ok(self.eas(id, &names, None).await?.packed_size)
+        let size = Eas::collect(&view, id, &names, None).await?.packed_size;
+        if let Some(cache) = &self.lookups {
+            cache.sizes.insert(id, size);
+        }
+        Ok(size)
     }
 
     /// Query the complete list from one generation, including empty values.
     pub(super) async fn query_eas(&self, id: InodeId, buffer: &mut [u8]) -> Result<u32> {
-        let _guard = self.mutation.read().await;
-        let names = unique_names(self.volume.list_xattrs(id).await.map_err(status)?);
-        let eas = self.eas(id, &names, Some(buffer)).await?;
+        let view = self.volume.pin().await.map_err(status)?;
+        let names = unique_names(view.list_xattrs(id).await.map_err(status)?);
+        let eas = Eas::collect(&view, id, &names, Some(buffer)).await?;
         eas.check_size()?;
         if eas.size > buffer.len() {
             return Err(STATUS_BUFFER_TOO_SMALL.into());
@@ -148,9 +157,11 @@ impl Btrfs {
 
     /// The caller serializes case resolution, commit and size publication.
     pub(super) async fn edit_eas(&self, id: InodeId, buffer: &[u8]) -> Result<u32> {
-        let names = unique_names(self.volume.list_xattrs(id).await.map_err(status)?);
+        let view = self.volume.pin().await.map_err(status)?;
+        let names = unique_names(view.list_xattrs(id).await.map_err(status)?);
         let names = project(names, buffer)?;
-        let eas = self.eas(id, &names, None).await?;
+        let eas = Eas::collect(&view, id, &names, None).await?;
+        drop(view);
         let edits: Vec<_> = names.values().filter_map(Attribute::edit).collect();
         // A delete-only request can shrink an already oversized list in stages.
         if edits.iter().any(|edit| edit.value.is_some()) {
@@ -162,9 +173,20 @@ impl Btrfs {
             .map_err(write_status)?;
         Ok(eas.packed_size)
     }
+}
 
-    async fn eas(
-        &self,
+/// WinFsp requests the whole list in one transaction, but an oversized list
+/// must not hide the file or prevent deletion of attributes.
+#[derive(Default)]
+struct Eas {
+    packed_size: u32,
+    size: usize,
+}
+
+impl Eas {
+    /// Read stored values from the same generation that supplied their names.
+    async fn collect(
+        view: &Volume,
         id: InodeId,
         names: &Names<'_>,
         mut output: Option<&mut [u8]>,
@@ -178,8 +200,7 @@ impl Btrfs {
             let value = if let Some(value) = replacement {
                 value
             } else {
-                stored = self
-                    .volume
+                stored = view
                     .get_xattr(id, name)
                     .await
                     .map_err(status)?
@@ -190,17 +211,7 @@ impl Btrfs {
         }
         Ok(eas)
     }
-}
 
-/// WinFsp requests the whole list in one transaction, but an oversized list
-/// must not hide the file or prevent deletion of attributes.
-#[derive(Default)]
-struct Eas {
-    packed_size: u32,
-    size: usize,
-}
-
-impl Eas {
     fn check_size(&self) -> Result<()> {
         if self.size > FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX {
             return Err(STATUS_EA_TOO_LARGE.into());

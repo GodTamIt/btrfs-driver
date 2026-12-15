@@ -1,0 +1,69 @@
+name: WinFsp benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: nix develop path:./nix -c just fixtures fixtures
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winfsp-fixtures
+          path: fixtures/
+          if-no-files-found: error
+          retention-days: 1
+
+  benchmark:
+    needs: fixtures
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      BTRFS_FIXTURES: ${{ github.workspace }}/fixtures
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: winfsp-fixtures
+          path: fixtures
+      - name: Install WinFsp 2.1
+        shell: pwsh
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP 'winfsp.msi'
+          Invoke-WebRequest 'https://github.com/winfsp/winfsp/releases/download/v2.1/winfsp-2.1.25156.msi' -OutFile $msi
+          if ((Get-FileHash $msi).Hash -ne '073a70e00f77423e34bed98b86e600def93393ba5822204fac57a29324db9f7a') {
+            throw 'WinFsp installer checksum mismatch'
+          }
+          $install = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw "WinFsp install: $($install.ExitCode)" }
+          "${env:ProgramFiles(x86)}\WinFsp\bin" >> $env:GITHUB_PATH
+          "LIBCLANG_PATH=$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_ENV
+      - name: Build server and client
+        run: cargo build --locked --release -p btrfs-winfsp --bin btrfs-winfsp --example winfsp-bench
+      - name: Check mapped access through hard links
+        run: cargo test --locked --release -p btrfs-winfsp --bin btrfs-winfsp mapped_aliases -- --ignored
+      - name: Run paired trials
+        shell: pwsh
+        run: |
+          "revision=$env:GITHUB_SHA runner=$env:ImageVersion winfsp=2.1.25156" | Tee-Object bench.log
+          rustc -Vv | Tee-Object -Append bench.log
+          & target/release/examples/winfsp-bench.exe target/release/btrfs-winfsp.exe | Tee-Object -Append bench.log
+          if ($LASTEXITCODE) { throw "WinFsp benchmark failed: $LASTEXITCODE" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: winfsp-bench
+          path: bench.log
+          if-no-files-found: ignore
+          retention-days: 7
