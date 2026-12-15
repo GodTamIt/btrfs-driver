@@ -364,6 +364,17 @@ impl Names {
         Ok(new_items)
     }
 
+    /// Nested root links have a hash record and index, but no inode backref
+    /// in the containing tree. The root tree carries the two references.
+    pub(super) fn check_root(&self, parent: u64, name: &[u8], capacity: usize) -> Result<usize> {
+        let key = (parent, KeyType::DirItem as u8, name_hash(name));
+        let existing = self.buckets.get(&key).copied().unwrap_or_default();
+        if existing + size_of::<DirItem>() + name.len() > capacity {
+            return Err(WriteError::NoSpace);
+        }
+        Ok(1 + usize::from(existing == 0))
+    }
+
     pub(super) fn vacant(&self, parent: u64, name: &[u8]) -> Result<u64> {
         validate(name)?;
         let directory = self.directory(parent)?;

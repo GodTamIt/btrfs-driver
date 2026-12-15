@@ -136,6 +136,12 @@ impl Catalog {
         let node = u64::from(sb.nodesize.get());
         let root = Tree::roots(sb);
         let roots = items(&root, store).await?;
+        if sb.root_dir_objectid.get() != ROOT_TREE_DIR_OBJECTID
+            || sb.incompat_flags.get() & IncompatFlags::DEFAULT_SUBVOL.bits() == 0
+                && super::subvolumes::default_root(&roots)? != FS_TREE_OBJECTID
+        {
+            return Err(WriteError::Unsupported);
+        }
         let mut buf = vec![0; node as usize];
         let header = store
             .storage
@@ -175,14 +181,19 @@ impl Catalog {
         let mut fs_blocks = 0usize;
         for &(owner, kind, offset) in roots.keys() {
             if kind != KeyType::RootItem as u8 {
-                if !matches!(
-                    KeyType::try_from(kind),
-                    Ok(KeyType::InodeItem
-                        | KeyType::InodeRef
-                        | KeyType::DirItem
-                        | KeyType::RootRef
-                        | KeyType::RootBackref)
-                ) {
+                let supported = match KeyType::try_from(kind) {
+                    Ok(KeyType::RootRef | KeyType::RootBackref) => true,
+                    Ok(KeyType::InodeItem) => owner == ROOT_TREE_DIR_OBJECTID && offset == 0,
+                    Ok(KeyType::InodeRef) => {
+                        matches!(owner, ROOT_TREE_DIR_OBJECTID | FS_TREE_OBJECTID)
+                            && offset == ROOT_TREE_DIR_OBJECTID
+                    }
+                    Ok(KeyType::DirItem) => {
+                        (owner, kind, offset) == super::subvolumes::default_key()
+                    }
+                    _ => false,
+                };
+                if !supported {
                     return Err(WriteError::Unsupported);
                 }
                 continue;
@@ -202,6 +213,7 @@ impl Catalog {
                     || item.root_dirid.get() != FIRST_FREE_OBJECTID
                     || item.flags.get() > 1
                     || item.received_uuid != [0; 16]
+                    || item.otransid.get() > sb.generation.get()
                     || item.last_snapshot.get() > sb.generation.get()
                     || owner == FS_TREE_OBJECTID && (offset != 0 || item.parent_uuid != [0; 16])
                 {
@@ -217,6 +229,9 @@ impl Catalog {
             if item.generation_v2 != item.generation
                 || item.refs.get() != 1
                 || item.drop_level != 0
+                || item.drop_progress.objectid.get() != 0
+                || item.drop_progress.key_type != 0
+                || item.drop_progress.offset.get() != 0
                 || item.level > 1
             {
                 return Err(WriteError::Unsupported);
@@ -278,7 +293,7 @@ impl Catalog {
         let no_holes = sb.incompat_flags.get() & IncompatFlags::NO_HOLES.bits() != 0;
         let checksums = Self::verify_data(&filesystems, sums, &mut live, store, no_holes)?;
         let mut files = filesystems.remove(&selected).ok_or(Error::NotFound)?;
-        let names = Names::load(selected, &mut files, sb.generation.get(), &roots)?;
+        let mut names = Names::load(selected, &mut files, sb.generation.get(), &roots)?;
         let attr_bytes = Self::verify_attributes(&files)?;
         let mut others = BTreeMap::new();
         for (owner, mut files) in filesystems {
@@ -294,7 +309,23 @@ impl Catalog {
                 },
             );
         }
+        // Reusing a deleted tree ID in a snapshot containing its stub would
+        // make the old name appear to refer to the new subvolume.
+        names.history.last_tree = keys
+            .keys()
+            .copied()
+            .chain(names.roots().map(|(_, _, link)| link.number))
+            .chain(
+                others
+                    .values()
+                    .flat_map(|branch| branch.names.roots().map(|(_, _, link)| link.number)),
+            )
+            .max()
+            .ok_or(Error::Corrupt)?
+            .max(FIRST_FREE_OBJECTID - 1);
         let subvolumes = Subvolumes {
+            removed: Vec::new(),
+            staged_bytes: 0,
             others,
             keys,
             uuids,

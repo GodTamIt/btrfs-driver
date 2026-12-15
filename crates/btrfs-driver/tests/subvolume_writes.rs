@@ -7,7 +7,7 @@ use std::{
     process::Command,
 };
 
-use btrfs_driver::{Error, OpenOptions, Transaction, Volume, WriteError, WritePosition};
+use btrfs_driver::{Error, Mount, OpenOptions, Transaction, Volume, WriteError, WritePosition};
 
 fn check(image: &Path) {
     let output = Command::new("btrfs")
@@ -21,6 +21,209 @@ fn check(image: &Path) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn fresh(dir: &Path) -> std::path::PathBuf {
+    let image = dir.join("roots.img");
+    File::create_new(&image)
+        .unwrap()
+        .set_len(256 << 20)
+        .unwrap();
+    assert!(
+        Command::new("mkfs.btrfs")
+            .args(["-q", "-m", "dup"])
+            .arg(&image)
+            .status()
+            .unwrap()
+            .success()
+    );
+    image
+}
+
+#[tokio::test]
+async fn mounted_default_changes_and_moves_never_retarget_live_handles() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mount = Mount::open_path(&image).await.unwrap();
+    let root = mount.root();
+    let parent = mount.create_dir(root, b"dir", 1, 2, 0o755).await.unwrap();
+    let tree = mount
+        .create_subvolume(root, b"child", 1, 2, 0o750)
+        .await
+        .unwrap();
+    let old = mount.lookup(root, b"child").await.unwrap();
+    mount.set_default_subvolume(tree).await.unwrap();
+    mount
+        .rename(root, b"child", parent, b"renamed", false)
+        .await
+        .unwrap();
+    assert_eq!(mount.lookup(parent, b"renamed").await, Ok(old));
+    assert_eq!(mount.lookup(old, b"..").await, Ok(parent));
+    mount.set_default_subvolume(5).await.unwrap();
+    mount.delete_subvolume(parent, b"renamed").await.unwrap();
+    let new = mount
+        .create_subvolume(parent, b"renamed", 1, 2, 0o700)
+        .await
+        .unwrap();
+    assert_ne!(tree, new);
+    assert_eq!(mount.metadata(old).await, Err(Error::NotFound));
+    mount.set_default_subvolume(new).await.unwrap();
+    drop(mount);
+    check(&image);
+    assert_eq!(
+        Volume::open_image(&image).await.unwrap().subvolume_id(),
+        new
+    );
+}
+
+#[tokio::test]
+async fn uuid_selection_never_follows_a_replacement_or_falls_back_to_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let id = tx.create_subvolume(root, b"database", 1, 2, 0o700).unwrap();
+    tx.commit().await.unwrap();
+    let tree = OpenOptions::new()
+        .subvolume(id)
+        .open_image(&image)
+        .await
+        .unwrap();
+    let select = OpenOptions::new().subvolume_uuid(tree.subvolume_uuid());
+    drop(tree);
+    let tx = select.clone().open_transaction(&image).await.unwrap();
+    assert_eq!(tx.base().subvolume_id(), id);
+    tx.abort();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.delete_subvolume(root, b"database").unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.create_subvolume(root, b"database", 1, 2, 0o755).unwrap();
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        select.open_transaction(&image).await,
+        Err(WriteError::Base(Error::NotFound))
+    ));
+    check(&image);
+}
+
+#[tokio::test]
+async fn a_late_unwritten_extent_does_not_leave_partial_snapshot_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"mixed", 1, 2, 0o600).await.unwrap();
+    tx.write(file, 0, &[7; 8192]).await.unwrap();
+    tx.preallocate(file, 8192, 4096, false).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(
+        tx.snapshot(5, root, b"copy", true),
+        Err(WriteError::Unsupported)
+    );
+    tx.create_subvolume(root, b"copy", 1, 2, 0o755).unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let volume = Volume::open_image(&image).await.unwrap();
+    let empty = volume.lookup(root, b"copy").await.unwrap();
+    assert!(volume.entries(empty).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn snapshot_data_and_nested_stubs_survive_source_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let source = tx
+        .create_subvolume(root, b"source", 123, 456, 0o750)
+        .unwrap();
+    assert_eq!(tx.subvolume_id(root, b"source"), Ok(source));
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = OpenOptions::new()
+        .subvolume(source)
+        .open_transaction(&image)
+        .await
+        .unwrap();
+    let root = tx.base().root();
+    assert_eq!(tx.metadata(root).unwrap().uid, 123);
+    let file = tx
+        .create_file(root, b"data", 123, 456, 0o640)
+        .await
+        .unwrap();
+    tx.write(file, 0, &vec![0x57; 256 << 10]).await.unwrap();
+    tx.create_subvolume(root, b"nested", 1, 2, 0o700).unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let archive = tx.snapshot(source, root, b"archive", true).unwrap();
+    let work = tx.snapshot(source, root, b"work", false).unwrap();
+    assert_eq!(
+        tx.delete_subvolume(root, b"source"),
+        Err(WriteError::NotEmpty)
+    );
+    tx.set_default_subvolume(work).unwrap();
+    assert_eq!(
+        tx.delete_subvolume(root, b"work"),
+        Err(WriteError::InvalidInput)
+    );
+    tx.commit().await.unwrap();
+    check(&image);
+    assert!(matches!(
+        OpenOptions::new()
+            .subvolume(archive)
+            .open_transaction(&image)
+            .await,
+        Err(WriteError::Base(Error::PermissionDenied))
+    ));
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(tx.base().subvolume_id(), work);
+    let file = tx.lookup(tx.base().root(), b"data").unwrap();
+    tx.write(file, 4094, b"work").await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = OpenOptions::new()
+        .subvolume(source)
+        .open_transaction(&image)
+        .await
+        .unwrap();
+    tx.delete_subvolume(tx.base().root(), b"nested").unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = OpenOptions::new()
+        .subvolume(5)
+        .open_transaction(&image)
+        .await
+        .unwrap();
+    let root = tx.base().root();
+    tx.delete_subvolume(root, b"source").unwrap();
+    tx.set_default_subvolume(5).unwrap();
+    tx.set_subvolume_read_only(work, true).unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let top = Volume::open_image(&image).await.unwrap();
+    assert_eq!(top.subvolume_id(), 5);
+    assert_eq!(
+        top.lookup(top.root(), b"source").await,
+        Err(Error::NotFound)
+    );
+    for (name, expected) in [(b"work".as_slice(), b"work"), (b"archive", b"WWWW")] {
+        let id = top.lookup(top.root(), name).await.unwrap();
+        let data = top.lookup(id, b"data").await.unwrap();
+        assert_eq!(&top.read_bytes(data, 4094, 4).await.unwrap()[..], expected);
+        let stub = top.lookup(id, b"nested").await.unwrap();
+        assert!(top.entries(stub).await.unwrap().is_empty());
+    }
+    drop(top);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.delete_subvolume(tx.base().root(), b"archive").unwrap();
+    tx.delete_subvolume(tx.base().root(), b"work").unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    assert_eq!(Volume::scrub_image(&image).await.unwrap().data_sectors, 0);
 }
 
 #[tokio::test]

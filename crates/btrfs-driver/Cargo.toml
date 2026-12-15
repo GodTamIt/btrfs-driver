@@ -12,6 +12,7 @@ async-channel.workspace = true
 async-lock.workspace = true
 async-trait.workspace = true
 futures-lite.workspace = true
+getrandom.workspace = true
 btrfs-diskformat.workspace = true
 btrfs-priority.workspace = true
 bytes.workspace = true

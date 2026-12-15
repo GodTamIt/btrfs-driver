@@ -168,6 +168,17 @@ impl Catalog {
             ..Plan::default()
         };
         let time = now()?;
+        self.subvolumes.validate(&self.roots, &self.names)?;
+        for branch in std::mem::take(&mut self.subvolumes.removed) {
+            for key in branch.blocks {
+                self.allocation.extents.remove(&key).ok_or(Error::Corrupt)?;
+            }
+            for ((number, kind, offset), bytes) in branch.files {
+                if kind == KeyType::ExtentData as u8 {
+                    self.release_extent(branch.names.file(number), offset, &bytes)?;
+                }
+            }
+        }
         let removed = std::mem::take(&mut self.names.removed);
         for &number in &removed {
             self.retire_data(number, 0..u64::MAX)?;
@@ -323,6 +334,11 @@ fn advance(
     let primary = SuperBlock::try_mut_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
     if let Some(label) = label {
         primary.label = encoded_label(label)?;
+    }
+    if super::subvolumes::default_root(roots)? != FS_TREE_OBJECTID {
+        primary.incompat_flags = (primary.incompat_flags.get()
+            | btrfs_diskformat::IncompatFlags::DEFAULT_SUBVOL.bits())
+        .into();
     }
     if primary.uuid_tree_generation == primary.generation {
         primary.uuid_tree_generation = (primary.generation.get() + 1).into();

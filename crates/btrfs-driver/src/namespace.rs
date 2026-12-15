@@ -263,6 +263,7 @@ struct Target {
 /// A filesystem tree with its own inode number space.
 struct Root {
     id: u64,
+    uuid: [u8; 16],
     tree: Tree,
     directory: u64,
     source: Option<[u8; 16]>,
@@ -280,6 +281,7 @@ impl Root {
         }
         Ok(Arc::new(Self {
             id,
+            uuid: item.uuid,
             tree,
             directory,
             source: (item.parent_uuid != [0; 16]).then_some(item.parent_uuid),
@@ -455,6 +457,8 @@ pub(crate) struct Namespace {
     handles: Mutex<HashMap<InodeId, Arc<Object>>>,
     /// ID of the selected filesystem tree.
     pub(crate) selected: u64,
+    /// Local UUID of the selected root, independent of the filesystem UUID.
+    pub(crate) uuid: [u8; 16],
 }
 
 impl Namespace {
@@ -489,6 +493,7 @@ impl Namespace {
             }
         };
         let root = Root::load(&roots, store, selected).await?;
+        let uuid = root.uuid;
         let object = Object {
             number: root.directory,
             root,
@@ -503,6 +508,7 @@ impl Namespace {
             roots,
             handles: Mutex::new(handles),
             selected,
+            uuid,
         })
     }
 

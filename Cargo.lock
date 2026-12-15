@@ -211,6 +211,7 @@ dependencies = [
  "bytes",
  "crc",
  "futures-lite",
+ "getrandom",
  "lzo",
  "moka",
  "rscrypto",

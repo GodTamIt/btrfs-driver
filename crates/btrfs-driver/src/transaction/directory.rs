@@ -409,11 +409,15 @@ impl Transaction {
         names::validate(new_name)?;
         let destination = self.catalog.names.directory(to)?;
         let replaced = destination.entries.get(new_name).copied();
-        if source.root_offset.is_some() || replaced.is_some_and(|link| link.root_offset.is_some()) {
+        if from == to && old_name == new_name {
+            return Ok(());
+        }
+        let root = source.root_offset.is_some();
+        if source.stub || replaced.is_some_and(|link| link.root_offset.is_some()) {
             return Err(WriteError::Unsupported);
         }
         if let Some(entry) = replaced {
-            if source.number == entry.number {
+            if !root && source.number == entry.number {
                 return Ok(());
             }
             if (source.kind == Kind::Directory) != (entry.kind == Kind::Directory) {
@@ -425,7 +429,7 @@ impl Transaction {
                 .into());
             }
         }
-        if source.kind == Kind::Directory {
+        if !root && source.kind == Kind::Directory {
             let mut cursor = to;
             loop {
                 if cursor == source.number {
@@ -443,17 +447,25 @@ impl Transaction {
         if let Some(entry) = replaced {
             removed.push((to, entry.number, new_name));
         }
-        let added = self.catalog.names.check_insert(
-            to,
-            source.number,
-            new_name,
-            &removed,
-            self.item_capacity(),
-        )?;
+        let added = if root {
+            self.catalog
+                .names
+                .check_root(to, new_name, self.item_capacity())?
+        } else {
+            self.catalog.names.check_insert(
+                to,
+                source.number,
+                new_name,
+                &removed,
+                self.item_capacity(),
+            )?
+        };
         self.check_items(added.saturating_sub(removed.len()))?;
         let generation = self.catalog.generation() + 1;
         let time = now()?;
-        let moved = self.catalog.changed(source.number, time)?;
+        let moved = (!root)
+            .then(|| self.catalog.changed(source.number, time))
+            .transpose()?;
         let victim = replaced
             .map(|link| {
                 self.catalog
@@ -477,7 +489,11 @@ impl Transaction {
             self.catalog.save(from, original);
         }
         self.catalog.save(to, destination);
-        self.catalog.save(source.number, moved);
+        if let Some(inode) = moved {
+            self.catalog.save(source.number, inode);
+        } else {
+            self.catalog.link_root(to, new_name, source.number, index);
+        }
         self.catalog.names.detach(from, old_name);
         if let Some((number, inode)) = victim {
             self.catalog.names.detach(to, new_name);

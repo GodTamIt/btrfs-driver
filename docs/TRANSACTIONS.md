@@ -71,7 +71,10 @@ that owns the image. `Volume` and `ReadDevice` alone never permit writes.
 The editor changes one selected filesystem tree per transaction. Use
 `OpenOptions::new().subvolume(id).open_transaction(path)` or
 `open_transaction_images(paths)` for an explicit selection. The default is
-honored otherwise. Use `open_writable_paths` for the same selection on a
+honored otherwise. Numeric IDs can be reused after deletion and reopen.
+Use `OpenOptions::new().subvolume_uuid(volume.subvolume_uuid())` to select
+the same local tree by UUID. An absent UUID never falls back to the default.
+Use `open_writable_paths` for the same selection on a
 mount. Nested roots remain readable through the selected tree but must be
 opened separately for writes. A read-only root cannot be selected for edits.
 
@@ -79,6 +82,45 @@ opened separately for writes. A read-only root cannot be selected for edits.
 at most 255 UTF-8 bytes without NULs, or an empty string to clear the label.
 `tx.label()` sees the staged value; `tx.base().label()` retains the old one.
 The commit updates all superblock copies. Mounted label changes are unsupported.
+
+## Subvolumes and snapshots
+
+`Transaction` and `Mount` can create, move and delete nested roots and
+change the default root. `Mount` publishes each operation separately. A
+change to the default affects future opens, not the current mount. Select
+the top level (ID 5) explicitly to edit a filesystem with a read-only default.
+
+```rust
+use btrfs_driver::{OpenOptions, WriteError};
+
+async fn branch(image: &std::path::Path) -> Result<u64, WriteError> {
+    let mut tx = OpenOptions::new().subvolume(5).open_transaction(image).await?;
+    let root = tx.base().root();
+    let source = tx.subvolume_id(root, b"source")?;
+    let stable = tx.snapshot(source, root, b"stable", true)?;
+    let work = tx.snapshot(stable, root, b"work", false)?;
+    tx.set_default_subvolume(work)?;
+    tx.commit().await?;
+    Ok(work)
+}
+```
+
+Use `create_subvolume(parent, name, uid, gid, mode)` for an empty tree.
+`rename` updates both root references without renumbering the tree. It
+cannot replace another root or move a snapshot stub. `delete_subvolume`
+removes the named tree and **all its files**. It rejects the default root
+and trees containing live subvolumes. `set_subvolume_read_only` changes
+another tree's flag, never that of the selected tree or the top level.
+
+Snapshots copy metadata, including inline data, and add direct references
+to written extents. A later overwrite leaves the original bytes available
+to other roots. Nested roots become empty stubs. Commit pending file data
+and removals before snapshotting the selected tree. The source cannot
+contain unwritten reservations. New trees have a separate 8 MiB staging
+budget for serialized items and require fewer than 256 existing roots.
+The writer does not edit filesystems with shared metadata blocks, including
+many Linux-created snapshots. These management operations are Rust APIs,
+not Linux Btrfs ioctls on the FUSE mount.
 
 ## Edit a file
 

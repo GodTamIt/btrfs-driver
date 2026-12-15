@@ -28,6 +28,7 @@ async-channel = "2"
 async-lock = "3.5"
 async-trait = "0.1"
 futures-lite = "2"
+getrandom = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
 bytes = "1.12"
 crc = "3"

@@ -105,11 +105,11 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links offline, via FUSE or via FSKit.                    |
 | Extended attributes            | 🟡     | Read, set and remove binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes).            |
 | Permissions and ACLs           | 🟡     | Edit access and default ACLs offline and through FUSE. Inherit default ACLs at creation. Credential or SID enforcement is read-only.                        |
-| Subvolumes                     | 🟡     | Select a writable root via Rust or FUSE. Validate nested roots and preserve their handles. No creation, deletion or default-root changes.                          |
-| Snapshots                      | 🟡     | Read existing read-only and writable snapshots, including deleted-source trees and nested stubs. Edit writable snapshots without shared tree blocks. No rollback.             |
+| Subvolumes                     | 🟡     | Select and move roots via Rust or FUSE. [Create, delete and change defaults or read-only flags](docs/TRANSACTIONS.md#subvolumes-and-snapshots) via Rust.                          |
+| Snapshots                      | 🟡     | Create read-only and writable snapshots with private metadata and shared data. Read deleted-source trees and nested stubs. No shared metadata writes.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Retain unaffected data and unchanged filesystem and checksum leaves.                                         |
 | Mounted writes                 | 🟡     | File and directory creation, rename and removal on all adapters, with host-specific restrictions. One commit per mutation; 8 MiB staging budget.                            |
-| Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No subvolume operations.                    |
+| Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No cross-root moves.                    |
 | Space management               | 🟡     | Report and allocate logical free data space in existing chunks. Require skinny metadata and extent-based free space.                       |
 | Reflinks and deduplication     | 🟡     | Whole-file clones offline or via FUSE `copy_file_range`. Offline deduplication of matching whole extents. No sliced-extent edits.                                                            |
 | Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition across all members. |

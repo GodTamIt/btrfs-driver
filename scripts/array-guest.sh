@@ -134,15 +134,29 @@ if [ "$profile" = fuse-subvolume ]; then
     [ "$(cat /mnt/branch/name)" = branch ]
     umount /mnt
     wait "$server"
-    blockdev --setro /dev/vda
+    btrfs-conformance guest-snapshots
     btrfs check --readonly --check-data-csum /dev/vda
-    mount -t btrfs -o ro,noatime,subvolid=5 /dev/vda /mnt
+    mount -t btrfs -o nodiscard,noatime,subvolid=5 /dev/vda /mnt
+    [ ! -e /mnt/rust ]
+    btrfs subvolume show /mnt/frozen
+    btrfs property get /mnt/frozen ro | grep -q '^ro=true$'
+    cmp /original /mnt/frozen/data
     [ "$(cat /mnt/name)" = top ]
     cmp /original /mnt/source/data
     cmp /original /mnt/protected/data
     printf 'edited' | dd of=/original bs=1 seek=4094 conv=notrunc
     cmp /original /mnt/branch/data
+    cmp /original /mnt/default/data
+    btrfs subvolume snapshot /mnt/frozen /mnt/thawed
+    btrfs subvolume delete /mnt/frozen
+    btrfs subvolume sync /mnt
     umount /mnt
+    mount -t btrfs -o nodiscard,noatime /dev/vda /mnt
+    cmp /original /mnt/data
+    printf 'Linux' >> /mnt/data
+    umount /mnt
+    blockdev --setro /dev/vda
+    btrfs check --readonly --check-data-csum /dev/vda
     printf 'VERIFIED %s\n' "$profile"
     exit 0
 fi

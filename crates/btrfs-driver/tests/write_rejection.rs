@@ -134,6 +134,27 @@ impl Image {
 }
 
 #[tokio::test]
+async fn leaf_level_drop_progress_and_future_snapshot_sources_prevent_writes() {
+    for dropping in [true, false] {
+        let image = Image::new().await;
+        image
+            .reject(&image.roots, |leaf| {
+                let (_, bytes) = item(leaf, |key, _| {
+                    key.objectid.get() == FS_TREE_OBJECTID
+                        && key.key_type == KeyType::RootItem as u8
+                });
+                let root = RootItem::mut_from_bytes(bytes).unwrap();
+                if dropping {
+                    root.drop_progress.objectid = 257.into();
+                } else {
+                    root.otransid = u64::MAX.into();
+                }
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
 async fn writable_eof_must_cover_all_but_final_sector_padding() {
     for size in [4096, 1_u64 << 63] {
         let image = Image::new().await;

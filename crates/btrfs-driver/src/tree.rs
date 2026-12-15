@@ -25,6 +25,12 @@ use crate::{
 /// The comparison order of a Btrfs key, independent of its byte encoding.
 pub(crate) type Order = (u64, u8, u64);
 
+/// The UUID index stores the two halves as little-endian key fields.
+pub(crate) fn uuid_key(uuid: [u8; 16]) -> Order {
+    let bits = u128::from_le_bytes(uuid);
+    (bits as u64, KeyType::UuidSubvol as u8, (bits >> 64) as u64)
+}
+
 fn order(key: Key) -> Order {
     (key.objectid.get(), key.key_type, key.offset.get())
 }
@@ -473,6 +479,22 @@ impl Tree {
         Ok((root, item))
     }
 
+    /// Resolves a local UUID, not a received UUID or a filesystem ID. The
+    /// caller must also check the matching UUID in the selected root item.
+    pub(crate) async fn subvolume_by_uuid(&self, store: &Store, uuid: [u8; 16]) -> Result<u64> {
+        if uuid == [0; 16] {
+            return Err(Error::NotFound);
+        }
+        let uuids = Self(self.root_item(store, UUID_TREE_OBJECTID).await?.0);
+        let bytes = uuids
+            .get(store, uuid_key(uuid))
+            .await?
+            .ok_or(Error::NotFound)?;
+        Ok(u64::from_le_bytes(
+            (&*bytes).try_into().map_err(|_| Error::Corrupt)?,
+        ))
+    }
+
     /// Resolves a live root and validates each snapshot source through the UUID tree.
     pub(crate) async fn resolve(&self, store: &Store, owner: u64) -> Result<(Self, RootItem)> {
         let (mut root, item) = self.root_item(store, owner).await?;
@@ -485,19 +507,11 @@ impl Tree {
             let mut current = item;
             while current.parent_uuid != [0; 16] {
                 let uuid = current.parent_uuid;
-                let (lo, hi) = uuid.split_at(8);
-                let half = |bytes: &[u8]| {
-                    bytes
-                        .try_into()
-                        .map(u64::from_le_bytes)
-                        .map_err(|_| Error::Corrupt)
-                };
-                let key = (half(lo)?, KeyType::UuidSubvol as u8, half(hi)?);
-                let Some(record) = uuids.get(store, key).await? else {
+                let Some(record) = uuids.get(store, uuid_key(uuid)).await? else {
                     root.deleted_through = Some(current.otransid.get());
                     break;
                 };
-                let source = half(&record)?;
+                let source = u64::from_le_bytes((&*record).try_into().map_err(|_| Error::Corrupt)?);
                 if source != FS_TREE_OBJECTID
                     && !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&source)
                     || source == owner

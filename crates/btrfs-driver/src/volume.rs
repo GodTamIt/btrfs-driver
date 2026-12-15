@@ -15,6 +15,12 @@ use crate::{
     tree::{Store, Tree},
 };
 
+#[derive(Debug, Clone, Copy)]
+enum Selection {
+    Id(u64),
+    Uuid([u8; 16]),
+}
+
 /// Options for selecting a mounted root and caching verified tree blocks.
 ///
 /// # Examples
@@ -32,7 +38,7 @@ use crate::{
 /// ```
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
-    root: Option<u64>,
+    root: Option<Selection>,
     credential: Option<Credentials>,
     capacity: u64,
     codecs: crate::compression::Codecs,
@@ -126,7 +132,16 @@ impl OpenOptions {
     /// Selects a filesystem tree by its on-disk ID. The top-level ID is 5.
     #[must_use]
     pub fn subvolume(mut self, id: u64) -> Self {
-        self.root = Some(id);
+        self.root = Some(Selection::Id(id));
+        self
+    }
+
+    /// Selects a tree by its local UUID, replacing any earlier selection.
+    /// Use this instead of a numeric ID to avoid opening a different tree
+    /// after deletion and ID reuse. A missing UUID never selects the default.
+    #[must_use]
+    pub fn subvolume_uuid(mut self, uuid: [u8; 16]) -> Self {
+        self.root = Some(Selection::Uuid(uuid));
         self
     }
 
@@ -195,9 +210,16 @@ impl OpenOptions {
             None if sb.incompat_flags.get() & IncompatFlags::DEFAULT_SUBVOL.bits() == 0 => {
                 Some(FS_TREE_OBJECTID)
             }
-            other => other,
+            None => None,
+            Some(Selection::Id(id)) => Some(id),
+            Some(Selection::Uuid(uuid)) => Some(roots.subvolume_by_uuid(&store, uuid).await?),
         };
         let namespace = Namespace::open(roots.clone(), &store, selected).await?;
+        if let Some(Selection::Uuid(uuid)) = self.root
+            && namespace.uuid != uuid
+        {
+            return Err(Error::Corrupt);
+        }
         let (checksums, _) = roots
             .resolve(&store, CSUM_TREE_OBJECTID)
             .await
@@ -276,6 +298,12 @@ impl Volume {
     /// Returns the on-disk filesystem tree ID of the selected root.
     pub fn subvolume_id(&self) -> u64 {
         self.namespace.selected
+    }
+
+    /// Returns the local UUID of the selected tree, or all zeros on a legacy
+    /// root without a UUID. This is distinct from [`Self::uuid`].
+    pub fn subvolume_uuid(&self) -> [u8; 16] {
+        self.namespace.uuid
     }
 
     /// Returns the source subvolume UUID for a snapshot, or `None` for an

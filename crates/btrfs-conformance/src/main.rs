@@ -15,6 +15,10 @@ fn main() -> Result<()> {
         return btrfs_conformance::check_members(&args.collect::<Vec<_>>());
     }
     #[cfg(target_os = "linux")]
+    if action == "guest-snapshots" && args.len() == 0 {
+        return futures_lite::future::block_on(guest_snapshots());
+    }
+    #[cfg(target_os = "linux")]
     if action == "compare-mount" {
         let (Some(image), Some(root), Some(seed), None) =
             (args.next(), args.next(), args.next(), args.next())
@@ -56,4 +60,48 @@ fn main() -> Result<()> {
         Some("check-compat") => check_compat(path),
         _ => Err(usage.into()),
     }
+}
+
+/// Exercise both default-root changes and COW before handing the disk back to Linux.
+#[cfg(target_os = "linux")]
+async fn guest_snapshots() -> Result<()> {
+    use btrfs_driver::{Mount, OpenOptions, WritePosition};
+    if !std::fs::read_to_string("/proc/cmdline")?
+        .trim_end()
+        .ends_with(" -- fuse-subvolume 1")
+        || std::fs::read_to_string("/proc/mounts")?
+            .lines()
+            .any(|line| line.starts_with("/dev/vda "))
+    {
+        return Err("expected the private subvolume guest and an unmounted virtual disk".into());
+    }
+    let top = OpenOptions::new()
+        .subvolume(5)
+        .open_writable_paths(["/dev/vda"])
+        .await?;
+    let root = top.root();
+    let source = top.create_subvolume(root, b"rust", 0, 0, 0o750).await?;
+    drop(top);
+    let tree = OpenOptions::new()
+        .subvolume(source)
+        .open_writable_paths(["/dev/vda"])
+        .await?;
+    let file = tree.create_file(tree.root(), b"data", 0, 0, 0o644).await?;
+    tree.write_owned(file, WritePosition::Append, std::fs::read("/original")?)
+        .await?;
+    drop(tree);
+    let top = OpenOptions::new()
+        .subvolume(5)
+        .open_writable_paths(["/dev/vda"])
+        .await?;
+    let frozen = top.snapshot(source, root, b"frozen", true).await?;
+    let work = top.snapshot(frozen, root, b"default", false).await?;
+    top.set_default_subvolume(work).await?;
+    top.delete_subvolume(root, b"rust").await?;
+    drop(top);
+    let work = Mount::open_path("/dev/vda").await?;
+    let file = work.lookup(work.root(), b"data").await?;
+    work.write(file, WritePosition::Offset(4094), b"edited")
+        .await?;
+    Ok(())
 }

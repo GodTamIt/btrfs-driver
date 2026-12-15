@@ -265,6 +265,34 @@ impl Transaction {
         })
     }
 
+    /// A new subvolume's root has its own inode namespace. Never merge its
+    /// inherited attributes with a like-numbered inode in the parent tree.
+    pub(super) fn inherit_root(
+        &self,
+        parent: InodeId,
+        mode: u32,
+        files: &mut Records,
+    ) -> Result<u32> {
+        let Some(bytes) = self.default_acl(parent)? else {
+            return Ok(mode);
+        };
+        let acl = AccessAcl::parse(bytes)?;
+        let mode = mode & acl.mode();
+        let mut insert = |kind: AclKind, value: &[u8]| {
+            let name = kind.name();
+            let key = attr(
+                btrfs_diskformat::constants::FIRST_FREE_OBJECTID,
+                name_hash(name),
+            );
+            self.append_attr(files.entry(key).or_default(), name, value)
+        };
+        insert(AclKind::Default, bytes)?;
+        if acl.extended() {
+            insert(AclKind::Access, &acl.chmod(mode))?;
+        }
+        Ok(mode)
+    }
+
     /// Builds a child's ACLs before inserting the inode or any of its links.
     pub(super) fn inherit(
         &self,

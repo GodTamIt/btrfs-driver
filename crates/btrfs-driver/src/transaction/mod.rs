@@ -89,6 +89,7 @@ const INLINE: usize = 2048;
 #[derive(Default)]
 pub(crate) struct HandleHistory {
     last: u64,
+    last_tree: u64,
     retired: BTreeSet<InodeId>,
 }
 

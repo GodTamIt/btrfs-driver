@@ -262,6 +262,8 @@ impl Mount {
         devices: Vec<ExclusiveDevice>,
     ) -> std::result::Result<Self, WriteError> {
         let tx = Transaction::begin(options.clone(), devices.clone()).await?;
+        // Changing the default affects future mounts, not handles on this one.
+        let options = options.subvolume(tx.base().subvolume_id());
         Ok(Self::new(
             tx.mounted_view(),
             Some(Writer {
@@ -561,6 +563,71 @@ impl Mount {
         gid: u32,
     ) -> std::result::Result<InodeId, WriteError> {
         self.change(async |tx| tx.symlink(parent, name, target, uid, gid))
+            .await
+    }
+
+    /// Creates a nested subvolume and returns its tree ID after publication.
+    ///
+    /// # Errors
+    /// See [`Transaction::create_subvolume`] and [`Transaction::commit`].
+    pub async fn create_subvolume(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> std::result::Result<u64, WriteError> {
+        self.change(async |tx| tx.create_subvolume(parent, name, uid, gid, mode))
+            .await
+    }
+
+    /// Publishes a snapshot of `source` and returns the new tree ID.
+    ///
+    /// # Errors
+    /// See [`Transaction::snapshot`] and [`Transaction::commit`].
+    pub async fn snapshot(
+        &self,
+        source: u64,
+        parent: InodeId,
+        name: &[u8],
+        read_only: bool,
+    ) -> std::result::Result<u64, WriteError> {
+        self.change(async |tx| tx.snapshot(source, parent, name, read_only))
+            .await
+    }
+
+    /// Removes a nested tree and invalidates all handles into it.
+    ///
+    /// # Errors
+    /// See [`Transaction::delete_subvolume`] and [`Transaction::commit`].
+    pub async fn delete_subvolume(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.delete_subvolume(parent, name))
+            .await
+    }
+
+    /// Selects the default for future opens, without changing this mount's root.
+    ///
+    /// # Errors
+    /// See [`Transaction::set_default_subvolume`] and [`Transaction::commit`].
+    pub async fn set_default_subvolume(&self, id: u64) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.set_default_subvolume(id)).await
+    }
+
+    /// Changes another tree's read-only flag without changing its contents.
+    ///
+    /// # Errors
+    /// See [`Transaction::set_subvolume_read_only`] and [`Transaction::commit`].
+    pub async fn set_subvolume_read_only(
+        &self,
+        id: u64,
+        read_only: bool,
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.set_subvolume_read_only(id, read_only))
             .await
     }
 

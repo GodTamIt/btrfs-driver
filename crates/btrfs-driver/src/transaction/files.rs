@@ -535,33 +535,43 @@ impl Catalog {
             .collect();
         for key in old {
             let bytes = self.files.remove(&key).ok_or(Error::Corrupt)?;
-            let (header, _) =
-                FileExtentItemHeader::try_read_from_prefix(&bytes).map_err(|_| Error::Corrupt)?;
-            if header.extent_type == FileExtentType::Inline {
-                continue;
+            if let Some(reserved) = self.release_extent(self.names.file(number), key.2, &bytes)? {
+                reservations.0.insert(key.2, reserved);
             }
-            let item = FileExtentItem::try_read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
-            let addr = item.disk_bytenr.get();
-            if addr == 0 {
-                continue;
-            }
-            let len = item.disk_num_bytes.get();
-            if !self
-                .allocation
-                .release(Logical(addr), len, self.names.file(number), key.2)?
-            {
-                if item.extent_type != FileExtentType::Regular {
-                    return Err(Error::Corrupt.into());
-                }
-                continue;
-            }
-            if item.extent_type == FileExtentType::Prealloc {
-                reservations.0.insert(key.2, (Logical(addr), len));
-                continue;
-            }
-            self.checksums.remove(Logical(addr), len)?;
         }
         Ok(reservations)
+    }
+
+    /// Releases exactly one direct reference. Only a private unwritten
+    /// allocation can be returned to the same file for first write.
+    pub(super) fn release_extent(
+        &mut self,
+        file: FileId,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<Option<(Logical, u64)>> {
+        let (header, _) =
+            FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+        if header.extent_type == FileExtentType::Inline {
+            return Ok(None);
+        }
+        let item = FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+        let addr = Logical(item.disk_bytenr.get());
+        if addr.0 == 0 {
+            return Ok(None);
+        }
+        let len = item.disk_num_bytes.get();
+        if !self.allocation.release(addr, len, file, offset)? {
+            if item.extent_type != FileExtentType::Regular {
+                return Err(Error::Corrupt.into());
+            }
+            return Ok(None);
+        }
+        if item.extent_type == FileExtentType::Prealloc {
+            return Ok(Some((addr, len)));
+        }
+        self.checksums.remove(addr, len)?;
+        Ok(None)
     }
 
     /// Allocates only when the requested bytes are not already reserved.
