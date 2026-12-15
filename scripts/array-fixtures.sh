@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-namespace] | NEW_DIRECTORY fuse-write [fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4 ...] | NEW_DIRECTORY bench\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-namespace] | NEW_DIRECTORY fuse-write [fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY bench\n' "$0" >&2
     exit 1
 fi
 
@@ -125,8 +125,8 @@ for profile in "$@"; do
             cache=,cache=none ;;
         snapshot|deleted|legacy) images=("$profile.img") ;;
         raid0|raid1|fuse-raid1) images=("$profile"-{1,2}.img) ;;
-        raid1c3|raid5|fuse-raid0|fuse-raid1c3) images=("$profile"-{1,2,3}.img) ;;
-        raid10|raid1c4|raid6|fuse-raid10|fuse-raid1c4) images=("$profile"-{1,2,3,4}.img) ;;
+        raid1c3|raid5|fuse-raid0|fuse-raid1c3|fuse-raid5) images=("$profile"-{1,2,3}.img) ;;
+        raid10|raid1c4|raid6|fuse-raid10|fuse-raid1c4|fuse-raid6) images=("$profile"-{1,2,3,4}.img) ;;
         *) printf 'Unknown profile: %s\n' "$profile" >&2; exit 1 ;;
     esac
     if [[ $profile == fuse-* && -z $fuse ]]; then

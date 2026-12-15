@@ -1,3 +1,4 @@
+mod parity;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -8,6 +9,7 @@ use btrfs_diskformat::{
     AllocationType, Chunk, IncompatFlags, Key, KeyType, ReplicationPolicy, Stripe, SuperBlock,
     constants::FIRST_CHUNK_TREE_OBJECTID,
 };
+pub(crate) use parity::StripeWrites;
 use zerocopy::FromBytes;
 
 use crate::{
@@ -177,6 +179,12 @@ impl ChunkMap {
             return Err(Error::Corrupt);
         }
         let layout = Layout::parse(&chunk, sector)?;
+        let features = IncompatFlags::from_bits_retain(sb.incompat_flags.get());
+        if layout.parity != 0 && !features.contains(IncompatFlags::RAID56)
+            || layout.copies >= 3 && !features.contains(IncompatFlags::RAID1C34)
+        {
+            return Err(Error::Corrupt);
+        }
         let span = len / layout.data as u64;
         let mut devices = BTreeSet::new();
         let mut stripes = Vec::new();
@@ -284,13 +292,42 @@ impl Storage {
     /// Physical stripe origins and the byte length of each device extent.
     pub(crate) fn stripes(&self, start: Logical) -> Result<(&[Physical], u64)> {
         let mapping = self.chunks.ranges.get(&start).ok_or(Error::Corrupt)?;
-        if mapping.layout.parity != 0 {
+        if mapping.layout.parity != 0 && mapping.layout.data > 255
+            || mapping
+                .stripes
+                .iter()
+                .any(|s| s.offset < btrfs_diskformat::constants::PRIMARY_SUPERBLOCK_ADDR)
+        {
             return Err(Error::Unsupported);
         }
         Ok((
             &mapping.stripes,
             (mapping.end - start.0) / mapping.layout.data as u64,
         ))
+    }
+
+    /// A first write to a parity reservation cannot be guaranteed without
+    /// relocating it, even when its own bytes have no previous contents.
+    pub(crate) fn has_parity_data(&self) -> bool {
+        self.chunks
+            .ranges
+            .values()
+            .any(|map| map.layout.parity != 0 && map.supports(&AllocationType::DATA))
+    }
+
+    /// Returns the logical width of a parity row and the chunk origin, or
+    /// `None` for layouts with independently writable sectors.
+    pub(crate) fn parity_row(&self, addr: Logical) -> Result<Option<(Logical, u64)>> {
+        let (&start, map) = self
+            .chunks
+            .ranges
+            .range(..=addr)
+            .next_back()
+            .ok_or(Error::Corrupt)?;
+        if addr.0 >= map.end {
+            return Err(Error::Corrupt);
+        }
+        Ok((map.layout.parity != 0).then_some((start, map.layout.data as u64 * map.layout.unit)))
     }
 
     /// Maps physical superblock exclusions back to logical sectors. A mirror
@@ -305,6 +342,13 @@ impl Storage {
                 let to = (sb.byte_offset() + 65536)
                     .saturating_sub(stripe.offset)
                     .min(span);
+                if from < to && map.layout.parity != 0 {
+                    let width = map.layout.data as u64 * map.layout.unit;
+                    let first = start.0 + from / map.layout.unit * width;
+                    let end = start.0 + to.div_ceil(map.layout.unit) * width;
+                    reserved.push(first..end);
+                    continue;
+                }
                 while from < to {
                     let (at, len) = map.layout.inverse(column, from, to - from);
                     reserved.push(start.0 + at..start.0 + at + len);

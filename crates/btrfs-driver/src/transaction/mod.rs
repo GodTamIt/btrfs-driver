@@ -92,7 +92,8 @@ pub(crate) struct HandleHistory {
 ///
 /// Use a clean, unmounted filesystem with no snapshots, additional subvolumes
 /// or sliced extents. The writer requires skinny metadata and an extent-based
-/// free space tree. It allocates only in existing non-parity groups.
+/// free space tree. Allocations use existing groups and require complete
+/// free rows in parity groups.
 /// Staged contents are limited to 8 MiB in total. Space and tree capacity
 /// are checked again at commit. No device writes occur during staging.
 ///
@@ -138,11 +139,12 @@ impl Transaction {
     }
 
     /// Locks all member images in caller order. Supply every member exactly
-    /// once. Data, metadata and system groups can use different non-parity
-    /// profiles. All replicas must agree and every member must be writable.
+    /// once. Data, metadata and system groups can use different profiles.
+    /// On arrays, opening verifies all checksummed sectors and their copies
+    /// before permitting changes. Every member must be writable.
     ///
     /// # Errors
-    /// See [`Self::open_image`]. Missing or conflicting members and parity
+    /// See [`Self::open_image`]. Missing or conflicting members and unsupported
     /// layouts fail before any write. No partial set is returned.
     pub async fn open_images(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Result<Self> {
         Self::begin(
@@ -157,8 +159,25 @@ impl Transaction {
         Self::begin(options, vec![ExclusiveDevice::open(path).await?]).await
     }
 
-    /// Validates a fresh generation without releasing the device lease.
+    /// Establishes a common generation before admitting any array mutation.
     pub(crate) async fn begin(options: OpenOptions, images: Vec<ExclusiveDevice>) -> Result<Self> {
+        let tx = Self::reopen(options, images).await?;
+        if tx.devices.len() > 1 {
+            // Identical roots and allocation maps can occur in two forks of
+            // one image. A member holding only data could belong to either.
+            let store = &tx.base.data.store;
+            let mut window = vec![0; 128 << 10];
+            for (addr, sums) in tx.catalog.checksums.windows() {
+                let len = sums.len() / store.checksum.width() * store.sector as usize;
+                tx.base.data.read(addr, &mut window[..len]).await?;
+            }
+        }
+        Ok(tx)
+    }
+
+    /// Reassembles a generation while the original exclusive leases are
+    /// still held. The set cannot change members between publications.
+    pub(crate) async fn reopen(options: OpenOptions, images: Vec<ExclusiveDevice>) -> Result<Self> {
         let (base, catalog, ids) = Self::verified(options, &images).await?;
         Ok(Self {
             devices: ids.into_iter().zip(images).collect(),
@@ -357,7 +376,7 @@ impl Transaction {
             Change::Write(_) => at.end.max(meta.size),
             Change::Resize => at.end,
             Change::Preallocate { keep_size } => {
-                if !self.catalog.no_holes {
+                if !self.catalog.no_holes || self.base.data.store.storage.has_parity_data() {
                     return Err(WriteError::Unsupported);
                 }
                 if keep_size {
@@ -561,8 +580,8 @@ impl Transaction {
     /// the range. Unwritten sectors read as zeros and have no data checksums.
     ///
     /// # Errors
-    /// Requires `NO_HOLES`. Rejects empty or overflowing ranges. Space is
-    /// checked at commit. A later copy-on-write edit may need additional space.
+    /// Requires `NO_HOLES` and non-parity data chunks. Rejects empty or
+    /// overflowing ranges. Space is checked at commit. A later copy-on-write edit may need additional space.
     pub async fn preallocate(
         &mut self,
         id: InodeId,

@@ -117,7 +117,7 @@ nix develop path:./nix -c just test-block-write "$scratch/guest"
 nix develop path:./nix -c just test-array-write "$scratch/arrays"
 ```
 
-`test-array-write` creates complete RAID0, RAID1, RAID10, RAID1C3 and RAID1C4
+`test-array-write` creates complete RAID0, RAID1, RAID10, RAID1C3, RAID1C4, RAID5 and RAID6
 sets in separate guests. Linux seeds the data. FUSE writes with the members in
 a different order. After unmount, the guest makes each device read-only,
 checks the generations and data checksums, and uses Linux Btrfs to compare

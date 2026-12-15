@@ -583,6 +583,9 @@ impl Catalog {
             while offset < range.end {
                 let (len, reserved) = reservations.run(offset, range.end - offset);
                 let addr = self.data_address(store, reserved, len)?;
+                if reserved.is_none() && store.storage.parity_row(addr)?.is_some() {
+                    return Err(WriteError::Unsupported);
+                }
                 self.allocation
                     .data(addr, len, generation, number, offset)?;
                 let item = FileExtentItem {
@@ -654,6 +657,12 @@ impl Catalog {
                     data = encoded.into();
                 }
                 let len = data.len() as u64;
+                // Even a private preallocation can share parity with live
+                // sectors. First writes there must move to a fresh row.
+                let reserved = match reserved {
+                    Some(addr) if store.storage.parity_row(addr)?.is_some() => None,
+                    other => other,
+                };
                 let addr = self.data_address(store, reserved, len)?;
                 self.allocation
                     .data(addr, len, generation, number, offset)?;

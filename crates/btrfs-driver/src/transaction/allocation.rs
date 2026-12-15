@@ -19,6 +19,8 @@ use crate::{
 pub(super) struct Allocation {
     pub(super) extents: Records,
     available: Vec<(u64, Range<u64>)>,
+    /// Row-aligned original gaps, consumed by the publication proof, not by reservations.
+    pub(super) parity_space: Vec<Range<u64>>,
 }
 
 impl Allocation {
@@ -192,6 +194,20 @@ impl Allocation {
                 continue;
             }
             let reserved = storage.exclusions(start)?;
+            let row = storage.parity_row(start)?;
+            let mut admit = |mut gap: Range<u64>| {
+                if let Some((origin, width)) = row {
+                    // Never change the parity protecting live data or a tree
+                    // block reachable from the previous superblocks.
+                    gap.start = origin.0 + (gap.start - origin.0).next_multiple_of(width);
+                    gap.end -= (gap.end - origin.0) % width;
+                    if gap.is_empty() {
+                        return;
+                    }
+                    self.parity_space.push(gap.clone());
+                }
+                self.available.push((class.bits(), gap));
+            };
             for &(addr, kind, size) in free
                 .range((start.0, 0, 0)..(start.0 + len, 0, 0))
                 .map(|(key, _)| key)
@@ -206,12 +222,12 @@ impl Allocation {
                         break;
                     }
                     if first < stripe.start {
-                        self.available.push((class.bits(), first..stripe.start));
+                        admit(first..stripe.start);
                     }
                     first = first.max(stripe.end);
                 }
                 if first < end {
-                    self.available.push((class.bits(), first..end));
+                    admit(first..end);
                 }
             }
         }

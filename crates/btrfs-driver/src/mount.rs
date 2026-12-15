@@ -755,7 +755,7 @@ impl Mount {
         if result == Err(WriteError::Indeterminate) {
             return Err(WriteError::Indeterminate);
         }
-        let mut next = Transaction::begin(OpenOptions::new(), writer.devices.clone())
+        let mut next = Transaction::reopen(OpenOptions::new(), writer.devices.clone())
             .await
             .map_err(|_| WriteError::Indeterminate)?;
         if let Ok(number) = result

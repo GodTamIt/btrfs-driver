@@ -16,7 +16,7 @@ use crate::{
     Error, SuperblockLocation,
     device::{ExclusiveDevice, PublicationTarget},
     members::DeviceId,
-    storage::{Logical, Physical},
+    storage::{Logical, Physical, StripeWrites},
     tree::Store,
 };
 
@@ -27,6 +27,7 @@ pub(super) struct Plan {
     generation: u64,
     members: Vec<DeviceId>,
     blocks: Vec<(Physical, Bytes)>,
+    stripes: StripeWrites,
     superblocks: Vec<(Physical, Vec<u8>)>,
 }
 
@@ -39,6 +40,10 @@ impl Plan {
         bytes: impl Into<Bytes>,
     ) -> Result<()> {
         let bytes = bytes.into();
+        if store.storage.parity_row(addr)?.is_some() {
+            self.stripes.add(&store.storage, addr, &class, bytes)?;
+            return Ok(());
+        }
         store
             .storage
             .destinations(addr, bytes.len(), &class, |at, range| {
@@ -188,6 +193,7 @@ impl Catalog {
         if self.separate_groups {
             trees.insert(BLOCK_GROUP_TREE_OBJECTID, Vec::new());
         }
+        let parity_space = std::mem::take(&mut self.allocation.parity_space);
         let Layout { reservations, used } =
             Layout::solve(self.allocation, store, generation, &mut trees)?;
         trees.remove(&ROOT_TREE_OBJECTID);
@@ -222,6 +228,11 @@ impl Catalog {
         for (addr, bytes) in root.blocks {
             plan.add(store, addr, AllocationType::METADATA, bytes)?;
         }
+        std::mem::take(&mut plan.stripes).finish(
+            &store.storage,
+            &parity_space,
+            &mut plan.blocks,
+        )?;
         advance(
             &mut self.primary,
             root.root,

@@ -2,8 +2,11 @@
 
 **Use disposable media only.** Writes change the supplied storage in place.
 Keep an independent original. Do not use live filesystems, personal data or
-untrusted images. Dedicate the storage to one driver until close. File locks
-are advisory on Unix, and no local lock can exclude other hosts.
+untrusted images. Dedicate the storage to one driver until close. Every member
+must have disjoint backing storage. Linux checks for overlapping partitions,
+images and loop-device views; this does not detect aliases behind all storage
+mappings. File locks are advisory on Unix, and no local lock can exclude other
+hosts. Never mix members from independent copies of the same filesystem.
 
 ## Mounted writes
 
@@ -55,6 +58,8 @@ limits can prevent a write even with enough free data bytes.
 
 Use `Transaction::open_image` on an unmounted, regular file or
 `Transaction::open_images` with every member image once, in any order.
+Array opens verify all live checksummed sectors and every mirrored copy. A
+mounted writer does this once per lease set, not after each commit.
 Both APIs reject device paths. The editor operates with the authority of the process
 that owns the image. `Volume` and `ReadDevice` alone never permit writes.
 
@@ -112,10 +117,11 @@ and hole punching is unsupported.
 Use `tx.preallocate(id, offset, len, keep_size)` on `NO_HOLES` filesystems
 to reserve unwritten sectors. FUSE accepts `fallocate` with no flags or
 `KEEP_SIZE`. A reservation can extend past EOF without changing the visible
-length. Unwritten ranges read as zeros and have no data checksums. A first
-write can use the file's private reserved sectors without allocating more
-data space. Metadata, staging and copy-on-write space for existing written
-bytes are still required. A shrinking truncate releases excess reservations.
+length. Unwritten ranges read as zeros and have no data checksums. Outside parity groups, a first write can use the file's private reserved
+sectors without allocating more data space. Metadata, staging and copy-on-write space for existing written
+bytes are still required. A shrinking truncate releases excess reservations. New reservations are
+unsupported when any data group uses parity: an in-place first write could
+change parity protecting a live neighbor.
 
 Call `tx.abort()` or drop the uncommitted transaction to discard all edits.
 A failed staging operation does not discard earlier successful operations.
@@ -203,8 +209,8 @@ applies the caller's umask only when there is no template.
 - Use a clean top-level filesystem without snapshots, additional subvolumes,
   quotas or relocation in progress. Require skinny
   metadata and an extent-based valid free space tree. Use existing SINGLE,
-  DUP, RAID0, RAID1, RAID1C3, RAID1C4 or RAID10 chunks. System, metadata and
-  data profiles can differ. Any parity chunk prevents writable open.
+  DUP, RAID0, RAID1, RAID1C3, RAID1C4, RAID10, RAID5 or RAID6 chunks. System,
+  metadata and data profiles can differ.
   The block group index can be separate or part of the extent tree.
   Mixed data/metadata groups require equal node and sector sizes. One
   reservation pool supplies file data and tree blocks, so both consume
@@ -229,6 +235,21 @@ applies the caller's umask only when there is no template.
 - Protected inodes, set-ID files, invalid default ACLs, preallocation
   without `NO_HOLES`, shared preallocation and sliced extents prevent the corresponding
   edits or writable open. Access ACLs change only on explicit ACL or mode edits.
+
+## Parity writes
+
+RAID5 and RAID6 writes require all members and at most 255 data stripes per
+row. The allocator uses only rows that were entirely free before the transaction
+and contain no reserved superblock stripes. The planner collects the new data
+and tree blocks in each row, supplies zeros for unused sectors and computes P
+or P/Q before writing. It never updates the parity of a live row in place,
+including for a first write to an unwritten reservation.
+
+Free space trapped in partially occupied rows is unavailable. A commit can
+therefore run out of space before all logical sectors are allocated. The
+current plan allows at most 64 MiB of physical parity-group writes, including
+padding and redundancy. This is separate from the staging limit. Failed
+publication is not an automatic parity repair or rebuild.
 
 ## Publication and failures
 

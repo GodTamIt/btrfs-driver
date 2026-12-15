@@ -69,15 +69,16 @@ cp --reflink=auto test.img scratch.img
 target/debug/btrfs-fuse --write scratch.img mnt
 ```
 
-For a complete non-parity array, use a separate disposable copy of every
+For a complete array, use a separate disposable copy of every
 member, for example `btrfs-fuse --write a.img mnt --member b.img`. An
 interrupted publication can leave the array spanning two generations.
+[RAID5/6 writes](../../docs/TRANSACTIONS.md#parity-writes) require entire free rows.
 
 The mounting user can overwrite, append to, extend and truncate existing
 regular files, including with `O_TRUNC`. On `NO_HOLES` filesystems, extend
 sparsely and use `fallocate --punch-hole` to reclaim whole sectors without
 changing file length. Use `fallocate` with or without `--keep-size` to reserve
-unwritten sectors on these filesystems. The mount does not enforce stored
+unwritten sectors on these filesystems when data groups do not use parity. The mount does not enforce stored
 Unix permissions. Set, replace and remove binary `user.*` attributes on
 eligible files and directories. Change ownership, ordinary permission bits,
 access time and modification time. Set and remove Linux POSIX access and

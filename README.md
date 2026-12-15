@@ -3,7 +3,7 @@
 An experimental Btrfs driver for macOS, Windows and Linux. **Mounts default to
 read-only.** The driver reads subvolumes and snapshots from single devices
 and complete multi-device sets. [Writable mounts](docs/TRANSACTIONS.md#mounted-writes)
-can change files on eligible single devices and complete non-parity sets.
+can change files on eligible single devices and complete arrays.
 The three adapters support file data, timestamps and user attributes.
 Linux FUSE and the Rust [transaction API](docs/TRANSACTIONS.md) also edit
 names and POSIX ACLs.
@@ -74,8 +74,8 @@ do not establish that an operating system mounted the filesystem.
 | RAID0                   | ✅    | 🟡    | Split reads and writes at stripe boundaries. No redundancy.                                                                        |
 | RAID1, RAID1C3, RAID1C4 | ✅    | 🟡    | Retry verified mirrors. Writes update all two, three or four copies.                                           |
 | RAID10                  | ✅    | 🟡    | Retry a mirror within the striped pair. Writes update both members of each pair.                                                                   |
-| RAID5                   | ✅    | ⬜    | Rotating P parity. Reconstruct the requested stripe after one failed or corrupt read.                     |
-| RAID6                   | ✅    | ⬜    | Rotating P/Q parity. Recover a requested stripe unit despite a second bad stripe, up to 255 data stripes. |
+| RAID5                   | ✅    | 🟡    | Reconstruct one bad stripe with P. Write only complete, previously free rows.                     |
+| RAID6                   | ✅    | 🟡    | Recover despite a second bad stripe. Write P/Q only in complete free rows, up to 255 data stripes. |
 
 **All members are required at open.** Array writes use existing chunks via
 FUSE or the Rust API. [Write requirements](docs/TRANSACTIONS.md#eligibility-and-limits)
@@ -86,8 +86,7 @@ the requested range to fit one stripe unit; failed multi-sector data reads
 retry by sector. `Volume::recovered_reads()` counts verified mirror and parity
 recoveries. Reconstruction does not repair the device. [Explicit DUP data
 repair](docs/TRANSACTIONS.md#scrub-and-dup-data-repair) is offline only.
-There is no degraded assembly, parity writing, parity scrub, rebuild,
-device add/remove/replace or
+There is no degraded assembly, parity scrub, rebuild, device add/remove/replace or
 hotplug. System, metadata and data chunks can use different profiles. See [array fixtures](docs/ARRAY_FIXTURES.md).
 
 ### Filesystem operations and formats
@@ -100,7 +99,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Files and directories          | ✅      | Raw byte names, lookup, `.` and `..`, enumeration, stable inode handles, partial reads and EOF.                                             |
 | Inodes and timestamps          | ✅      | Edit access and modification times through all adapters; owner and mode via FUSE, FSKit and Rust. Host precision varies.                                    |
 | Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |
-| Sparse files and preallocation | ✅      | Seek data and holes. Sparse extension, preallocation with or without `KEEP_SIZE`, and hole punching on `NO_HOLES`. |
+| Sparse files and preallocation | ✅      | Seek data and holes. Sparse extension and punching on `NO_HOLES`. Preallocate with or without `KEEP_SIZE` on non-parity data. |
 | Compression                    | ✅      | Read zlib, Zstandard and Btrfs-framed LZO. [Write whole regular extents](docs/TRANSACTIONS.md#compression) on compression-marked files. |
 | Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links offline and through FUSE.                    |
 | Extended attributes            | 🟡     | Read, set and remove binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes).            |
@@ -110,7 +109,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Retain unaffected data and unchanged filesystem and checksum leaves.                                         |
 | Mounted writes                 | 🟡     | File data on all adapters. FUSE also creates, links, renames and removes names. One commit per mutation; 8 MiB staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No subvolume operations.                    |
-| Space management               | 🟡     | Report and allocate logical free data space in existing non-parity chunks. Require skinny metadata and extent-based free space.                       |
+| Space management               | 🟡     | Report and allocate logical free data space in existing chunks. Require skinny metadata and extent-based free space.                       |
 | Reflinks and deduplication     | 🟡     | Whole-file clones offline or via FUSE `copy_file_range`. Offline deduplication of matching whole extents. No sliced-extent edits.                                                            |
 | Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit mirror recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition. |
 | Tree log and replay            | ⬜     | A pending log prevents opening. No automatic repair or log replay.                                                                          |

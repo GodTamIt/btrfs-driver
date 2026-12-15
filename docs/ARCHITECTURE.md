@@ -259,11 +259,18 @@ or an exhausted iteration budget fails before writing.
 
 `Catalog` reconstructs live references and compares them with the extent,
 free-space, block group and device indexes. `Allocation` reserves only
-previously free ranges. A private preallocated extent can receive its first
-write at the same file offset. The planner splits runs at reservation boundaries
+previously free ranges. Outside parity groups a private preallocated extent
+can receive its first write at the same file offset. The planner splits runs at reservation boundaries
 and never lends these sectors to a different file. Readers of the old generation
 still see zeros. An aborted reservation never reaches disk. Retired blocks
 become eligible for general reuse only in a subsequent generation.
+
+`StripeWrites` groups RAID5/6 payload slices by logical row. It checks each
+full row against the original free intervals before encoding. No two slices
+may overlap. Unused data sectors receive zeros, the P stripe receives their
+XOR and the Q stripe uses the same GF(256) coefficients as recovery. The
+physical rotation is applied after computing logical lanes. Publication
+therefore needs no read-modify-write cycle on live parity.
 
 `Plan` owns all physical destinations and complete encoded bytes before any
 write starts. Regular data runs share immutable slices of the staged allocation,

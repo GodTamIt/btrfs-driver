@@ -58,6 +58,8 @@ async fn striped_and_mirrored_publication_preserves_every_device_identity() {
         ("raid1c3", 3),
         ("raid1c4", 4),
         ("raid10", 4),
+        ("raid5", 3),
+        ("raid6", 4),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut paths = format(dir.path(), profile, count);
@@ -95,6 +97,58 @@ async fn striped_and_mirrored_publication_preserves_every_device_identity() {
         let id = volume.lookup(volume.root(), b"striped").await.unwrap();
         assert!(volume.read_bytes(id, 0, data.len()).await.unwrap()[..] == data);
     }
+}
+
+#[tokio::test]
+async fn a_data_only_member_cannot_silently_join_a_different_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..3)
+        .map(|i| {
+            let path = dir.path().join(format!("disk-{i}"));
+            File::create_new(&path).unwrap().set_len(256 << 20).unwrap();
+            path
+        })
+        .collect();
+    assert!(
+        Command::new("mkfs.btrfs")
+            .args(["-q", "-m", "raid1", "-d", "raid1c3"])
+            .args(&paths)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut tx = Transaction::open_images(&paths).await.unwrap();
+    let id = tx
+        .create_file(tx.base().root(), b"data", 1, 1, 0o600)
+        .await
+        .unwrap();
+    tx.write(id, 0, &[0xab; 8192]).await.unwrap();
+    tx.commit().await.unwrap();
+    let before = mirrors(&paths);
+    let disk = File::options()
+        .read(true)
+        .write(true)
+        .open(&paths[0])
+        .unwrap();
+    let mut buf = [0; 4096];
+    let offset = (0..disk.metadata().unwrap().len())
+        .step_by(4096)
+        .find(|&offset| {
+            disk.read_exact_at(&mut buf, offset).unwrap();
+            buf == [0xab; 4096]
+        })
+        .unwrap();
+    disk.write_all_at(&[0xcd; 4096], offset).unwrap();
+    drop(disk);
+    let reader = OpenOptions::new().open_paths(&paths).await.unwrap();
+    let id = reader.lookup(reader.root(), b"data").await.unwrap();
+    assert_eq!(&reader.read_bytes(id, 0, 4).await.unwrap()[..], &[0xab; 4]);
+    drop(reader);
+    assert!(matches!(
+        Transaction::open_images(&paths).await,
+        Err(WriteError::Base(Error::Corrupt))
+    ));
+    assert_eq!(mirrors(&paths), before);
 }
 
 #[tokio::test]
@@ -173,6 +227,23 @@ impl WriteDevice for Traced {
     }
 }
 
+async fn traced(paths: &[PathBuf], fail: Event, trace: &Arc<Mutex<Vec<Event>>>) -> Mount {
+    let devices = paths
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, path)| {
+            Box::new(Traced {
+                file: File::options().read(true).write(true).open(path).unwrap(),
+                number: i + 1,
+                fail,
+                trace: trace.clone(),
+            }) as Box<dyn WriteDevice>
+        })
+        .collect();
+    Mount::open_devices(devices).await.unwrap()
+}
+
 #[tokio::test]
 async fn every_member_flushes_before_the_first_root_and_partial_publication_fences_the_set() {
     use Event::{Flush, Write};
@@ -182,20 +253,7 @@ async fn every_member_flushes_before_the_first_root_and_partial_publication_fenc
         let paths = format(dir.path(), "raid1", 2);
         let before = mirrors(&paths);
         let trace = Arc::new(Mutex::new(Vec::new()));
-        let devices = paths
-            .iter()
-            .enumerate()
-            .rev()
-            .map(|(i, path)| {
-                Box::new(Traced {
-                    file: File::options().read(true).write(true).open(path).unwrap(),
-                    number: i + 1,
-                    fail,
-                    trace: trace.clone(),
-                }) as Box<dyn WriteDevice>
-            })
-            .collect();
-        let mount = Mount::open_devices(devices).await.unwrap();
+        let mount = traced(&paths, fail, &trace).await;
         let result = mount.create_file(mount.root(), b"new", 1, 2, 0o600).await;
         let events = trace.lock().unwrap().clone();
         let barrier = events.iter().position(|e| matches!(e, Flush(_))).unwrap();
@@ -233,16 +291,119 @@ async fn every_member_flushes_before_the_first_root_and_partial_publication_fenc
     }
 }
 
+/// Lose one or two data lanes after commit without changing the disk.
+struct Damaged {
+    file: File,
+    corrupt: bool,
+}
+
+#[async_trait::async_trait]
+impl ReadDevice for Damaged {
+    fn len_bytes(&self) -> u64 {
+        self.file.metadata().unwrap().len()
+    }
+    async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.file
+            .read_exact_at(buf, offset)
+            .map_err(|_| Error::Io)?;
+        for sector in buf.as_chunks_mut::<4096>().0 {
+            // In a partially filled row P can equal the only populated lane.
+            // Restrict the fault to the chosen members, not all matching bytes.
+            if self.corrupt
+                && matches!(sector[0], 0x57 | 0x39 | 0x91)
+                && sector.iter().all(|b| *b == sector[0])
+            {
+                sector[13] ^= 0x15;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[tokio::test]
-async fn rejects_parity_before_mutation() {
-    let dir = tempfile::tempdir().unwrap();
-    for profile in ["raid5", "raid6"] {
-        let paths = format(dir.path(), profile, 4);
+async fn failed_hole_fill_does_not_change_parity_covering_live_data() {
+    for (profile, count) in [("raid5", 3), ("raid6", 4)] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = format(dir.path(), profile, count);
+        let mut tx = Transaction::open_images(&paths).await.unwrap();
+        let id = tx
+            .create_file(tx.base().root(), b"reserved", 1, 2, 0o600)
+            .await
+            .unwrap();
+        // One data lane and one gap share a row. A reservation would not
+        // guarantee a subsequent write without changing live parity.
+        tx.write(id, 0, &vec![0x57; 65536]).await.unwrap();
+        assert_eq!(
+            tx.preallocate(id, 65536, 65536, false).await,
+            Err(WriteError::Unsupported)
+        );
+        tx.set_len(id, 131072).await.unwrap();
+        tx.commit().await.unwrap();
         let before = mirrors(&paths);
-        assert!(matches!(
-            Transaction::open_images(&paths).await,
-            Err(WriteError::Unsupported | WriteError::Base(btrfs_driver::Error::Unsupported))
-        ));
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let mount = traced(&paths, Event::Flush(1), &trace).await;
+        let id = mount.lookup(mount.root(), b"reserved").await.unwrap();
+        assert_eq!(
+            mount
+                .write(id, WritePosition::Offset(65536), b"first write")
+                .await,
+            Err(WriteError::Io)
+        );
+        drop(mount);
         assert_eq!(mirrors(&paths), before);
+        let mut recovered = false;
+        for bad in 0..count {
+            let devices = paths
+                .iter()
+                .enumerate()
+                .map(|(i, path)| {
+                    Box::new(Damaged {
+                        file: File::open(path).unwrap(),
+                        corrupt: i == bad,
+                    }) as Box<dyn ReadDevice>
+                })
+                .collect();
+            let volume = OpenOptions::new().open_devices(devices).await.unwrap();
+            let id = volume.lookup(volume.root(), b"reserved").await.unwrap();
+            let bytes = volume.read_bytes(id, 0, 131072).await.unwrap();
+            assert!(bytes[..65536].iter().all(|&b| b == 0x57));
+            assert!(bytes[65536..].iter().all(|&b| b == 0));
+            recovered |= volume.recovered_reads() != 0;
+        }
+        assert!(recovered);
+    }
+}
+
+#[tokio::test]
+async fn published_parity_recovers_multiple_rotations_and_a_partial_final_row() {
+    for (profile, count) in [("raid5", 4), ("raid6", 5)] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = format(dir.path(), profile, count);
+        let mut tx = Transaction::open_images(&paths).await.unwrap();
+        let id = tx
+            .create_file(tx.base().root(), b"data", 1, 2, 0o600)
+            .await
+            .unwrap();
+        let mut data = Vec::new();
+        for byte in [0x57, 0x39, 0x91].into_iter().cycle().take(20) {
+            data.extend(std::iter::repeat_n(byte, 65536));
+        }
+        data.truncate(data.len() - 4113);
+        tx.write(id, 0, &data).await.unwrap();
+        tx.commit().await.unwrap();
+        let devices = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                Box::new(Damaged {
+                    file: File::open(path).unwrap(),
+                    corrupt: index == 0 || index == 1 && profile == "raid6",
+                }) as Box<dyn ReadDevice>
+            })
+            .collect();
+        let volume = OpenOptions::new().open_devices(devices).await.unwrap();
+        let id = volume.lookup(volume.root(), b"data").await.unwrap();
+        assert!(volume.read_bytes(id, 0, data.len()).await.unwrap()[..] == data);
+        assert!(volume.recovered_reads() > 0);
     }
 }
