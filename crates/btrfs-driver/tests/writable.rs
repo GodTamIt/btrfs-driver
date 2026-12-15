@@ -476,8 +476,11 @@ async fn cancellation_during_publication_fences_readers_until_remount() {
                 paused.recv().await.unwrap();
                 // Even after the primary write, the mount exposes the old
                 // generation until the whole publication has finished.
+                let view = mount.pin().await.unwrap();
+                let alias = view.lookup(view.root(), b"other").await.unwrap();
+                assert_eq!(alias, id);
                 let mut old = [0; 3];
-                assert_eq!(mount.read(id, 0, &mut old).await, Ok(3));
+                assert_eq!(view.read(alias, 0, &mut old).await, Ok(3));
                 assert_eq!(&old, b"old");
             },
         ),
@@ -485,6 +488,7 @@ async fn cancellation_during_publication_fences_readers_until_remount() {
     .await
     .unwrap();
     assert_eq!(mount.sync().await, Err(WriteError::Indeterminate));
+    assert!(matches!(mount.pin().await, Err(Error::Io)));
     assert_eq!(mount.metadata(id).await, Err(Error::Io));
     assert_eq!(mount.current_label().await, Err(Error::Io));
     assert_eq!(mount.available_data_bytes(), 0);

@@ -148,16 +148,27 @@ impl From<Volume> for Mount {
     }
 }
 
-// Do not expose an Arc<Volume>: a later commit can reuse an older generation's
-// blocks. Even an asynchronous read must keep its lease through the final await.
+/// A lease on one committed generation, acquired with [`Mount::pin`].
+///
+/// Use [`Volume`] methods through this guard. Dropping it ends the lease;
+/// owned read results remain valid. A bare `Arc<Volume>` cannot provide this
+/// guarantee because a later commit may reuse this generation's blocks.
+pub struct ReadView<'a>(async_lock::RwLockReadGuard<'a, Arc<Volume>>);
+
+impl std::ops::Deref for ReadView<'_> {
+    type Target = Volume;
+
+    fn deref(&self) -> &Volume {
+        &self.0
+    }
+}
+
 macro_rules! readers {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {$(
         #[doc = concat!("Calls [`Volume::", stringify!($name), "`] on the current generation.")]
         #[doc = "\n# Errors\nPropagates reader errors. Returns [`Error::Io`] after an uncertain commit."]
         pub async fn $name(&self, $($arg: $ty),*) -> Result<$out> {
-            let generation = self.current.read().await;
-            if self.fenced.load(Ordering::Acquire) { return Err(Error::Io); }
-            generation.$name($($arg),*).await
+            self.pin().await?.$name($($arg),*).await
         }
     )*};
 }
@@ -290,16 +301,40 @@ impl Mount {
         &self.label
     }
 
+    /// Pins the current generation for a compound read. Publication can run
+    /// concurrently, but the writer cannot finish the handoff until the view
+    /// is dropped. Use only the view for subsequent reads. Do not wait for
+    /// another mount operation while holding it, even another call to `pin`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example(mount: &btrfs_driver::Mount) -> Result<(), btrfs_driver::Error> {
+    /// let view = mount.pin().await?;
+    /// let file = view.lookup(view.root(), b"report").await?;
+    /// let size = view.metadata(file).await?.size;
+    /// let tail = view.read_bytes(file, size.saturating_sub(64), 64).await?;
+    /// drop(view);
+    /// assert!(tail.len() <= 64);
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] if an uncertain publication fenced the mount.
+    pub async fn pin(&self) -> Result<ReadView<'_>> {
+        let view = self.current.read().await;
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        Ok(ReadView(view))
+    }
+
     /// Returns an owned snapshot of the current filesystem label.
     ///
     /// # Errors
     /// Returns [`Error::Io`] if an uncertain publication fenced the mount.
     pub async fn current_label(&self) -> Result<String> {
-        let generation = self.current.read().await;
-        if self.fenced.load(Ordering::Acquire) {
-            return Err(Error::Io);
-        }
-        Ok(generation.label().to_owned())
+        Ok(self.pin().await?.label().to_owned())
     }
 
     /// Changes the label across the complete member set. An empty string
@@ -361,10 +396,7 @@ impl Mount {
     /// # Errors
     /// See [`Self::lookup`] and [`Self::entries`].
     pub async fn directory_snapshot(&self, id: InodeId) -> Result<(InodeId, Vec<(Entry, Kind)>)> {
-        let generation = self.current.read().await;
-        if self.fenced.load(Ordering::Acquire) {
-            return Err(Error::Io);
-        }
+        let generation = self.pin().await?;
         let parent = generation.lookup(id, b"..").await?;
         let entries = generation
             .entries(id)

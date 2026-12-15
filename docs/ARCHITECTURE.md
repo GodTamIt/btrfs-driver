@@ -356,7 +356,9 @@ item keyed by its inode number until final release.
 `Mount` accepts a read-only `Volume`, exclusive paths, or host `WriteDevice`
 resources. The writable path maintains exactly one active transaction
 under an asynchronous writer lock. A reader pins one generation until its
-final await. A writer serializes placement, data change, publication and reopen,
+final await. Use `Mount::pin` for compound reads. Call `Volume` methods
+through the returned `ReadView` and drop it before calling the mount again.
+A writer serializes placement, data change, publication and reopen,
 but readers can still use the old generation during the device flushes. The
 handoff drains all old readers before the next transaction can reuse blocks.
 Each reopened volume registers the live inode handles, including hard links.

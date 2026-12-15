@@ -48,7 +48,7 @@ mod volume;
 pub use acl::{AclKind, Credentials, Permissions};
 pub use compression::{Codec, Compression, CompressionProperty, Decoded};
 pub use device::{ReadDevice, WriteDevice};
-pub use mount::{Mount, MountError, WritePosition, XattrMode};
+pub use mount::{Mount, MountError, ReadView, WritePosition, XattrMode};
 pub use namespace::{DeviceNumber, Entry, FileFlags, InodeId, Kind, Metadata, Special, Timestamp};
 pub use quota::{Qgroup, QgroupId, Quotas};
 pub use send::SendError;
