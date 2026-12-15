@@ -1,4 +1,4 @@
-mod flags;
+mod ioctl;
 
 use std::{
     collections::HashMap,
@@ -701,7 +701,7 @@ impl Filesystem for Image {
         out_size: u32,
         reply: ReplyIoctl,
     ) {
-        match self.file_flags(req, ino, flags, cmd, in_data, out_size) {
+        match self.control(req, ino, flags, cmd, in_data, out_size) {
             Ok(data) => reply.ioctl(0, &data),
             Err(error) => reply.error(error),
         }

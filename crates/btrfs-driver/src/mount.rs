@@ -283,9 +283,32 @@ impl Mount {
     pub fn root(&self) -> InodeId {
         self.root
     }
-    /// Returns the filesystem label, stable across data commits.
+    /// Returns the label at open. Its bytes stay valid for the lifetime of
+    /// the mount, including across renames. Use [`Self::current_label`] for
+    /// the label of the latest published generation.
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// Returns an owned snapshot of the current filesystem label.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] if an uncertain publication fenced the mount.
+    pub async fn current_label(&self) -> Result<String> {
+        let generation = self.current.read().await;
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        Ok(generation.label().to_owned())
+    }
+
+    /// Changes the label across the complete member set. An empty string
+    /// clears it. This does not change the mount point or subvolume names.
+    ///
+    /// # Errors
+    /// See [`Transaction::set_label`] and [`Transaction::commit`].
+    pub async fn set_label(&self, label: &str) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.set_label(label)).await
     }
     /// Returns the filesystem UUID.
     pub fn uuid(&self) -> [u8; 16] {

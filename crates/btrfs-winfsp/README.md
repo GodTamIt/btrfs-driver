@@ -68,6 +68,10 @@ check durability. On Enter or EOF the host drains pending requests and checks
 for commit failures before releasing the lock. After an I/O failure, inspect a
 copy read-only before retrying: a failed publication may already be visible.
 
+The WinFsp volume label callback accepts up to 32 UTF-16 code units and
+rejects invalid Unicode. Changes apply to the filesystem, not the mount
+point. An empty label clears the stored name.
+
 On eligible regular files and directories, `SetFileTime` can set the last
 access and last write times independently or together with 100 ns precision.
 Zero leaves a time unchanged. Both times commit together. A request that also

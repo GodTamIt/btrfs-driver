@@ -90,7 +90,10 @@ opened separately for writes. A read-only root cannot be selected for edits.
 `tx.set_label(label)` stages a filesystem label with the other edits. Use
 at most 255 UTF-8 bytes without NULs, or an empty string to clear the label.
 `tx.label()` sees the staged value; `tx.base().label()` retains the old one.
-The commit updates all superblock copies. Mounted label changes are unsupported.
+The commit updates all superblock copies. `Mount::set_label` publishes the
+change immediately. `Mount::current_label` reads the published label;
+`Mount::label` keeps the name observed at open for host interfaces that
+borrow its bytes. A label change does not rename a subvolume or mount point.
 
 ## Subvolumes and snapshots
 

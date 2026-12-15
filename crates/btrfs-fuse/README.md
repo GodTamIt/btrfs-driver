@@ -77,6 +77,11 @@ cp --reflink=auto test.img scratch.img
 target/debug/btrfs-fuse --write scratch.img mnt
 ```
 
+Read the current label with `btrfs filesystem label mnt`. On a writable
+mount under the default policy, `btrfs filesystem label mnt NAME` sets a
+UTF-8 label of up to 255 bytes. `--permissions` rejects label changes
+because the FUSE request does not establish administrative capabilities.
+
 For a complete array, use a separate disposable copy of every
 member, for example `btrfs-fuse --write a.img mnt --member b.img`. An
 interrupted publication can leave the array spanning two generations.

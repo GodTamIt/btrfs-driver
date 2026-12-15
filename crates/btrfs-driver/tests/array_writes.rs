@@ -92,6 +92,34 @@ async fn recovery_requires_the_public_uuid_even_when_metadata_identity_matches()
 }
 
 #[tokio::test]
+async fn mounted_labels_follow_publication_and_preserve_the_opening_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = format(dir.path(), "raid1", 2);
+    let mount = Mount::open_paths(&paths).await.unwrap();
+    let initial = mount.label();
+    mount.set_label("backup-π").await.unwrap();
+    let before = mirrors(&paths);
+    assert_eq!(initial, "");
+    assert_eq!(mount.current_label().await.unwrap(), "backup-π");
+    assert_eq!(
+        mount.set_label("bad\0name").await,
+        Err(WriteError::InvalidInput)
+    );
+    mount.set_label("backup-π").await.unwrap();
+    assert_eq!(mirrors(&paths), before);
+    drop(mount);
+    let mount = Mount::open_paths(paths.iter().rev()).await.unwrap();
+    assert_eq!(mount.label(), "backup-π");
+    mount.set_label("").await.unwrap();
+    assert_eq!(mount.current_label().await.unwrap(), "");
+    drop(mount);
+    assert_eq!(
+        OpenOptions::new().open_paths(&paths).await.unwrap().label(),
+        ""
+    );
+}
+
+#[tokio::test]
 async fn striped_and_mirrored_publication_preserves_every_device_identity() {
     for (profile, count) in [
         ("raid0", 3),

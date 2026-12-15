@@ -47,7 +47,7 @@ fn decode(mut bits: u32) -> Result<FileFlags, Errno> {
 }
 
 impl Image {
-    pub(super) fn file_flags(
+    pub(super) fn control(
         &self,
         req: &Request,
         ino: INodeNo,
@@ -58,6 +58,35 @@ impl Image {
     ) -> Result<Vec<u8>, Errno> {
         if flags.intersects(IoctlFlags::FUSE_IOCTL_UNRESTRICTED | IoctlFlags::FUSE_IOCTL_RETRY) {
             return Err(Errno::ENOTTY);
+        }
+        if cmd == ioctl::FS_IOC_GETFSLABEL {
+            if !input.is_empty() || output != fs::FSLABEL_MAX {
+                return Err(Errno::EINVAL);
+            }
+            let label = self.wait(req, self.volume.current_label()).map_err(errno)?;
+            if label.len() >= output as usize {
+                return Err(Errno::EOVERFLOW);
+            }
+            let mut data = label.into_bytes();
+            data.resize(output as usize, 0);
+            return Ok(data);
+        }
+        if cmd == ioctl::FS_IOC_SETFSLABEL {
+            if !self.volume.is_writable() {
+                return Err(Errno::EROFS);
+            }
+            // The request contains no proof of an administrative capability.
+            if self.permissions {
+                return Err(Errno::EPERM);
+            }
+            if input.len() != fs::FSLABEL_MAX as usize || output != 0 {
+                return Err(Errno::EINVAL);
+            }
+            let end = input.iter().position(|&b| b == 0).ok_or(Errno::EINVAL)?;
+            let label = std::str::from_utf8(&input[..end]).map_err(|_| Errno::EINVAL)?;
+            self.wait(req, self.volume.set_label(label))
+                .map_err(write_errno)?;
+            return Ok(Vec::new());
         }
         let id = self.inode(ino);
         if [

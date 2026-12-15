@@ -422,6 +422,8 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     btrfs inspect-internal dump-tree -t chunk /dev/vda > /oldchunks
     start_fuse /dev/vda
     if [ "$profile" = fuse-write ]; then
+        btrfs filesystem label /mnt 'mounted-label'
+        [ "$(btrfs filesystem label /mnt)" = mounted-label ]
         if (printf 'forbidden' > /mnt/append); then exit 1; fi
         if (printf 'forbidden' >> /mnt/immutable); then exit 1; fi
         printf 'end' >> /mnt/append
@@ -551,6 +553,7 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     grep '^user:122:rw-$' /access
     grep '^mask::r--$' /access
     if [ "$profile" = fuse-write ]; then
+        [ "$(btrfs filesystem label /mnt)" = mounted-label ]
         [ "$(cat /mnt/immutable)" = locked ]
         [ "$(cat /mnt/append)" = startend ]
         [ "$(cat /mnt/additions/file)" = added ]

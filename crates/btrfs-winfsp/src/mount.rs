@@ -11,9 +11,9 @@ use widestring::U16CStr;
 use windows::Win32::{
     Foundation::{
         NTSTATUS, STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_FILE_CORRUPT_ERROR,
-        STATUS_FILE_IS_A_DIRECTORY, STATUS_FILE_TOO_LARGE, STATUS_IO_DEVICE_ERROR,
-        STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
-        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_REPARSE_POINT_NOT_RESOLVED,
+        STATUS_FILE_IS_A_DIRECTORY, STATUS_FILE_TOO_LARGE, STATUS_INVALID_VOLUME_LABEL,
+        STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY,
+        STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_REPARSE_POINT_NOT_RESOLVED,
     },
     Storage::FileSystem::{
         FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -513,12 +513,29 @@ impl FileSystemContext for Btrfs {
     fn get_volume_info(&self, info: &mut VolumeInfo) -> Result<()> {
         info.total_size = self.volume.total_bytes();
         info.free_size = self.volume.available_data_bytes();
-        info.set_volume_label(self.volume.label());
+        let label = self
+            .runtime
+            .block_on(self.volume.current_label())
+            .map_err(status)?;
+        info.set_volume_label(label);
         Ok(())
     }
 
-    fn set_volume_label(&self, _label: &U16CStr, _info: &mut VolumeInfo) -> Result<()> {
-        Err(self.denied().into())
+    fn set_volume_label(&self, label: &U16CStr, info: &mut VolumeInfo) -> Result<()> {
+        if !self.volume.is_writable() {
+            return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
+        }
+        if label.len() > 32 {
+            return Err(STATUS_INVALID_VOLUME_LABEL.into());
+        }
+        let label = label.to_string().map_err(|_| STATUS_INVALID_VOLUME_LABEL)?;
+        self.runtime
+            .block_on(self.volume.set_label(&label))
+            .map_err(write_status)?;
+        info.total_size = self.volume.total_bytes();
+        info.free_size = self.volume.available_data_bytes();
+        info.set_volume_label(label);
+        Ok(())
     }
 
     fn set_basic_info(
