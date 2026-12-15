@@ -111,7 +111,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Mounted writes                 | 🟡     | File and directory creation, rename and removal on all adapters, with host-specific restrictions. One commit per mutation; 8 MiB staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No cross-root moves.                    |
 | Space management               | 🟡     | Report and allocate logical free data space in existing chunks. Require skinny metadata and extent-based free space.                       |
-| Reflinks and deduplication     | 🟡     | Whole-file clones offline or via FUSE `copy_file_range`. Edit sliced mappings. Offline deduplication of matching written extent items.                                                            |
+| Reflinks and deduplication     | 🟡     | Clone aligned ranges via Rust or FUSE `copy_file_range`. Verify and deduplicate ranges via Rust. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |
 | Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition across all members. |
 | Tree log and replay            | ⬜     | A pending log prevents opening. No automatic repair or log replay.                                                                          |
 | Special files and inode flags  | 🟡     | List FIFO, socket, device and NODATASUM metadata. Set regular-file compression hints offline. No device activation or unchecked data reads.                               |

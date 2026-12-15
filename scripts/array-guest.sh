@@ -141,6 +141,8 @@ if [ "$profile" = fuse-subvolume ]; then
     btrfs subvolume show /mnt/frozen
     btrfs property get /mnt/frozen ro | grep -q '^ro=true$'
     cmp /original /mnt/frozen/data
+    dd if=/original of=/piece bs=4096 skip=4 count=16
+    cmp /piece /mnt/frozen/piece
     [ "$(cat /mnt/name)" = top ]
     cmp /original /mnt/source/data
     cmp /original /mnt/protected/data
@@ -154,6 +156,8 @@ if [ "$profile" = fuse-subvolume ]; then
     mount -t btrfs -o nodiscard,noatime /dev/vda /mnt
     cmp /original /mnt/data
     printf 'Linux' >> /mnt/data
+    cmp /piece /mnt/piece
+    printf 'private' | dd of=/mnt/piece bs=1 seek=4096 conv=notrunc,fsync
     umount /mnt
     blockdev --setro /dev/vda
     btrfs check --readonly --check-data-csum /dev/vda

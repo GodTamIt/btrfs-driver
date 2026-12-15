@@ -213,15 +213,25 @@ direct references across trees. Multiple slices of one mapping contribute
 to a shared reference count. Keyed backreferences and hash collisions are
 unsupported. On `NO_HOLES`, partial writes, punches and truncation preserve
 unaffected sectors of uncompressed mappings without copying them. The whole
-allocation stays charged to the filesystem until the last slice is removed. FUSE accepts `copy_file_range` for complete copies
-at offset zero into empty files, not the `FICLONE` ioctl.
+allocation stays charged to the filesystem until the last slice is removed.
+
+Use `tx.clone_range(src, src_offset, dst, dst_offset, len)` to replace a
+range in another file. Both offsets must be sector aligned. The length must
+cover whole sectors unless it ends at source EOF and reaches or extends
+destination EOF. A gap beyond destination EOF requires `NO_HOLES` and a
+sector-aligned old size. Implicit holes in the source clear the corresponding
+destination range. Partial inline copies and overlapping reservations are
+unsupported. `Mount::copy_file_range` and FUSE `copy_file_range` clip the
+request to source EOF. FUSE does not implement the `FICLONE` ioctl.
 
 `tx.deduplicate_range(src, src_offset, dst, dst_offset, len)` verifies and
 compares the decoded bytes of two corresponding ranges in distinct files.
 It shares the source allocations only after the entire comparison succeeds.
-A byte mismatch returns `false` without changing any references. The ranges
-must consist of whole, written extents with matching boundaries; stored
-lengths and codecs may differ. Deduplication is offline only.
+A byte mismatch returns `false` without changing any references. Use aligned
+ranges as for cloning, except that a partial final sector must end at both
+EOFs. Extent boundaries, stored lengths and codecs may differ. Common sparse
+gaps require no I/O. `Mount::deduplicate_range` holds the writer lock through
+comparison and publication. FUSE does not implement `FIDEDUPERANGE`.
 
 ## Stage namespace changes
 

@@ -89,6 +89,10 @@ async fn guest_snapshots() -> Result<()> {
     let file = tree.create_file(tree.root(), b"data", 0, 0, 0o644).await?;
     tree.write_owned(file, WritePosition::Append, std::fs::read("/original")?)
         .await?;
+    let piece = tree.create_file(tree.root(), b"piece", 0, 0, 0o644).await?;
+    if tree.copy_file_range(file, 16384, piece, 0, 65536).await? != 65536 {
+        return Err("short range clone".into());
+    }
     drop(tree);
     let top = OpenOptions::new()
         .subvolume(5)

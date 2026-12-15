@@ -901,13 +901,14 @@ impl Filesystem for Image {
         if !flags.is_empty() {
             return reply.error(Errno::EINVAL);
         }
-        if offset_in != 0 || offset_out != 0 {
-            return reply.error(Errno::EOPNOTSUPP);
-        }
         let source = self.inode(ino_in);
         let destination = self.inode(ino_out);
         let limit = len.min(u64::from(u32::MAX));
-        match self.wait(req, self.volume.clone_file(source, destination, limit)) {
+        match self.wait(
+            req,
+            self.volume
+                .copy_file_range(source, offset_in, destination, offset_out, limit),
+        ) {
             Ok(count) => reply.written(count as u32),
             Err(error) => reply.error(write_errno(error)),
         }

@@ -110,6 +110,74 @@ async fn split_reflinks_preserve_edges_and_never_restore_a_staged_hole() {
 }
 
 #[tokio::test]
+async fn dedup_skips_common_holes_but_checks_data_opposite_a_hole() {
+    let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let src = tx.create_file(root, b"src", 1, 2, 0o640).await.unwrap();
+    let dst = tx.create_file(root, b"dst", 1, 2, 0o600).await.unwrap();
+    let gap = 1 << 40;
+    for id in [src, dst] {
+        tx.write(id, gap, b"tail").await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.write(dst, 0, b"not a hole").await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    assert!(!tx.deduplicate_range(src, 0, dst, 0, gap + 4).await.unwrap());
+    tx.clone_range(src, 0, dst, 0, 4096).unwrap();
+    assert!(tx.deduplicate_range(src, 0, dst, 0, gap + 4).await.unwrap());
+    let generation = tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    assert!(tx.deduplicate_range(src, 0, dst, 0, gap + 4).await.unwrap());
+    assert_eq!(tx.commit().await.unwrap(), generation);
+}
+
+#[tokio::test]
+async fn range_clones_and_dedup_preserve_disjoint_edges_across_mismatched_boundaries() {
+    let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let src = tx.create_file(root, b"src", 1, 2, 0o640).await.unwrap();
+    let dst = tx.create_file(root, b"dst", 1, 2, 0o600).await.unwrap();
+    let input: Vec<_> = (0..65).flat_map(|n| [n; 4096]).collect();
+    let mut expected = vec![0x52; 256 << 10];
+    expected[65536..196608].copy_from_slice(&input[4096..135168]);
+    tx.set_compression(src, true).unwrap();
+    tx.write(src, 0, &input).await.unwrap();
+    tx.write(dst, 0, &expected).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    assert!(
+        tx.deduplicate_range(src, 4096, dst, 65536, 131072)
+            .await
+            .unwrap()
+    );
+    tx.clone_range(src, 16384, dst, 0, 8192).unwrap();
+    expected[..8192].copy_from_slice(&input[16384..24576]);
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(
+        tx.base().read_bytes(dst, 0, expected.len()).await.unwrap()[..],
+        expected
+    );
+    tx.unlink(root, b"src").unwrap();
+    tx.write(dst, 4094, b"edge").await.unwrap();
+    expected[4094..4098].copy_from_slice(b"edge");
+    tx.commit().await.unwrap();
+    check(&image);
+    let volume = Volume::open_image(&image).await.unwrap();
+    let file = volume.lookup(root, b"dst").await.unwrap();
+    assert_eq!(
+        volume.read_bytes(file, 0, expected.len()).await.unwrap()[..],
+        expected
+    );
+}
+
+#[tokio::test]
 async fn deduplication_compares_every_byte_before_sharing_multiple_runs() {
     let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

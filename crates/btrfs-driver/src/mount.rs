@@ -668,6 +668,57 @@ impl Mount {
         .await
     }
 
+    /// Shares up to `len` bytes, clipping the request at source EOF. Returns
+    /// the number of bytes copied, or zero for an empty or past-EOF request.
+    ///
+    /// # Errors
+    /// See [`Transaction::clone_range`] and [`Transaction::commit`].
+    pub async fn copy_file_range(
+        &self,
+        source: InodeId,
+        source_offset: u64,
+        destination: InodeId,
+        destination_offset: u64,
+        len: u64,
+    ) -> std::result::Result<u64, WriteError> {
+        self.change(async |tx| {
+            let size = tx.writable_file(source)?.size;
+            tx.writable_file(destination)?;
+            let count = len.min(size.saturating_sub(source_offset));
+            if count != 0 {
+                tx.clone_range(
+                    source,
+                    source_offset,
+                    destination,
+                    destination_offset,
+                    count,
+                )?;
+            }
+            Ok(count)
+        })
+        .await
+    }
+
+    /// Compares both ranges while holding the writer lock. Publishes shared
+    /// mappings only on equality. Returns `false` on a byte mismatch.
+    ///
+    /// # Errors
+    /// See [`Transaction::deduplicate_range`] and [`Transaction::commit`].
+    pub async fn deduplicate_range(
+        &self,
+        source: InodeId,
+        source_offset: u64,
+        destination: InodeId,
+        destination_offset: u64,
+        len: u64,
+    ) -> std::result::Result<bool, WriteError> {
+        self.change(async |tx| {
+            tx.deduplicate_range(source, source_offset, destination, destination_offset, len)
+                .await
+        })
+        .await
+    }
+
     /// Removes a file or symlink name. The last removal invalidates the handle.
     ///
     /// # Errors

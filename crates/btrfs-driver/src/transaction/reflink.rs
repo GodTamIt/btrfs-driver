@@ -1,6 +1,8 @@
 //! Direct data references across filesystem trees. Only written extents can
 //! be shared: a preallocation must remain private for first writes in place.
 
+use std::ops::Range;
+
 use btrfs_diskformat::{
     ExtentDataRef, ExtentInlineRefType, ExtentItem, FileExtentItem, FileExtentItemHeader,
     FileExtentType, KeyType,
@@ -191,78 +193,254 @@ impl Allocation {
     }
 }
 
+/// A validated range replacement. No file data needs copying, including when
+/// the two files have different extent boundaries or compression formats.
+struct Remap {
+    src: u64,
+    dst: u64,
+    source: Range<u64>,
+    target: Range<u64>,
+    size: u64,
+}
+
 impl Catalog {
-    /// Prepares all reference-count changes before modifying the destination.
-    fn share_verified(
-        &mut self,
-        dst: u64,
-        changes: Vec<(u64, FileExtentItem, FileExtentItem)>,
+    /// Visit the mappings intersecting this interval, including a predecessor
+    /// that starts before it. Implicit holes have no reference to transfer.
+    fn mappings(
+        &self,
+        number: u64,
+        range: &Range<u64>,
+        mut visit: impl FnMut(u64, FileExtentItem, Range<u64>) -> Result<()>,
     ) -> Result<()> {
-        // Work on only the affected references. Multiple runs can point at
-        // the same allocation, including through other files in this batch.
-        let key = |item: &FileExtentItem| {
-            (
-                item.disk_bytenr.get(),
-                KeyType::ExtentItem as u8,
-                item.disk_num_bytes.get(),
-            )
+        let key = |offset| (number, KeyType::ExtentData as u8, offset);
+        let first = self
+            .files
+            .range(key(0)..key(range.start))
+            .next_back()
+            .map_or(range.start, |(k, _)| k.2);
+        for (&(_, _, start), bytes) in self.files.range(key(first)..key(range.end)) {
+            let (header, _) =
+                FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+            if header.extent_type == FileExtentType::Inline {
+                if header.ram_bytes.get() > range.start {
+                    return Err(WriteError::Unsupported);
+                }
+                continue;
+            }
+            let item = FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+            let end = start
+                .checked_add(item.num_bytes.get())
+                .ok_or(Error::Corrupt)?;
+            if end <= range.start {
+                continue;
+            }
+            if item.extent_type != FileExtentType::Regular || item.disk_bytenr.get() == 0 {
+                return Err(WriteError::Unsupported);
+            }
+            visit(start, item, start.max(range.start)..end.min(range.end))?;
+        }
+        Ok(())
+    }
+}
+
+impl Remap {
+    /// Compare only the union of mapped ranges. A common sparse gap can span
+    /// most of the file's address space and contains no sectors to verify.
+    fn coverage(
+        &self,
+        catalog: &Catalog,
+        len: u64,
+        sector: u64,
+    ) -> Result<(Vec<Range<u64>>, bool)> {
+        let mappings = |number, range: &Range<u64>| {
+            let mut spans = Vec::new();
+            catalog.mappings(number, range, |start, item, part| {
+                let relative = part.start - range.start..part.end - range.start;
+                spans.push((
+                    relative,
+                    item.disk_bytenr.get(),
+                    item.offset.get() + (part.start - start),
+                ));
+                Ok(())
+            })?;
+            Ok::<_, WriteError>(spans)
         };
+        let left = mappings(self.src, &self.source)?;
+        let right = mappings(self.dst, &self.target)?;
+        let same = left == right;
+        let ranges = left
+            .into_iter()
+            .chain(right)
+            .map(|(span, _, _)| span)
+            .collect();
+        Ok((super::files::regions(ranges, len, sector, None), same))
+    }
+
+    /// Stage reference changes privately. Releasing overwritten mappings first
+    /// leaves room to replace a reference even at the inline reference limit.
+    fn apply(self, tx: &mut Transaction, preserve_mtime: bool) -> Result<()> {
+        let catalog = &tx.catalog;
+        let mut inode = catalog.changed(self.dst, now()?)?;
+        let mut charge = inode.nbytes.get();
+        let file = catalog.names.file(self.dst);
+        let key = |offset| (self.dst, KeyType::ExtentData as u8, offset);
         let mut refs = Allocation::default();
-        for (_, from, to) in &changes {
-            for item in [from, to] {
-                let key = key(item);
-                let bytes = self.allocation.extents.get(&key).ok_or(Error::Corrupt)?;
-                refs.extents.entry(key).or_insert_with(|| bytes.clone());
-            }
-        }
-        let mut checksums = self.checksums.clone();
-        let mut retired = Vec::new();
         let mut files = Records::new();
-        for (offset, from, to) in changes {
-            let old = key(&to);
-            if refs.release(
-                Logical(old.0),
-                old.2,
-                self.names.file(dst),
-                base(offset, &to),
-            )? {
-                checksums.remove(Logical(old.0), old.2)?;
-                retired.push(old);
+        let mut remove = Vec::new();
+        let mut retired = Vec::new();
+        catalog.mappings(self.dst, &self.target, |start, item, cut| {
+            charge = charge
+                .checked_sub(cut.end - cut.start)
+                .ok_or(Error::Corrupt)?;
+            remove.push(key(start));
+            let end = start + item.num_bytes.get();
+            let left = start < cut.start;
+            let right = cut.end < end;
+            if left {
+                let mut prefix = item;
+                prefix.num_bytes = (cut.start - start).into();
+                files.insert(key(start), prefix.as_bytes().to_vec());
             }
-            let new = key(&from);
-            refs.share(
-                Logical(new.0),
-                new.2,
-                self.names.file(dst),
-                base(offset, &from),
-            )?;
-            files.insert(
-                (dst, KeyType::ExtentData as u8, offset),
-                from.as_bytes().to_vec(),
-            );
+            if right {
+                let mut suffix = item;
+                suffix.offset = (item.offset.get() + (cut.end - start)).into();
+                suffix.num_bytes = (end - cut.end).into();
+                files.insert(key(cut.end), suffix.as_bytes().to_vec());
+            }
+            if left && right {
+                refs.stage_share(&catalog.allocation, file, start, &item)?;
+            } else if !left && !right {
+                let addr = Logical(item.disk_bytenr.get());
+                let len = item.disk_num_bytes.get();
+                let old = (addr.0, KeyType::ExtentItem as u8, len);
+                let bytes = catalog.allocation.extents.get(&old).ok_or(Error::Corrupt)?;
+                refs.extents.entry(old).or_insert_with(|| bytes.clone());
+                if refs.release(addr, len, file, base(start, &item))? {
+                    retired.push(old);
+                }
+            }
+            Ok(())
+        })?;
+        let mut mapped = 0;
+        catalog.mappings(self.src, &self.source, |start, mut item, part| {
+            let offset = self.target.start + (part.start - self.source.start);
+            item.offset = (item.offset.get() + (part.start - start)).into();
+            item.num_bytes = (part.end - part.start).into();
+            mapped += item.num_bytes.get();
+            refs.stage_share(&catalog.allocation, file, offset, &item)?;
+            files.insert(key(offset), item.as_bytes().to_vec());
+            Ok(())
+        })?;
+        if !catalog.no_holes && mapped != self.source.end - self.source.start {
+            return Err(WriteError::Unsupported);
         }
-        let inode = self.changed(dst, now()?)?;
-        for key in retired {
-            self.allocation.extents.remove(&key);
+        tx.check_items(files.len().saturating_sub(remove.len()))?;
+        if !preserve_mtime {
+            inode.mtime = inode.ctime;
         }
-        self.allocation.extents.extend(refs.extents);
-        self.files.extend(files);
-        self.checksums = checksums;
-        self.save(dst, inode);
+        inode.size = self.size.into();
+        inode.nbytes = charge
+            .checked_add(mapped)
+            .ok_or(WriteError::NoSpace)?
+            .into();
+        let catalog = &mut tx.catalog;
+        if !retired.is_empty() {
+            let mut checksums = catalog.checksums.clone();
+            for &(addr, _, len) in &retired {
+                checksums.remove(Logical(addr), len)?;
+            }
+            catalog.checksums = checksums;
+            for old in retired {
+                catalog.allocation.extents.remove(&old);
+            }
+        }
+        for key in remove {
+            catalog.files.remove(&key);
+        }
+        catalog.allocation.extents.extend(refs.extents);
+        catalog.files.extend(files);
+        catalog.save(self.dst, inode);
         Ok(())
     }
 }
 
 impl Transaction {
+    fn remap(
+        &self,
+        source: InodeId,
+        source_offset: u64,
+        destination: InodeId,
+        destination_offset: u64,
+        len: u64,
+    ) -> Result<Remap> {
+        let from = self.writable_file(source)?;
+        let to = self.writable_file(destination)?;
+        let src = self.number(source)?;
+        let dst = self.number(destination)?;
+        let end = destination_offset
+            .checked_add(len)
+            .filter(|&n| n <= i64::MAX as u64)
+            .ok_or(WriteError::InvalidInput)?;
+        if src == dst || len == 0 || len > from.size.saturating_sub(source_offset) {
+            return Err(WriteError::InvalidInput);
+        }
+        let sector = self.base.data.store.sector;
+        // Don't expose padding from either file as ordinary file contents.
+        if self.edits.contains_key(&src)
+            || self.edits.contains_key(&dst)
+            || !source_offset.is_multiple_of(sector)
+            || !destination_offset.is_multiple_of(sector)
+            || !len.is_multiple_of(sector) && (source_offset + len != from.size || end < to.size)
+            || destination_offset > to.size
+                && (!self.catalog.no_holes || !to.size.is_multiple_of(sector))
+        {
+            return Err(WriteError::Unsupported);
+        }
+        Ok(Remap {
+            src,
+            dst,
+            source: source_offset..(source_offset + len).next_multiple_of(sector),
+            target: destination_offset..end.next_multiple_of(sector),
+            size: to.size.max(end),
+        })
+    }
+
+    /// Replaces a range in a distinct regular file with shared source data.
+    /// Source holes clear the destination. Bytes outside the range are retained.
+    /// Both offsets must be sector aligned. A partial final sector must end at
+    /// source EOF and reach or extend destination EOF.
+    ///
+    /// # Errors
+    /// Rejects empty or out-of-bounds ranges, aliases, pending data edits,
+    /// unsupported reference layouts, unwritten reservations and partial inline
+    /// copies. A failed operation leaves prior edits intact.
+    pub fn clone_range(
+        &mut self,
+        source: InodeId,
+        source_offset: u64,
+        destination: InodeId,
+        destination_offset: u64,
+        len: u64,
+    ) -> Result<()> {
+        let plan = self.remap(source, source_offset, destination, destination_offset, len)?;
+        if source_offset == 0
+            && destination_offset == 0
+            && len == self.metadata(source)?.size
+            && self.metadata(destination)?.size == 0
+        {
+            return self.clone_file(source, destination);
+        }
+        plan.apply(self, false)
+    }
+
     /// Compares two byte ranges and shares the source allocations if equal.
     /// Returns `false` without changing either file on a byte mismatch. Both
-    /// ranges must cover corresponding whole written extents. The final
-    /// extent may end at EOF before its last sector boundary. Files retain
-    /// their size, mode and modification time.
+    /// offsets must be sector aligned. A partial final sector must end at
+    /// both EOFs. Files retain their size, mode and modification time.
     ///
     /// # Errors
     /// Rejects empty or overflowing ranges, aliases, pending data edits,
-    /// holes, unwritten or inline extents and differing extent boundaries.
+    /// unwritten or inline extents and unsupported reference layouts.
     /// Verification, reference or allocation errors leave earlier edits intact.
     pub async fn deduplicate_range(
         &mut self,
@@ -272,78 +450,38 @@ impl Transaction {
         destination_offset: u64,
         len: u64,
     ) -> Result<bool> {
-        let source_meta = self.writable_file(source)?;
-        let dest_meta = self.writable_file(destination)?;
-        let src = self.number(source)?;
-        let dst = self.number(destination)?;
-        if src == dst
-            || len == 0
-            || len > source_meta.size.saturating_sub(source_offset)
-            || len > dest_meta.size.saturating_sub(destination_offset)
-        {
+        let plan = self.remap(source, source_offset, destination, destination_offset, len)?;
+        if plan.size != self.metadata(destination)?.size {
             return Err(WriteError::InvalidInput);
         }
-        if self.edits.contains_key(&src) || self.edits.contains_key(&dst) {
-            return Err(WriteError::Unsupported);
-        }
+        let (src, dst) = (plan.src, plan.dst);
         let count = usize::try_from(len).map_err(|_| WriteError::Unsupported)?;
         let data = &self.base.data;
+        let (coverage, same) = plan.coverage(&self.catalog, len, data.store.sector)?;
         let (left, _) = self.catalog.file_range(data, src, source_offset, count)?;
         let (right, _) = self
             .catalog
             .file_range(data, dst, destination_offset, count)?;
-        let extent = |number, offset| {
-            let key = (number, KeyType::ExtentData as u8, offset);
-            let bytes = self
-                .catalog
-                .files
-                .get(&key)
-                .ok_or(WriteError::Unsupported)?;
-            let item =
-                FileExtentItem::try_read_from_bytes(bytes).map_err(|_| WriteError::Unsupported)?;
-            if item.extent_type != FileExtentType::Regular || item.disk_bytenr.get() == 0 {
-                return Err(WriteError::Unsupported);
-            }
-            Ok(item)
-        };
-        let mut changes = Vec::new();
-        let mut at = 0;
-        while at < len {
-            let from = extent(src, source_offset + at)?;
-            let to = extent(dst, destination_offset + at)?;
-            let span = from.num_bytes.get();
-            if span != to.num_bytes.get()
-                || span > len - at
-                    && (source_offset + len != source_meta.size
-                        || destination_offset + len != dest_meta.size)
-            {
-                return Err(WriteError::Unsupported);
-            }
-            if from.disk_bytenr != to.disk_bytenr {
-                changes.push((destination_offset + at, from, to));
-            }
-            at += span.min(len - at);
-        }
         // Equal checksums are not proof of equal contents. Reuse two bounded
         // windows even when comparing files larger than the staging budget.
         let window = count.min(128 << 10);
         let mut a = vec![0; window];
         let mut b = vec![0; window];
-        for pos in (0..count).step_by(window) {
-            let n = window.min(count - pos);
-            left.read(data, source_offset + pos as u64, &mut a[..n])
-                .await?;
-            right
-                .read(data, destination_offset + pos as u64, &mut b[..n])
-                .await?;
-            if a[..n] != b[..n] {
-                return Ok(false);
+        for range in coverage {
+            for pos in (range.start..range.end).step_by(window) {
+                let n = window.min((range.end - pos) as usize);
+                left.read(data, source_offset + pos, &mut a[..n]).await?;
+                right
+                    .read(data, destination_offset + pos, &mut b[..n])
+                    .await?;
+                if a[..n] != b[..n] {
+                    return Ok(false);
+                }
             }
         }
-        if changes.is_empty() {
-            return Ok(true);
+        if !same {
+            plan.apply(self, true)?;
         }
-        self.catalog.share_verified(dst, changes)?;
         Ok(true)
     }
 

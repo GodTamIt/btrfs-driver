@@ -173,6 +173,20 @@ fn write_files_and_names_then_reopen() -> Result<()> {
         assert_eq!(statvfs(root)?.f_bavail, free - 3);
         clone.write_all_at(b"clone", 1 << 30)?;
         assert_eq!(statvfs(root)?.f_bavail, free - 4);
+        let range = File::create_new(root.join("range"))?;
+        range.write_all_at(&[0x52; 16384], 0)?;
+        let (mut from, mut to) = (first + 4096, 4096);
+        assert_eq!(
+            copy_file_range(&data, Some(&mut from), &range, Some(&mut to), 12288)?,
+            8192
+        );
+        assert_eq!((from, to), (first + 12288, 12288));
+        let mut parts = [0; 16384];
+        range.read_exact_at(&mut parts, 0)?;
+        assert_eq!(parts[..4096], [0x52; 4096]);
+        assert_eq!(parts[4096..8192], [0; 4096]);
+        assert_eq!(parts[8192..12288], [0xab; 4096]);
+        assert_eq!(parts[12288..], [0x52; 4096]);
         data.read_exact_at(&mut buf, 1 << 30)?;
         assert_eq!(buf, [0xab; 5]);
         data.read_exact_at(&mut buf, (1 << 30) + 4094)?;
