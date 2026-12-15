@@ -100,7 +100,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Files and directories          | ✅      | Raw byte names, lookup, `.` and `..`, enumeration, stable inode handles, partial reads and EOF.                                             |
 | Inodes and timestamps          | ✅      | Edit access and modification times through all adapters; owner and mode via FUSE, FSKit and Rust. Host precision varies.                                    |
 | Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |
-| Sparse files and preallocation | ✅      | Seek data and holes. Sparse extension and punching on `NO_HOLES`. Preallocate with or without `KEEP_SIZE` on non-parity data. |
+| Sparse files and preallocation | ✅      | Seek data and holes. Sparse extension and punching with explicit or implicit holes. Preallocate with or without `KEEP_SIZE` on non-parity data. |
 | Compression                    | ✅      | Read zlib, Zstandard and Btrfs-framed LZO. [Write whole regular extents](docs/TRANSACTIONS.md#compression) on compression-marked files. |
 | Hard links and symbolic links  | 🟡     | Shared identity, extended inode references, raw inline targets and confined Windows reparse points. Create links offline, via FUSE or via FSKit.                    |
 | Extended attributes            | 🟡     | Read, set and remove binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes).            |
@@ -146,7 +146,7 @@ of checksum and compression settings. [Array fixtures](docs/ARRAY_FIXTURES.md)
 exercise populated RAID sets and snapshots, including a deleted source.
 [Differential fuzzing](docs/FUZZING.md) compares seeded read, write and
 namespace workloads against Linux Btrfs in a disposable guest. CI runs the
-array, snapshot and writable FUSE block tests plus all six differential profiles.
+array, snapshot and writable FUSE block tests plus all seven differential profiles.
 
 ## Development
 

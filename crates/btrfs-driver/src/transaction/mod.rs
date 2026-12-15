@@ -7,6 +7,7 @@ mod commit;
 mod directory;
 mod files;
 mod growth;
+mod holes;
 mod metadata;
 mod names;
 mod reflink;
@@ -408,7 +409,7 @@ impl Transaction {
             Change::Resize => at.end,
             Change::Defragment => meta.size,
             Change::Preallocate { keep_size } => {
-                if !self.catalog.no_holes || self.base.data.store.storage.has_parity_data() {
+                if self.base.data.store.storage.has_parity_data() {
                     return Err(WriteError::Unsupported);
                 }
                 if keep_size {
@@ -418,9 +419,6 @@ impl Transaction {
                 }
             }
             Change::Punch => {
-                if !self.catalog.no_holes {
-                    return Err(WriteError::Unsupported);
-                }
                 at.end = at.end.min(meta.size);
                 if at.is_empty() {
                     return Ok(());
@@ -619,7 +617,7 @@ impl Transaction {
     /// the range. Unwritten sectors read as zeros and have no data checksums.
     ///
     /// # Errors
-    /// Requires `NO_HOLES` and non-parity data chunks. Rejects empty or
+    /// Requires non-parity data chunks. Rejects empty or
     /// overflowing ranges. Space is checked at commit. A later copy-on-write edit may need additional space.
     pub async fn preallocate(
         &mut self,
@@ -641,8 +639,8 @@ impl Transaction {
     /// at or beyond EOF is a no-op.
     ///
     /// # Errors
-    /// Rejects an empty or overflowing range and filesystems without
-    /// `NO_HOLES`. See [`Self::write`] for file and staging restrictions.
+    /// Rejects an empty or overflowing range. See [`Self::write`] for file
+    /// and staging restrictions.
     pub async fn punch_hole(&mut self, id: InodeId, offset: u64, len: u64) -> Result<()> {
         let end = offset
             .checked_add(len)

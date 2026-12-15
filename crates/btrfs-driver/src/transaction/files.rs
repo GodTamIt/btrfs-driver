@@ -320,6 +320,9 @@ impl Catalog {
         let mut remaining = sectors.clone();
         let mut written = BTreeMap::new();
         for (&tree, files) in filesystems {
+            if !no_holes {
+                super::holes::verify(files, store.sector)?;
+            }
             let mut current = None;
             let mut extents = Extents::for_range(0..0, &store.codecs);
             for (&(number, kind, offset), bytes) in files {
@@ -399,8 +402,7 @@ impl Catalog {
                         }
                         let len = item.disk_num_bytes.get();
                         if item.extent_type == FileExtentType::Prealloc
-                            && (!no_holes
-                                || offset + item.num_bytes.get() > 1 << 63
+                            && (offset + item.num_bytes.get() > 1 << 63
                                 || item.offset.get() != 0
                                 || item.num_bytes.get() != item.ram_bytes.get())
                         {
@@ -552,8 +554,7 @@ impl Catalog {
             if end <= range.start || range.is_empty() {
                 continue;
             }
-            if !self.no_holes
-                || !charged
+            if !charged
                 || header.extent_type != FileExtentType::Regular
                 || header.compression != CompressionType::None
             {
@@ -583,10 +584,6 @@ impl Catalog {
             } else {
                 runs.push(from..to);
             }
-        }
-        if !self.no_holes {
-            data.clear();
-            data.push(range.clone());
         }
         Ok((
             Edit {

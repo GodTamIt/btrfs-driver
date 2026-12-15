@@ -83,7 +83,7 @@ interrupted publication can leave the array spanning two generations.
 [RAID5/6 writes](../../docs/TRANSACTIONS.md#parity-writes) require entire free rows.
 
 The mounting user can overwrite, append to, extend and truncate existing
-regular files, including with `O_TRUNC`. On `NO_HOLES` filesystems, extend
+regular files, including with `O_TRUNC`. With or without `NO_HOLES`, extend
 sparsely and use `fallocate --punch-hole` to reclaim whole sectors without
 changing file length. Use `fallocate` with or without `--keep-size` to reserve
 unwritten sectors on these filesystems when data groups do not use parity.

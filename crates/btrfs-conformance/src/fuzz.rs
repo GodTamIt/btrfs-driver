@@ -21,6 +21,7 @@ pub(super) fn populate(seed: OsString, steps: OsString) -> Result<()> {
         "fuzz-zlib",
         "fuzz-write",
         "fuzz-mixed",
+        "fuzz-explicit",
         "fuzz-namespace",
     ]
     .into_iter()
@@ -46,7 +47,7 @@ pub(super) fn populate(seed: OsString, steps: OsString) -> Result<()> {
     }
     let image = Path::new("/tmp/work.img");
     match profile {
-        "fuzz-write" | "fuzz-mixed" => {
+        "fuzz-write" | "fuzz-mixed" | "fuzz-explicit" => {
             futures_lite::future::block_on(write::run(image, root, seed, steps))
         }
         "fuzz-namespace" => write::run_namespace(image, root, seed, steps),

@@ -687,6 +687,63 @@ async fn reservations_survive_reopen_partial_writes_and_eof_changes() {
 }
 
 #[tokio::test]
+async fn explicit_holes_preserve_large_gaps_reservations_and_partial_clones() {
+    let (_dir, image) = fixture(&["-s", "4096", "-O", "^no-holes,^block-group-tree"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"gaps", 1, 2, 0o600).await.unwrap();
+    let reserved = tx
+        .create_file(root, b"reserved", 1, 2, 0o600)
+        .await
+        .unwrap();
+    let offset = 1 << 38;
+    tx.preallocate(reserved, offset, 8192, true).await.unwrap();
+    tx.write(file, offset, b"tail").await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(tx.metadata(file).unwrap().allocated, 4096);
+    assert_eq!(tx.metadata(reserved).unwrap().size, 0);
+    tx.write(file, 8190, b"data").await.unwrap();
+    tx.write(reserved, offset + 4094, b"test").await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let copy = tx.create_file(root, b"copy", 1, 2, 0o600).await.unwrap();
+    tx.clone_range(file, 4096, copy, 12288, 16384).unwrap();
+    tx.punch_hole(file, 4096, 8192).await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(
+        tx.base().read_bytes(copy, 16382, 4).await.unwrap(),
+        &b"data"[..]
+    );
+    assert_eq!(
+        tx.base().read_bytes(file, 8190, 4).await.unwrap()[..],
+        [0; 4]
+    );
+    assert_eq!(
+        tx.base()
+            .read_bytes(reserved, offset + 4094, 4)
+            .await
+            .unwrap(),
+        &b"test"[..]
+    );
+    assert_eq!(tx.metadata(file).unwrap().allocated, 4096);
+    tx.set_len(file, offset - 1).await.unwrap();
+    tx.set_len(file, offset + 4).await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(tx.metadata(file).unwrap().allocated, 0);
+    assert_eq!(
+        tx.base().read_bytes(file, offset, 4).await.unwrap()[..],
+        [0; 4]
+    );
+}
+
+#[tokio::test]
 async fn scrub_counts_bad_replicas_without_repair_or_double_counting_reflinks() {
     use std::os::unix::fs::FileExt;
 

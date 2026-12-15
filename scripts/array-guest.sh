@@ -19,7 +19,7 @@ seed=
 writer=
 case $profile in
     fuzz|fuzz-zstd|fuzz-zlib) seed=$3; steps=$4 ;;
-    fuzz-write|fuzz-mixed|fuzz-namespace) seed=$3; steps=$4; writer=1 ;;
+    fuzz-write|fuzz-mixed|fuzz-explicit|fuzz-namespace) seed=$3; steps=$4; writer=1 ;;
 esac
 set -- /dev/vd[a-d]
 [ "$#" = "$count" ] && [ -b /dev/vda ] || exit 1
@@ -220,7 +220,7 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     if [ "$profile" = fuse-mixed ]; then
         mkfs.btrfs -K -M -s 4096 -n 4096 -d single -m single /dev/vda
     elif [ "$profile" = fuse-nocache ]; then
-        mkfs.btrfs -K -O ^free-space-tree,^block-group-tree -d single -m dup /dev/vda
+        mkfs.btrfs -K -O ^no-holes,^free-space-tree,^block-group-tree -d single -m dup /dev/vda
         options=nodiscard,nospace_cache
     else
         mkfs.btrfs -K -d single -m dup /dev/vda
@@ -233,6 +233,11 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
         for i in $(seq 1 32); do ln /busy/file "/busy/aliases/$(printf '%0180d' "$i")"; done
     fi
     fallocate -l 16384 /busy/reserved
+    if [ "$profile" = fuse-nocache ]; then
+        truncate -s 1234567 /busy/gap
+        touch /busy/hidden
+        fallocate -o 1048576 -l 8192 /busy/hidden
+    fi
     if [ "$profile" = fuse-write ]; then
         mkdir /busy/fragmented
         for i in $(seq 1 128); do
@@ -263,6 +268,10 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     if [ "$profile" = fuse-write ]; then
         printf 'bitmap' > /mnt/fragmented/2
         rm /mnt/fragmented/4
+    fi
+    if [ "$profile" = fuse-nocache ]; then
+        printf 'gap' | dd of=/mnt/gap bs=1 seek=65535 conv=notrunc,fsync
+        printf 'edge' | dd of=/mnt/hidden bs=1 seek=1048574 conv=notrunc,fsync
     fi
     cmp /slices /mnt/sliced
     printf 'Rust' | dd of=/mnt/sliced bs=1 seek=53248 conv=notrunc,fsync
@@ -324,6 +333,15 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     mount -t btrfs -o ro,noatime /dev/vda /mnt
     cmp /slices /mnt/sliced
     cmp /grown /mnt/grown
+    if [ "$profile" = fuse-nocache ]; then
+        truncate -s 1234567 /gap
+        printf 'gap' | dd of=/gap bs=1 seek=65535 conv=notrunc
+        cmp /gap /mnt/gap
+        [ "$(stat -c %b /mnt/gap)" = 16 ]
+        truncate -s 1056768 /hidden
+        printf 'edge' | dd of=/hidden bs=1 seek=1048574 conv=notrunc
+        cmp /hidden /mnt/hidden
+    fi
     if [ "$profile" = fuse-write ]; then
         [ "$(cat /mnt/fragmented/2)" = bitmap ]
         [ ! -e /mnt/fragmented/4 ]
@@ -370,6 +388,8 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
 fi
 if [ "$profile" = legacy ]; then
     mkfs.btrfs -K -L "$profile" -n 4096 -O ^skinny-metadata -d single -m dup "$@"
+elif [ "$profile" = fuzz-explicit ]; then
+    mkfs.btrfs -K -L "$profile" -O ^no-holes,^block-group-tree -d single -m dup "$@"
 elif [ "$profile" = fuzz-mixed ]; then
     mkfs.btrfs -K -L "$profile" -M -n 4096 -s 4096 -m dup -d dup "$@"
 elif [ "$count" = 1 ]; then
@@ -387,6 +407,8 @@ if [ -n "$seed" ]; then
         truncate -s 256M /tmp/work.img
         if [ "$profile" = fuzz-mixed ]; then
             mkfs.btrfs -K -M -n 4096 -s 4096 -m dup -d dup /tmp/work.img
+        elif [ "$profile" = fuzz-explicit ]; then
+            mkfs.btrfs -K -O ^no-holes,^block-group-tree -d single -m dup /tmp/work.img
         else
             mkfs.btrfs -K -d single -m dup /tmp/work.img
         fi

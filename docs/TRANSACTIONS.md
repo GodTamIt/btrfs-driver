@@ -179,14 +179,15 @@ removed bytes even if the file is extended again. The writer stores short
 payloads inline and larger ones as checksummed runs of up to 128 KiB.
 Unrelated extents keep their addresses.
 
-On `NO_HOLES` filesystems, sparse extension leaves whole intervening sectors
+Sparse extension leaves whole intervening sectors
 unallocated. Use `tx.punch_hole(id, offset, len)` or FUSE `fallocate` with
 `PUNCH_HOLE | KEEP_SIZE` to clear bytes without changing EOF. The writer
 omits fully cleared sectors and rewrites retained data at the edges. A punch
-past EOF has no effect. Without `NO_HOLES`, extension materializes the gap
-and hole punching is unsupported.
+past EOF has no effect. Without `NO_HOLES`, a zero-address extent item
+represents each gap without consuming data space. The driver checks coverage
+before editing and fills missing intervals when packing the changed trees.
 
-Use `tx.preallocate(id, offset, len, keep_size)` on `NO_HOLES` filesystems
+Use `tx.preallocate(id, offset, len, keep_size)`
 to reserve unwritten sectors. FUSE accepts `fallocate` with no flags or
 `KEEP_SIZE`. A reservation can extend past EOF without changing the visible
 length. Unwritten ranges read as zeros and have no data checksums. Outside parity groups, a first write can use the file's private reserved
@@ -229,15 +230,15 @@ Use a source without unwritten extents. Both files must be eligible for
 writes. Written extents may be sliced and have up to 16 distinct inline
 direct references across trees. Multiple slices of one mapping contribute
 to a shared reference count. Keyed backreferences and hash collisions are
-unsupported. On `NO_HOLES`, partial writes, punches and truncation preserve
+unsupported. Partial writes, punches and truncation preserve
 unaffected sectors of uncompressed mappings without copying them. The whole
 allocation stays charged to the filesystem until the last slice is removed.
 
 Use `tx.clone_range(src, src_offset, dst, dst_offset, len)` to replace a
 range in another file. Both offsets must be sector aligned. The length must
 cover whole sectors unless it ends at source EOF and reaches or extends
-destination EOF. A gap beyond destination EOF requires `NO_HOLES` and a
-sector-aligned old size. Implicit holes in the source clear the corresponding
+destination EOF. A gap beyond destination EOF requires a sector-aligned
+old size. Holes in the source clear the corresponding
 destination range. Partial inline copies and overlapping reservations are
 unsupported. `Mount::copy_file_range` and FUSE `copy_file_range` clip the
 request to source EOF. FUSE does not implement the `FICLONE` ioctl.
@@ -345,8 +346,7 @@ applies the caller's umask only when there is no template.
 - Stage at most 8 MiB of replacement bytes per transaction. The budget covers
   data in the interval between the first and last edit to each file, including
   retained bytes of touched sectors, but excludes implicit whole-sector holes.
-  A small write within a large explicit-hole filesystem extent can exceed the budget. A
-  truncation need not stage data past the new EOF. Each new data run needs
+  A truncation need not stage data past the new EOF. Each new data run needs
   contiguous free space, and new metadata must fit before old space is freed.
 - The writer accepts regular files, directories, inline symlinks and inert
   special inodes with no data extents. `Transaction::mknod` and `Mount::mknod`
@@ -358,8 +358,8 @@ applies the caller's umask only when there is no template.
   directory indexes and ordinary and extended inode references. On filesystems
   with `extref`, new hard links use a parent-seeded hash bucket when the
   ordinary reference item fills. Noncanonical index layouts are unsupported.
-- Protected inodes, set-ID files, invalid default ACLs, preallocation
-  without `NO_HOLES` and shared or sliced reservations prevent the corresponding
+- Protected inodes, set-ID files, invalid default ACLs and shared or sliced
+  reservations prevent the corresponding
   edits or writable open. Access ACLs change only on explicit ACL or mode edits.
 
 ## Chunk growth

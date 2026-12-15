@@ -210,6 +210,9 @@ impl Catalog {
         for (number, data) in edits {
             self.replace(store, &mut plan, number, data, time)?;
         }
+        if !self.no_holes {
+            super::holes::complete(&mut self.files, store.sector, generation)?;
+        }
         let sb = SuperBlock::try_read_from_bytes(&self.primary).map_err(|_| Error::Corrupt)?;
         let node = sb.nodesize.get() as usize;
         // A checksum run must leave room to split the item at both ends.
@@ -254,6 +257,9 @@ impl Catalog {
             fs_blocks += branch.blocks.len();
             if branch.blocks.is_empty() {
                 branch.names.encode(&mut branch.files);
+                if !self.no_holes {
+                    super::holes::complete(&mut branch.files, store.sector, generation)?;
+                }
                 trees.insert(owner, TreeImage::pack(branch.files, node)?);
             }
         }

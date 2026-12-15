@@ -39,3 +39,4 @@ BTRFS_FUZZ_SEED=2 fixtures "$output/zlib-2" fuzz-zlib
 BTRFS_FUZZ_SEED=3 fixtures "$output/write-3" fuzz-write
 BTRFS_FUZZ_SEED=4 fixtures "$output/reads-4" fuzz
 BTRFS_FUZZ_SEED=5 fixtures "$output/mixed-5" fuzz-mixed
+BTRFS_FUZZ_SEED=6 fixtures "$output/explicit-6" fuzz-explicit

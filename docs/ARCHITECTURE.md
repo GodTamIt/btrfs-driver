@@ -240,7 +240,7 @@ replica agreement from the bootstrap chunk tree onward. Unlike a read-only
 mount, it cannot choose a preferred history when replicas differ.
 
 The transaction owns one replacement interval per edited inode, separate
-from verified cached blocks. On `NO_HOLES` volumes the interval can split
+from verified cached blocks. The interval can split
 an uncompressed mapping at either sector boundary. Compressed streams and
 private reservations expand it to whole file items. Inside each interval,
 staged runs override the original data and intervening gaps read as zeros.

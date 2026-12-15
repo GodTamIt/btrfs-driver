@@ -234,7 +234,7 @@ impl Catalog {
             if end <= range.start {
                 continue;
             }
-            if item.extent_type != FileExtentType::Regular || item.disk_bytenr.get() == 0 {
+            if item.extent_type != FileExtentType::Regular {
                 return Err(WriteError::Unsupported);
             }
             visit(start, item, start.max(range.start)..end.min(range.end))?;
@@ -255,6 +255,9 @@ impl Remap {
         let mappings = |number, range: &Range<u64>| {
             let mut spans = Vec::new();
             catalog.mappings(number, range, |start, item, part| {
+                if item.disk_bytenr.get() == 0 {
+                    return Ok(());
+                }
                 let relative = part.start - range.start..part.end - range.start;
                 spans.push((
                     relative,
@@ -289,10 +292,13 @@ impl Remap {
         let mut remove = Vec::new();
         let mut retired = Vec::new();
         catalog.mappings(self.dst, &self.target, |start, item, cut| {
+            remove.push(key(start));
+            if item.disk_bytenr.get() == 0 {
+                return Ok(());
+            }
             charge = charge
                 .checked_sub(cut.end - cut.start)
                 .ok_or(Error::Corrupt)?;
-            remove.push(key(start));
             let end = start + item.num_bytes.get();
             let left = start < cut.start;
             let right = cut.end < end;
@@ -323,6 +329,9 @@ impl Remap {
         })?;
         let mut mapped = 0;
         catalog.mappings(self.src, &self.source, |start, mut item, part| {
+            if item.disk_bytenr.get() == 0 {
+                return Ok(());
+            }
             let offset = self.target.start + (part.start - self.source.start);
             item.offset = (item.offset.get() + (part.start - start)).into();
             item.num_bytes = (part.end - part.start).into();
@@ -331,9 +340,6 @@ impl Remap {
             files.insert(key(offset), item.as_bytes().to_vec());
             Ok(())
         })?;
-        if !catalog.no_holes && mapped != self.source.end - self.source.start {
-            return Err(WriteError::Unsupported);
-        }
         tx.check_items(files.len().saturating_sub(remove.len()))?;
         if !preserve_mtime {
             inode.mtime = inode.ctime;
@@ -391,8 +397,7 @@ impl Transaction {
             || !source_offset.is_multiple_of(sector)
             || !destination_offset.is_multiple_of(sector)
             || !len.is_multiple_of(sector) && (source_offset + len != from.size || end < to.size)
-            || destination_offset > to.size
-                && (!self.catalog.no_holes || !to.size.is_multiple_of(sector))
+            || destination_offset > to.size && !to.size.is_multiple_of(sector)
         {
             return Err(WriteError::Unsupported);
         }

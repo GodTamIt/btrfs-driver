@@ -1,7 +1,7 @@
 # Differential filesystem fuzzing on Linux
 
 Run one seed per private [array guest](ARRAY_FIXTURES.md). All profiles are
-opt-in. `fuzz-write`, `fuzz-mixed` and `fuzz-namespace` run transactions against an independent
+opt-in. `fuzz-write`, `fuzz-mixed`, `fuzz-explicit` and `fuzz-namespace` run transactions against an independent
 Linux filesystem. `fuzz` populates an image with Linux Btrfs and compares both
 readers. `fuzz-zstd` and `fuzz-zlib` add forced compression to that workload.
 
@@ -19,6 +19,7 @@ From the workspace root:
 scratch=$(mktemp -d /tmp/btrfs-fuzz.XXXX)
 nix develop path:./nix -c just fuzz "$scratch/transactions" fuzz-write 1 1024
 nix develop path:./nix -c just fuzz "$scratch/mixed" fuzz-mixed 5 512
+nix develop path:./nix -c just fuzz "$scratch/explicit" fuzz-explicit 6 512
 nix develop path:./nix -c just fuzz "$scratch/namespace" fuzz-namespace 1 256
 nix develop path:./nix -c just fuzz "$scratch/reads" fuzz 1 256
 nix develop path:./nix -c just fuzz "$scratch/inline" fuzz-zstd 0 64
@@ -68,6 +69,8 @@ profiles group edits into batches of up to 12 operations.
   and lengths sample inline, sector and stripe boundaries.
 - `fuzz-mixed` uses the `fuzz-write` workload on two independently formatted
   mixed DUP filesystems with 4 KiB nodes and sectors.
+- `fuzz-explicit` runs the write workload with `NO_HOLES` disabled so
+  each sparse gap must have its own extent item on disk.
 - `fuzz-namespace` keeps at most 32 live names below the root. It creates
   nested directories, edits regular files through different names, adds hard
   links within and across directories, and creates short relative symlinks.
