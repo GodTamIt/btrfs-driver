@@ -8,7 +8,11 @@ mod files;
 mod names;
 mod trees;
 
-use std::{collections::BTreeMap, fmt, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::Path,
+};
 
 use btrfs_diskformat::Time;
 
@@ -67,6 +71,14 @@ impl std::error::Error for WriteError {}
 type Result<T> = std::result::Result<T, WriteError>;
 const LIMIT: usize = 8 * 1024 * 1024;
 const INLINE: usize = 2048;
+
+/// Mount-local object number high-water mark and retired handle hashes.
+/// Neither survives on disk when the last link to an inode is removed.
+#[derive(Default)]
+pub(crate) struct HandleHistory {
+    last: u64,
+    retired: BTreeSet<InodeId>,
+}
 
 /// An exclusive, copy-on-write transaction on a disposable regular image file.
 ///
@@ -136,6 +148,12 @@ impl Transaction {
     /// all readers before allowing a later generation to reuse old blocks.
     pub(crate) fn mounted_view(&self) -> std::sync::Arc<Volume> {
         self.base.clone()
+    }
+
+    /// Transfers handle reservations across a mounted commit. Take the history
+    /// only after staging is complete and restore it before the next mutation.
+    pub(crate) fn handle_history(&mut self) -> &mut HandleHistory {
+        &mut self.catalog.names.history
     }
 
     /// The generation used to verify a mount's post-commit reopen.
@@ -240,6 +258,14 @@ impl Transaction {
             return Err(Error::Corrupt.into());
         }
         Ok(len)
+    }
+
+    /// Checks the parent policy without reserving a new directory index.
+    pub(crate) fn writable_directory(&self, id: InodeId) -> Result<()> {
+        let number = self.number(id)?;
+        self.catalog.names.directory(number)?;
+        self.catalog.editable(number)?;
+        Ok(())
     }
 
     /// Eligibility is independent of available space and the requested offset.

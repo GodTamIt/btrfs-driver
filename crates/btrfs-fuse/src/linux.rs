@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -14,8 +15,9 @@ use btrfs_driver::{
 use fuser::{
     AccessFlags, BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem,
     FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, OpenFlags,
-    ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
-    ReplyStatx, ReplyWrite, ReplyXattr, Request, StatxAttr, StatxMask, TimeOrNow, WriteFlags,
+    Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
+    ReplyOpen, ReplyStatfs, ReplyStatx, ReplyWrite, ReplyXattr, Request, StatxAttr, StatxMask,
+    TimeOrNow, WriteFlags,
 };
 use tokio::{
     runtime::{Handle, Runtime},
@@ -52,7 +54,7 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
         volume: Arc::new(volume),
         runtime: runtime.handle().clone(),
         slots: slots.clone(),
-        directories: Mutex::default(),
+        handles: Mutex::default(),
     };
     let mut config = Config::default();
     // A synchronous close or fsync must not park the only dispatcher while
@@ -81,22 +83,46 @@ struct Image {
     volume: Arc<Mount>,
     runtime: Handle,
     slots: Arc<Semaphore>,
-    directories: Mutex<Directories>,
+    handles: Mutex<Handles>,
 }
 
-/// Opening a directory for relative lookups need not enumerate its children.
+/// Opens and namespace changes share a lock so the last link cannot disappear
+/// between checking the inode and recording an open file or directory.
 #[derive(Default)]
-struct Directories {
+struct Handles {
+    files: HashMap<InodeId, usize>,
     last: u64,
     open: HashMap<(FileHandle, InodeId), Arc<OnceCell<Directory>>>,
 }
 
 struct Directory {
     parent: InodeId,
-    entries: Vec<Entry>,
+    entries: Vec<(Entry, Kind)>,
 }
 
-impl Directories {
+impl Handles {
+    fn opened(&mut self, id: InodeId) {
+        *self.files.entry(id).or_default() += 1;
+    }
+
+    fn close(&mut self, id: InodeId) -> Result<(), Errno> {
+        let count = self.files.get_mut(&id).ok_or(Errno::EBADF)?;
+        *count -= 1;
+        if *count == 0 {
+            self.files.remove(&id);
+        }
+        Ok(())
+    }
+
+    async fn removable(&self, mount: &Mount, id: InodeId) -> Result<(), Errno> {
+        if (self.files.contains_key(&id) || self.open.keys().any(|(_, dir)| *dir == id))
+            && mount.metadata(id).await.map_err(errno)?.nlink == 1
+        {
+            return Err(Errno::EBUSY);
+        }
+        Ok(())
+    }
+
     fn open(&mut self, id: InodeId) -> Result<FileHandle, Errno> {
         self.last = self.last.checked_add(1).ok_or(Errno::EMFILE)?;
         let handle = FileHandle(self.last);
@@ -164,12 +190,38 @@ impl Image {
         }
     }
 
+    fn namespace<T>(
+        &self,
+        req: &Request,
+        operation: impl AsyncFnOnce(&mut Handles) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        if !self.volume.is_writable() {
+            return Err(Errno::EROFS);
+        }
+        let mut handles = self.handles.lock().map_err(|_| Errno::EIO)?;
+        self.wait(req, operation(&mut handles))
+    }
+
+    fn entry(&self, reply: ReplyEntry, result: Result<StatxAttr, Errno>) {
+        match result {
+            Ok(attr) => reply.entry(&self.ttl(), &attr.attr, Generation(0)),
+            Err(error) => reply.error(error),
+        }
+    }
+
     async fn check_access(&self, id: InodeId, mask: AccessFlags) -> Result<(), Errno> {
         if mask.contains(AccessFlags::W_OK) {
             if !self.volume.is_writable() {
                 return Err(Errno::EROFS);
             }
-            self.volume.check_write(id).await.map_err(write_errno)?;
+            if self.volume.metadata(id).await.map_err(errno)?.kind == Kind::Directory {
+                self.volume
+                    .check_directory_write(id)
+                    .await
+                    .map_err(write_errno)?;
+            } else {
+                self.volume.check_write(id).await.map_err(write_errno)?;
+            }
         }
         if mask.contains(AccessFlags::R_OK) {
             self.volume.check_read(id).await.map_err(errno)?;
@@ -178,6 +230,52 @@ impl Image {
             self.volume.check_search(id).await.map_err(errno)?;
         }
         Ok(())
+    }
+
+    async fn new_file(
+        &self,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        owner: Owner,
+    ) -> Result<InodeId, Errno> {
+        if mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        self.volume
+            .create_file(
+                self.inode(parent),
+                name.as_bytes(),
+                owner.uid,
+                owner.gid,
+                permissions(mode, umask)?,
+            )
+            .await
+            .map_err(write_errno)
+    }
+
+    fn remove(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        directory: bool,
+        reply: ReplyEmpty,
+    ) {
+        let parent = self.inode(parent);
+        let name = name.as_bytes();
+        let result = self.namespace(req, async |handles| {
+            let id = self.volume.lookup(parent, name).await.map_err(errno)?;
+            handles.removable(&self.volume, id).await?;
+            if directory {
+                self.volume.remove_dir(parent, name).await
+            } else {
+                self.volume.unlink(parent, name).await
+            }
+            .map_err(write_errno)
+        });
+        reply_empty(reply, result);
     }
 
     async fn attributes(&self, id: InodeId) -> Result<StatxAttr, Errno> {
@@ -193,32 +291,33 @@ impl Image {
         reply: &mut ReplyDirectory,
     ) -> Result<(), Errno> {
         let snapshot = self
-            .directories
+            .handles
             .lock()
             .map_err(|_| Errno::EIO)?
             .get(handle, id)?;
         let directory = snapshot
             .get_or_try_init(|| async {
-                Ok(Directory {
-                    parent: self.volume.lookup(id, b"..").await?,
-                    entries: self.volume.entries(id).await?,
-                })
+                let (parent, entries) = self.volume.directory_snapshot(id).await?;
+                Ok(Directory { parent, entries })
             })
             .await
             .map_err(errno)?;
-        let dots = [(id, b".".as_slice()), (directory.parent, b"..".as_slice())];
+        let dots = [
+            (id, b".".as_slice(), Kind::Directory),
+            (directory.parent, b"..".as_slice(), Kind::Directory),
+        ];
         let children = directory
             .entries
             .iter()
-            .map(|entry| (entry.id, entry.name.as_slice()));
-        // Directory entries cannot change, so the next index is a stable resume cookie.
+            .map(|(entry, kind)| (entry.id, entry.name.as_slice(), *kind));
+        // Resume in this stream's snapshot, even after a last-link removal.
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        for (index, (child, name)) in dots.into_iter().chain(children).enumerate().skip(start) {
-            let kind = file_type(self.volume.metadata(child).await.map_err(errno)?.kind);
+        for (index, (child, name, kind)) in dots.into_iter().chain(children).enumerate().skip(start)
+        {
             if reply.add(
                 self.node(child),
                 index as u64 + 1,
-                kind,
+                file_type(kind),
                 OsStr::from_bytes(name),
             ) {
                 break;
@@ -249,10 +348,7 @@ impl Filesystem for Image {
                 .map_err(errno)?;
             self.attributes(id).await
         });
-        match result {
-            Ok(attr) => reply.entry(&self.ttl(), &attr.attr, Generation(0)),
-            Err(error) => reply.error(error),
-        }
+        self.entry(reply, result);
     }
 
     fn getattr(&self, req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -335,14 +431,19 @@ impl Filesystem for Image {
     }
 
     fn opendir(&self, req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        if let Err(e) = self.wait(req, self.volume.check_read(self.inode(ino))) {
-            return reply.error(errno(e));
-        }
-        let result = self
-            .directories
-            .lock()
-            .map_err(|_| Errno::EIO)
-            .and_then(|mut dirs| dirs.open(self.inode(ino)));
+        let id = self.inode(ino);
+        let result = if self.volume.is_writable() {
+            self.namespace(req, async |handles| {
+                if self.volume.metadata(id).await.map_err(errno)?.kind != Kind::Directory {
+                    return Err(Errno::ENOTDIR);
+                }
+                handles.open(id)
+            })
+        } else {
+            self.wait(req, self.volume.check_read(id))
+                .map_err(errno)
+                .and_then(|()| self.handles.lock().map_err(|_| Errno::EIO)?.open(id))
+        };
         match result {
             Ok(handle) => reply.opened(handle, FopenFlags::empty()),
             Err(error) => reply.error(error),
@@ -372,7 +473,7 @@ impl Filesystem for Image {
         reply: ReplyEmpty,
     ) {
         let result = self
-            .directories
+            .handles
             .lock()
             .map_err(|_| Errno::EIO)
             .and_then(|mut dirs| dirs.release(fh, self.inode(ino)));
@@ -380,6 +481,167 @@ impl Filesystem for Image {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(error),
         }
+    }
+
+    fn create(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+        _kill_suid_gid: bool,
+        owner: Owner,
+        reply: ReplyCreate,
+    ) {
+        let result = self.namespace(req, async |handles| {
+            open_access(OpenFlags(flags), true)?;
+            let id = self.new_file(parent, name, mode, umask, owner).await?;
+            let attr = self.attributes(id).await?;
+            handles.opened(id);
+            Ok(attr)
+        });
+        match result {
+            Ok(attr) => reply.created(
+                &self.ttl(),
+                &attr.attr,
+                Generation(0),
+                FileHandle(0),
+                FopenFlags::FOPEN_DIRECT_IO,
+            ),
+            Err(error) => reply.error(error),
+        }
+    }
+
+    fn mknod(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        _rdev: u32,
+        owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        let result = self.namespace(req, async |_| {
+            let id = self.new_file(parent, name, mode, umask, owner).await?;
+            self.attributes(id).await
+        });
+        self.entry(reply, result);
+    }
+
+    fn mkdir(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        let result = self.namespace(req, async |_| {
+            let id = self
+                .volume
+                .create_dir(
+                    self.inode(parent),
+                    name.as_bytes(),
+                    owner.uid,
+                    owner.gid,
+                    permissions(mode, umask)?,
+                )
+                .await
+                .map_err(write_errno)?;
+            self.attributes(id).await
+        });
+        self.entry(reply, result);
+    }
+
+    fn symlink(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        target: &Path,
+        owner: Owner,
+        reply: ReplyEntry,
+    ) {
+        let result = self.namespace(req, async |_| {
+            let id = self
+                .volume
+                .symlink(
+                    self.inode(parent),
+                    name.as_bytes(),
+                    target.as_os_str().as_bytes(),
+                    owner.uid,
+                    owner.gid,
+                )
+                .await
+                .map_err(write_errno)?;
+            self.attributes(id).await
+        });
+        self.entry(reply, result);
+    }
+
+    fn link(&self, req: &Request, ino: INodeNo, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let result = self.namespace(req, async |_| {
+            let id = self.inode(ino);
+            self.volume
+                .hard_link(id, self.inode(parent), name.as_bytes())
+                .await
+                .map_err(write_errno)?;
+            self.attributes(id).await
+        });
+        self.entry(reply, result);
+    }
+
+    fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.remove(req, parent, name, false, reply);
+    }
+
+    fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.remove(req, parent, name, true, reply);
+    }
+
+    fn rename(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        new_parent: INodeNo,
+        new_name: &OsStr,
+        flags: RenameFlags,
+        _owner: Option<Owner>,
+        reply: ReplyEmpty,
+    ) {
+        let result = self.namespace(req, async |handles| {
+            if !RenameFlags::RENAME_NOREPLACE.contains(flags) {
+                return Err(Errno::EINVAL);
+            }
+            let parent = self.inode(parent);
+            let new_parent = self.inode(new_parent);
+            let name = name.as_bytes();
+            let new_name = new_name.as_bytes();
+            let replace = flags.is_empty();
+            if replace {
+                match self.volume.lookup(new_parent, new_name).await {
+                    Ok(id) => {
+                        if self.volume.lookup(parent, name).await.map_err(errno)? != id {
+                            handles.removable(&self.volume, id).await?;
+                        }
+                    }
+                    Err(Error::NotFound) => (),
+                    Err(error) => return Err(errno(error)),
+                }
+            }
+            self.volume
+                .rename(parent, name, new_parent, new_name, replace)
+                .await
+                .map_err(write_errno)
+        });
+        reply_empty(reply, result);
     }
 
     fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
@@ -468,19 +730,52 @@ impl Filesystem for Image {
     ) {
         let id = self.inode(ino);
         let writable = self.volume.is_writable();
-        let result = self.wait(req, async {
-            self.check_access(id, open_access(flags, writable)?).await?;
-            if flags.0 & libc::O_TRUNC != 0 {
-                self.volume.set_len(id, 0).await.map_err(write_errno)?;
-            }
-            Ok(())
-        });
+        let result = if writable {
+            self.namespace(req, async |handles| {
+                let mask = open_access(flags, true)?;
+                if mask.contains(AccessFlags::W_OK) {
+                    self.volume.check_write(id).await.map_err(write_errno)?;
+                } else if self.volume.metadata(id).await.map_err(errno)?.kind != Kind::File {
+                    return Err(Errno::EINVAL);
+                }
+                if flags.0 & libc::O_TRUNC != 0 {
+                    self.volume.set_len(id, 0).await.map_err(write_errno)?;
+                }
+                handles.opened(id);
+                Ok(())
+            })
+        } else {
+            self.wait(req, async {
+                self.check_access(id, open_access(flags, false)?).await
+            })
+        };
         match result {
             Err(error) => reply.error(error),
             // Readers must bypass the page cache too, even across a second open.
             Ok(()) if writable => reply.opened(FileHandle(0), FopenFlags::FOPEN_DIRECT_IO),
             Ok(()) => reply.opened(FileHandle(0), FopenFlags::empty()),
         }
+    }
+
+    fn release(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        if !self.volume.is_writable() {
+            return reply.ok();
+        }
+        let result = self
+            .handles
+            .lock()
+            .map_err(|_| Errno::EIO)
+            .and_then(|mut handles| handles.close(self.inode(ino)));
+        reply_empty(reply, result);
     }
 
     fn read(
@@ -601,6 +896,20 @@ impl Filesystem for Image {
             255,
             4096,
         );
+    }
+}
+
+fn permissions(mode: u32, umask: u32) -> Result<u32, Errno> {
+    if mode & 0o7000 != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    Ok(mode & !umask & 0o777)
+}
+
+fn reply_empty(reply: ReplyEmpty, result: Result<(), Errno>) {
+    match result {
+        Ok(()) => reply.ok(),
+        Err(error) => reply.error(error),
     }
 }
 
@@ -773,7 +1082,7 @@ mod tests {
 
     #[test]
     fn directory_handles_retain_independent_snapshots_until_release() {
-        let mut dirs = Directories::default();
+        let mut dirs = Handles::default();
         let id = InodeId(256);
         let first = dirs.open(id).unwrap();
         let second = dirs.open(id).unwrap();

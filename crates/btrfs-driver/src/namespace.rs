@@ -293,7 +293,8 @@ pub(crate) struct Object {
     /// The object ID within this filesystem tree.
     pub(crate) number: u64,
     parent: InodeId,
-    kind: Kind,
+    /// File type verified when the handle was registered.
+    pub(crate) kind: Kind,
     /// A snapshot preserves the name, but not the contents, of a nested root.
     stub: bool,
     /// Whether the complete, immutable extent list agrees with the inode.

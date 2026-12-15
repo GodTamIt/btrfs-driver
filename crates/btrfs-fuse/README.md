@@ -51,7 +51,7 @@ fusermount3 -u mnt
 rmdir mnt
 ```
 
-## Write existing files
+## Writable mounts
 
 `--write` **changes the supplied member in place**. Use only a disposable,
 clean, unmounted image or Linux block device that meets the driver's
@@ -69,11 +69,18 @@ target/debug/btrfs-fuse --write scratch.img mnt
 The mounting user can overwrite, append to, extend and truncate existing
 regular files, including with `O_TRUNC`. The mount does not enforce stored
 Unix permissions. Set, replace and remove binary `user.*` attributes on
-eligible files and directories. Other namespaces, permission changes,
-file creation, deletion, renames and directory changes are unsupported.
+eligible files and directories. Other attribute namespaces and permission
+changes are unsupported.
+
+Create files, directories, hard links to regular files and Unix symbolic
+links. Rename within or between directories, replace compatible entries,
+unlink files and remove empty directories. The driver accepts `RENAME_NOREPLACE`
+but not exchange or whiteout. Removing or replacing the last name of an open
+file or directory returns `EBUSY`; close it before retrying. A directory
+stream retains the names and types from its first read.
 
 All file handles use FUSE direct I/O and attributes expire immediately.
-Each successful write or truncation is durable before the reply. A single
+Each successful mutation is durable before the reply. A single
 system call can span several FUSE requests. `fsync`, `fdatasync` and flush
 report synchronization errors. After an I/O error, unmount and inspect the
 image before retrying; a failed publication can already be visible.

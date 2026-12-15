@@ -103,9 +103,9 @@ BTRFS_FIXTURES="$PWD/target/fixtures" just test-mount
 Without `BTRFS_FIXTURES` the Linux test generates a temporary pair. Linux-only
 tests check non-UTF-8 filenames, exact `errno` values, concurrent file reads,
 and independent directory streams. The access tests require `setfacl` from
-`acl`. The compatibility mount requires `getfattr` from `attr`.
-The writable test overwrites, truncates and extends an existing file, then
-checks the unmounted image with `btrfs check`. See the
+`acl`. Install `getfattr` and `setfattr` from `attr` for compatibility and
+writable mounts. The writable test edits file data, names, links and binary
+attributes, remounts read-only and checks the image with `btrfs check`. See the
 [FUSE guide](../crates/btrfs-fuse/README.md) for manual mounting.
 
 On an x86_64 NixOS host with the [array guest prerequisites](ARRAY_FIXTURES.md),

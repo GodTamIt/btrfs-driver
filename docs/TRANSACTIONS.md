@@ -9,14 +9,14 @@ are advisory on Unix, and no local lock can exclude other hosts.
 
 Native mounts are read-only unless explicitly opened for writing. A writable
 mount supports existing regular files: overwrite, append, zero extension,
-truncation and synchronization. It does not create, remove or rename paths.
-Programs that save by replacing a file with a temporary one need namespace
-operations and cannot save through these mounts.
+truncation and synchronization. WinFsp and FSKit require existing paths.
 
 - [FUSE](../crates/btrfs-fuse/README.md): `--write` accepts a regular image
-  or an explicit Linux block device. It also supports `user.*` attribute
-  changes on eligible regular files and directories. Create-only and
-  replace-only conditions are checked under the writer lock.
+  or an explicit Linux block device. It supports file and directory creation,
+  hard links, symbolic links, rename with or without replacement, unlink,
+  empty directory removal and `user.*` attribute changes. The mount rejects
+  removal or replacement of the last name of an open file or directory.
+  Attribute and rename conditions are checked under the writer lock.
   The driver requests an exclusive kernel
   claim and checks write protection. This does not stop arbitrary raw writers.
 - [WinFsp](../crates/btrfs-winfsp/README.md): `--write` accepts an image or

@@ -246,9 +246,12 @@ under an asynchronous writer lock. A reader pins one generation until its
 final await. A writer serializes placement, data change, publication and reopen,
 but readers can still use the old generation during the device flushes. The
 handoff drains all old readers before the next transaction can reuse blocks.
-The mounted namespace is fixed: each reopened volume registers the same
-validated inode handles, including hard links. `Mount::check_write` checks
-eligibility at open; the mutation checks again under the writer lock.
+Each reopened volume registers the live inode handles, including hard links.
+The mount retains the highest allocated inode number and retired handle hashes
+so a stale handle cannot alias a new inode. FUSE serializes opens with namespace
+changes and rejects last-link removal of open objects. Directory streams retain
+names and types from one generation, not the backing blocks. `Mount::check_write`
+checks eligibility at open; the mutation checks again under the writer lock.
 
 `WriteDevice` extends `ReadDevice` with synchronous full writes and barriers
 on a dedicated worker. The adapter owns resource lifetime and any alignment,

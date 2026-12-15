@@ -68,6 +68,66 @@ async fn concurrent_appends_use_the_committed_eof_and_keep_existing_handles() {
 }
 
 #[tokio::test]
+async fn names_follow_commits_but_retired_handles_never_follow_replacements() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let mount = Mount::open_path(&path).await.unwrap();
+    let root = mount.root();
+    let folder = mount.create_dir(root, b"dir", 12, 34, 0o750).await.unwrap();
+    let old = mount
+        .create_file(folder, b"foo", 12, 34, 0o640)
+        .await
+        .unwrap();
+    let (_, snapshot) = mount.directory_snapshot(folder).await.unwrap();
+    mount.unlink(folder, b"foo").await.unwrap();
+    let new = mount
+        .create_file(folder, b"foo", 12, 34, 0o600)
+        .await
+        .unwrap();
+    assert_ne!(old, new);
+    assert_eq!(snapshot[0].0.id, old);
+    assert_eq!(
+        mount.write(old, WritePosition::Append, b"stale").await,
+        Err(Error::NotFound.into())
+    );
+    mount
+        .write(new, WritePosition::Append, b"kept")
+        .await
+        .unwrap();
+    mount.hard_link(new, root, b"alias").await.unwrap();
+    mount.unlink(folder, b"foo").await.unwrap();
+    mount.remove_dir(root, b"dir").await.unwrap();
+    let target = mount
+        .symlink(root, b"target", b"alias", 12, 34)
+        .await
+        .unwrap();
+    assert_eq!(mount.read_link(target).await.unwrap(), b"alias");
+    assert_eq!(
+        mount.rename(root, b"alias", root, b"target", false).await,
+        Err(WriteError::Exists)
+    );
+    mount
+        .rename(root, b"alias", root, b"target", true)
+        .await
+        .unwrap();
+    assert_eq!(mount.lookup(root, b"target").await, Ok(new));
+    for id in [old, folder, target] {
+        assert_eq!(mount.metadata(id).await, Err(Error::NotFound));
+    }
+    drop(mount);
+    let volume = Volume::open_image(path).await.unwrap();
+    let id = volume.lookup(volume.root(), b"target").await.unwrap();
+    let meta = volume.metadata(id).await.unwrap();
+    assert_eq!(
+        (meta.uid, meta.gid, meta.mode, meta.nlink),
+        (12, 34, 0o100600, 1)
+    );
+    let mut bytes = [0; 4];
+    assert_eq!(volume.read(id, 0, &mut bytes).await, Ok(4));
+    assert_eq!(&bytes, b"kept");
+}
+
+#[tokio::test]
 async fn conditional_attributes_are_atomic_across_aliases() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());

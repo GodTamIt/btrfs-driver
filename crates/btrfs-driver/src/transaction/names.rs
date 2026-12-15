@@ -47,7 +47,7 @@ impl Directory {
 pub(super) struct Names {
     directories: BTreeMap<u64, Directory>,
     handles: BTreeMap<InodeId, u64>,
-    last: u64,
+    pub(super) history: super::HandleHistory,
     count: usize,
     buckets: BTreeMap<Order, usize>,
     pub(super) removed: BTreeSet<u64>,
@@ -68,7 +68,7 @@ impl Names {
         let mut names = Self {
             directories: BTreeMap::new(),
             handles: BTreeMap::new(),
-            last: ROOT,
+            history: super::HandleHistory::default(),
             count: 0,
             buckets: BTreeMap::new(),
             removed: BTreeSet::new(),
@@ -83,7 +83,7 @@ impl Names {
                 if names.handles.insert(Self::id(number), number).is_some() {
                     return Err(WriteError::Unsupported);
                 }
-                names.last = number;
+                names.history.last = number;
                 metadata.insert(number, meta);
             } else if !metadata.contains_key(&number) {
                 return Err(Error::Corrupt.into());
@@ -254,11 +254,13 @@ impl Names {
 
     pub(super) fn fresh(&self) -> Result<u64> {
         let number = self
+            .history
             .last
             .checked_add(1)
             .filter(|n| *n <= LAST_FREE_OBJECTID)
             .ok_or(WriteError::NoSpace)?;
-        if self.handles.contains_key(&Self::id(number)) {
+        let id = Self::id(number);
+        if self.handles.contains_key(&id) || self.history.retired.contains(&id) {
             return Err(WriteError::Unsupported);
         }
         Ok(number)
@@ -325,9 +327,9 @@ impl Names {
         for (key, len) in Self::buckets(parent, link.number, name) {
             *self.buckets.entry(key).or_default() += len;
         }
-        if link.number > self.last {
+        if link.number > self.history.last {
             self.handles.insert(Self::id(link.number), link.number);
-            self.last = link.number;
+            self.history.last = link.number;
         }
         if link.kind == Kind::Directory {
             self.directories.entry(link.number).or_default().parent = parent;
@@ -359,6 +361,7 @@ impl Names {
 
     pub(super) fn retire(&mut self, number: u64) {
         // Keep the ID reserved: distinct inode numbers can hash to the same handle.
+        self.history.retired.insert(Self::id(number));
         self.removed.insert(number);
         self.directories.remove(&number);
     }

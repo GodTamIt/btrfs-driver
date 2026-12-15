@@ -21,7 +21,7 @@ struct Args {
     /// Check access as uid=N,gid=N[,groups=N:N] instead of permissive access.
     #[arg(long)]
     act_as: Option<btrfs_driver::Credentials>,
-    /// Exclusively open one member and allow writes and truncation of existing files.
+    /// Exclusively open one member to edit files, names and user attributes.
     #[arg(long, conflicts_with_all = ["act_as", "subvolume_id", "member"])]
     write: bool,
 }

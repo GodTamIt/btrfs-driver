@@ -11,7 +11,7 @@ use std::{
 use async_lock::{Mutex, RwLock};
 
 use crate::{
-    AclKind, Credentials, Entry, Error, InodeId, Metadata, OpenOptions, Permissions, Result,
+    AclKind, Credentials, Entry, Error, InodeId, Kind, Metadata, OpenOptions, Permissions, Result,
     Transaction, Volume, WriteDevice, WriteError, device::ExclusiveDevice,
 };
 
@@ -74,13 +74,15 @@ pub enum XattrMode {
 ///
 /// Convert a [`Volume`] with `Mount::from` for a read-only mount. Explicit
 /// writable opens take an exclusive lease on one device and support file
-/// data and user attribute changes. They require the same compact, clean layout as
+/// data, name and user attribute changes. They require the same compact layout as
 /// [`Transaction`]. Keep all other software off the device. Use disposable
 /// media only. Writable access is privileged and uses no translated identity.
 ///
 /// Each read holds one committed generation until it returns. A successful
 /// mutation is durable and visible to subsequent reads, including through
-/// handles opened before the mutation. An uncertain commit, a failure to load
+/// handles opened before the mutation. Removing the last name invalidates
+/// the handle; the mount never assigns it to another object. Adapters must
+/// guard open files against last-link removal. An uncertain commit, a failure to load
 /// the published generation or cancellation during publication disables I/O
 /// until the mount is dropped. Inspect the device before reopening it.
 ///
@@ -215,7 +217,7 @@ impl Mount {
         ))
     }
 
-    /// Whether this mount was opened for existing-file mutations.
+    /// Whether this mount was opened for mutations.
     pub fn is_writable(&self) -> bool {
         self.writer.is_some()
     }
@@ -252,6 +254,44 @@ impl Mount {
         permissions(id: InodeId, user: &Credentials) -> Permissions;
         check_read(id: InodeId) -> ();
         check_search(id: InodeId) -> ();
+    }
+
+    /// Captures `..`, names and file types from one generation for a directory
+    /// stream. An entry can become stale before the stream reaches it.
+    ///
+    /// # Errors
+    /// See [`Self::lookup`] and [`Self::entries`].
+    pub async fn directory_snapshot(&self, id: InodeId) -> Result<(InodeId, Vec<(Entry, Kind)>)> {
+        let generation = self.current.read().await;
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        let parent = generation.lookup(id, b"..").await?;
+        let entries = generation
+            .entries(id)
+            .await?
+            .into_iter()
+            .map(|entry| {
+                let kind = generation.namespace.object(entry.id)?.kind;
+                Ok((entry, kind))
+            })
+            .collect::<Result<_>>()?;
+        Ok((parent, entries))
+    }
+
+    /// Checks whether a directory permits changes to its entries. Does not
+    /// reserve space or check the eligibility of any specific child.
+    ///
+    /// # Errors
+    /// Rejects read-only or fenced mounts, stale handles, non-directories and
+    /// protected directories.
+    pub async fn check_directory_write(&self, id: InodeId) -> std::result::Result<(), WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let state = writer.transaction.lock().await;
+        state
+            .as_ref()
+            .ok_or(WriteError::Indeterminate)?
+            .writable_directory(id)
     }
 
     /// Checks whether an existing file accepts data mutations under this
@@ -303,6 +343,119 @@ impl Mount {
     /// See [`Self::write`] and [`Transaction::set_len`].
     pub async fn set_len(&self, id: InodeId, len: u64) -> std::result::Result<(), WriteError> {
         self.change(async |tx| tx.set_len(id, len).await).await
+    }
+
+    /// Creates and commits an empty regular file with the low nine permission bits.
+    ///
+    /// # Errors
+    /// See [`Transaction::create_file`] and [`Transaction::commit`].
+    pub async fn create_file(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> std::result::Result<InodeId, WriteError> {
+        self.change(async |tx| tx.create_file(parent, name, uid, gid, mode).await)
+            .await
+    }
+
+    /// Creates and commits an empty directory with the low nine permission bits.
+    ///
+    /// # Errors
+    /// See [`Transaction::create_dir`] and [`Transaction::commit`].
+    pub async fn create_dir(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> std::result::Result<InodeId, WriteError> {
+        self.change(async |tx| tx.create_dir(parent, name, uid, gid, mode))
+            .await
+    }
+
+    /// Stores a raw Unix symbolic link without resolving its target.
+    ///
+    /// # Errors
+    /// See [`Transaction::symlink`] and [`Transaction::commit`].
+    pub async fn symlink(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        target: &[u8],
+        uid: u32,
+        gid: u32,
+    ) -> std::result::Result<InodeId, WriteError> {
+        self.change(async |tx| tx.symlink(parent, name, target, uid, gid))
+            .await
+    }
+
+    /// Commits another name for a regular file. The handle stays the same.
+    ///
+    /// # Errors
+    /// See [`Transaction::hard_link`] and [`Transaction::commit`].
+    pub async fn hard_link(
+        &self,
+        source: InodeId,
+        parent: InodeId,
+        name: &[u8],
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.hard_link(source, parent, name))
+            .await
+    }
+
+    /// Removes a file or symlink name. The last removal invalidates the handle.
+    ///
+    /// # Errors
+    /// See [`Transaction::unlink`] and [`Transaction::commit`].
+    pub async fn unlink(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.unlink(parent, name)).await
+    }
+
+    /// Removes an empty directory and invalidates its handle.
+    ///
+    /// # Errors
+    /// See [`Transaction::remove_dir`] and [`Transaction::commit`].
+    pub async fn remove_dir(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.remove_dir(parent, name)).await
+    }
+
+    /// Moves a name in one commit. If `replace` is false, the destination
+    /// must be absent. Replacing a last link invalidates its old handle.
+    ///
+    /// # Errors
+    /// Returns [`WriteError::Exists`] for a forbidden replacement. See
+    /// [`Transaction::rename`] and [`Transaction::commit`].
+    pub async fn rename(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        new_parent: InodeId,
+        new_name: &[u8],
+        replace: bool,
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| {
+            if !replace {
+                match tx.lookup(new_parent, new_name) {
+                    Ok(_) => return Err(WriteError::Exists),
+                    Err(WriteError::Base(Error::NotFound)) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            tx.rename(parent, name, new_parent, new_name)
+        })
+        .await
     }
 
     /// Commits a binary `user.*` value under the specified existence condition.
@@ -375,7 +528,8 @@ impl Mount {
         }
         // CoW writes use only previously free space. Keep the current generation
         // readable while building, flushing and verifying its successor.
-        let tx = state.take().ok_or(WriteError::Indeterminate)?;
+        let mut tx = state.take().ok_or(WriteError::Indeterminate)?;
+        let history = std::mem::take(tx.handle_history());
         let mut publication = Publication {
             fenced: &self.fenced,
             installed: false,
@@ -384,7 +538,7 @@ impl Mount {
         if result == Err(WriteError::Indeterminate) {
             return Err(WriteError::Indeterminate);
         }
-        let next = Transaction::begin(OpenOptions::new(), writer.device.clone())
+        let mut next = Transaction::begin(OpenOptions::new(), writer.device.clone())
             .await
             .map_err(|_| WriteError::Indeterminate)?;
         if let Ok(number) = result
@@ -392,6 +546,7 @@ impl Mount {
         {
             return Err(WriteError::Indeterminate);
         }
+        *next.handle_history() = history;
         // Drain old readers before releasing the writer lock. The next
         // allocator may reclaim any block retired by this publication.
         *self.current.write().await = next.mounted_view();

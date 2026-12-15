@@ -78,7 +78,7 @@ fn mount_read_only() -> Result<()> {
 
 #[test]
 #[ignore = "requires btrfs-progs, /dev/fuse and fusermount3; modifies a private copy"]
-fn write_an_existing_file_and_reopen() -> Result<()> {
+fn write_files_and_names_then_reopen() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let fixtures = match env::var_os("BTRFS_FIXTURES") {
         Some(path) => PathBuf::from(path),
@@ -144,11 +144,39 @@ fn write_an_existing_file_and_reopen() -> Result<()> {
             );
         }
 
-        assert!(File::create_new(root.join("new")).is_err());
-        assert!(fs::create_dir(root.join("dir")).is_err());
-        assert!(fs::remove_dir(root.join("empty")).is_err());
-        assert!(fs::rename(&path, root.join("moved")).is_err());
-        assert!(fs::remove_file(&path).is_err());
+        let dir = root.join("work");
+        fs::create_dir(&dir)?;
+        let temp = dir.join(OsStr::from_bytes(b"draft-\xff"));
+        let mut draft = File::create_new(&temp)?;
+        draft.write_all(b"draft")?;
+        assert_eq!(draft.metadata()?.uid(), dir.metadata()?.uid());
+        let alias = root.join("alias");
+        fs::hard_link(&temp, &alias)?;
+        assert_eq!(draft.metadata()?.nlink(), 2);
+        fs::remove_file(&temp)?;
+        assert_eq!(draft.metadata()?.nlink(), 1);
+        assert_eq!(
+            fs::remove_file(&alias).unwrap_err().raw_os_error(),
+            Some(libc::EBUSY)
+        );
+        assert_eq!(
+            fs::rename(&alias, &path).unwrap_err().raw_os_error(),
+            Some(libc::EBUSY)
+        );
+        fs::rename(&alias, &temp)?;
+        assert_eq!(draft.metadata()?.ino(), temp.metadata()?.ino());
+        draft.write_all(b" done")?;
+        assert_eq!(
+            fs::remove_dir(&dir).unwrap_err().raw_os_error(),
+            Some(libc::ENOTEMPTY)
+        );
+        let saved = root.join("saved");
+        symlink("missing", &saved)?;
+        fs::rename(&temp, &saved)?;
+        fs::remove_dir(&dir)?;
+        symlink("saved", &alias)?;
+        assert_eq!(fs::read(&alias)?, b"draft done");
+        assert_eq!(fs::read(&path)?, b"new data");
         assert!(
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .is_err()
@@ -157,6 +185,9 @@ fn write_an_existing_file_and_reopen() -> Result<()> {
     })?;
     with_mount(&image, None, |root| {
         assert_eq!(fs::read(root.join("hello.txt"))?, b"new data");
+        assert_eq!(fs::read_link(root.join("alias"))?, Path::new("saved"));
+        assert_eq!(fs::read(root.join("alias"))?, b"draft done");
+        assert!(!root.join("work").try_exists()?);
         let value = Command::new("getfattr")
             .args(["--only-values", "-n", "user.note"])
             .arg(root.join("hello.txt"))

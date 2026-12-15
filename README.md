@@ -3,8 +3,8 @@
 An experimental Btrfs driver for macOS, Windows and Linux. **Mounts default to
 read-only.** The driver reads subvolumes and snapshots from single devices
 and complete multi-device sets. [Writable mounts](docs/TRANSACTIONS.md#mounted-writes)
-can change existing files on supported single-device layouts. The Rust
-[transaction API](docs/TRANSACTIONS.md) also edits names and attributes offline.
+can change files on supported single-device layouts. Linux FUSE and the Rust
+[transaction API](docs/TRANSACTIONS.md) also edit names and user attributes.
 
 **Use only disposable images or virtual disks.** A writable mount changes its
 backing device in place. Never use valuable data, untrusted media, or a
@@ -95,13 +95,13 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |
 | Sparse files and preallocation | 🟡     | Read gaps, holes and unwritten extents as zeros. Writes materialize gaps. No fallocate or hole punching.                                    |
 | Compression                    | 🟡     | Replaceable readers for zlib (`zlib-rs`), Zstandard (`zenzstd`) and Btrfs-framed LZO. No compressed writes.                                 |
-| Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links only in offline transactions.                    |
+| Hard links and symbolic links  | 🟡     | Shared file identity, raw inline targets and confined Windows reparse points. Create links offline and through FUSE.                    |
 | Extended attributes            | 🟡     | Read binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes). Set and remove offline and through FUSE.            |
 | Permissions and ACLs           | 🟡     | Preserve Unix metadata. Read-only mounts support fixed credentials or explicit Windows SID mappings. No ACL editing.                        |
 | Subvolumes                     | 🟡     | Read default, explicit and nested roots. FSKit selects the default. No creation, deletion or default-root changes.                          |
 | Snapshots                      | 🟡     | Read existing read-only and writable snapshots, including deleted-source trees and nested stubs. No snapshot edits or rollback.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Retain unaffected data and unchanged filesystem and checksum leaves.                                         |
-| Mounted writes                 | 🟡     | Existing files only. One commit per write or truncate; 8 MiB replacement-window budget, not a file size ceiling.                            |
+| Mounted writes                 | 🟡     | File data on all adapters. FUSE also creates, links, renames and removes names. One commit per mutation; 8 MiB staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move or replace names, link, unlink and remove empty directories. No subvolume operations.                    |
 | Space management               | 🟡     | Use existing SINGLE or DUP chunks, skinny metadata and extent-based free space. Retire old extents after publication.                       |
 | Reflinks and deduplication     | 🟡     | Read shared extents. No cloning, shared-extent edits or duplicate-range merging.                                                            |
