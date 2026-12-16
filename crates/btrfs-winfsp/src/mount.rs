@@ -452,10 +452,18 @@ impl FileSystemContext for Btrfs {
         if !self.host_cache && node.kind == Kind::File {
             self.disable_cache()?;
         }
-        let token = state
-            .as_mut()
-            .map(|state| state.open(node.id, name))
-            .transpose()?;
+        let token = match state.as_mut() {
+            Some(state)
+                if options & windows::Wdk::Storage::FileSystem::FILE_DELETE_ON_CLOSE.0 != 0 =>
+            {
+                Some(
+                    self.runtime
+                        .block_on(self.open_temporary(state, node.id, name, options))?,
+                )
+            }
+            Some(state) => Some(state.open(node.id, name)?),
+            None => None,
+        };
         *info.as_mut() = node.info.clone();
         let buffered = self.buffer_writes(options, &access);
         Ok(Handle::new(
@@ -626,13 +634,12 @@ impl FileSystemContext for Btrfs {
         if kind == Kind::File {
             self.disable_cache()?;
         }
-        let buffered = self.buffer_writes(options, &access);
         let handle = self.runtime.block_on(self.create_node(
             name,
             kind,
             access,
             granted_access,
-            buffered,
+            options,
             initial,
         ))?;
         *info.as_mut() = handle.node.info.clone();

@@ -7,7 +7,7 @@ use windows::{
             STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED,
             STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_QUOTA_EXCEEDED,
         },
-        Storage::FileSystem::{FILE_APPEND_DATA, FILE_WRITE_DATA, INVALID_FILE_ATTRIBUTES},
+        Storage::FileSystem::{DELETE, FILE_APPEND_DATA, FILE_WRITE_DATA, INVALID_FILE_ATTRIBUTES},
     },
 };
 use winfsp::Result;
@@ -23,10 +23,12 @@ pub(super) enum Access {
 }
 
 impl Access {
-    /// Delete-on-close bypasses WinFsp's SetDelete callback. Refuse it here,
-    /// before any overwrite, rather than silently ignoring Cleanup's delete flag.
+    /// Delete-on-close bypasses SetDelete. Require a separate delete grant
+    /// even on a handle with full data rights.
     pub(super) fn open(writable: bool, kind: Kind, options: u32, granted: u32) -> Result<Self> {
-        if options & FILE_DELETE_ON_CLOSE.0 != 0 {
+        if options & FILE_DELETE_ON_CLOSE.0 != 0
+            && (!writable || kind != Kind::File || granted & DELETE.0 == 0)
+        {
             return Err(STATUS_ACCESS_DENIED.into());
         }
         if granted & (FILE_WRITE_DATA | FILE_APPEND_DATA).0 == 0 {

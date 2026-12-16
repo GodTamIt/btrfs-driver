@@ -92,6 +92,7 @@ fn edit_and_reopen(image: &Path) -> Result<()> {
             tx.write(file, 0, b"base").await?;
             tx.set_protection(file, flags)?;
         }
+        tx.create_file(root, b"scratch", 1000, 1000, 0o600).await?;
         tx.commit().await?;
         let mount = Mount::open_path(image).await?;
         let file = mount.lookup(mount.root(), b"hello.txt").await?;
@@ -145,7 +146,14 @@ fn edit_and_reopen(image: &Path) -> Result<()> {
         }
         assert_eq!(volume.metadata(file).await?.nlink, 2);
         let root = volume.root();
-        for name in [b"discard".as_slice(), b"staging", b"pending", b"secured"] {
+        for name in [
+            b"discard".as_slice(),
+            b"staging",
+            b"pending",
+            b"secured",
+            b"temporary",
+            b"scratch",
+        ] {
             assert_eq!(
                 volume.lookup(root, name).await,
                 Err(btrfs_driver::Error::NotFound)
@@ -186,6 +194,23 @@ fn mount_and_edit(image: &Path, point: &Path) -> Result<()> {
 
 fn edit(root: &Path) -> Result<()> {
     write::check_mount(root)?;
+    let temp = root.join("temporary");
+    let mut options = fs::File::options();
+    options
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
+    let mut file = options.create_new(true).open(&temp)?;
+    file.write_all(b"temporary")?;
+    file.rewind()?;
+    let mut data = [0; 9];
+    file.read_exact(&mut data)?;
+    assert_eq!(&data, b"temporary");
+    drop(file);
+    assert!(!temp.try_exists()?);
+    let scratch = root.join("scratch");
+    drop(options.create_new(false).open(&scratch)?);
+    assert!(!scratch.try_exists()?);
     let frozen = root.join("frozen");
     assert!(frozen.metadata()?.permissions().readonly());
     assert!(fs::File::options().append(true).open(&frozen).is_err());

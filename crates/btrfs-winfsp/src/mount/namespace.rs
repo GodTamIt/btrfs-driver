@@ -4,8 +4,8 @@ use btrfs_driver::{Error, InodeId, Kind};
 use widestring::U16CStr;
 use windows::{
     Wdk::Storage::FileSystem::{
-        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_BY_FILE_ID,
-        FILE_OPEN_IF, FILE_OVERWRITE_IF,
+        FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+        FILE_OPEN_BY_FILE_ID, FILE_OPEN_IF, FILE_OVERWRITE_IF,
     },
     Win32::{
         Foundation::{
@@ -36,6 +36,7 @@ struct Binding {
     token: Arc<()>,
     path: String,
     pending: bool,
+    on_close: bool,
 }
 
 impl State {
@@ -51,15 +52,16 @@ impl State {
             }
             return Ok(Arc::clone(&binding.token));
         }
-        Ok(self.register(id, path))
+        Ok(self.register(id, path, false))
     }
 
-    fn register(&mut self, id: InodeId, path: String) -> Arc<()> {
+    fn register(&mut self, id: InodeId, path: String, on_close: bool) -> Arc<()> {
         let token = Arc::new(());
         self.names.entry(id).or_default().push(Binding {
             token: Arc::clone(&token),
             path,
-            pending: false,
+            pending: on_close,
+            on_close,
         });
         token
     }
@@ -312,6 +314,29 @@ impl Btrfs {
         Ok((parent, name))
     }
 
+    /// Arm deletion only after verifying the current literal binding. Do not
+    /// turn an unsuccessful overwrite or supersede into a delete request.
+    pub(super) async fn open_temporary(
+        &self,
+        state: &mut State,
+        id: InodeId,
+        path: String,
+        options: u32,
+    ) -> Result<Arc<()>> {
+        if ![FILE_OPEN.0, FILE_OPEN_IF.0].contains(&(options >> 24))
+            || state.names.contains_key(&id)
+        {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
+        let (parent, _) = self.source(id, &path).await?;
+        self.volume
+            .check_directory_write(parent)
+            .await
+            .map_err(write_status)?;
+        self.volume.check_write(id).await.map_err(write_status)?;
+        Ok(state.register(id, path, true))
+    }
+
     /// Create and register an empty object under one namespace lock. Windows
     /// credentials are not Unix IDs; use the parent's owner and group.
     pub(super) async fn create_node(
@@ -320,12 +345,21 @@ impl Btrfs {
         kind: Kind,
         access: Access,
         granted: u32,
-        buffered: bool,
+        flags: u32,
         initial: super::ea::Initial<'_>,
     ) -> Result<Handle> {
+        let buffered = self.buffer_writes(flags, &access);
+        let on_close = flags & FILE_DELETE_ON_CLOSE.0 != 0;
         let mut state = self.mutation.write().await;
         let (parent, name) = self.parent(&path).await?;
         state.check_parent(parent)?;
+        if on_close {
+            // An append-only directory permits creation but not cleanup.
+            self.volume
+                .check_directory_write(parent)
+                .await
+                .map_err(write_status)?;
+        }
         let owner = self.volume.metadata(parent).await.map_err(status)?;
         let edits = initial.edits();
         let options = btrfs_driver::CreateOptions {
@@ -347,7 +381,7 @@ impl Btrfs {
         let depth = path.split('\\').count();
         let mut node = self.node(id, parent, depth).await?;
         node.info.ea_size = initial.packed_size;
-        let token = state.register(id, path);
+        let token = state.register(id, path, on_close);
         Ok(Handle::new(
             node,
             access,
@@ -387,7 +421,7 @@ impl Btrfs {
                 self.volume.check_write(id).await.map_err(write_status)?;
             }
         }
-        binding.pending = delete;
+        binding.pending = delete || binding.on_close;
         Ok(())
     }
 

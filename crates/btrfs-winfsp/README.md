@@ -111,7 +111,7 @@ New files and directories take the parent directory's Unix UID and GID,
 with mode `0600` for files and `0700` for directories, subject to the
 parent's default ACL. Initial `user.*` EAs and a regular file's allocation
 request commit with the name. Invalid EAs, explicit security descriptors,
-reparse data and delete-on-open flags fail before creating a name. WinFsp's
+and reparse data fail before creating a name. WinFsp's
 automatic security descriptor does not become a Unix ACL.
 
 `FileAllocationInfo` can reserve a file prefix without extending EOF, release
@@ -132,8 +132,12 @@ Use `DeleteFile` or `RemoveDirectory` to remove a file name or empty directory.
 The delete disposition can be cancelled. WinFsp defers removal until the last
 handle to that name is cleaned up; other hard links remain usable. Windows
 cannot report an error from cleanup. If removal fails, the adapter logs it and
-reports an error on subsequent flushes and unmount. POSIX-style unlink and
-`FILE_FLAG_DELETE_ON_CLOSE` are not supported. Writable mounts report free
+reports an error on subsequent flushes and unmount. `FILE_FLAG_DELETE_ON_CLOSE`
+requires a regular file, a delete grant and a parent that permits deletion.
+Use it on creation or when opening an existing file without other registered
+handles. The name stays pending until cleanup. Directories, supersede and
+overwrite of existing files do not accept this flag. POSIX-style unlink is
+not supported. Writable mounts report free
 logical data bytes in existing chunks.
 
 Directory enumeration retains one listing per open handle. Resuming a scan
