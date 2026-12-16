@@ -104,14 +104,22 @@ impl Writes {
     ) -> Result<usize, WriteError> {
         let guard = self.enter().await?;
         let page = write_flags.contains(WriteFlags::FUSE_WRITE_CACHE);
-        let buffered = !matches!(self, Self::Immediate)
-            && (page || flags.0 & (libc::O_SYNC | libc::O_DSYNC | libc::O_DIRECT) == 0);
-        let result = if buffered {
+        if page {
+            let result = match position {
+                WritePosition::Offset(offset) => {
+                    volume.writeback_page_owned(id, offset, bytes).await
+                }
+                _ => Err(WriteError::InvalidInput),
+            };
+            return guard.delayed(result);
+        }
+        if !matches!(self, Self::Immediate)
+            && flags.0 & (libc::O_SYNC | libc::O_DSYNC | libc::O_DIRECT) == 0
+        {
             volume.write_buffered_owned(id, position, bytes).await
         } else {
             volume.write_owned(id, position, bytes).await
-        };
-        if page { guard.delayed(result) } else { result }
+        }
     }
 
     /// Flush driver-owned bytes only after Linux has sent the relevant pages.

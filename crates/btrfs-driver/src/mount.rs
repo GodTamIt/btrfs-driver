@@ -13,6 +13,7 @@ use std::{
 use async_lock::RwLock;
 
 mod buffered;
+use buffered::Placement;
 
 use crate::{
     AclKind, Credentials, Entry, Error, InodeId, Kind, Metadata, OpenOptions, Permissions, Result,
@@ -568,7 +569,8 @@ impl Mount {
         position: WritePosition,
         bytes: Vec<u8>,
     ) -> std::result::Result<usize, WriteError> {
-        self.buffer(id, position, Cow::Owned(bytes)).await
+        self.buffer(id, Placement::Write(position), Cow::Owned(bytes))
+            .await
     }
 
     /// Stages borrowed bytes under the same durability contract as
@@ -582,7 +584,8 @@ impl Mount {
         position: WritePosition,
         bytes: &[u8],
     ) -> std::result::Result<usize, WriteError> {
-        self.buffer(id, position, Cow::Borrowed(bytes)).await
+        self.buffer(id, Placement::Write(position), Cow::Borrowed(bytes))
+            .await
     }
 
     /// Reports the writer's current length and planned allocation without
@@ -604,7 +607,7 @@ impl Mount {
     async fn buffer(
         &self,
         id: InodeId,
-        position: WritePosition,
+        position: Placement,
         bytes: Cow<'_, [u8]>,
     ) -> std::result::Result<usize, WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
@@ -614,16 +617,16 @@ impl Mount {
         let count = if tx.is_dirty() {
             // Borrow until we know whether this request fits alongside the
             // accepted writes. Never discard the batch to retry a request.
-            match Self::place(tx, id, position, Cow::Borrowed(&bytes)).await {
+            match position.stage(tx, id, Cow::Borrowed(&bytes)).await {
                 Err(WriteError::NoSpace) => {
                     self.publish(writer, &mut state).await?;
                     let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
-                    Self::place(tx, id, position, bytes).await?
+                    position.stage(tx, id, bytes).await?
                 }
                 result => result?,
             }
         } else {
-            Self::place(tx, id, position, bytes).await?
+            position.stage(tx, id, bytes).await?
         };
         if count != 0 {
             self.accept(writer, &mut state, sync).await?;

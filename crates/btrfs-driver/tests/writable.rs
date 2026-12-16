@@ -678,6 +678,51 @@ async fn buffered_writes_survive_reads_alias_opens_and_space_queries_until_sync(
 }
 
 #[tokio::test]
+async fn a_late_page_preserves_kernel_times_and_later_metadata_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let mount = Mount::open_path(&path).await.unwrap();
+    let file = mount.lookup(mount.root(), b"log").await.unwrap();
+    let modified = btrfs_driver::Timestamp {
+        seconds: 44,
+        nanos: 789,
+    };
+    let changed = btrfs_driver::Timestamp {
+        seconds: 45,
+        nanos: 456,
+    };
+    mount
+        .set_writeback_times(file, modified, changed)
+        .await
+        .unwrap();
+    mount.sync().await.unwrap();
+    mount
+        .writeback_page_owned(file, 0, b"new".to_vec())
+        .await
+        .unwrap();
+    mount.sync().await.unwrap();
+    let meta = mount.metadata(file).await.unwrap();
+    assert_eq!((meta.modified, meta.changed), (modified, changed));
+    mount
+        .set_xattr(file, b"user.note", b"newer", XattrMode::Set)
+        .await
+        .unwrap();
+    let later = mount.metadata(file).await.unwrap().changed;
+    assert_ne!(later, changed);
+    mount
+        .writeback_page_owned(file, 1, b"!".to_vec())
+        .await
+        .unwrap();
+    mount.sync().await.unwrap();
+    drop(mount);
+    let volume = Volume::open_image(&path).await.unwrap();
+    let file = volume.lookup(volume.root(), b"other").await.unwrap();
+    let meta = volume.metadata(file).await.unwrap();
+    assert_eq!((meta.modified, meta.changed), (modified, later));
+    assert_eq!(volume.read_bytes(file, 0, 4).await.unwrap(), &b"n!w"[..]);
+}
+
+#[tokio::test]
 async fn page_writeback_into_a_staged_extension_preserves_the_sparse_tail() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());

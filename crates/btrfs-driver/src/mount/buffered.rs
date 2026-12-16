@@ -13,7 +13,46 @@ fn read_error(error: WriteError) -> Error {
     }
 }
 
+/// An application write advances timestamps; writing back an existing dirty
+/// page must not undo a timestamp already published by an earlier flush.
+#[derive(Clone, Copy)]
+pub(super) enum Placement {
+    Write(super::WritePosition),
+    Page(u64),
+}
+
+impl Placement {
+    pub(super) async fn stage(
+        self,
+        tx: &mut Transaction,
+        id: InodeId,
+        bytes: std::borrow::Cow<'_, [u8]>,
+    ) -> std::result::Result<usize, WriteError> {
+        match self {
+            Self::Write(position) => Mount::place(tx, id, position, bytes).await,
+            Self::Page(offset) => tx.writeback_page(id, offset, bytes).await,
+        }
+    }
+}
+
 impl Mount {
+    /// Stages pages placed and timestamped by a host file cache. Unlike an
+    /// ordinary write, this preserves the latest inode times, including across
+    /// an intervening publication. Pair with [`Self::set_writeback_times`].
+    ///
+    /// # Errors
+    /// See [`Self::write_buffered_owned`]. An offset never qualifies as an
+    /// explicit append on a protected file.
+    pub async fn writeback_page_owned(
+        &self,
+        id: InodeId,
+        offset: u64,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<usize, WriteError> {
+        self.buffer(id, Placement::Page(offset), std::borrow::Cow::Owned(bytes))
+            .await
+    }
+
     /// Records kernel-owned modification and change times for a regular file.
     /// The host may deliver dirty pages before or after this update. The last
     /// timestamps supplied in the batch take precedence over publication time.

@@ -861,6 +861,26 @@ impl Transaction {
         self.stage(id, offset..end, Change::Append(bytes)).await
     }
 
+    /// A page can arrive long after the metadata change that dirtied it.
+    /// Preserve a newer change time (for instance from a rename), not an old
+    /// cached timestamp indexed only by handle.
+    pub(crate) async fn writeback_page(
+        &mut self,
+        id: InodeId,
+        offset: u64,
+        bytes: Cow<'_, [u8]>,
+    ) -> Result<usize> {
+        let number = self.number(id)?;
+        self.writable_file(id)?;
+        let inode = self.catalog.inode(number)?;
+        let len = bytes.len();
+        self.write_input(id, offset, bytes).await?;
+        if let Some(edit) = self.edits.get_mut(&number) {
+            edit.writeback.get_or_insert((inode.mtime, inode.ctime));
+        }
+        Ok(len)
+    }
+
     /// Stages a borrowed or transferred payload with the same size and verification limits.
     pub(crate) async fn write_input(
         &mut self,
