@@ -259,8 +259,16 @@ candidate against its checksum. A failed multi-sector batch falls back to
 individual sectors. The same validation applies to every reconstructed block.
 No retry changes a device. A [scrub](TRANSACTIONS.md#scrub-and-repair)
 checks every direct copy and P/Q equation covering a live metadata or
-checksummed data sector. Ordinary reads do not perform a scrub. Missing-member
-assembly is unsupported.
+checksummed data sector. Ordinary reads do not perform a scrub.
+
+An explicit degraded read first obtains the missing device records through
+surviving SYSTEM stripes. This provisional walk can defer a stripe identity
+check only for a device it cannot access. It validates distinct IDs, UUIDs,
+geometry and aggregate size, discards the temporary store and repeats the
+normal bootstrap against the complete device index. Every mapping must have
+sufficient coverage before namespace lookup. Missing devices never acquire a
+lease; reads retry a mirror or reconstruct checksummed data. Writable open,
+scrub and repair always require every device.
 
 ## Offline transactions
 

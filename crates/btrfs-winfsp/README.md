@@ -4,7 +4,9 @@
 read-only by default on Windows. Omit the ID for the default subvolume or
 supply a numeric ID such as `5` for the top-level tree. Repeat `--member PATH`
 for each additional member. Use disposable images or read-only virtual disks.
-Keep every member unchanged until unmount.
+Keep every member unchanged until unmount. Use `--degraded` only for
+[read-only inspection](../../docs/BRINGUP.md#opening-a-volume) when redundant
+stripes cover every missing member. An absent device may hold newer data.
 
 In read-only mode the path backend accepts regular files, explicit
 `\\.\PhysicalDriveN` devices, volumes (`\\.\X:` or `\\?\Volume{GUID}`), and

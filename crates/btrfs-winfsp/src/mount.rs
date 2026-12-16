@@ -96,6 +96,9 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .map(Mappings::load)
         .transpose()?;
     let mut options = OpenOptions::new();
+    if args.degraded {
+        options = options.degraded();
+    }
     if args.ignore_log {
         options = options.ignore_log();
     }
@@ -118,6 +121,10 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         runtime
             .block_on(options.open_paths(members))
             .inspect(|view| {
+                if view.missing_devices().len()!=0 {
+                    let missing: Vec<_> = view.missing_devices().collect();
+                    eprintln!("btrfs-winfsp: degraded read-only mount; missing devices {missing:?} may contain newer data");
+                }
                 if view.has_pending_log() {
                     eprintln!("btrfs-winfsp: ignoring pending tree log; recent changes, including fsynced data, may be missing");
                 }

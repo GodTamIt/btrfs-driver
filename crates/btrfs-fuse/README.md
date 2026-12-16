@@ -6,6 +6,10 @@ ID such as `5` for the top-level tree. Supply each additional member with
 `--member PATH`. Linux accepts regular files and block devices, including
 partitions, and requires `/proc/self/fd`. The command runs in the foreground
 until unmount.
+Use `--degraded` only for [read-only inspection](../../docs/BRINGUP.md#opening-a-volume)
+with sufficient surviving stripes in every chunk. Missing devices may contain
+newer committed data. This option conflicts with `--write`.
+
 Use an empty mountpoint owned by the mounting user. Keep all members off
 other mounts and do not modify them externally. Read-only mounts retain the
 kernel page cache across closes. Writable mounts bypass that cache unless

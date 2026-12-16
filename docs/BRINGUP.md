@@ -15,10 +15,19 @@ edits and repair never bypass a pending log.
 
 - On each member, at least one superblock must match its physical location and pass
   CRC32C, xxHash64, SHA-256, or BLAKE2b-256 verification. Valid copies of the
-  same generation must agree.
+  same generation must agree on committed fields. A log pointer on any
+  copy of that generation triggers the pending-log policy.
 - Supply each member once, in any order. Filesystem UUID, generation, roots,
   capacity, geometry, and bootstrap mappings must agree. Device IDs and UUIDs
-  must be distinct. Missing members prevent opening even on a mirrored array.
+  must be distinct. Only an explicit degraded read can omit devices.
+- `OpenOptions::degraded()`, FUSE and WinFsp `--degraded`, and FSKit `-D`
+  accept up to 4,096 absent members for read-only inspection. Supply all
+  surviving members; a path you supply must open successfully. Every chunk,
+  including SYSTEM and unused groups, must have one survivor per mirrored
+  column or enough parity for every missing stripe. A missing SINGLE or
+  RAID0 stripe prevents assembly. `Volume::missing_devices()` lists the
+  missing IDs. **An absent member may have a newer committed generation or
+  tree log.** This mode cannot authorize a repair, write or rebuild.
 - With `METADATA_UUID`, tree headers and device records must match the
   separate metadata UUID on every member. `Volume::uuid` still returns the
   public filesystem UUID. Writes preserve both identities.

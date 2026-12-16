@@ -229,6 +229,9 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
                 if request.writable && requiredOptions.contains(.readOnly) { throw POSIXError(.EROFS) }
                 let mount = try Reader(device, ranges: ranges, request: request)
                 guard mount.uuid == uuid, mount.root == root else { throw POSIXError(.EIO) }
+                if mount.degraded {
+                    NSLog("btrfs: degraded read-only mount; absent devices may contain newer data")
+                }
                 if mount.pendingLog {
                     NSLog("btrfs: ignoring pending tree log; recent changes, including fsynced data, may be missing")
                 }

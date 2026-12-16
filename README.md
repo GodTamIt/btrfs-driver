@@ -96,8 +96,11 @@ require the whole filesystem to fit these limits.
 | RAID5                   | ✅    | 🟡    | Reconstruct one bad stripe with P. Write only complete, previously free rows.                     |
 | RAID6                   | ✅    | 🟡    | Recover despite a second bad stripe. Write P/Q only in complete free rows, up to 255 data stripes. |
 
-**All members are required at open.** FUSE and the Rust API can append a
-chunk with the existing profile and stripe placement. [Write requirements](docs/TRANSACTIONS.md#eligibility-and-limits)
+**All members are required by default and for every write.** For [degraded
+read-only inspection](docs/BRINGUP.md#opening-a-volume), use
+`OpenOptions::degraded()`, FUSE or WinFsp `--degraded`, or FSKit `-D` on
+a single surviving member. Missing devices can contain newer changes.
+The writer can append chunks with the existing profile and stripe placement. [Write requirements](docs/TRANSACTIONS.md#eligibility-and-limits)
 apply to every profile. [Interrupted publication](docs/TRANSACTIONS.md#interrupted-publication)
 can leave the set unusable.
 The driver checks each candidate against
@@ -106,7 +109,7 @@ the requested range to fit one stripe unit; failed multi-sector data reads
 retry by sector. `Volume::recovered_reads()` counts verified mirror and parity
 recoveries. Reconstruction does not repair the device. [Explicit data and parity
 repair](docs/TRANSACTIONS.md#scrub-and-repair) is offline only.
-There is no degraded assembly, rebuild, device add/remove/replace or
+There is no degraded write, rebuild, device add/remove/replace or
 hotplug. System, metadata and data chunks can use different profiles. See [array fixtures](docs/ARRAY_FIXTURES.md).
 
 ### Filesystem operations and formats

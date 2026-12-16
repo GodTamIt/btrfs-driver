@@ -28,13 +28,14 @@ typedef struct {
     const void *_Nullable label;
     size_t label_len;
     bool pending_log; // True only when opening the committed view omitted a log.
+    bool degraded; // True only when the filesystem lacks devices.
 } BtrfsInfo;
 
 // Zero selects the default subvolume. Only read-only opens can ignore a log;
 // only writable opens can defer file data publication until sync.
 typedef struct {
     uint64_t subvolume;
-    bool ignore_log, buffered;
+    bool ignore_log, buffered, degraded;
 } BtrfsOptions;
 
 typedef enum { BTRFS_FILE, BTRFS_DIRECTORY, BTRFS_SYMLINK } BtrfsKind;

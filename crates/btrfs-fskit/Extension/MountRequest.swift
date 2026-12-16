@@ -9,11 +9,12 @@ struct MountRequest {
     private var deferWrites: Bool?
     var buffered: Bool { writable && deferWrites != false }
     private(set) var ignoreLog = false
+    private(set) var degraded = false
     private var readOnly = false
     private var unsupported = false
 
     // Probing identifies a container. Never merge this choice into a mount.
-    static let probe = MountRequest(ignoreLog: true)
+    static let probe = MountRequest(ignoreLog: true, degraded: true)
 
     func applying(_ options: [String], final: Bool = false) throws -> Self {
         var request = self
@@ -51,6 +52,7 @@ struct MountRequest {
             for flag in flags.split(separator: ",", omittingEmptySubsequences: false) {
                 switch flag {
                 case "-W": request.writable = true
+                case "-D", "degraded", "--degraded": request.degraded = true
                 case "-B", "--buffered":
                     guard request.deferWrites != false else { throw Failure.invalid }
                     request.deferWrites = true
@@ -87,7 +89,8 @@ struct MountRequest {
         }
         if request.writable {
             guard !request.readOnly else { throw Failure.readOnly }
-            guard !request.ignoreLog, !request.unsupported, (request.policy ?? "permissive") == "permissive" else {
+            guard !request.ignoreLog, !request.degraded, !request.unsupported,
+                  (request.policy ?? "permissive") == "permissive" else {
                 throw Failure.unsupported
             }
         } else if final && request.deferWrites != nil {

@@ -18,6 +18,9 @@ struct Args {
     /// Read the last committed roots, even if recent fsynced changes are missing.
     #[arg(long, conflicts_with = "write")]
     ignore_log: bool,
+    /// Read a redundant array with missing members. Absent devices may contain newer data.
+    #[arg(long, conflicts_with = "write")]
+    degraded: bool,
     /// Supply another member of the same filesystem. Repeat for each member.
     #[arg(long)]
     member: Vec<std::path::PathBuf>,

@@ -480,6 +480,7 @@ struct Info {
     label: *const u8,
     label_len: usize,
     pending_log: bool,
+    degraded: bool,
 }
 
 #[repr(C)]
@@ -488,11 +489,12 @@ struct Options {
     subvolume: u64,
     ignore_log: bool,
     buffered: bool,
+    degraded: bool,
 }
 
 impl Options {
     fn apply(&self, mut options: OpenOptions, writable: bool) -> Result<OpenOptions, Status> {
-        if (self.buffered && !writable) || (self.ignore_log && writable) {
+        if (self.buffered && !writable) || ((self.ignore_log || self.degraded) && writable) {
             return Err(Status::InvalidOption);
         }
         if self.subvolume != 0 {
@@ -500,6 +502,9 @@ impl Options {
         }
         if self.ignore_log {
             options = options.ignore_log();
+        }
+        if self.degraded {
+            options = options.degraded();
         }
         Ok(options)
     }
@@ -799,10 +804,11 @@ fn install(
     buffered: bool,
     out: &mut Info,
 ) -> Status {
-    let (data, pending_log) = match block_on(volume.pin()).and_then(|view| {
+    let (data, pending_log, degraded) = match block_on(volume.pin()).and_then(|view| {
         Ok((
             ranges.select(view.dedicated_data_ranges())?,
             view.has_pending_log(),
+            view.missing_devices().len() != 0,
         ))
     }) {
         Ok(info) => info,
@@ -822,6 +828,7 @@ fn install(
         label: volume.label().as_ptr(),
         label_len: volume.label().len(),
         pending_log,
+        degraded,
         handle: Box::into_raw(session),
     };
     Status::Ok

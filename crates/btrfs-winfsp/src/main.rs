@@ -30,6 +30,9 @@ struct Args {
     /// Read the last committed roots, even if recent fsynced changes are missing.
     #[arg(long, conflicts_with = "write")]
     ignore_log: bool,
+    /// Read a redundant array with missing members. Absent devices may contain newer data.
+    #[arg(long, conflicts_with = "write")]
+    degraded: bool,
     /// Modify the selected root on exclusive member images or one lockable volume.
     #[arg(long, conflicts_with_all = ["act_as", "identity_map"])]
     write: bool,

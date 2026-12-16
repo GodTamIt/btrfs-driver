@@ -57,6 +57,12 @@ and entitlement separately from those of the app.
 
 ## Selecting a view
 
+The extension accepts one resource. `-D` (`degraded`) permits read-only
+inspection of one surviving member if it alone covers every chunk, for
+example one side of a two-device RAID1. The extension warns if any members
+are absent. They may contain a newer generation. `-D` conflicts with `-W`.
+This is not a multi-resource array mount.
+
 With no selection the extension mounts the filesystem's default subvolume.
 To select a tree by its positive decimal ID, use `subvolid=N`, numeric
 `subvol=N` or the FSKit short option `-S=N`. The top-level ID is 5. For

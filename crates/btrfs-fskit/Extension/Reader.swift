@@ -178,6 +178,7 @@ final class Reader {
     private var closed = false
     let writable: Bool
     let pendingLog: Bool
+    let degraded: Bool
     let root: UInt64
     let totalBytes: UInt64
     let uuid: UUID
@@ -193,7 +194,7 @@ final class Reader {
         let device = Device(resource)
         var info = BtrfsInfo()
         var options = BtrfsOptions(subvolume: request.subvolume ?? 0, ignore_log: request.ignoreLog,
-                                   buffered: request.buffered)
+                                   buffered: request.buffered, degraded: request.degraded)
         let status: BtrfsStatus
         if request.writable {
             guard resource.isWritable else { throw POSIXError(.EROFS) }
@@ -222,6 +223,7 @@ final class Reader {
         self.handle = handle
         root = info.root
         pendingLog = info.pending_log
+        degraded = info.degraded
         totalBytes = info.total_bytes
         uuid = UUID(uuid: info.uuid)
         let bytes = UnsafeRawBufferPointer(start: info.label, count: info.label_len)
