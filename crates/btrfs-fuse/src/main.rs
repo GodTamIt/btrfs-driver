@@ -30,9 +30,12 @@ struct Args {
     /// Exclusively open all supplied members to edit files, names and attributes.
     #[arg(long, conflicts_with = "act_as")]
     write: bool,
-    /// Batch ordinary writes until sync, close, a read or a conflicting change.
+    /// Batch ordinary writes until sync, close or a conflicting change.
     #[arg(long, requires = "write")]
     buffered: bool,
+    /// Enable Linux page-cache writeback. Implies --buffered. Check fsync for delayed errors.
+    #[arg(long, requires = "write")]
+    writeback: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -58,6 +61,22 @@ mod tests {
     use clap::{Parser, error::ErrorKind};
 
     use super::Args;
+
+    #[test]
+    fn writeback_is_explicit_and_requires_a_writer() {
+        let args = ["btrfs-fuse", "image", "mnt"];
+        assert!(Args::try_parse_from(args.into_iter().chain(["--writeback"])).is_err());
+        let writer = args.into_iter().chain(["--write"]);
+        assert!(!Args::try_parse_from(writer.clone()).unwrap().writeback);
+        assert!(
+            Args::try_parse_from(writer.clone().chain(["--buffered", "--writeback"]))
+                .unwrap()
+                .writeback
+        );
+        assert!(
+            Args::try_parse_from(writer.chain(["--writeback", "--act-as", "uid=1,gid=1"])).is_err()
+        );
+    }
 
     #[test]
     fn write_accepts_explicit_members_without_mount_policy() {

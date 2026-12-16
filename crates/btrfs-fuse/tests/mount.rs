@@ -11,7 +11,7 @@ use std::{
         fs::{FileExt, MetadataExt, symlink},
     },
     path::Path,
-    process::{Child, Command},
+    process::{Child, Command, ExitStatus},
     sync::Barrier,
     thread,
     time::{Duration, Instant},
@@ -30,7 +30,7 @@ struct Mount<'a> {
 }
 
 impl Mount<'_> {
-    fn unmount(mut self) {
+    fn unmount(mut self) -> ExitStatus {
         let status = Command::new("fusermount3")
             .arg("-u")
             .arg(self.path)
@@ -41,8 +41,7 @@ impl Mount<'_> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(status) = self.server.try_wait().unwrap() {
-                assert!(status.success(), "btrfs-fuse: {status}");
-                return;
+                return status;
             }
             assert!(
                 Instant::now() < deadline,
@@ -86,8 +85,18 @@ fn write_files_and_names_then_reopen() -> Result<()> {
 #[test]
 #[ignore = "requires btrfs-progs, /dev/fuse and fusermount3; modifies a private copy"]
 fn buffered_writes_roll_over_and_survive_flush_and_close() -> Result<()> {
+    check_buffering("--buffered")
+}
+
+#[test]
+#[ignore = "requires btrfs-progs, /dev/fuse and fusermount3; modifies a private copy"]
+fn writeback_survives_append_truncate_sync_and_close() -> Result<()> {
+    check_buffering("--writeback")
+}
+
+fn check_buffering(option: &str) -> Result<()> {
     write::test_mount(|image| {
-        with_options(image, ["--write", "--buffered"], |root| {
+        with_options(image, ["--write", option], |root| {
             write::check_mount(root)?;
             let file = File::create_new(root.join("bulk"))?;
             for i in 0..10 {
@@ -167,8 +176,15 @@ fn metadata_progresses_during_concurrent_direct_reads() -> Result<()> {
 #[ignore = "requires mkfs.btrfs, /dev/fuse and fusermount3"]
 fn open_alias_observes_range_changes_and_truncation() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    for options in [&["--write"][..], &["--write", "--buffered"]] {
-        let image = temp.path().join(format!("alias-{}.img", options.len()));
+    for (index, options) in [
+        &["--write"][..],
+        &["--write", "--buffered"],
+        &["--write", "--writeback"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let image = temp.path().join(format!("alias-{index}.img"));
         empty_image(&image)?;
         with_options(&image, options, |root| {
             let path = root.join("file");
@@ -213,6 +229,108 @@ fn open_alias_observes_range_changes_and_truncation() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+fn writeback_probe(action: &str) -> Command {
+    let mut probe = Command::new("python3");
+    probe.args(["-I", "-B", "-c", include_str!("writeback.py"), action]);
+    probe
+}
+
+#[test]
+#[ignore = "requires mkfs.btrfs, Python 3.8+, /dev/fuse and fusermount3"]
+fn writeback_mappings_share_pages_and_survive_remount() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let image = temp.path().join("mapping.img");
+    empty_image(&image)?;
+    with_options(&image, ["--write"], |root| {
+        fs::create_dir(root.join("work"))?;
+        Ok(())
+    })?;
+    with_options(
+        &image,
+        ["--write", "--writeback", "--permissions"],
+        |root| {
+            let status = writeback_probe("mapped").arg(root.join("work")).status()?;
+            assert!(status.success(), "shared mmap: {status}");
+            Ok(())
+        },
+    )?;
+    with_mount(&image, None, |root| {
+        let mut expected = [b'A'; 8192];
+        expected[..5].copy_from_slice(b"DIRTY");
+        expected[4094..4103].copy_from_slice(b"overwrite");
+        assert!(fs::read(root.join("work/copy"))? == expected);
+        expected[8190..].copy_from_slice(b"VM");
+        assert!(fs::read(root.join("work/alias"))? == expected);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires mkfs.btrfs, Python 3, /dev/fuse and fusermount3"]
+fn failed_writeback_reaches_sync_close_mutation_and_server_exit() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let image = temp.path().join("full.img");
+    empty_image(&image)?;
+    with_options(&image, ["--write"], |root| {
+        fs::write(root.join("file"), [1; 4096])?;
+        Ok(())
+    })?;
+    // RLIMIT_FSIZE also applies to stderr when the test log is a file.
+    let (diagnostic, stderr) = std::io::pipe()?;
+    let log = thread::spawn(move || std::io::read_to_string(diagnostic));
+    let mut server = writeback_probe("limit");
+    server.arg(env!("CARGO_BIN_EXE_btrfs-fuse")).stderr(stderr);
+    let status = with_server(server, &image, ["--write", "--writeback"], |root| {
+        let result = writeback_probe("failed").arg(root.join("file")).status()?;
+        assert!(result.success(), "delayed errors: {result}");
+        assert_eq!(
+            File::create_new(root.join("other"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EIO)
+        );
+        Ok(())
+    })?;
+    let diagnostic = log.join().unwrap()?;
+    assert_eq!(status.code(), Some(1), "{diagnostic}");
+    assert!(
+        diagnostic.contains("btrfs-fuse: final sync:"),
+        "{diagnostic}"
+    );
+    with_mount(&image, None, |root| {
+        assert!(fs::read(root.join("file"))? == [1; 4096]);
+        assert!(!root.join("other").try_exists()?);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires mkfs.btrfs, /dev/fuse and fusermount3"]
+fn writeback_refuses_unreliable_sparse_seeks_and_sync_inode_writes() -> Result<()> {
+    use rustix::fs::{IFlags, ioctl_setflags};
+    let temp = tempfile::tempdir()?;
+    let image = temp.path().join("sync.img");
+    empty_image(&image)?;
+    with_options(&image, ["--write"], |root| {
+        let file = File::create_new(root.join("sync"))?;
+        file.write_all_at(b"preserve", 0)?;
+        ioctl_setflags(&file, IFlags::SYNC)?;
+        Ok(())
+    })?;
+    with_options(&image, ["--write", "--writeback"], |root| {
+        let path = root.join("sync");
+        assert!(File::create(&path).is_err());
+        assert_eq!(fs::read(path)?, b"preserve");
+        let file = File::create_new(root.join("sparse"))?;
+        file.write_all_at(b"dirty", 8192)?;
+        for whence in [SeekFrom::Data(0), SeekFrom::Hole(0)] {
+            assert_eq!(seek(&file, whence), Err(rustix::io::Errno::OPNOTSUPP));
+        }
+        assert!(ioctl_setflags(&file, IFlags::SYNC).is_err());
+        Ok(())
+    })
 }
 
 fn edit_and_remount(image: &Path) -> Result<()> {
@@ -789,17 +907,24 @@ fn with_options(
     options: impl IntoIterator<Item = impl AsRef<OsStr>>,
     verify: impl FnOnce(&Path) -> Result<()> + Send + 'static,
 ) -> Result<()> {
+    let server = Command::new(env!("CARGO_BIN_EXE_btrfs-fuse"));
+    let status = with_server(server, image, options, verify)?;
+    assert!(status.success(), "btrfs-fuse: {status}");
+    Ok(())
+}
+
+fn with_server(
+    mut server: Command,
+    image: &Path,
+    options: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    verify: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+) -> Result<ExitStatus> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().to_owned();
     let original_device = path.metadata()?.dev();
     let mut mount = Mount {
         path: &path,
-        server: Command::new(env!("CARGO_BIN_EXE_btrfs-fuse"))
-            .arg(image)
-            .arg(&path)
-            .args(options)
-            .spawn()
-            .unwrap(),
+        server: server.arg(image).arg(&path).args(options).spawn()?,
         unmounted: false,
     };
     // Even stat can block on a broken FUSE server. Keep the watchdog outside the mount.
@@ -822,8 +947,8 @@ fn with_options(
         thread::sleep(POLL);
     }
     let result = checks.join().unwrap();
-    mount.unmount();
+    let status = mount.unmount();
     assert_eq!(path.metadata()?.dev(), original_device);
     temp.close()?;
-    result
+    result.map(|()| status)
 }

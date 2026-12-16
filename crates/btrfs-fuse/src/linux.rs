@@ -1,5 +1,6 @@
 mod ioctl;
 mod reads;
+mod writes;
 
 use std::{
     collections::HashMap,
@@ -12,7 +13,7 @@ use std::{
 
 use btrfs_driver::{
     AclKind, CompressionProperty, Entry, Error, InodeId, Kind, Metadata, Mount, OpenOptions,
-    SeekKind, SetAttributes, Timestamp, WriteError, WritePosition, XattrMode,
+    SeekKind, SetAttributes, Timestamp, WriteError, XattrMode,
     priority::{self, Priority},
 };
 use fuser::{
@@ -27,6 +28,7 @@ use tokio::{
     runtime::{Handle, Runtime},
     sync::{OnceCell, OwnedSemaphorePermit, Semaphore},
 };
+use writes::Writes;
 
 const MAX_TRANSFER: u32 = 1 << 20;
 const MAX_TRANSFERS: u32 = 16;
@@ -65,9 +67,10 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let volume = Arc::new(volume);
     let reads = Arc::new(ReadQueue::new(slots.clone()));
     let admission = runtime.spawn(Read::dispatch(reads.clone(), volume.clone()));
+    let writes = Writes::new(args.buffered, args.writeback);
     let filesystem = Image {
         permissions: args.permissions,
-        buffered: args.buffered,
+        writes: writes.clone(),
         volume: volume.clone(),
         runtime: runtime.handle().clone(),
         slots: slots.clone(),
@@ -101,7 +104,7 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let admitted = runtime.block_on(admission);
     let _drained = runtime.block_on(slots.acquire_many(MAX_TRANSFERS));
     runtime
-        .block_on(volume.sync())
+        .block_on(writes.sync(&volume))
         .map_err(|e| format!("final sync: {e}"))?;
     admitted.map_err(|e| format!("read admission: {e}"))?;
     result.map_err(|e| format!("{}: {e}", mountpoint.display()))
@@ -109,7 +112,7 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
 
 struct Image {
     permissions: bool,
-    buffered: bool,
+    writes: Writes,
     volume: Arc<Mount>,
     runtime: Handle,
     slots: Arc<Semaphore>,
@@ -202,7 +205,7 @@ impl Image {
     }
 
     fn sync(&self, req: &Request, reply: ReplyEmpty) {
-        match self.wait(req, self.volume.sync()) {
+        match self.wait(req, self.writes.sync(&self.volume)) {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(write_errno(error)),
         }
@@ -225,14 +228,21 @@ impl Image {
         }
     }
 
+    fn mutation(&self) -> Result<writes::Mutation<'_>, Errno> {
+        if !self.volume.is_writable() {
+            return Err(Errno::EROFS);
+        }
+        self.runtime
+            .block_on(self.writes.enter())
+            .map_err(write_errno)
+    }
+
     fn namespace<T>(
         &self,
         req: &Request,
         operation: impl Future<Output = Result<T, Errno>>,
     ) -> Result<T, Errno> {
-        if !self.volume.is_writable() {
-            return Err(Errno::EROFS);
-        }
+        let _guard = self.mutation()?;
         self.wait(req, operation)
     }
 
@@ -402,8 +412,18 @@ impl Filesystem for Image {
                 .map_err(|_| {
                     std::io::Error::other("FUSE cannot forward unmasked creation modes")
                 })?;
-            // Older kernels send a separate size change before open instead.
-            let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
+            if self.writes.writeback() {
+                // Check the inode policy before an O_TRUNC can discard data.
+                config
+                    .add_capabilities(
+                        InitFlags::FUSE_WRITEBACK_CACHE | InitFlags::FUSE_ATOMIC_O_TRUNC,
+                    )
+                    .map_err(|_| {
+                        std::io::Error::other("FUSE needs writeback caching and atomic truncation")
+                    })?;
+            } else {
+                let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
+            }
         }
         Ok(())
     }
@@ -461,10 +481,11 @@ impl Filesystem for Image {
         kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        if !self.volume.is_writable() {
-            return reply.error(Errno::EROFS);
-        }
-        if ctime.is_some()
+        let _guard = match self.mutation() {
+            Ok(guard) => guard,
+            Err(error) => return reply.error(error),
+        };
+        if (ctime.is_some() && !self.writes.writeback())
             || crtime.is_some()
             || chgtime.is_some()
             || bkuptime.is_some()
@@ -483,12 +504,30 @@ impl Filesystem for Image {
                 size,
                 accessed: atime.map(|time| timestamp(time, now)).transpose()?,
                 modified: mtime.map(|time| timestamp(time, now)).transpose()?,
+                changed: ctime
+                    .map(|time| timestamp(TimeOrNow::SpecificTime(time), now))
+                    .transpose()?,
                 ..SetAttributes::default()
             };
-            self.volume
-                .set_attributes(id, attrs)
-                .await
-                .map_err(write_errno)?;
+            if self.writes.writeback()
+                && let (Some(modified), Some(changed)) = (attrs.modified, attrs.changed)
+                && attrs.mode.is_none()
+                && attrs.uid.is_none()
+                && attrs.gid.is_none()
+                && attrs.size.is_none()
+                && attrs.accessed.is_none()
+                && self.volume.metadata(id).await.map_err(errno)?.kind == Kind::File
+            {
+                self.volume
+                    .set_writeback_times(id, modified, changed)
+                    .await
+                    .map_err(write_errno)?;
+            } else {
+                self.volume
+                    .set_attributes(id, attrs)
+                    .await
+                    .map_err(write_errno)?;
+            }
             self.attributes(id).await
         });
         match result {
@@ -612,7 +651,7 @@ impl Filesystem for Image {
                 &attr.attr,
                 Generation(0),
                 FileHandle(0),
-                FopenFlags::FOPEN_DIRECT_IO,
+                self.writes.open_flags(),
             ),
             Err(error) => reply.error(error),
         }
@@ -779,9 +818,10 @@ impl Filesystem for Image {
         position: u32,
         reply: ReplyEmpty,
     ) {
-        if !self.volume.is_writable() {
-            return reply.error(Errno::EROFS);
-        }
+        let _guard = match self.mutation() {
+            Ok(guard) => guard,
+            Err(error) => return reply.error(error),
+        };
         if position != 0 {
             return reply.error(Errno::EOPNOTSUPP);
         }
@@ -810,9 +850,10 @@ impl Filesystem for Image {
     }
 
     fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        if !self.volume.is_writable() {
-            return reply.error(Errno::EROFS);
-        }
+        let _guard = match self.mutation() {
+            Ok(guard) => guard,
+            Err(error) => return reply.error(error),
+        };
         let id = self.inode(ino);
         let result = if name.as_bytes() == AclKind::Access.name() {
             self.wait(
@@ -862,6 +903,8 @@ impl Filesystem for Image {
         let id = self.inode(ino);
         let result = self
             .wait(req, async {
+                // Pinning a committed view can publish a pending batch.
+                let _guard = self.writes.enter().await.map_err(|_| Error::Io)?;
                 let view = self.volume.pin().await?;
                 let mut names = view.list_xattrs(id).await?;
                 if view.compression_property(id).await?.is_some() {
@@ -893,7 +936,15 @@ impl Filesystem for Image {
             self.namespace(req, async {
                 let mask = open_access(flags, true)?;
                 if mask.contains(AccessFlags::W_OK) {
-                    if flags.0 & libc::O_APPEND != 0 && flags.0 & libc::O_TRUNC == 0 {
+                    if self.writes.writeback() {
+                        // Writeback can rewrite the start of the last page even
+                        // for an append. Require permission to overwrite it.
+                        self.volume.check_write(id).await.map_err(write_errno)?;
+                        let meta = self.volume.metadata(id).await.map_err(errno)?;
+                        if meta.flags.contains(btrfs_driver::FileFlags::SYNC) {
+                            return Err(Errno::EOPNOTSUPP);
+                        }
+                    } else if flags.0 & libc::O_APPEND != 0 && flags.0 & libc::O_TRUNC == 0 {
                         self.volume.check_append(id).await.map_err(write_errno)?;
                     } else {
                         self.volume.check_write(id).await.map_err(write_errno)?;
@@ -915,9 +966,7 @@ impl Filesystem for Image {
         };
         match result {
             Err(error) => reply.error(error),
-            // Even a read-only alias could serve staged bytes from the page
-            // cache after a failed flush has fenced the mount.
-            Ok(()) if writable => reply.opened(FileHandle(0), FopenFlags::FOPEN_DIRECT_IO),
+            Ok(()) if writable => reply.opened(FileHandle(0), self.writes.open_flags()),
             Ok(()) => reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE),
         }
     }
@@ -935,12 +984,9 @@ impl Filesystem for Image {
         if !self.volume.is_writable() {
             return reply.ok();
         }
-        let result = self.namespace(req, async {
-            self.volume
-                .release_file(self.inode(ino))
-                .await
-                .map_err(write_errno)
-        });
+        let result = self
+            .wait(req, self.writes.release(&self.volume, self.inode(ino)))
+            .map_err(write_errno);
         reply_empty(reply, result);
     }
 
@@ -999,17 +1045,12 @@ impl Filesystem for Image {
         if !self.volume.is_writable() {
             return reply.error(Errno::EROFS);
         }
-        if data.len() > MAX_TRANSFER as usize || write_flags.contains(WriteFlags::FUSE_WRITE_CACHE)
-        {
+        if data.len() > MAX_TRANSFER as usize {
             return reply.error(Errno::EIO);
         }
-        if !matches!(flags.0 & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR) {
-            return reply.error(Errno::EBADF);
-        }
-        let position = if flags.0 & libc::O_APPEND != 0 {
-            WritePosition::Append
-        } else {
-            WritePosition::Offset(offset)
+        let position = match self.writes.position(offset, flags, write_flags) {
+            Ok(position) => position,
+            Err(error) => return reply.error(error),
         };
         let Some((priority, slot)) = self.reserve_write(req) else {
             return reply.error(Errno::EIO);
@@ -1017,15 +1058,12 @@ impl Filesystem for Image {
         let id = self.inode(ino);
         let volume = self.volume.clone();
         let bytes = data.to_vec();
-        let buffered =
-            self.buffered && flags.0 & (libc::O_SYNC | libc::O_DSYNC | libc::O_DIRECT) == 0;
+        let writes = self.writes.clone();
         self.runtime.spawn(priority::scope(priority, async move {
             let _slot = slot;
-            let result = if buffered {
-                volume.write_buffered_owned(id, position, bytes).await
-            } else {
-                volume.write_owned(id, position, bytes).await
-            };
+            let result = writes
+                .write(&volume, id, position, bytes, flags, write_flags)
+                .await;
             match result {
                 Ok(n) => reply.written(n as u32),
                 Err(error) => reply.error(write_errno(error)),
@@ -1046,9 +1084,10 @@ impl Filesystem for Image {
         flags: CopyFileRangeFlags,
         reply: ReplyWrite,
     ) {
-        if !self.volume.is_writable() {
-            return reply.error(Errno::EROFS);
-        }
+        let _guard = match self.mutation() {
+            Ok(guard) => guard,
+            Err(error) => return reply.error(error),
+        };
         if !flags.is_empty() {
             return reply.error(Errno::EINVAL);
         }
@@ -1074,6 +1113,11 @@ impl Filesystem for Image {
         whence: i32,
         reply: ReplyLseek,
     ) {
+        // Linux can ask before sending dirty pages. Reporting a hole here
+        // could make a sparse copy silently skip the application's data.
+        if self.writes.writeback() {
+            return reply.error(Errno::EOPNOTSUPP);
+        }
         let kind = match whence {
             libc::SEEK_DATA => SeekKind::Data,
             libc::SEEK_HOLE => SeekKind::Hole,
@@ -1102,9 +1146,10 @@ impl Filesystem for Image {
         mode: i32,
         reply: ReplyEmpty,
     ) {
-        if !self.volume.is_writable() {
-            return reply.error(Errno::EROFS);
-        }
+        let _guard = match self.mutation() {
+            Ok(guard) => guard,
+            Err(error) => return reply.error(error),
+        };
         let id = self.inode(ino);
         let result = match mode {
             0 | libc::FALLOC_FL_KEEP_SIZE => {

@@ -7,9 +7,9 @@ ID such as `5` for the top-level tree. Supply each additional member with
 partitions, and requires `/proc/self/fd`. The command runs in the foreground
 until unmount.
 Use an empty mountpoint owned by the mounting user. Keep all members off
-other mounts and do not modify them externally. Read-only opens retain the
-kernel page cache across closes. Writable mounts bypass that cache even for
-read-only handles so a commit through another name is immediately visible.
+other mounts and do not modify them externally. Read-only mounts retain the
+kernel page cache across closes. Writable mounts bypass that cache unless
+[writeback](#kernel-writeback) is enabled.
 
 The mount uses `noexec`, `nosuid`, and `nodev`. Only the mounting user has
 access. The default policy does not check Unix permissions. Use `--permissions`
@@ -33,8 +33,9 @@ serves `user.*` attributes, `btrfs.compression` and raw `system.posix_acl_access
 Access, modification, and change times retain nanosecond precision. Creation
 time is available through `statx` when the inode records it and the kernel
 supports FUSE `statx`. Block counts reflect the inode's allocated bytes.
-`SEEK_DATA` and `SEEK_HOLE` distinguish written sectors from holes and
-unwritten reservations. A seek at or beyond EOF returns `ENXIO`.
+Except with `--writeback`, `SEEK_DATA` and `SEEK_HOLE` distinguish written
+sectors from holes and unwritten reservations. A seek at or beyond EOF
+returns `ENXIO`.
 Read-only mounts report zero available space. Writable mounts report [free
 data space](../../docs/TRANSACTIONS.md#mounted-writes) in existing chunks.
 
@@ -130,14 +131,10 @@ regular file remains readable and writable until final release. Removing
 or replacing an open directory returns `EBUSY`. A directory
 stream retains the names and types from its first read.
 
-All file handles use FUSE direct I/O and attributes expire immediately.
-Shared writable mappings are unavailable. Even without kernel write-back
-caching, a shared mapping could dirty a page visible through another hard
-link before the driver can check or publish the write. Caching only read-only
-handles could still expose staged bytes after a failed flush disables I/O.
-
-By default each successful mutation is durable before the reply. A single
-system call can span several FUSE requests. `fsync`, `fdatasync` and flush
+By default all file handles use FUSE direct I/O, shared writable mappings
+are unavailable and attributes expire immediately. Each successful mutation
+is durable before the reply. A single system call can span several FUSE
+requests. `fsync`, `fdatasync` and flush
 report synchronization errors. After an I/O error, unmount and inspect the
 image before retrying; a failed publication can already be visible.
 
@@ -154,10 +151,39 @@ An exhausted staging budget triggers a flush and one retry. `O_SYNC`,
 A failed buffered flush disables further mount I/O; unmount and inspect a
 copy rather than retrying a possibly committed append.
 
+### Kernel writeback
+
+`--write --writeback` enables Linux page-cache reads, writes and shared
+writable mappings. It implies `--buffered`. The mount fails if Linux cannot
+negotiate `FUSE_WRITEBACK_CACHE` and `FUSE_ATOMIC_O_TRUNC`. All hard links
+share the same cached inode. Linux places appends and coordinates page
+writeout and invalidation for truncation, range copies and hole punching.
+A partial-page write can require a read even on a write-only descriptor.
+
+A successful write can exist only in the kernel. **Check `fsync` or
+`fdatasync` on each file whose data must survive a crash.** For a shared
+mapping use `msync(MS_SYNC)` and check its result. Closing a descriptor does
+not prevent later changes through a live mapping. The server flushes data
+received from Linux on sync, flush, final file release and clean unmount.
+Neither a directory sync nor flushing another file forces Linux to send all
+dirty pages. Free space and allocated block counts can lag dirty writes.
+
+An error can surface after the original write, including on sync or close.
+A failed page write or buffered publication stops further mutations in the
+server and fails subsequent synchronization and final shutdown. Linux may
+still serve cached bytes or accept changes to cached pages. Do not use a
+successful read to infer persistence. Unmount and inspect a copy of the image.
+
+Use direct I/O mode instead for append-only or synchronous inodes. Writeback
+rejects writable opens of these files and setting the synchronous flag.
+`SEEK_DATA` and `SEEK_HOLE` return `EOPNOTSUPP` in writeback mode because
+Linux can request a sparse map before sending the dirty pages it covers.
+
 ## Mount tests
 
-The tests require `mkfs.btrfs` and `btrfs` from `btrfs-progs` and `setfacl`
-and `getfacl` from `acl`, plus `setfattr` and `getfattr` from `attr`. They
+The tests require `mkfs.btrfs` and `btrfs` from `btrfs-progs`, `setfacl`
+and `getfacl` from `acl`, `setfattr` and `getfattr` from `attr`, and Python
+3.8 or newer for shared mappings and injected writeback failures. They
 exercise both [shared images](../../docs/VALIDATION.md), metadata queries
 under concurrent reads, range changes through hard links, non-UTF-8 names
 and link targets, and Linux error codes. The write test modifies a private

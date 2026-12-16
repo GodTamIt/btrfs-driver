@@ -90,9 +90,7 @@ impl Image {
             return Ok(data);
         }
         if cmd == ioctl::FS_IOC_SETFSLABEL {
-            if !self.volume.is_writable() {
-                return Err(Errno::EROFS);
-            }
+            let _guard = self.mutation()?;
             // The request contains no proof of an administrative capability.
             if self.permissions {
                 return Err(Errno::EPERM);
@@ -134,13 +132,14 @@ impl Image {
         ]
         .contains(&cmd)
         {
-            if !self.volume.is_writable() {
-                return Err(Errno::EROFS);
-            }
+            let _guard = self.mutation()?;
             if output != 0 {
                 return Err(Errno::EINVAL);
             }
             let (mask, value) = decode(input, cmd == ioctl::FS_IOC_FSSETXATTR)?;
+            if self.writes.writeback() && value.contains(FileFlags::SYNC) {
+                return Err(Errno::EOPNOTSUPP);
+            }
             let owner = self.property_owner(req).map_err(write_errno)?;
             self.wait(req, self.volume.update_file_flags(id, mask, value, owner))
                 .map_err(write_errno)?;
