@@ -206,11 +206,11 @@ fn check_extension() -> Result<()> {
 }
 
 /// Mounts a verified private copy and releases it before returning to the reader.
-pub(super) fn with_mount(
+pub(super) fn with_mount<T>(
     image: &Path,
     access: Access,
-    check: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
+    check: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
     let image = image.canonicalize()?;
     let point = image.with_extension("mount");
     fs::create_dir(&point)?;

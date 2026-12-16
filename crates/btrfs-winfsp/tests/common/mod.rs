@@ -13,14 +13,14 @@ use btrfs_conformance::Result;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 /// Request a clean shutdown even when the client returns an error.
-pub(super) fn mount(
+pub(super) fn mount<T: Send + 'static>(
     mut command: Command,
     point: &Path,
-    edit: impl FnOnce(&Path) -> Result<()> + Send + 'static,
-) -> Result<()> {
+    edit: impl FnOnce(&Path) -> Result<T> + Send + 'static,
+) -> Result<T> {
     let mut server = command.stdin(Stdio::piped()).spawn()?;
     let root = point.to_owned();
-    let checks = thread::spawn(move || -> Result<()> {
+    let checks = thread::spawn(move || -> Result<T> {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if attached(&root) {

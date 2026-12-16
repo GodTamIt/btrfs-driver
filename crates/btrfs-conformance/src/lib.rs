@@ -3,6 +3,7 @@
 //! [`check_images`] verifies an image set without mounting it. [`test_mounts`]
 //! supplies private copies of the same images to a host-specific mount callback.
 //! [`write::test_mount`] checks edits after the adapter releases its image.
+//! [`workload::compare`] times file operations under two publication policies.
 //! [`check_compat`] checks a separate 16-image checksum and compression matrix.
 
 use std::{
@@ -17,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 mod compat;
 mod view;
+pub mod workload;
 pub mod write;
 
 pub use compat::check_compat;

@@ -60,6 +60,11 @@ jobs:
           rustc -Vv | Tee-Object -Append bench.log
           & target/release/examples/winfsp-bench.exe target/release/btrfs-winfsp.exe 2>&1 | Tee-Object -Append bench.log
           if ($LASTEXITCODE) { throw "WinFsp benchmark failed: $LASTEXITCODE" }
+      - name: Measure copies, page updates and document saves
+        shell: pwsh
+        run: |
+          cargo test --locked --release -p btrfs-winfsp --test workload -- --ignored --nocapture 2>&1 | Tee-Object -Append bench.log
+          if ($LASTEXITCODE) { throw "Application workload failed: $LASTEXITCODE" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
