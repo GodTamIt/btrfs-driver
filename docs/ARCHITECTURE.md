@@ -355,6 +355,9 @@ XOR and the Q stripe uses the same GF(256) coefficients as recovery. The
 physical rotation is applied after computing logical lanes. Publication
 therefore needs no read-modify-write cycle on live parity.
 
+The device pool runs placement, compression and block encoding off the
+caller's executor. Planning has no write target. Cancelling the wait before
+submission discards the result even if a worker finishes the computation.
 `Plan` owns all physical destinations and complete encoded bytes before any
 write starts. Regular data runs share immutable slices of the staged allocation,
 including striped fragments and every mirrored copy. Only the final run needs sector padding. FUSE

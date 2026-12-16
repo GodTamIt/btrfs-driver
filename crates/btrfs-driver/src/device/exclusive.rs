@@ -216,6 +216,15 @@ impl ExclusiveDevice {
         }
     }
 
+    /// Run CPU-bound placement and encoding off the calling executor. This
+    /// job has no write target: a cancelled planner can only discard its plan.
+    pub(crate) async fn prepare<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        self.pool.run(move |_| Ok(job())).await
+    }
+
     /// Dispatches a complete plan as one non-cancellable job. No device is
     /// unlocked between the first transfer and the last durability barrier.
     pub(crate) async fn publish<T: Send + 'static>(

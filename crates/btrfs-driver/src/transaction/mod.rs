@@ -955,19 +955,24 @@ impl Transaction {
         if !self.is_dirty() {
             return Ok((self.catalog.generation(), None));
         }
-        let staged = measure.then(|| {
-            self.edits
-                .values()
-                .flat_map(|edit| edit.runs.values())
-                .map(|run| run.len() as u64)
-                .sum()
-        });
-        let start = staged.map(|_| Instant::now());
-        let plan = self.catalog.plan(&self.base.data.store, self.edits)?;
-        let planning = start.map(|time| time.elapsed());
-        drop(self.base);
+        let worker = self.devices.values().next().ok_or(Error::NotFound)?;
+        let (plan, timing) = worker
+            .prepare(move || {
+                let timing = measure.then(|| {
+                    let staged = self
+                        .edits
+                        .values()
+                        .flat_map(|edit| edit.runs.values())
+                        .map(|run| run.len() as u64)
+                        .sum();
+                    (staged, Instant::now())
+                });
+                let plan = self.catalog.plan(&self.base.data.store, self.edits)?;
+                Ok::<_, WriteError>((plan, timing.map(|(bytes, start)| (bytes, start.elapsed()))))
+            })
+            .await??;
         ExclusiveDevice::publish(self.devices, move |target| {
-            let Some((staged_bytes, planning)) = staged.zip(planning) else {
+            let Some((staged_bytes, planning)) = timing else {
                 return plan.publish(target).map(|generation| (generation, None));
             };
             let mut stats = PublicationStats {
