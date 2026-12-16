@@ -106,6 +106,12 @@ fn edit_and_reopen(image: &Path) -> Result<()> {
 
     runtime.block_on(async {
         let volume = Volume::open_image(image).await?;
+        let initial = volume.lookup(volume.root(), b"initial").await?;
+        assert_eq!(
+            volume.get_xattr(initial, b"user.seed").await?.as_deref(),
+            Some(b"x\0y".as_slice())
+        );
+        assert_eq!(volume.read_bytes(initial, 0, 8192).await?[..], [0x33; 4096]);
         let journal = volume.lookup(volume.root(), b"journal").await?;
         assert_eq!(&volume.read_bytes(journal, 0, 16).await?[..], b"base-added");
         assert_eq!(volume.metadata(journal).await?.flags, FileFlags::APPEND);
@@ -242,6 +248,7 @@ fn edit(root: &Path) -> Result<()> {
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
         .open(root)?;
+    create_reserved(&directory)?;
     assert_ne!(next_entry(&directory, true)?.0, "zero");
 
     #[repr(align(4096))]
@@ -482,6 +489,108 @@ fn edit_metadata(path: &Path, alias: &Path) -> Result<()> {
     let mixed = b"\x10\0\0\0\0\x06\0\0user.A\0\0\0\0\0\0\0\x0c\x03\0user.Fixture\0\0\xff\x01";
     assert_eq!(set_ea(&writer, mixed), STATUS_SUCCESS);
     check_eas(&reader, &[(b"user.fixture", b"\0\xff\x01")]);
+    Ok(())
+}
+
+/// Exercise the original NT create, not separate create, set-EA and resize calls.
+fn create_reserved(directory: &fs::File) -> Result<()> {
+    use std::os::windows::io::FromRawHandle;
+
+    use windows::{
+        Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+            },
+        },
+        Win32::{
+            Foundation::UNICODE_STRING,
+            Storage::FileSystem::{
+                FILE_ALLOCATION_INFO, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+                FILE_SHARE_READ, FILE_STANDARD_INFO, FileAllocationInfo, FileStandardInfo,
+                GetFileInformationByHandleEx,
+            },
+        },
+        core::PWSTR,
+    };
+    let mut name: Vec<_> = "initial".encode_utf16().collect();
+    let len = (name.len() * 2) as u16;
+    let name = UNICODE_STRING {
+        Length: len,
+        MaximumLength: len,
+        Buffer: PWSTR(name.as_mut_ptr()),
+    };
+    let object = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: HANDLE(directory.as_raw_handle()),
+        ObjectName: &name,
+        ..Default::default()
+    };
+    #[repr(align(4))]
+    struct Ea([u8; 21]);
+    let ea = Ea(*b"\0\0\0\0\0\x09\x03\0user.seed\0x\0y");
+    let mut handle = HANDLE::default();
+    // SAFETY: The relative UTF-16 name, root handle, allocation size and
+    // aligned EA record live until this synchronous create returns.
+    #[allow(unsafe_code)]
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            &object,
+            &mut IO_STATUS_BLOCK::default(),
+            Some(&16384),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            Some(ea.0.as_ptr().cast()),
+            ea.0.len() as u32,
+        )
+    };
+    assert_eq!(status, STATUS_SUCCESS);
+    // SAFETY: NtCreateFile returned one owned synchronous file handle.
+    #[allow(unsafe_code)]
+    let mut file = unsafe { fs::File::from_raw_handle(handle.0) };
+    check_eas(&file, &[(b"user.seed", b"x\0y")]);
+    let sizes = || -> Result<(i64, i64)> {
+        let mut info = FILE_STANDARD_INFO::default();
+        // SAFETY: The live handle writes exactly one standard-information record.
+        #[allow(unsafe_code)]
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileStandardInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_STANDARD_INFO>() as u32,
+            )?;
+        }
+        Ok((info.EndOfFile, info.AllocationSize))
+    };
+    let reserve = |size| -> Result<()> {
+        let info = FILE_ALLOCATION_INFO {
+            AllocationSize: size,
+        };
+        // SAFETY: The record and file both outlive the synchronous call.
+        #[allow(unsafe_code)]
+        unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FileAllocationInfo,
+                (&raw const info).cast(),
+                size_of::<FILE_ALLOCATION_INFO>() as u32,
+            )?;
+        }
+        Ok(())
+    };
+    assert_eq!(sizes()?, (0, 16384));
+    reserve(32768)?;
+    assert_eq!(sizes()?, (0, 32768));
+    file.write_all(&[0x33; 8192])?;
+    reserve(16384)?;
+    assert_eq!(sizes()?, (8192, 16384));
+    reserve(4096)?;
+    assert_eq!(sizes()?, (4096, 4096));
     Ok(())
 }
 

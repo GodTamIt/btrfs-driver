@@ -120,6 +120,35 @@ fn project<'a>(mut names: Names<'a>, mut buffer: &'a [u8]) -> Result<Names<'a>> 
     }
 }
 
+/// The create request owns EA value bytes until the driver has staged them.
+pub(super) struct Initial<'a> {
+    pub(super) allocation: u64,
+    names: Names<'a>,
+    pub(super) packed_size: u32,
+}
+
+impl<'a> Initial<'a> {
+    /// New names cannot replace existing attributes or request removals.
+    pub(super) fn new(allocation: u64, extra: Option<&'a [u8]>) -> Result<Self> {
+        super::allocation_size(allocation)?;
+        let names = match extra {
+            Some(bytes) if !bytes.is_empty() => project(Names::new(), bytes)?,
+            _ => Names::new(),
+        };
+        let eas = Eas::collect(&names, None);
+        eas.check_size()?;
+        Ok(Self {
+            allocation,
+            names,
+            packed_size: eas.packed_size,
+        })
+    }
+
+    pub(super) fn edits(&self) -> Vec<XattrEdit<'_>> {
+        self.names.values().filter_map(Attribute::edit).collect()
+    }
+}
+
 impl Btrfs {
     /// Measure without packing a second copy of every value for file information.
     pub(super) async fn ea_size(&self, id: InodeId, sizes: &HashMap<InodeId, u32>) -> Result<u32> {

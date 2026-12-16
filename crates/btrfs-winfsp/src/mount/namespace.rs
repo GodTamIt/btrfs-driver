@@ -159,7 +159,7 @@ pub(super) fn create_kind(
     options: u32,
     attributes: u32,
     allocation: u64,
-    extra: bool,
+    reparse: bool,
 ) -> Result<Kind> {
     let directory = options & FILE_DIRECTORY_FILE.0 != 0;
     let allowed = (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL).0
@@ -172,8 +172,8 @@ pub(super) fn create_kind(
         || options & FILE_OPEN_BY_FILE_ID.0 != 0
         || directory && options & FILE_NON_DIRECTORY_FILE.0 != 0
         || attributes & !allowed != 0
-        || allocation != 0
-        || extra
+        || directory && allocation != 0
+        || reparse
     {
         return Err(STATUS_NOT_SUPPORTED.into());
     }
@@ -321,23 +321,32 @@ impl Btrfs {
         access: Access,
         granted: u32,
         buffered: bool,
+        initial: super::ea::Initial<'_>,
     ) -> Result<Handle> {
         let mut state = self.mutation.write().await;
         let (parent, name) = self.parent(&path).await?;
         state.check_parent(parent)?;
         let owner = self.volume.metadata(parent).await.map_err(status)?;
-        let id = if kind == Kind::Directory {
-            self.volume
-                .create_dir(parent, name, owner.uid, owner.gid, 0o700)
-                .await
-        } else {
-            self.volume
-                .create_file(parent, name, owner.uid, owner.gid, 0o600)
-                .await
-        }
-        .map_err(write_status)?;
+        let edits = initial.edits();
+        let options = btrfs_driver::CreateOptions {
+            uid: owner.uid,
+            gid: owner.gid,
+            mode: if kind == Kind::Directory {
+                0o700
+            } else {
+                0o600
+            },
+            allocation_size: initial.allocation,
+            xattrs: &edits,
+        };
+        let id = self
+            .volume
+            .create_with(parent, name, kind, options)
+            .await
+            .map_err(write_status)?;
         let depth = path.split('\\').count();
-        let node = self.node(id, parent, depth).await?;
+        let mut node = self.node(id, parent, depth).await?;
+        node.info.ea_size = initial.packed_size;
         let token = state.register(id, path);
         Ok(Handle::new(
             node,
@@ -490,11 +499,11 @@ mod tests {
     }
 
     #[test]
-    fn refuses_compound_creation_instead_of_publishing_an_empty_file() {
+    fn restricts_reservations_to_files_and_refuses_reparse_creation() {
         let create = FILE_CREATE.0 << 24;
         let directory = create | FILE_DIRECTORY_FILE.0;
         assert_eq!(
-            create_kind(create, FILE_ATTRIBUTE_NORMAL.0, 0, false).unwrap(),
+            create_kind(create, FILE_ATTRIBUTE_NORMAL.0, 4096, false).unwrap(),
             Kind::File
         );
         assert_eq!(
@@ -506,7 +515,7 @@ mod tests {
             (create, FILE_ATTRIBUTE_READONLY.0, 0, false),
             (create, FILE_ATTRIBUTE_DIRECTORY.0, 0, false),
             (directory | FILE_NON_DIRECTORY_FILE.0, 0, 0, false),
-            (create, 0, 4096, false),
+            (directory, 0, 4096, false),
             (create, 0, 0, true),
         ] {
             assert!(create_kind(options, attributes, size, extra).is_err());

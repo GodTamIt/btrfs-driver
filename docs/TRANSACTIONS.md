@@ -210,6 +210,12 @@ the file. Without `NO_HOLES`, a zero-address extent item
 represents each gap without consuming data space. The driver checks coverage
 before editing and fills missing intervals when packing the changed trees.
 
+Use `Transaction::create_with` or `Mount::create_with` with `CreateOptions`
+to install initial `user.*` attributes and a file reservation atomically with
+the first name. A directory cannot request a reservation. The new file's
+length stays zero. These operations validate the combined attribute buckets,
+including ACL and compression inheritance, before modifying the namespace.
+
 Use `tx.preallocate(id, offset, len, keep_size)` to reserve unwritten
 sectors. To clear existing data as well, use `tx.zero_range` with the same
 arguments. The latter verifies discarded sectors and keeps partial-sector

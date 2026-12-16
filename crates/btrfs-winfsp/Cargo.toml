@@ -19,6 +19,7 @@ winfsp = { workspace = true, features = ["async-io", "windows-61"] }
 winfsp = { workspace = true, features = ["delayload"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
+windows = { workspace = true, features = ["Wdk_Foundation"] }
 btrfs-conformance.workspace = true
 tempfile.workspace = true
 

@@ -109,12 +109,19 @@ of a hard-linked file, see committed timestamps and EAs.
 
 New files and directories take the parent directory's Unix UID and GID,
 with mode `0600` for files and `0700` for directories, subject to the
-parent's default ACL.
-WinFsp's automatic security descriptor does not become a Unix ACL. An
-explicit security descriptor, initial EAs, reparse data, allocation requests
-or delete-on-open flags cause creation to fail before any name is added.
-Supersede, preallocation and changes to Windows security, reparse points or
-DOS attributes are not supported.
+parent's default ACL. Initial `user.*` EAs and a regular file's allocation
+request commit with the name. Invalid EAs, explicit security descriptors,
+reparse data and delete-on-open flags fail before creating a name. WinFsp's
+automatic security descriptor does not become a Unix ACL.
+
+`FileAllocationInfo` can reserve a file prefix without extending EOF, release
+whole reserved sectors beyond EOF or truncate a file when the requested size
+is smaller than EOF. Windows sees the larger of rounded EOF and the inode's
+allocation charge. This is not a physical extent map for sparse files.
+Reservations use the driver's [transaction limits](../../docs/TRANSACTIONS.md#eligibility-and-limits)
+and require non-parity data. Supersede, allocation requests combined with
+overwriting an existing file, and changes to Windows security, reparse points
+or DOS attributes are not supported.
 
 Rename files or directories within the mount. A rename can atomically replace
 a closed regular file with another file. It cannot replace a directory or a

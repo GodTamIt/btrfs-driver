@@ -620,12 +620,8 @@ impl FileSystemContext for Btrfs {
         }
         let name = literal(path)?;
         self.check_create_security()?;
-        let kind = create_kind(
-            options,
-            attributes,
-            allocation_size,
-            is_reparse_point || extra.is_some_and(|bytes| !bytes.is_empty()),
-        )?;
+        let kind = create_kind(options, attributes, allocation_size, is_reparse_point)?;
+        let initial = ea::Initial::new(allocation_size, extra)?;
         let access = Access::open(true, kind, options, granted_access)?;
         if kind == Kind::File {
             self.disable_cache()?;
@@ -637,6 +633,7 @@ impl FileSystemContext for Btrfs {
             access,
             granted_access,
             buffered,
+            initial,
         ))?;
         *info.as_mut() = handle.node.info.clone();
         Ok(handle)
@@ -709,21 +706,29 @@ impl FileSystemContext for Btrfs {
         }
         self.runtime.block_on(async {
             let state = self.mutation.write().await;
+            let rounded = allocation_size(size)?;
+            let id = handle.node.id;
             if allocation {
                 let current = self.current_info(handle, &state).await?;
-                if size > current.allocation_size {
-                    return Err(STATUS_NOT_SUPPORTED.into());
-                }
-                if size >= current.file_size {
+                if size < current.file_size {
+                    self.volume.set_len(id, size).await.map_err(write_status)?;
+                } else if rounded > current.allocation_size {
+                    self.volume
+                        .preallocate(id, 0, rounded, true)
+                        .await
+                        .map_err(write_status)?;
+                } else if rounded < current.allocation_size {
+                    self.volume
+                        .punch_hole(id, rounded, (1 << 63) - rounded)
+                        .await
+                        .map_err(write_status)?;
+                } else {
                     *info = current;
                     return Ok(());
                 }
+            } else {
+                self.volume.set_len(id, size).await.map_err(write_status)?;
             }
-            allocation_size(size)?;
-            self.volume
-                .set_len(handle.node.id, size)
-                .await
-                .map_err(write_status)?;
             *info = self.current_info(handle, &state).await?;
             Ok(())
         })
@@ -890,7 +895,11 @@ fn file_info(id: InodeId, metadata: Metadata) -> Result<FileInfo> {
         Kind::File | Kind::Special(_) => (FILE_ATTRIBUTE_READONLY, metadata.size),
         Kind::Symlink => (FILE_ATTRIBUTE_REPARSE_POINT, 0),
     };
-    let allocation_size = allocation_size(size)?;
+    let allocation_size = allocation_size(if metadata.kind == Kind::File {
+        size.max(metadata.allocated)
+    } else {
+        size
+    })?;
     Ok(FileInfo {
         file_attributes: attributes.0,
         reparse_tag: if metadata.kind == Kind::Symlink {
