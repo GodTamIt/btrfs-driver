@@ -390,9 +390,12 @@ through the returned `ReadView` and drop it before calling the mount again.
 A writer serializes placement, data change, publication and reopen.
 An ordinary commit lets readers use the old generation during the device
 flushes. An acknowledged [buffered write](TRANSACTIONS.md#mounted-writes)
-sets a pending flag under the writer lock. A new reader that sees the flag
-must synchronize before acquiring a generation lease. Only a successful
-handoff clears the flag; failed publication fences the mount. The
+sets a pending flag under the writer lock. Reads, seeks and metadata queries
+on edited files take a shared transaction guard and use the staged ranges and
+EOF. Untouched files, nested trees, directory entries, open counts and access
+checks still use the published generation. Explicit `Mount::pin` synchronizes
+before returning a committed view. Only a successful handoff clears the flag;
+failed publication fences the mount. The
 handoff drains all old readers before the next transaction can reuse blocks.
 Each reopened volume registers the live inode handles, including hard links.
 The mount retains the highest allocated inode number and retired handle hashes

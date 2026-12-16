@@ -313,6 +313,75 @@ impl Transaction {
         self.catalog.allocation.free_data()
     }
 
+    /// Estimate the remaining data budget without predicting compression,
+    /// reservation reuse or reclamation of overwritten allocations.
+    pub(crate) fn remaining_data(&self) -> u64 {
+        let sector = self.base.data.store.sector;
+        self.edits.values().fold(self.free_data(), |free, edit| {
+            edit.runs.values().fold(free, |left, bytes| {
+                left.saturating_sub((bytes.len() as u64).next_multiple_of(sector))
+            })
+        })
+    }
+
+    /// Whether a buffered read needs the replacement rather than the base mapping.
+    pub(crate) fn has_data_edit(&self, id: InodeId) -> bool {
+        self.number(id)
+            .is_ok_and(|number| self.edits.contains_key(&number))
+    }
+
+    /// Borrow a contiguous staged slice, clipped at EOF. No mutable allocation
+    /// escapes the guard held by a mounted reader.
+    pub(crate) fn staged_slice(&self, id: InodeId, offset: u64, len: usize) -> Option<&[u8]> {
+        let edit = self.edits.get(&self.number(id).ok()?)?;
+        let count = edit.size.saturating_sub(offset).min(len as u64) as usize;
+        if count == 0 {
+            return Some(&[]);
+        }
+        let (&start, run) = edit.runs.range(..=offset).next_back()?;
+        let skip = usize::try_from(offset - start).ok()?;
+        run.get(skip..)?.get(..count)
+    }
+
+    /// Search the unchanged prefix, replacement and unchanged suffix in order.
+    /// Only data edits to existing handles can be pending on a mount.
+    pub(crate) async fn seek_edit(
+        &self,
+        id: InodeId,
+        offset: u64,
+        kind: crate::SeekKind,
+    ) -> crate::Result<Option<u64>> {
+        let number = self.number(id).map_err(|_| Error::NotFound)?;
+        let edit = self.edits.get(&number).ok_or(Error::Corrupt)?;
+        if offset >= edit.size {
+            return Ok(None);
+        }
+        if offset < edit.range.start
+            && let Some(found) = self.base.seek(id, offset, kind).await?
+            && found < edit.range.start
+        {
+            return Ok(Some(found));
+        }
+        let mut pos = offset.max(edit.range.start);
+        for (&start, run) in &edit.runs {
+            let end = start + run.len() as u64;
+            if end <= pos {
+                continue;
+            }
+            if kind == crate::SeekKind::Data {
+                return Ok(Some(pos.max(start)));
+            }
+            if pos < start {
+                return Ok(Some(pos));
+            }
+            pos = end;
+        }
+        if kind == crate::SeekKind::Hole && (pos < edit.range.end || pos == edit.size) {
+            return Ok(Some(pos));
+        }
+        self.base.seek(id, pos.max(edit.range.end), kind).await
+    }
+
     /// The generation used to verify a mount's post-commit reopen.
     pub(crate) fn generation(&self) -> u64 {
         self.catalog.generation()

@@ -495,7 +495,8 @@ impl WriteDevice for Callback {
 }
 
 #[tokio::test]
-async fn buffered_writes_share_a_generation_and_flush_before_observation() {
+async fn buffered_writes_survive_reads_alias_opens_and_space_queries_until_sync() {
+    use btrfs_driver::SeekKind;
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());
     let barriers = Arc::new(AtomicUsize::new(0));
@@ -515,7 +516,23 @@ async fn buffered_writes_share_a_generation_and_flush_before_observation() {
     let flushes = || barriers.load(Ordering::Relaxed);
     let append =
         |bytes: &[u8]| mount.write_buffered_owned(file, WritePosition::Append, bytes.to_vec());
+    let free = mount.available_data_bytes();
     append(b"first").await.unwrap();
+    assert!(mount.available_data_bytes() < free);
+    mount.retain_file(alias).await.unwrap();
+    assert_eq!(mount.metadata(alias).await.unwrap().size, 8);
+    assert_eq!(mount.lookup(root, b"other").await.unwrap(), file);
+    assert_eq!(
+        mount
+            .entries(root)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.id == file)
+            .count(),
+        2
+    );
+    mount.release_file(alias).await.unwrap();
     assert!(
         mount
             .write_buffered_owned(root, WritePosition::Offset(0), vec![0])
@@ -544,6 +561,30 @@ async fn buffered_writes_share_a_generation_and_flush_before_observation() {
         &mount.read_bytes(alias, 0, 32).await.unwrap()[..],
         b"oldfirstsecon!tail"
     );
+    assert_eq!(flushes(), 3);
+    mount
+        .write_buffered(file, WritePosition::Offset(16_384), b"sparse")
+        .await
+        .unwrap();
+    let mut slice = [0xff; 8];
+    assert_eq!(mount.read(alias, 16_382, &mut slice).await.unwrap(), 8);
+    assert_eq!(&slice, b"\0\0sparse");
+    assert_eq!(
+        mount.seek(alias, 0, SeekKind::Hole).await.unwrap(),
+        Some(4096)
+    );
+    assert_eq!(
+        mount.seek(file, 4096, SeekKind::Data).await.unwrap(),
+        Some(16_384)
+    );
+    assert_eq!(
+        mount.seek(file, 16_385, SeekKind::Hole).await.unwrap(),
+        Some(16_390)
+    );
+    assert_eq!(flushes(), 3);
+    let view = mount.pin().await.unwrap();
+    assert_eq!(view.metadata(file).await.unwrap().size, 16_390);
+    drop(view);
     assert_eq!(flushes(), 6);
     append(b"discard").await.unwrap();
     mount.set_len(file, 18).await.unwrap();

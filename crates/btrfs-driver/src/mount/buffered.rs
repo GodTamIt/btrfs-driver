@@ -1,0 +1,102 @@
+//! Reads of an acknowledged data batch need not publish unrelated writes.
+
+use async_lock::RwLockReadGuard;
+use bytes::Bytes;
+
+use super::{Error, InodeId, Metadata, Mount, Ordering, Result, SeekKind, Transaction, WriteError};
+
+fn read_error(error: WriteError) -> Error {
+    match error {
+        WriteError::Base(error) => error,
+        _ => Error::Io,
+    }
+}
+
+impl Mount {
+    /// A data batch cannot add, move or retire an inode. A missing edit (including
+    /// a handle in a nested tree) can still use the immutable reader's caches.
+    async fn pending_file(
+        &self,
+        id: InodeId,
+    ) -> Result<Option<RwLockReadGuard<'_, Option<Box<Transaction>>>>> {
+        let Some(writer) = &self.writer else {
+            return Ok(None);
+        };
+        if !writer.pending.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let state = writer.transaction.read().await;
+        let tx = state.as_ref().ok_or(Error::Io)?;
+        Ok(tx.has_data_edit(id).then_some(state))
+    }
+
+    /// Returns the staged size and allocation of a dirty file. Data timestamps
+    /// are finalized at publication. Other handles use [`crate::Volume::metadata`].
+    ///
+    /// # Errors
+    /// See [`crate::Volume::metadata`]. A fenced mount returns [`Error::Io`].
+    pub async fn metadata(&self, id: InodeId) -> Result<Metadata> {
+        if let Some(state) = self.pending_file(id).await? {
+            return state
+                .as_ref()
+                .ok_or(Error::Io)?
+                .metadata(id)
+                .map_err(read_error);
+        }
+        self.published().await?.metadata(id).await
+    }
+
+    /// Reads through earlier buffered writes, including those through aliases.
+    ///
+    /// # Errors
+    /// See [`crate::Volume::read`]. A fenced mount returns [`Error::Io`].
+    pub async fn read(&self, id: InodeId, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if let Some(state) = self.pending_file(id).await? {
+            return state
+                .as_ref()
+                .ok_or(Error::Io)?
+                .read(id, offset, buf)
+                .await
+                .map_err(read_error);
+        }
+        self.published().await?.read(id, offset, buf).await
+    }
+
+    /// Returns an owned range with the same visibility as [`Self::read`].
+    ///
+    /// # Errors
+    /// See [`crate::Volume::read_bytes`]. A fenced mount returns [`Error::Io`].
+    pub async fn read_bytes(&self, id: InodeId, offset: u64, len: usize) -> Result<Bytes> {
+        if let Some(state) = self.pending_file(id).await? {
+            let tx = state.as_ref().ok_or(Error::Io)?;
+            if let Some(slice) = tx.staged_slice(id, offset, len) {
+                return Ok(Bytes::copy_from_slice(slice));
+            }
+            let size = tx.metadata(id).map_err(read_error)?.size;
+            let count = size.saturating_sub(offset).min(len as u64) as usize;
+            let mut out = Vec::new();
+            out.try_reserve_exact(count).map_err(|_| Error::Io)?;
+            out.resize(count, 0);
+            if tx.read(id, offset, &mut out).await.map_err(read_error)? != count {
+                return Err(Error::Corrupt);
+            }
+            return Ok(out.into());
+        }
+        self.published().await?.read_bytes(id, offset, len).await
+    }
+
+    /// Searches both the staged replacement and untouched extents for data or holes.
+    ///
+    /// # Errors
+    /// See [`crate::Volume::seek`]. A fenced mount returns [`Error::Io`].
+    pub async fn seek(&self, id: InodeId, offset: u64, kind: SeekKind) -> Result<Option<u64>> {
+        if let Some(state) = self.pending_file(id).await? {
+            return state
+                .as_ref()
+                .ok_or(Error::Io)?
+                .seek_edit(id, offset, kind)
+                .await;
+        }
+        self.published().await?.seek(id, offset, kind).await
+    }
+}

@@ -56,9 +56,11 @@ An uncertain publication, cancellation during commit or failed reopen
 fences the mount. Unmount and inspect a copy before proceeding.
 
 `Mount::write_buffered`, `Mount::write_buffered_owned` and FUSE or WinFsp
-`--write --buffered` opt into deferred publication. Appends and constrained writes use the staged size. `Mount::sync`,
-reading a generation and ordinary changes publish earlier buffered writes
-first. If the next write exceeds the staging budget, the mount publishes
+`--write --buffered` opt into deferred publication. Appends, constrained
+writes, reads, seeks and metadata queries see the staged data and size,
+including through hard links. Data timestamps are finalized on commit.
+`Mount::sync`, explicit `Mount::pin` and ordinary changes publish earlier
+buffered writes first. If the next write exceeds the staging budget, the mount publishes
 the batch and retries the request once. Synchronous inodes always commit
 immediately. A successful buffered write is **not durable** until a successful
 flush. Check `sync` before dropping the mount. On a failed flush the mount
@@ -79,7 +81,9 @@ Deleting a subvolume with an open file or directory returns `WriteError::Busy`.
 
 `Mount::available_data_bytes` reports logical free space in existing data
 chunks after subtracting all reserved superblock stripes. Mirrored data counts
-once. The estimate changes when the mount installs a new generation. It is
+once. Buffered writes deduct the sector-rounded replacement runs until
+publication settles the actual charge. This can underestimate space when
+compression or reservation reuse saves allocations. The estimate is
 zero on read-only and fenced mounts. Space outside existing chunks is not
 available for allocation. Fragmentation, metadata space and transaction
 limits can prevent a write even with enough free data bytes.

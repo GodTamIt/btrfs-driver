@@ -10,7 +10,9 @@ use std::{
     },
 };
 
-use async_lock::{Mutex, RwLock};
+use async_lock::RwLock;
+
+mod buffered;
 
 use crate::{
     AclKind, Credentials, Entry, Error, InodeId, Kind, Metadata, OpenOptions, Permissions, Result,
@@ -128,7 +130,7 @@ struct Writer {
     free_data: AtomicU64,
     /// Set after accepting a buffered write, cleared only after handoff.
     pending: AtomicBool,
-    transaction: Mutex<Option<Box<Transaction>>>,
+    transaction: RwLock<Option<Box<Transaction>>>,
     open: Arc<OpenFiles>,
     /// Order opens against removal and replacement, not data publication.
     /// Acquire before the transaction lock or a generation lease.
@@ -207,7 +209,7 @@ macro_rules! readers {
         #[doc = concat!("Calls [`Volume::", stringify!($name), "`] on the current generation.")]
         #[doc = "\n# Errors\nPropagates reader errors. Returns [`Error::Io`] after an uncertain commit."]
         pub async fn $name(&self, $($arg: $ty),*) -> Result<$out> {
-            self.pin().await?.$name($($arg),*).await
+            self.published().await?.$name($($arg),*).await
         }
     )*};
 }
@@ -324,7 +326,7 @@ impl Mount {
                 pending: AtomicBool::new(false),
                 open: tx.handle_history().open.clone(),
                 removal: RwLock::new(()),
-                transaction: Mutex::new(Some(Box::new(tx))),
+                transaction: RwLock::new(Some(Box::new(tx))),
             }),
         ))
     }
@@ -382,6 +384,11 @@ impl Mount {
         {
             Box::pin(self.sync()).await.map_err(|_| Error::Io)?;
         }
+        self.published().await
+    }
+
+    /// Namespace and permission checks are unaffected by data-only staging.
+    async fn published(&self) -> Result<ReadView<'_>> {
         let view = self.current.read().await;
         if self.fenced.load(Ordering::Acquire) {
             return Err(Error::Io);
@@ -394,7 +401,7 @@ impl Mount {
     /// # Errors
     /// Returns [`Error::Io`] if an uncertain publication fenced the mount.
     pub async fn current_label(&self) -> Result<String> {
-        Ok(self.pin().await?.label().to_owned())
+        Ok(self.published().await?.label().to_owned())
     }
 
     /// Changes the label across the complete member set. An empty string
@@ -433,12 +440,8 @@ impl Mount {
 
     readers! {
         quotas() -> Option<crate::Quotas>;
-        metadata(id: InodeId) -> Metadata;
         lookup(parent: InodeId, name: &[u8]) -> InodeId;
         entries(parent: InodeId) -> Vec<Entry>;
-        read(id: InodeId, offset: u64, buf: &mut [u8]) -> usize;
-        read_bytes(id: InodeId, offset: u64, len: usize) -> bytes::Bytes;
-        seek(id: InodeId, offset: u64, kind: SeekKind) -> Option<u64>;
         read_link(id: InodeId) -> Vec<u8>;
         compression_property(id: InodeId) -> Option<crate::CompressionProperty>;
         get_xattr(id: InodeId, name: &[u8]) -> Option<Vec<u8>>;
@@ -457,7 +460,7 @@ impl Mount {
     /// # Errors
     /// See [`Self::lookup`] and [`Self::entries`].
     pub async fn directory_snapshot(&self, id: InodeId) -> Result<(InodeId, Vec<(Entry, Kind)>)> {
-        let generation = self.pin().await?;
+        let generation = self.published().await?;
         let parent = generation.lookup(id, b"..").await?;
         let entries = generation
             .entries(id)
@@ -479,7 +482,7 @@ impl Mount {
     /// protected directories.
     pub async fn check_directory_write(&self, id: InodeId) -> std::result::Result<(), WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
-        let state = writer.transaction.lock().await;
+        let state = writer.transaction.read().await;
         state
             .as_ref()
             .ok_or(WriteError::Indeterminate)?
@@ -494,7 +497,7 @@ impl Mount {
     /// protected inodes. Every mutation repeats this check under the writer lock.
     pub async fn check_write(&self, id: InodeId) -> std::result::Result<(), WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
-        let state = writer.transaction.lock().await;
+        let state = writer.transaction.read().await;
         state
             .as_ref()
             .ok_or(WriteError::Indeterminate)?
@@ -509,7 +512,7 @@ impl Mount {
     /// See [`Self::check_write`]. Append-only files are allowed.
     pub async fn check_append(&self, id: InodeId) -> std::result::Result<(), WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
-        let state = writer.transaction.lock().await;
+        let state = writer.transaction.read().await;
         state
             .as_ref()
             .ok_or(WriteError::Indeterminate)?
@@ -551,9 +554,8 @@ impl Mount {
     /// Call [`Self::sync`] and check its result before dropping the mount.
     /// An unsynchronized batch can be lost on drop or process exit.
     ///
-    /// Appends resolve the staged EOF. A read, ordinary mutation, synchronous
-    /// inode or exhausted staging budget forces publication. The mount never
-    /// exposes a partially published batch to readers.
+    /// Appends and reads use the staged EOF. An explicit [`Self::pin`], ordinary
+    /// mutation, synchronous inode or exhausted staging budget forces publication.
     ///
     /// # Errors
     /// See [`Self::write`]. A staging error leaves prior writes intact.
@@ -585,14 +587,14 @@ impl Mount {
 
     /// Reports the writer's current length and planned allocation without
     /// flushing a buffered write. Data timestamps are finalized at commit.
-    /// Use [`Self::metadata`] to obtain committed attributes instead.
+    /// Use [`Self::pin`] to force publication before reading attributes.
     ///
     /// # Errors
     /// Rejects read-only or fenced mounts and handles outside the editable
     /// tree. See [`Transaction::metadata`].
     pub async fn staged_metadata(&self, id: InodeId) -> std::result::Result<Metadata, WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
-        let state = writer.transaction.lock().await;
+        let state = writer.transaction.read().await;
         state
             .as_ref()
             .ok_or(WriteError::Indeterminate)?
@@ -606,7 +608,7 @@ impl Mount {
         bytes: Cow<'_, [u8]>,
     ) -> std::result::Result<usize, WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
-        let mut state = writer.transaction.lock().await;
+        let mut state = writer.transaction.write().await;
         let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
         let sync = tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
         let count = if tx.is_dirty() {
@@ -627,6 +629,10 @@ impl Mount {
             if sync {
                 self.publish(writer, &mut state).await?;
             } else {
+                let tx = state.as_ref().ok_or(WriteError::Indeterminate)?;
+                writer
+                    .free_data
+                    .store(tx.remaining_data(), Ordering::Release);
                 writer.pending.store(true, Ordering::Release);
             }
         }
@@ -1111,7 +1117,7 @@ impl Mount {
     async fn retain(&self, id: InodeId, kind: Kind) -> std::result::Result<(), WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let _opening = writer.removal.read().await;
-        let view = self.pin().await?;
+        let view = self.published().await?;
         let object = view.namespace.object(id)?;
         if object.kind != kind {
             return Err(if kind == Kind::Directory {
@@ -1147,7 +1153,7 @@ impl Mount {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let _closing = writer.removal.read().await;
         let orphan = {
-            let view = self.pin().await?;
+            let view = self.published().await?;
             let object = view.namespace.object(id)?;
             if object.kind != Kind::File {
                 return Err(WriteError::InvalidInput);
@@ -1177,7 +1183,7 @@ impl Mount {
     pub async fn release_directory(&self, id: InodeId) -> std::result::Result<(), WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let _closing = writer.removal.read().await;
-        let view = self.pin().await?;
+        let view = self.published().await?;
         if view.namespace.object(id)?.kind != Kind::Directory {
             return Err(Error::NotDirectory.into());
         }
@@ -1423,7 +1429,7 @@ impl Mount {
     /// fences the mount. Further writes return [`WriteError::Indeterminate`].
     pub async fn sync(&self) -> std::result::Result<(), WriteError> {
         if let Some(writer) = &self.writer {
-            let mut state = writer.transaction.lock().await;
+            let mut state = writer.transaction.write().await;
             if state.as_ref().ok_or(WriteError::Indeterminate)?.is_dirty() {
                 self.publish(writer, &mut state).await?;
             }
@@ -1438,7 +1444,7 @@ impl Mount {
         stage: impl AsyncFnOnce(&mut Transaction) -> std::result::Result<T, WriteError>,
     ) -> std::result::Result<T, WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
-        let mut state = writer.transaction.lock().await;
+        let mut state = writer.transaction.write().await;
         if writer.pending.load(Ordering::Relaxed) {
             self.publish(writer, &mut state).await?;
         }

@@ -622,12 +622,13 @@ impl FileSystemContext for Btrfs {
     }
 
     fn get_volume_info(&self, info: &mut VolumeInfo) -> Result<()> {
-        // Pinning publishes pending allocations before sampling free space
-        // and prevents a label change between the two fields.
-        let view = self.runtime.block_on(self.volume.pin()).map_err(status)?;
-        info.total_size = view.total_bytes();
+        let label = self
+            .runtime
+            .block_on(self.volume.current_label())
+            .map_err(status)?;
+        info.total_size = self.volume.total_bytes();
         info.free_size = self.volume.available_data_bytes();
-        info.set_volume_label(view.label());
+        info.set_volume_label(label);
         Ok(())
     }
 

@@ -138,8 +138,9 @@ image before retrying; a failed publication can already be visible.
 `--write --buffered` lets ordinary writes share a driver transaction.
 This does not enable the kernel write-back cache. A successful write can
 still be in memory. **Use `fsync` and check its result** before relying on
-the data. A crash can lose the unsynchronized batch. Reads, metadata
-queries, other mutations, close and clean unmount also flush the batch.
+the data. A crash can lose the unsynchronized batch. Reads, seeks and
+`getattr` see staged bytes and lengths without a flush. Other mutations,
+close and clean unmount flush the batch.
 An exhausted staging budget triggers a flush and one retry. `O_SYNC`,
 `O_DSYNC`, `O_DIRECT` and synchronous inodes retain immediate publication.
 A failed buffered flush disables further mount I/O; unmount and inspect a

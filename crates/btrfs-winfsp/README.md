@@ -156,8 +156,9 @@ again to see updated sizes and timestamps.
 `--write --buffered` lets ordinary file writes share a driver transaction.
 The driver reports staged lengths to WinFsp, finalizing timestamps on commit.
 Windows file caching remains disabled. Write-through and unbuffered handles
-and synchronous inodes still commit each write. Reads, metadata queries,
-other mutations, flushes and writable handle cleanup drain pending changes.
+and synchronous inodes still commit each write. Reads and file information
+queries see staged data through any alias without forcing a commit. Other
+mutations, flushes and buffered handle cleanup drain pending changes.
 **Call `FlushFileBuffers` and check the result** before relying on stored
 data. A successful buffered write can be lost on process exit. Cleanup has
 no error result; a failed flush disables further I/O and fails unmount.
