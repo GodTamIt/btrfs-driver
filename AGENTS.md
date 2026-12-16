@@ -17,7 +17,7 @@ Keep shared rules here. Add a nested `AGENTS.md` only when a directory has its o
 - Use distinct types for distinct address spaces, identities and units. Treat disk bytes as untrusted. Reject unsupported writes before changing any device.
 - Extend `btrfs-diskformat` for on-disk layouts and format constants. Respect its clean-room rules: use published specifications and observations from test images, not Linux Btrfs source.
 - Keep default tests unprivileged. Use disposable images, never real disks, for integration tests. Gate platform modules, tests and dependencies on their target OS. Keep native mount tests opt-in (`just test-mount`). Add shared filesystem expectations in `crates/btrfs-conformance`; see [native validation](docs/VALIDATION.md).
-- Update the [feature table](README.md#btrfs-feature-status) when support changes. Distinguish cross-checks from native mount tests.
+- Update the [feature tracker](docs/FEATURES.md) and the summary in `README.md` when support changes. Distinguish cross-checks from native mount tests.
 
 ## Rust
 
@@ -27,7 +27,9 @@ Keep shared rules here. Add a nested `AGENTS.md` only when a directory has its o
 
 ## Documentation
 
-- Write Markdown and doc comments in the style of the Rust standard library. State the current contract in the present tense. Use the imperative for instructions. Keep decision history, personal preferences, and comparisons with other projects out of documentation; record rationale for changes in commits.
+- State the current contract in the present tense. Keep decision history, personal preferences, and comparisons with other projects out of documentation; record rationale for changes in commits.
+- Write Markdown guides for a colleague reading them start to finish. Open with what the page covers and when to use it, lead with the common task, and move rare edge cases later. Keep paragraphs short, put options and conditions in lists or tables, and address the reader as "you". Use GitHub alerts (`> [!WARNING]`) sparingly, for data-loss and safety. Keep emoji to `README.md` and `docs/FEATURES.md`. Link every new page from the README's documentation index.
+- Write doc comments in the style of the Rust standard library.
 - Document every `pub` and `pub(crate)` item and significant private interface. Describe what callers can rely on: units, ownership, preconditions, errors, and edge cases. Use intra-doc links. Omit anything the signature already states.
 - Give common operations runnable `# Examples` covering ordinary use and meaningful boundaries or failures. Hide incidental setup. Use `# Errors`, `# Panics`, and `# Safety` where applicable.
 - Use ordinary comments for non-obvious constraints and the failures they prevent.
