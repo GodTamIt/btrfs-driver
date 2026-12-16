@@ -41,7 +41,11 @@ Never supply a real disk, a live filesystem or a directory of personal files.
 
 Run `cargo test --locked -p btrfs-driver --test cache` on Linux to check that
 an interactive caller promotes an existing metadata read. The shared unit
-tests cover cancellation, task migration and queue fairness.
+tests cover cancellation, task migration and queue fairness. The
+`read_pipeline` suite checks overlapping compressed extents and RAID0
+stripes, rotating RAID1 reads and whole-buffer verification. The `cache`
+suite records device requests across repeated data and attribute publications
+and checks lookup reference reclamation through hard links.
 
 The ordinary suite permits a restricted host to deny `io_uring` setup. Require
 the real kernel interface on a Linux host that permits it:
@@ -105,6 +109,13 @@ Run as an ordinary user:
 BTRFS_FIXTURES="$PWD/target/fixtures" just test-mount
 ```
 
+The timing-independent write policy check samples the primary superblock
+between two ordinary writes and after `fsync`. It repeats with `O_SYNC` and
+`--sync`. Kernel writeback tests also require Python 3.8 or newer for shared
+mappings and delayed error injection. The checks cover `msync`, remount,
+failed sync and close, rejection of further mutations and a failing server
+exit. See [mounted throughput](PERFORMANCE.md) for the three KVM profiles.
+
 Without `BTRFS_FIXTURES` the Linux test generates a temporary pair. Linux-only
 tests check non-UTF-8 filenames, exact `errno` values, concurrent file reads,
 and independent directory streams. The access tests require `setfacl` from
@@ -139,7 +150,8 @@ it sets the device read-only, runs a full checksum check and checks the three
 extent encodings. A native Linux Btrfs remount verifies file contents, link
 count, sparse allocation, ownership, mode, the ACL mask and default ACL
 inheritance under a restrictive umask. The guest also checks label changes,
-append-only and immutable inodes, 200 Linux-created reflinks, and writes to
+append-only and immutable inodes, preservation of an opaque Linux `chattr +C`
+file, 200 Linux-created reflinks, and writes to
 snapshots sharing internal nodes, leaves and partially written reservations.
 
 `test-send` exchanges [full and incremental streams](REPLICATION.md) between
@@ -156,8 +168,14 @@ cargo test --locked -p btrfs-winfsp --test mount -- --ignored --nocapture
 cargo test --locked -p btrfs-winfsp --test write -- --ignored --nocapture
 ```
 
-The test uses a temporary directory mount, not a drive letter. It closes the
-server's stdin to unmount and checks that the reparse point is gone.
+The tests use temporary directory mounts, not drive letters. They close the
+server's stdin to unmount and check that the reparse point is gone. The
+writable suite checks `CopyFileW`, `robocopy`, a flush-before-replace save,
+case-insensitive mutations and collision refusal, shared cached handles,
+write-through and unbuffered mappings. It does not automate Office or Explorer.
+With two disposable `raid1-1.img` and `raid1-2.img` members in the fixture
+directory, `--test array` exercises a selected writable root followed by
+read-only degraded mounts of the members separately.
 
 ### macOS
 
@@ -201,7 +219,9 @@ partition identity and geometry, uses the attached volume GUID, writes through
 WinFsp, restores the original payload, then verifies the reopened filesystem.
 The Intel and Apple silicon Mac jobs build the unsigned Xcode project and run the Rust callback tests
 including data, compound attributes, user attributes, namespace changes,
-directory verifiers, flush and reopen on private images.
+directory verifiers, delayed metadata writes, flush and reopen on private
+images. The option tests check multi-stage merging independently of the
+kernel's mount-option forwarding.
 An FSKit mount requires a signed, registered extension. The hosted macOS job
 does not mount either image. The separate [signed workflow](../.github/workflows/fskit-signed.yml)
 requires a [provisioned Mac](../crates/btrfs-fskit/README.md) and explicit
