@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|zoned|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY send | NEW_DIRECTORY bench[-sync|-buffered|-writeback]\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|zoned|log-overwrite|log-append|log-new|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY send | NEW_DIRECTORY bench[-sync|-buffered|-writeback]\n' "$0" >&2
     exit 1
 fi
 
@@ -142,6 +142,9 @@ for profile in "$@"; do
             images=(kernel.img fuse.img)
             accel=kvm
             cache=,cache=none ;;
+        log-overwrite|log-append|log-new)
+            images=("$profile.img")
+            accel=kvm ;;
         snapshot|deleted|legacy|quota|squota|zoned) images=("$profile.img") ;;
         raid0|raid1|fuse-raid1) images=("$profile"-{1,2}.img) ;;
         raid1c3|raid5|fuse-raid0|fuse-raid1c3|fuse-raid5) images=("$profile"-{1,2,3}.img) ;;
@@ -167,7 +170,15 @@ for profile in "$@"; do
         -display none -serial stdio -nic none -kernel "$kernel" -initrd "$work/initrd" \
         -append "console=ttyS0 quiet panic=1 -- $profile ${#images[@]}$fuzz_args" "${drives[@]}" \
         </dev/null 2>&1 | tee "$profile.log"
-    grep -q "^VERIFIED $profile" "$profile.log"
+    if [[ $profile == log-* ]]; then
+        grep -q "^FSYNC $profile" "$profile.log"
+        btrfs inspect-internal dump-super "$profile.img" > "$profile.super"
+        grep -E '^log_root[[:space:]]+[1-9][0-9]*$' "$profile.super"
+        btrfs inspect-internal dump-tree --noscan --csum-items "$profile.img" > "$profile.tree"
+        grep -F 'log tree key (TREE_LOG ROOT_ITEM 5)' "$profile.tree"
+    else
+        grep -q "^VERIFIED $profile" "$profile.log"
+    fi
 done
 sha256sum -- *.img > "$work/sums"
 mv "$work/sums" SHA256SUMS

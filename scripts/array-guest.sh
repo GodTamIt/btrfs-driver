@@ -32,6 +32,24 @@ start_fuse() {
     until grep -q ' /mnt fuse' /proc/mounts; do kill -0 "$server"; sleep 0.1; done
 }
 
+case $profile in
+    log-overwrite|log-append|log-new)
+        [ "$count" = 1 ] || exit 1
+        # BusyBox poweroff -f alone would sync and commit the log.
+        trap 'poweroff -nf' EXIT
+        mkfs.btrfs -K -L "$profile" -d single -m dup /dev/vda
+        mount -t btrfs -o nodiscard,noatime,commit=600 /dev/vda /mnt
+        yes '0123456789abcde' | head -c 12288 > /mnt/file
+        btrfs filesystem sync /mnt
+        case $profile in
+            log-overwrite) printf 'REPLAYED' | dd of=/mnt/file bs=4096 seek=1 conv=notrunc,fsync ;;
+            log-append) printf 'appended\n' | dd of=/mnt/file oflag=append conv=notrunc,fsync ;;
+            log-new) printf 'created\n' | dd of=/mnt/new conv=fsync ;;
+        esac
+        printf 'FSYNC %s\n' "$profile"
+        exit 0 ;;
+esac
+
 if [ "$profile" = zoned ]; then
     [ "$count" = 1 ] || exit 1
     mkfs.btrfs -K -O zoned /dev/vda
