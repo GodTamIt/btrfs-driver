@@ -152,7 +152,11 @@ impl core::fmt::Display for Error {
             }
             Self::PendingLog => "Btrfs tree log needs replay",
             Self::Incompatible(bits) => {
-                return write!(f, "unsupported Btrfs incompatibility flags {bits:#x}");
+                f.write_str("unsupported Btrfs incompatibility flags ")?;
+                return layout::describe_flags(
+                    f,
+                    btrfs_diskformat::IncompatFlags::from_bits_retain(*bits),
+                );
             }
             Self::Io => "device I/O failed",
             Self::Layout(issue) => return issue.fmt(f),

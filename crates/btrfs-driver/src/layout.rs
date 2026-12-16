@@ -2,6 +2,18 @@
 
 use std::fmt;
 
+/// Preserve unknown bits as well as the names the format crate understands.
+pub(crate) fn describe_flags(
+    f: &mut fmt::Formatter<'_>,
+    flags: impl bitflags::Flags<Bits = u64>,
+) -> fmt::Result {
+    write!(f, "{:#x}", flags.bits())?;
+    for (name, _) in flags.iter_names() {
+        write!(f, " {name}")?;
+    }
+    Ok(())
+}
+
 /// A layout outside the checked subset. Tree and device IDs are on-disk IDs,
 /// not positions in the list of input paths.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,10 +74,12 @@ impl fmt::Display for LayoutError {
             Self::SpaceCacheV1(generation) => {
                 write!(f, "live v1 space cache at generation {generation}")
             }
-            Self::FreeSpaceFlags(bits) => write!(
-                f,
-                "invalid free-space tree or unsupported read-only compatible features {bits:#x}"
-            ),
+            Self::FreeSpaceFlags(bits) => {
+                f.write_str(
+                    "invalid free-space tree or unsupported read-only compatible features ",
+                )?;
+                describe_flags(f, btrfs_diskformat::CompatRoFlags::from_bits_retain(*bits))
+            }
             Self::DeviceGeometry(id) => write!(
                 f,
                 "device {id}: expected exact length and at least two superblock copies"

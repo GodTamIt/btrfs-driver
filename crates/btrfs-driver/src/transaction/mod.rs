@@ -95,9 +95,10 @@ impl fmt::Display for WriteError {
             Self::Base(error) => return error.fmt(f),
             Self::Unsupported => "unsupported Btrfs write operation or image layout",
             Self::InodeFlags { tree, inode, flags } => {
-                return write!(
+                write!(f, "tree {tree}, inode {inode}: unsupported inode flags ")?;
+                return crate::layout::describe_flags(
                     f,
-                    "tree {tree}, inode {inode}: unsupported inode flags {flags:#x}"
+                    btrfs_diskformat::InodeFlags::from_bits_retain(*flags),
                 );
             }
             Self::Exists => "file already exists",

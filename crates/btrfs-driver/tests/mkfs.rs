@@ -429,7 +429,8 @@ async fn agreeing_mirrors_distinguish_log_replay_from_incompatible_features() {
     let dir = tempdir().unwrap();
     let image = dir.path().join("feature.img");
     format(&image, &[], None);
-    for expected in [Error::PendingLog, Error::Incompatible(1 << 63)] {
+    let flags = IncompatFlags::ZONED.bits() | IncompatFlags::RAID_STRIPE_TREE.bits() | 1 << 63;
+    for expected in [Error::PendingLog, Error::Incompatible(flags)] {
         let device = Fault(File::open(&image).unwrap(), move |offset, buf| {
             assert!(SUPERBLOCK_ADDRS.contains(&offset));
             let sb = SuperBlock::try_mut_from_bytes(buf).unwrap();
@@ -440,7 +441,13 @@ async fn agreeing_mirrors_distinguish_log_replay_from_incompatible_features() {
             }
             reseal(buf);
         });
-        assert_eq!(Volume::open(device).await.err(), Some(expected));
+        let error = Volume::open(device).await.err().unwrap();
+        assert_eq!(error, expected);
+        if let Error::Incompatible(bits) = error {
+            let message = error.to_string();
+            assert!(message.contains(&format!("{bits:#x}")));
+            assert!(message.contains("ZONED") && message.contains("RAID_STRIPE_TREE"));
+        }
     }
 }
 
