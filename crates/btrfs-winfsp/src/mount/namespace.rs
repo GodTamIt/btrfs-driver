@@ -59,6 +59,18 @@ struct Binding {
     phase: Phase,
 }
 
+impl Binding {
+    /// WinFsp 2.1 purges a delete-pending section without flushing it. A
+    /// writable mapping can outlive its writer and use a reader's file object,
+    /// so neither a prior flush nor the deleting handle's rights are enough.
+    fn check_posix_unlink(&self, writeback: bool) -> Result<()> {
+        if writeback && self.paging != Paging::Denied {
+            return Err(STATUS_SHARING_VIOLATION.into());
+        }
+        Ok(())
+    }
+}
+
 /// The two callbacks that can replace the inode require an exclusive binding.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
@@ -336,6 +348,11 @@ impl State {
             for binding in names {
                 if binding.path.as_deref() == Some(path) {
                     binding.path = None;
+                    // Volume flush enumerates only named file nodes. A late
+                    // page on a displaced section must not wait for that flush.
+                    if binding.paging == Paging::Buffered {
+                        binding.paging = Paging::Immediate;
+                    }
                 }
                 binding.lost_alias = true;
             }
@@ -939,6 +956,9 @@ impl Btrfs {
                     return Err(STATUS_DIRECTORY_NOT_EMPTY.into());
                 }
             } else {
+                if posix {
+                    binding.check_posix_unlink(self.writeback.is_some())?;
+                }
                 self.volume.check_write(id).await.map_err(write_status)?;
             }
         }
@@ -973,8 +993,10 @@ impl Btrfs {
         Ok(())
     }
 
-    /// Reject replacing another alias of the source: the driver's
-    /// same-inode no-op would leave the old name in place.
+    /// Unlike unlink, WinFsp's rename detaches an open victim without
+    /// setting DeletePending, so its last cleanup still flushes the section.
+    /// Reject another alias of the source: the driver's same-inode no-op
+    /// would leave the old name in place.
     pub(super) async fn move_name(
         &self,
         handle: &Handle,
@@ -1192,6 +1214,27 @@ mod tests {
     }
 
     #[test]
+    fn writeback_unlink_checks_the_whole_section_until_close() {
+        for writer in [Paging::Buffered, Paging::Immediate] {
+            let id = InodeId(7);
+            let mut state = State::default();
+            let original = state.open(id, "file".into(), Paging::Denied).unwrap();
+            assert!(state.names[&id][0].check_posix_unlink(true).is_ok());
+            let handle = state.open(id, "file".into(), writer).unwrap();
+            state.close(id, handle);
+            let binding = &state.names[&id][0];
+            assert!(binding.check_posix_unlink(false).is_ok());
+            assert_eq!(
+                binding.check_posix_unlink(true).unwrap_err().to_ntstatus(),
+                STATUS_SHARING_VIOLATION.0
+            );
+            state.close(id, original);
+            let _reopened = state.open(id, "file".into(), Paging::Denied).unwrap();
+            assert!(state.names[&id][0].check_posix_unlink(true).is_ok());
+        }
+    }
+
+    #[test]
     fn cancellation_only_disarms_the_calling_posix_file_object() {
         let mut disposition = Disposition::default();
         let owner = AtomicBool::new(false);
@@ -1274,7 +1317,7 @@ mod tests {
         assert_eq!(state.paging(id, &new).0, Paging::Denied);
         // The displaced binding still authorizes its own delayed pages,
         // never ordinary opens or writes through the newly attached name.
-        assert_eq!(state.paging(id, &second).0, Paging::Buffered);
+        assert_eq!(state.paging(id, &second).0, Paging::Immediate);
         assert!(!Arc::ptr_eq(&new, &second));
         state.close(id, second);
         assert!(Arc::ptr_eq(

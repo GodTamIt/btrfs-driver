@@ -128,6 +128,9 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
     if args.discard {
         options = options.discard();
     }
+    if args.full_stripe_writes {
+        options = options.full_stripe_writes();
+    }
     if let Some(mib) = args.staging_mib {
         options = options.staging_bytes((mib as usize) << 20)?;
     }
@@ -222,11 +225,11 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .read_only_volume(!volume.is_writable())
         .file_info_timeout(timeout)
         .dir_info_timeout(timeout)
-        // WinFsp 2.1 skips flushing delete-pending files but still purges
-        // their sections. Keep last-cleanup flushing for writeback only,
-        // never on a volume that can unlink a still-mapped file early.
+        // Without last-cleanup purging, standby cache references can hold
+        // Close (and our shutdown lease) indefinitely. Check the individual
+        // binding before allowing an unlink that would skip the flush.
         .flush_and_purge_on_cleanup(writeback.is_some())
-        .supports_posix_unlink_rename(volume.is_writable() && writeback.is_none())
+        .supports_posix_unlink_rename(volume.is_writable())
         .wsl_features(true)
         .post_disposition_only_when_necessary(false)
         // Mapped opens must reach our per-request privilege check.

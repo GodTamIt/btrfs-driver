@@ -21,10 +21,14 @@ use windows::Win32::{
     System::{
         IO::DeviceIoControl,
         Ioctl::{FAT_STATISTICS, FILESYSTEM_STATISTICS, FSCTL_FILESYSTEM_GET_STATISTICS},
+        Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, FlushViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS,
+            MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        },
     },
 };
 
-use super::{applications, common};
+use super::{applications, common, metadata::posix_delete};
 
 /// WinFsp 2.1 counts paging writes in UserFileWrites and ordinary requests
 /// in the FAT-specific NonCachedWrites counter. Sum the per-processor records.
@@ -94,6 +98,70 @@ fn explicit_write_policies() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires WinFsp, NTFS temporary storage and BTRFS_FIXTURES"]
+fn writeback_posix_names_and_mappings() -> Result<()> {
+    write::test_mount(|image| {
+        let runtime = Runtime::new()?;
+        runtime.block_on(async {
+            let mut tx = Transaction::open_image(image).await?;
+            let root = tx.base().root();
+            let read = tx
+                .create_file(root, b"read-open", 1000, 1000, 0o600)
+                .await?;
+            tx.write(read, 0, b"original").await?;
+            for name in [b"mapped".as_slice(), b"linked"] {
+                let file = tx.create_file(root, name, 1000, 1000, 0o600).await?;
+                tx.write(file, 0, &[0x52; 4096]).await?;
+                if name == b"linked" {
+                    tx.hard_link(file, root, b"survivor")?;
+                }
+            }
+            tx.commit().await?;
+            Result::Ok(())
+        })?;
+        let point = image.with_file_name("mount");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"));
+        command
+            .args(["--write", "--writeback"])
+            .arg(image)
+            .arg(&point);
+        common::mount(command, &point, |root| {
+            check_policy(root, true)?;
+            write::check_mount(root)?;
+            let path = root.join("read-open");
+            let mut reader = fs::File::open(&path)?;
+            let mut bytes = [0; 8];
+            reader.read_exact(&mut bytes)?;
+            reader.rewind()?;
+            let deleter = fs::File::options().access_mode(DELETE.0).open(&path)?;
+            posix_delete(&deleter)?;
+            drop(deleter);
+            assert!(!path.try_exists()?);
+            fs::write(&path, b"reused")?;
+            reader.read_exact(&mut bytes)?;
+            assert_eq!(&bytes, b"original");
+            drop(reader);
+            assert_eq!(fs::read(path)?, b"reused");
+            replace_mapped(root, "mapped")?;
+            replace_mapped(root, "linked")?;
+            Ok(())
+        })?;
+        runtime.block_on(async {
+            let volume = Volume::open_image(image).await?;
+            let root = volume.root();
+            for name in [b"read-open".as_slice(), b"mapped", b"linked"] {
+                let file = volume.lookup(root, name).await?;
+                assert_eq!(&volume.read_bytes(file, 0, 4096).await?[..], b"reused");
+            }
+            let survivor = volume.lookup(root, b"survivor").await?;
+            let bytes = volume.read_bytes(survivor, 0, 4096).await?;
+            assert_eq!(&bytes[11..23], b"before-after");
+            Result::Ok(())
+        })
+    })
 }
 
 #[test]
@@ -255,14 +323,110 @@ fn cached_handles(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A view keeps the file object alive after the last file handle closes.
+struct Page(MEMORY_MAPPED_VIEW_ADDRESS);
+
+impl Page {
+    fn map(writer: &fs::File) -> Result<Self> {
+        // SAFETY: The synchronous call borrows a writable 4096-byte file.
+        // The mapped view owns its reference after the section handle closes.
+        #[allow(unsafe_code)]
+        unsafe {
+            let mapping = windows::core::Owned::new(CreateFileMappingW(
+                HANDLE(writer.as_raw_handle()),
+                None,
+                PAGE_READWRITE,
+                0,
+                0,
+                None,
+            )?);
+            let view = MapViewOfFile(*mapping, FILE_MAP_WRITE, 0, 0, 4096);
+            if view.Value.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(Self(view))
+        }
+    }
+
+    fn write(&mut self, offset: usize, bytes: &[u8]) {
+        assert!(offset + bytes.len() <= 4096);
+        // SAFETY: Only this test writes the view. The range is within the
+        // mapping and the source is a separate byte string.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.0.Value.cast::<u8>().add(offset),
+                bytes.len(),
+            );
+        }
+    }
+
+    fn read<const N: usize>(&self, offset: usize) -> [u8; N] {
+        assert!(offset + N <= 4096);
+        let mut result = [0; N];
+        // SAFETY: The view is live and the checked range doesn't overlap
+        // the local output array.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.0.Value.cast::<u8>().add(offset),
+                result.as_mut_ptr(),
+                N,
+            );
+        }
+        result
+    }
+
+    fn flush(&self) -> Result<()> {
+        // SAFETY: The full view remains mapped until Drop.
+        #[allow(unsafe_code)]
+        unsafe {
+            FlushViewOfFile(self.0.Value, 4096)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        // SAFETY: This is the original address and only owner of the view.
+        #[allow(unsafe_code)]
+        unsafe {
+            UnmapViewOfFile(self.0).unwrap();
+        }
+    }
+}
+
+fn replace_mapped(root: &Path, name: &str) -> Result<()> {
+    let path = root.join(name);
+    let source = root.join("incoming");
+    fs::write(&source, b"reused")?;
+    let mut reader = fs::File::open(&path)?;
+    reader.read_exact(&mut [0; 4096])?;
+    let writer = fs::File::options().read(true).write(true).open(&path)?;
+    let mut page = Page::map(&writer)?;
+    page.write(11, b"before");
+    drop(writer);
+    let deleter = fs::File::options().access_mode(DELETE.0).open(&path)?;
+    let err = posix_delete(&deleter).unwrap_err();
+    assert_eq!(err.code(), ERROR_SHARING_VIOLATION.to_hresult());
+    drop(deleter);
+    // The open reader requires POSIX replacement. Last Cleanup must flush
+    // the old section, and a later page must not reach the replacement.
+    fs::rename(&source, &path)?;
+    assert_eq!(fs::read(&path)?, b"reused");
+    drop(reader);
+    assert_eq!(&page.read::<6>(11), b"before");
+    page.write(17, b"-after");
+    page.flush()?;
+    assert_eq!(&page.read::<12>(11), b"before-after");
+    drop(page);
+    assert_eq!(fs::read(path)?, b"reused");
+    Ok(())
+}
+
 fn mapped_writer(root: &Path, name: &str, flags: u32) -> Result<()> {
-    use windows::{
-        Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_WRITE, FlushViewOfFile, MapViewOfFile, PAGE_READWRITE,
-            UnmapViewOfFile,
-        },
-        core::Owned,
-    };
     let path = root.join(name);
     fs::write(&path, [0x52; 4096])?;
     let mut reader = fs::File::open(&path)?;
@@ -274,31 +438,12 @@ fn mapped_writer(root: &Path, name: &str, flags: u32) -> Result<()> {
         .custom_flags(flags)
         .open(&path)?;
     let deleter = fs::File::options().access_mode(DELETE.0).open(&path)?;
-    // SAFETY: All file handles stay open and no other code changes the file
-    // or its length. The mapped write lies inside the single 4096-byte view.
-    #[allow(unsafe_code)]
-    unsafe {
-        let mapping = Owned::new(CreateFileMappingW(
-            HANDLE(writer.as_raw_handle()),
-            None,
-            PAGE_READWRITE,
-            0,
-            0,
-            None,
-        )?);
-        let view = MapViewOfFile(*mapping, FILE_MAP_WRITE, 0, 0, bytes.len());
-        if view.Value.is_null() {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        std::ptr::copy_nonoverlapping(b"mapped".as_ptr(), view.Value.cast::<u8>().add(11), 6);
-        // Writeback keeps last-cleanup flushing, so POSIX unlink must not
-        // be advertised while the section still contains dirty data.
-        let deletion = super::metadata::posix_delete(&deleter);
-        let flushed = FlushViewOfFile(view.Value, bytes.len());
-        UnmapViewOfFile(view)?;
-        assert!(deletion.is_err());
-        flushed?;
-    }
+    let mut page = Page::map(&writer)?;
+    page.write(11, b"mapped");
+    let err = posix_delete(&deleter).unwrap_err();
+    assert_eq!(err.code(), ERROR_SHARING_VIOLATION.to_hresult());
+    page.flush()?;
+    drop(page);
     writer.sync_all()?;
     reader.rewind()?;
     reader.read_exact(&mut bytes)?;

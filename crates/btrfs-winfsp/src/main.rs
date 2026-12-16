@@ -68,6 +68,9 @@ struct Args {
     /// Discard newly freed data after each commit.
     #[arg(long, requires = "write")]
     discard: bool,
+    /// Only write free RAID5/6 rows. By default, a crash can leave live parity stale.
+    #[arg(long, requires = "write")]
+    full_stripe_writes: bool,
     /// Maximum MiB of staged file data per transaction (default 8).
     #[arg(long, requires = "write", value_parser=clap::value_parser!(u64).range(1..=(usize::MAX >> 20) as u64))]
     staging_mib: Option<u64>,
@@ -235,6 +238,27 @@ mod tests {
             ["--identity-map", "identity.map"],
         ] {
             assert!(Args::try_parse_from(write.clone().chain(conflict)).is_err());
+        }
+    }
+
+    #[test]
+    fn full_stripe_writes_require_write_but_do_not_change_cache_policy() {
+        let base = ["btrfs-winfsp", "scratch.img", "X:"];
+        let flag = "--full-stripe-writes";
+        assert!(Args::try_parse_from(base.into_iter().chain([flag])).is_err());
+        let write = base.into_iter().chain(["--write"]);
+        assert!(
+            !Args::try_parse_from(write.clone())
+                .unwrap()
+                .full_stripe_writes
+        );
+        for (args, mode) in [
+            (&[flag][..], WriteMode::Writeback),
+            (&[flag, "--sync"], WriteMode::Sync),
+        ] {
+            let args = Args::try_parse_from(write.clone().chain(args.iter().copied())).unwrap();
+            assert!(args.full_stripe_writes);
+            assert_eq!(args.write_mode(), Some(mode));
         }
     }
 

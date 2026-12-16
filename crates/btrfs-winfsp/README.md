@@ -98,6 +98,18 @@ in [Backing storage](#backing-storage), without a trailing slash. Supply a
 subvolume ID to edit a non-default writable tree. Nested roots remain
 read-only through their parent.
 
+### RAID5 and RAID6 writes
+
+> [!WARNING]
+> File writes can update partially occupied RAID5/6 rows by default. A crash
+> or I/O failure can leave parity stale for **previously committed data**
+> (the RAID write hole). A later member failure can then cause data loss.
+> Keep every member and scrub after an interruption.
+
+Use `--write --full-stripe-writes` to require completely free rows instead.
+This avoids updating live parity but can require more free space. `--sync`
+alone doesn't prevent the write hole.
+
 ### Locking and eligibility
 
 The driver requires an exclusive lock for the whole mount. It rejects whole
@@ -195,7 +207,8 @@ both file and directory inheritance or neither. These descriptors fail:
 `FileAllocationInfo` can reserve a prefix without extending EOF, release whole
 reserved sectors beyond EOF or truncate below EOF. Windows reports the larger
 of rounded EOF and the inode's allocation charge, not a sparse extent map.
-On parity data, a first write can still require space for a fresh row.
+With `--full-stripe-writes`, the first write to a RAID5/6 reservation
+requires space for a fresh row.
 
 An overwrite can replace reservations and set initial EAs atomically with
 truncation. EAs require `FILE_WRITE_EA` and no existing `user.*` attributes
@@ -255,14 +268,20 @@ or deleted.
 
 `DeleteFile` and `RemoveDirectory` mark a name or empty directory for
 deletion, and you can cancel the disposition. Ordinary Windows deletion waits
-for cleanup of the last handle to that name. With `--buffered` or `--sync`,
-POSIX disposition and rename flags let a regular file lose its name while
-still open. A POSIX delete belongs to the file object that requested it;
-cancelling on another handle doesn't disarm it. Existing handles keep the
-previous inode until `Close`, even after the name is reused.
+for cleanup of the last handle to that name. POSIX disposition and rename
+flags let a regular file lose its name while still open. A POSIX delete
+belongs to the file object that requested it; cancelling on another handle
+doesn't disarm it. Existing handles keep the previous inode until `Close`,
+even after the name is reused.
 
-Windows writeback mounts disable POSIX unlink and rename. WinFsp 2.1's
-last-handle flush and purge can discard dirty pages on deleted files.
+With Windows writeback, POSIX rename can replace a file with dirty mappings.
+POSIX unlink works with open readers, but returns a sharing violation if a
+handle on that name has had `FILE_WRITE_DATA` since the last file object
+closed. Even a direct writer can leave a dirty mapping on a reader's file
+object. WinFsp 2.1 purges delete-pending files without first flushing those
+pages. Close the handles and mappings and reopen for deletion, or use
+`--buffered` or `--sync` for POSIX unlink with open writers.
+
 Windows still enforces sharing rules. Cleanup can't return errors, so the
 adapter logs failures and reports them on subsequent flushes and unmount.
 
@@ -313,7 +332,8 @@ pages.
   until `Close`, even after replacement. A mapped page can use the section's
   original object after a later writer requests unbuffered or write-through
   I/O. The stricter policy applies to paging writes until the last object
-  closes.
+  closes. After rename replacement, the driver publishes paging writes on
+  the displaced file immediately because a volume flush can't find it by name.
 - **Metadata:** explicit modification and change times override delayed pages
   until the next file flush, so flush before another batch of cached writes.
   WinFsp data caching requires an infinite file information timeout.
@@ -352,6 +372,7 @@ These options require `--write`:
 | `--replay-log` | Replay a pending tree log with [verified replay](#pending-tree-logs). |
 | `--writeback`, `--buffered`, `--sync` | Choose a [write mode](#choose-a-write-mode). Pick at most one. |
 | `--staging-mib N` | Limit staged file data per transaction (default 8). |
+| `--full-stripe-writes` | Require free [RAID5/6 rows](#raid5-and-raid6-writes) instead of updating live parity. |
 | `--direct-image` | Bypass Windows data caching on the [backing images](#backing-image-io-and-discard). |
 | `--trim`, `--discard` | Trim free data space once before mounting, or discard newly freed data after each commit. |
 | `--uid`, `--gid` | Set the owner and group of [new files and directories](#create-and-resize-files). |
@@ -563,6 +584,10 @@ also needs permission to create Windows symbolic links.
   EOF, hard-link and direct I/O fallbacks, append protection, safe save, flush
   and read-only reopen. Paging and noncached write counters distinguish the
   default, explicit modes and `--ignore-case` fallback.
+- `writeback_posix_names_and_mappings` unlinks a read-open file, checks
+  that POSIX unlink rejects dirty mappings, and replaces a mapped file while
+  the old view stays writable. A surviving hard link verifies the late page
+  after unmount.
 - `write_and_reopen` checks live alias metadata with `--buffered`.
 - `copy_and_safe_save` copies from NTFS with `CopyFileW` and
   `robocopy /COPY:DAT`, flushes a temporary file and replaces a closed
