@@ -267,6 +267,8 @@ impl Mount {
     /// Exclusively opens a complete member set in any order, without
     /// scanning or taking any other mount offline. Keep every member
     /// dedicated to this mount through the final publication barrier.
+    /// Windows arrays require regular images. Only a single-member mount
+    /// may claim a Windows volume.
     ///
     /// # Errors
     /// See [`Self::open_path`] and [`Transaction::open_images`].
@@ -277,13 +279,14 @@ impl Mount {
     }
 
     /// Finishes a publication interrupted between complete superblock writes.
-    /// Returns the primary generation. An already synchronized image is not written.
+    /// Returns the newest generation. An already synchronized image is not written.
     ///
-    /// Work on a disposable copy. The primary must be valid and newest, and
-    /// stale secondary copies must agree at exactly the preceding generation.
+    /// Work on a disposable copy. An ordinary publication starts with the
+    /// primary. [Log replay](OpenOptions::replay_log) starts with the secondary
+    /// and can leave a valid older primary pointing to the superseded log.
     /// Both layouts, the superblock transition and every current data checksum
-    /// must verify before the first repair write. This never repairs a bad
-    /// primary, a torn mirror, a damaged extent or a pending log.
+    /// must verify before the first repair write. This never repairs a torn
+    /// copy or damaged extent, or replays a log.
     ///
     /// # Errors
     /// Returns a device or validation error without changing media if the
@@ -294,8 +297,8 @@ impl Mount {
     }
 
     /// Finishes an interrupted publication on a complete set. The newest
-    /// superblocks must form a prefix in (copy offset, device ID) order,
-    /// followed only by valid copies from the immediately preceding generation.
+    /// superblocks must form a prefix in publication order, followed only
+    /// by valid copies from the immediately preceding generation.
     /// The operation never rolls back or elects a history by majority.
     ///
     /// # Errors

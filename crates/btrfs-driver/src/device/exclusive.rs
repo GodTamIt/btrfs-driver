@@ -192,6 +192,15 @@ impl ExclusiveDevice {
     pub(crate) async fn mount_paths(
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> std::result::Result<Vec<Self>, crate::MountError> {
+        // A Windows volume lock cannot prove disjointness from the other
+        // members. Use the image-only opener for the entire set, including
+        // repair and trim callers that do not go through WinFsp.
+        #[cfg(windows)]
+        let paths = paths.into_iter().collect::<Vec<_>>();
+        #[cfg(windows)]
+        if paths.len() > 1 {
+            return Self::open_images(paths).await.map_err(Into::into);
+        }
         let pool = FilePool::new()?;
         let mut devices = Vec::new();
         for path in paths {
