@@ -144,6 +144,10 @@ directory listings, and in-flight I/O also consume memory.
 is its containing directory. The parent of the selected root is itself.
 Lookup checks the name hash bucket against the inode or root reference and
 directory index. It performs neither case folding nor Unicode normalization.
+Repeated crossings of a nested root can reuse its resolved ancestry within
+one generation, but every crossing still checks both root references. Listings
+check groups of hard links in inode order and overlap two independent lookups
+at a time. Handle reads share a lock; no guard spans a device operation.
 
 `Volume::metadata` takes an `InodeId` from the same volume. All hard links to
 a file refer to the same inode. The inode number alone does not identify a

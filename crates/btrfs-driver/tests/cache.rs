@@ -269,6 +269,33 @@ async fn a_waiter_promotes_a_replacement_loader_before_admission() {
 }
 
 #[tokio::test]
+async fn repeated_snapshot_crossings_reuse_ancestry_but_recheck_the_directory_edge() {
+    let dir = tempdir().unwrap();
+    let path = format(dir.path(), 1, "");
+    let mut tx = btrfs_driver::Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let mut parent = tx.create_subvolume(root, b"source", 1, 1, 0o755).unwrap();
+    for n in 0..8 {
+        parent = tx
+            .snapshot(parent, root, format!("version-{n}").as_bytes(), true)
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let (volume, trace) = traced(&path, 0).await;
+    trace.calls.store(0, Relaxed);
+    let id = volume.lookup(root, b"version-7").await.unwrap();
+    let cold = trace.calls.swap(0, Relaxed);
+    assert_eq!(volume.lookup(root, b"version-7").await, Ok(id));
+    let repeated = trace.calls.load(Relaxed);
+    assert!(
+        repeated > 0 && repeated < cold,
+        "{repeated} reads after {cold}"
+    );
+    trace.fail.store(true, Relaxed);
+    assert_eq!(volume.lookup(root, b"version-7").await, Err(Error::Io));
+}
+
+#[tokio::test]
 async fn a_search_path_need_not_fit_in_cache() {
     let dir = tempdir().unwrap();
     let path = format(dir.path(), 300, "");

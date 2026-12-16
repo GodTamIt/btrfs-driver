@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, RwLock, atomic::AtomicBool},
 };
 
 use btrfs_diskformat::{
@@ -554,7 +554,9 @@ impl Object {
 /// of a tree block. The handle lock is never held across an I/O operation.
 pub(crate) struct Namespace {
     roots: Tree,
-    handles: Mutex<HashMap<InodeId, Arc<Object>>>,
+    handles: RwLock<HashMap<InodeId, Arc<Object>>>,
+    /// Reuse the ancestry proof, never the referring name or index checks.
+    nested: RwLock<HashMap<u64, Arc<Root>>>,
     /// ID of the selected filesystem tree.
     pub(crate) selected: u64,
     /// Local UUID of the selected root, independent of the filesystem UUID.
@@ -607,7 +609,8 @@ impl Namespace {
         let handles = HashMap::from([(Self::ROOT, Arc::new(object))]);
         Ok(Self {
             roots,
-            handles: Mutex::new(handles),
+            handles: RwLock::new(handles),
+            nested: RwLock::default(),
             selected,
             uuid,
         })
@@ -616,7 +619,7 @@ impl Namespace {
     /// Resolves a host-visible identifier without accessing the device.
     pub(crate) fn object(&self, id: InodeId) -> Result<Arc<Object>> {
         self.handles
-            .lock()
+            .read()
             .map_err(|_| Error::Io)?
             .get(&id)
             .cloned()
@@ -631,7 +634,7 @@ impl Namespace {
         owner: u64,
         links: impl Iterator<Item = (u64, u64, Kind)>,
     ) -> Result<()> {
-        let mut handles = self.handles.lock().map_err(|_| Error::Io)?;
+        let mut handles = self.handles.write().map_err(|_| Error::Io)?;
         let root = handles.get(&anchor).ok_or(Error::Corrupt)?.root.clone();
         if root.id != owner || root.directory != FIRST_FREE_OBJECTID {
             return Err(Error::Unsupported);
@@ -668,7 +671,7 @@ impl Namespace {
     /// cannot be reached by lookup or registered on a fresh mount.
     pub(crate) fn register_orphan(&self, number: u64) -> Result<()> {
         let id = InodeId::child(self.selected, number, false);
-        let mut handles = self.handles.lock().map_err(|_| Error::Io)?;
+        let mut handles = self.handles.write().map_err(|_| Error::Io)?;
         if handles.contains_key(&id) {
             return Err(Error::Corrupt);
         }
@@ -724,6 +727,20 @@ impl Namespace {
         Ok(Some(record.sequence.get()))
     }
 
+    async fn nested_root(&self, store: &Store, id: u64) -> Result<Arc<Root>> {
+        if let Some(root) = self.nested.read().map_err(|_| Error::Io)?.get(&id) {
+            return Ok(root.clone());
+        }
+        let root = Root::load(&self.roots, store, id).await?;
+        let mut nested = self.nested.write().map_err(|_| Error::Io)?;
+        // The handle registry already keeps reached roots alive. Bound the
+        // extra index independently for a volume with many subvolumes.
+        if nested.len() < 1024 {
+            nested.insert(id, root.clone());
+        }
+        Ok(root)
+    }
+
     async fn child(
         &self,
         store: &Store,
@@ -733,7 +750,7 @@ impl Namespace {
         stub: bool,
     ) -> Result<InodeId> {
         let (root, number) = if target.subvolume && !stub {
-            let root = Root::load(&self.roots, store, target.number).await?;
+            let root = self.nested_root(store, target.number).await?;
             let number = root.directory;
             (root, number)
         } else {
@@ -745,6 +762,22 @@ impl Namespace {
         // A host inode is 64 bits. Derive it from both on-disk IDs, not from
         // discovery order, and never alias two objects on a hash collision.
         let id = InodeId::child(root.id, number, stub);
+        let owner = root.id;
+        let check = |previous: &Object| {
+            if previous.root.id != owner || previous.number != number || previous.stub != stub {
+                return Err(Error::Unsupported);
+            }
+            if previous.kind != target.kind
+                || previous.orphan
+                || target.kind == Kind::Directory && previous.parent != parent
+            {
+                return Err(Error::Corrupt);
+            }
+            Ok(id)
+        };
+        if let Some(previous) = self.handles.read().map_err(|_| Error::Io)?.get(&id) {
+            return check(previous);
+        }
         let object = Object {
             root,
             number,
@@ -755,20 +788,8 @@ impl Namespace {
             verified_extents: AtomicBool::new(false),
         };
         object.metadata(store).await?;
-        let mut handles = self.handles.lock().map_err(|_| Error::Io)?;
-        if let Some(previous) = handles.get(&id) {
-            if previous.root.id != object.root.id || previous.number != number {
-                return Err(Error::Unsupported);
-            }
-            if previous.kind != target.kind
-                || target.kind == Kind::Directory && previous.parent != parent
-            {
-                return Err(Error::Corrupt);
-            }
-        } else {
-            handles.insert(id, Arc::new(object));
-        }
-        Ok(id)
+        let mut handles = self.handles.write().map_err(|_| Error::Io)?;
+        check(handles.entry(id).or_insert_with(|| Arc::new(object)))
     }
 
     /// Resolves a single name through its hash bucket and matching directory index.
@@ -889,13 +910,13 @@ impl Namespace {
         }
         // Group hard links so an extended-reference range is traversed once
         // per inode, not once per name. Never copy a backreference payload.
-        let mut links = HashMap::<u64, HashMap<&[u8], u64>>::new();
+        let mut links = BTreeMap::<u64, HashMap<&[u8], u64>>::new();
         for (name, (target, index)) in &entries {
             if !target.subvolume {
                 links.entry(target.number).or_default().insert(name, *index);
             }
         }
-        for (number, mut names) in links {
+        let verify = async |(number, mut names): (u64, HashMap<&[u8], u64>)| {
             dir.references(store, number, None, |name, index| {
                 if names.remove(name) != Some(index) {
                     return Err(Error::Corrupt);
@@ -906,9 +927,20 @@ impl Namespace {
             if !names.is_empty() {
                 return Err(Error::Corrupt);
             }
+            Ok(())
+        };
+        // Pair nearby inode numbers so their backreferences can share a
+        // pending leaf read. Do not register children before link checks.
+        let mut links = links.into_iter();
+        while let Some(first) = links.next() {
+            if let Some(second) = links.next() {
+                futures_lite::future::try_zip(verify(first), verify(second)).await?;
+            } else {
+                verify(first).await?;
+            }
         }
-        let mut result = Vec::with_capacity(entries.len());
-        for (name, (target, index)) in entries {
+        drop(links);
+        let child = async |(name, (target, index)): (Vec<u8>, (Target, u64))| {
             let expected = if target.subvolume {
                 self.root_index(store, &dir, target, &name).await?
             } else {
@@ -920,7 +952,17 @@ impl Namespace {
             let id = self
                 .child(store, &dir, parent, target, expected.is_none())
                 .await?;
-            result.push(Entry { id, name });
+            Ok(Entry { id, name })
+        };
+        let mut result = Vec::with_capacity(entries.len());
+        let mut entries = entries.into_iter();
+        while let Some(first) = entries.next() {
+            if let Some(second) = entries.next() {
+                let (a, b) = futures_lite::future::try_zip(child(first), child(second)).await?;
+                result.extend([a, b]);
+            } else {
+                result.push(child(first).await?);
+            }
         }
         Ok(result)
     }
