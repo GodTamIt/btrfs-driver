@@ -185,7 +185,7 @@ impl ExclusiveDevice {
         {
             let path = path.to_owned();
             let (file, geometry) = pool
-                .run(move |_| Ok(btrfs_block_device::open_for_update(&path)))
+                .run(move |_| Ok(super::Lease::open_for_mount(&path)))
                 .await?
                 .map_err(crate::MountError::Device)?;
             if geometry.sector_bytes > 4096
@@ -196,7 +196,7 @@ impl ExclusiveDevice {
                 return Err(Error::Unsupported.into());
             }
             Ok(Self::file(Image {
-                file: Arc::new(super::Lease(file)),
+                file: Arc::new(file),
                 len: geometry.len_bytes,
                 sector: geometry.sector_bytes,
                 alignment: geometry.alignment,

@@ -4,7 +4,7 @@ use std::{
     io,
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
-        io::{AsRawHandle, FromRawHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Component, Path, Prefix, absolute},
 };
@@ -13,9 +13,10 @@ use windows::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE},
     Storage::FileSystem::{
         FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DEVICE_DISK,
-        FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-        GetFileType, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, ReOpenFile,
+        FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+        FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+        ReOpenFile,
     },
     System::{
         IO::DeviceIoControl,
@@ -30,10 +31,16 @@ use windows::Win32::{
 
 use super::Geometry;
 
+/// Returns whether `path` names an explicit Windows disk or volume as in
+/// [`crate::open`]. This neither opens the device nor establishes writability.
+pub fn is_raw_path(path: &Path) -> bool {
+    path.to_str().and_then(raw_path).is_some()
+}
+
 /// Only explicit raw names enter the device namespace. Normalize file paths
 /// first so DOS aliases such as `NUL` cannot become device paths on open.
 pub(super) fn open(path: &Path) -> io::Result<(File, Geometry)> {
-    if path.to_str().and_then(raw_path).is_some() {
+    if is_raw_path(path) {
         let file = File::options()
             .read(true)
             .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
@@ -90,7 +97,7 @@ pub(super) fn open_for_update(path: &Path) -> io::Result<(File, Geometry)> {
 
 /// Inspect the file itself before requesting data access. Not all reparse
 /// points appear as symbolic links in `Metadata`.
-pub(super) fn open_image_for_update(path: &Path) -> io::Result<File> {
+fn pin_image(path: &Path) -> io::Result<File> {
     let path = absolute(path)?;
     if !update_path(&path) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -105,24 +112,34 @@ pub(super) fn open_image_for_update(path: &Path) -> io::Result<File> {
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    reopen_for_update(&pinned)
+    Ok(pinned)
 }
 
+pub(super) fn open_image_for_update(path: &Path) -> io::Result<File> {
+    reopen_for_update(path, false).map(File::from)
+}
+
+/// Only synchronous handles may be used with `std::fs::File` transfers.
 #[allow(
     unsafe_code,
     reason = "ReOpenFile changes access rights without resolving the path again"
 )]
-fn reopen_for_update(pinned: &File) -> io::Result<File> {
+pub(super) fn reopen_for_update(path: &Path, overlapped: bool) -> io::Result<OwnedHandle> {
+    let pinned = pin_image(path)?;
+    let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+    if overlapped {
+        flags |= FILE_FLAG_OVERLAPPED;
+    }
     // SAFETY: pinned owns the original handle throughout the call. On success
-    // ReOpenFile returns a new synchronous handle owned solely by the File.
+    // ReOpenFile returns a new handle owned solely by the caller.
     unsafe {
         let handle = ReOpenFile(
             HANDLE(pinned.as_raw_handle()),
             (GENERIC_READ | GENERIC_WRITE).0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_FLAG_OPEN_REPARSE_POINT,
+            flags,
         )?;
-        Ok(File::from_raw_handle(handle.0))
+        Ok(OwnedHandle::from_raw_handle(handle.0))
     }
 }
 
@@ -401,6 +418,7 @@ mod tests {
             return Err(error);
         }
         assert!(open_image_for_update(&link).is_err());
+        assert!(crate::ExclusiveImage::open(&link).is_err());
         assert!(open_for_update(&link).is_err());
         Ok(())
     }

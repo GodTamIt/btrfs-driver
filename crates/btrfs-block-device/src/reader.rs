@@ -10,11 +10,14 @@ use std::{
 
 use windows::Win32::{
     Foundation::{
-        ERROR_HANDLE_EOF, ERROR_IO_PENDING, GENERIC_READ, HANDLE, WAIT_OBJECT_0, WIN32_ERROR,
+        ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, GENERIC_READ, HANDLE,
+        WAIT_OBJECT_0, WIN32_ERROR,
     },
     Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, ReOpenFile, ReadFile,
+        FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, GetFileSizeEx,
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, ReOpenFile, ReadFile,
+        WriteFile,
     },
     System::{
         IO::{GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0},
@@ -24,11 +27,20 @@ use windows::Win32::{
 
 use super::Geometry;
 
+/// Convert Win32 failures back to native codes rather than returning HRESULTs.
+fn io_error(error: windows::core::Error) -> io::Error {
+    match WIN32_ERROR::from_error(&error) {
+        Some(code) => io::Error::from_raw_os_error(code.0 as i32),
+        None => error.into(),
+    }
+}
+
 /// A read-only Windows member shared by blocking workers.
 ///
 /// Regular images retain a shared lock on the original synchronous file.
 /// Workers can read concurrently through a second handle to the same file.
-/// Raw devices and images that cannot be reopened use synchronous reads.
+/// Raw devices retain noncached access. If the same object cannot be
+/// reopened for overlapped I/O, workers use the original synchronous handle.
 ///
 /// # Examples
 ///
@@ -55,28 +67,32 @@ impl SharedReader {
     /// Returns an error if the open or shared image lock fails.
     pub fn open(path: &Path) -> io::Result<(Self, Geometry)> {
         let (file, geometry) = super::open(path)?;
-        let overlapped = if geometry.sector_bytes == 1 {
+        if geometry.sector_bytes == 1 {
             file.try_lock_shared().map_err(io::Error::from)?;
-            Self::reopen(&file).ok()
-        } else {
-            None
-        };
+        }
+        let overlapped = Self::reopen(&file, geometry).ok();
         Ok((Self { overlapped, file }, geometry))
     }
 
     #[allow(
         unsafe_code,
-        reason = "ReOpenFile preserves the locked file's identity"
+        reason = "ReOpenFile preserves the queried object's identity"
     )]
-    fn reopen(file: &File) -> io::Result<OwnedHandle> {
-        // SAFETY: The locked file lives through the call. Only the new handle
+    fn reopen(file: &File, geometry: Geometry) -> io::Result<OwnedHandle> {
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        let (share, flags) = if geometry.sector_bytes == 1 {
+            (share | FILE_SHARE_DELETE, FILE_FLAG_OPEN_REPARSE_POINT)
+        } else {
+            (share, FILE_FLAG_NO_BUFFERING)
+        };
+        // SAFETY: The original file lives through the call. Only the new handle
         // is transferred to OwnedHandle; std's FileExt requires synchronous I/O.
         unsafe {
             let handle = ReOpenFile(
                 HANDLE(file.as_raw_handle()),
                 GENERIC_READ.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED,
+                share,
+                flags | FILE_FLAG_OVERLAPPED,
             )?;
             Ok(OwnedHandle::from_raw_handle(handle.0))
         }
@@ -89,27 +105,130 @@ impl SharedReader {
     ///
     /// Returns an error for an invalid offset or a failed transfer. Observe
     /// the [`Geometry`] returned by [`Self::open`] for raw devices.
-    #[allow(
-        unsafe_code,
-        reason = "each overlapped read needs a private completion event"
-    )]
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         if offset > i64::MAX as u64 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let Some(handle) = &self.overlapped else {
-            return self.file.seek_read(buf, offset);
-        };
-        // SAFETY: An unnamed, initially unsignalled manual-reset event has
-        // just one owner. No other worker can signal it or close it.
+        // The largest DWORD-sized prefix aligned to every supported sector.
+        let count = buf.len().min(0xffff_0000);
+        let buf = &mut buf[..count];
+        match self
+            .overlapped
+            .as_ref()
+            .and_then(|file| Request::new(file).ok())
+        {
+            Some(request) => request.run(Operation::Read(buf), offset),
+            None => self.file.seek_read(buf, offset),
+        }
+    }
+}
+
+/// A regular image with an exclusive byte-range lock on its overlapped handle.
+///
+/// Readers may run concurrently. Serialize writes and barriers in publication
+/// order. Each operation waits for completion before releasing its buffer.
+///
+/// # Examples
+///
+/// ```
+/// let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("disk.img");
+/// std::fs::write(&path, b"abc")?;
+/// let (image, _) = btrfs_block_device::ExclusiveImage::open(&path)?;
+/// assert_eq!(image.write_at(b"x", 1)?, 1);
+/// image.sync_all()?;
+/// drop(image);
+/// assert_eq!(std::fs::read(&path)?, b"axc");
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub struct ExclusiveImage(OwnedHandle);
+
+impl ExclusiveImage {
+    /// Opens an existing image under the rules of [`crate::open_image_for_update`].
+    /// Measures its length after acquiring the lock. Never opens a raw device.
+    ///
+    /// # Errors
+    /// Returns an error if the checked image cannot be opened for overlapped
+    /// access, locked immediately or measured.
+    #[allow(unsafe_code, reason = "GetFileSizeEx measures the locked handle")]
+    pub fn open(path: &Path) -> io::Result<(Self, Geometry)> {
+        let file = super::host::reopen_for_update(path, true)?;
+        Request::new(&file)?.run(Operation::Lock, 0)?;
+        let mut len = 0;
+        // SAFETY: The locked handle and output live through the synchronous query.
+        unsafe { GetFileSizeEx(HANDLE(file.as_raw_handle()), &mut len) }.map_err(io_error)?;
+        let len = u64::try_from(len).map_err(|_| io::ErrorKind::InvalidData)?;
+        Ok((Self(file), Geometry::image(len)))
+    }
+
+    /// Reads at byte `offset`, returning the prefix length or zero at EOF.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid offset or a failed read.
+    pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        Request::new(&self.0)?.run(Operation::Read(buf), offset)
+    }
+
+    /// Writes at byte `offset`, returning the completed prefix length.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid offset or a failed write. Some bytes
+    /// may have reached the file even on failure.
+    pub fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
+        Request::new(&self.0)?.run(Operation::Write(buf), offset)
+    }
+
+    /// Flushes all preceding writes and their metadata to storage.
+    ///
+    /// # Errors
+    /// Returns an error if durability cannot be established.
+    #[allow(
+        unsafe_code,
+        reason = "FlushFileBuffers works on the overlapped handle"
+    )]
+    pub fn sync_all(&self) -> io::Result<()> {
+        // SAFETY: The lease owns this handle for the entire flush.
+        unsafe { FlushFileBuffers(HANDLE(self.0.as_raw_handle())) }.map_err(io_error)
+    }
+}
+
+enum Operation<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+    Lock,
+}
+
+/// A private event prevents another worker's completion from releasing
+/// this request's stack storage or transfer buffer.
+struct Request<'a> {
+    file: &'a OwnedHandle,
+    event: OwnedHandle,
+}
+
+impl<'a> Request<'a> {
+    #[allow(
+        unsafe_code,
+        reason = "each overlapped request needs a manual-reset event"
+    )]
+    fn new(file: &'a OwnedHandle) -> io::Result<Self> {
+        // SAFETY: This unnamed, initially unsignalled event has just one owner.
         let event = unsafe {
-            let Ok(event) = CreateEventW(None, true, false, None) else {
-                return self.file.seek_read(buf, offset);
-            };
+            let event = CreateEventW(None, true, false, None).map_err(io_error)?;
             OwnedHandle::from_raw_handle(event.0)
         };
-        let handle = HANDLE(handle.as_raw_handle());
-        let event_handle = HANDLE(event.as_raw_handle());
+        Ok(Self { file, event })
+    }
+
+    #[allow(
+        unsafe_code,
+        reason = "overlapped requests borrow the worker's buffer until completion"
+    )]
+    fn run(self, operation: Operation<'_>, offset: u64) -> io::Result<usize> {
+        if offset > i64::MAX as u64 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let handle = HANDLE(self.file.as_raw_handle());
+        let event_handle = HANDLE(self.event.as_raw_handle());
         let mut request = OVERLAPPED {
             Anonymous: OVERLAPPED_0 {
                 Anonymous: OVERLAPPED_0_0 {
@@ -121,13 +240,32 @@ impl SharedReader {
             ..Default::default()
         };
         let request = &raw mut request;
-        let count = buf.len().min(u32::MAX as usize);
+        let read = matches!(operation, Operation::Read(_));
+        let lock = matches!(operation, Operation::Lock);
         let mut transferred = 0;
         // SAFETY: Both handles, the stack request and the worker's buffer
-        // stay live and untouched until ReadFile completes or the private
+        // stay live and untouched until the operation completes or the private
         // event signals. A failed wait does not establish completion.
         let result = unsafe {
-            match ReadFile(handle, Some(&mut buf[..count]), None, Some(request)) {
+            let submitted = match operation {
+                Operation::Read(buf) => {
+                    let count = buf.len().min(u32::MAX as usize);
+                    ReadFile(handle, Some(&mut buf[..count]), None, Some(request))
+                }
+                Operation::Write(buf) => {
+                    let count = buf.len().min(u32::MAX as usize);
+                    WriteFile(handle, Some(&buf[..count]), None, Some(request))
+                }
+                Operation::Lock => LockFileEx(
+                    handle,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    None,
+                    u32::MAX,
+                    u32::MAX,
+                    request,
+                ),
+            };
+            match submitted {
                 Err(e) if e.code() != ERROR_IO_PENDING.to_hresult() => Err(e),
                 submitted => {
                     if submitted.is_err() {
@@ -141,11 +279,11 @@ impl SharedReader {
         };
         match result {
             Ok(()) => Ok(transferred as usize),
-            Err(e) => match WIN32_ERROR::from_error(&e) {
-                Some(ERROR_HANDLE_EOF) => Ok(0),
-                Some(code) => Err(io::Error::from_raw_os_error(code.0 as i32)),
-                None => Err(e.into()),
-            },
+            Err(e) if read && e.code() == ERROR_HANDLE_EOF.to_hresult() => Ok(0),
+            Err(e) if lock && e.code() == ERROR_LOCK_VIOLATION.to_hresult() => {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            Err(e) => Err(io_error(e)),
         }
     }
 }
@@ -156,14 +294,37 @@ mod tests {
 
     use super::*;
 
+    const BLOCK: usize = 128 << 10;
+
+    fn contents() -> Vec<u8> {
+        (0..16 * BLOCK)
+            .map(|i| (i / BLOCK + i % 251) as u8)
+            .collect()
+    }
+
+    fn concurrent_reads(data: &[u8], read: impl Fn(&mut [u8], u64) -> io::Result<usize> + Sync) {
+        let start = Barrier::new(4);
+        thread::scope(|scope| {
+            for worker in 0..4 {
+                let (read, start) = (&read, &start);
+                scope.spawn(move || {
+                    let mut bytes = vec![0; BLOCK];
+                    start.wait();
+                    for step in 0..64 {
+                        let offset = (worker + step * 5) % 16 * BLOCK;
+                        assert_eq!(read(&mut bytes, offset as u64).unwrap(), BLOCK);
+                        assert_eq!(bytes, data[offset..offset + BLOCK]);
+                    }
+                });
+            }
+        });
+    }
+
     #[test]
     fn workers_read_independent_ranges_under_one_shared_lock() -> io::Result<()> {
-        const BLOCK: usize = 128 << 10;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("disk.img");
-        let data: Vec<_> = (0..16 * BLOCK)
-            .map(|i| (i / BLOCK + i % 251) as u8)
-            .collect();
+        let data = contents();
         fs::write(&path, &data)?;
         let (reader, geometry) = SharedReader::open(&path)?;
         assert_eq!(geometry, Geometry::image(data.len() as u64));
@@ -171,27 +332,92 @@ mod tests {
         other.try_lock_shared()?;
         drop(other);
         assert!(crate::open_for_update(&path).is_err());
+        assert!(
+            matches!(ExclusiveImage::open(&path), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
 
-        let start = Barrier::new(4);
-        thread::scope(|scope| {
-            for worker in 0..4 {
-                let (reader, start, data) = (&reader, &start, &data);
-                scope.spawn(move || {
-                    let mut bytes = vec![0; BLOCK];
-                    start.wait();
-                    for step in 0..64 {
-                        let offset = (worker + step * 5) % 16 * BLOCK;
-                        assert_eq!(reader.read_at(&mut bytes, offset as u64).unwrap(), BLOCK);
-                        assert_eq!(bytes, data[offset..offset + BLOCK]);
-                    }
-                });
-            }
-        });
+        concurrent_reads(&data, |bytes, offset| reader.read_at(bytes, offset));
         // A synchronous seek_read on the lock handle advances its cursor.
         assert_eq!((&reader.file).stream_position()?, 0);
         drop(reader);
         let _writer = crate::open_for_update(&path)?;
         assert!(SharedReader::open(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "query the cursor without a synchronous File wrapper"
+    )]
+    fn exclusive_reads_and_ordered_writes_leave_the_cursor_untouched() -> io::Result<()> {
+        use windows::Win32::Storage::FileSystem::{FILE_CURRENT, SetFilePointerEx};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("disk.img");
+        let alias = dir.path().join("alias.img");
+        let mut data = contents();
+        fs::write(&path, &data)?;
+        fs::hard_link(&path, &alias)?;
+        let (image, geometry) = ExclusiveImage::open(&path)?;
+        assert_eq!(geometry, Geometry::image(data.len() as u64));
+        assert!(SharedReader::open(&alias).is_err());
+        assert!(crate::open_for_update(&alias).is_err());
+        assert!(ExclusiveImage::open(&alias).is_err());
+
+        assert_eq!(image.write_at(b"abc", 9)?, 3);
+        image.sync_all()?;
+        assert_eq!(image.write_at(b"xy", 10)?, 2);
+        image.sync_all()?;
+        data[9..12].copy_from_slice(b"axy");
+        concurrent_reads(&data, |bytes, offset| image.read_at(bytes, offset));
+        let mut buf = [0; 4];
+        assert_eq!(image.read_at(&mut buf, geometry.len_bytes - 1)?, 1);
+        assert_eq!(buf[0], data[data.len() - 1]);
+        assert_eq!(image.read_at(&mut buf, 1 << 32)?, 0);
+        assert_eq!(
+            image.write_at(b"!", u64::MAX).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let mut cursor = -1;
+        // SAFETY: The image owns the handle and all workers have finished.
+        unsafe {
+            SetFilePointerEx(
+                HANDLE(image.0.as_raw_handle()),
+                0,
+                Some(&mut cursor),
+                FILE_CURRENT,
+            )?
+        };
+        assert_eq!(cursor, 0);
+        drop(image);
+        assert_eq!(fs::read(&alias)?, data);
+        ExclusiveImage::open(&alias)?;
+        Ok(())
+    }
+
+    #[test]
+    fn noncached_reopen_reads_aligned_ranges_on_a_disposable_file() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        #[repr(align(4096))]
+        struct Block([u8; 4096]);
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("disk.img");
+        fs::write(&path, [7; 8192])?;
+        let file = File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_NO_BUFFERING.0)
+            .open(path)?;
+        let geometry = Geometry::disk(8192, 4096, 4096)?;
+        let overlapped = Some(SharedReader::reopen(&file, geometry)?);
+        let reader = SharedReader { overlapped, file };
+        let mut buf = Block([0; 4096]);
+        assert_eq!(reader.read_at(&mut buf.0, 4096)?, 4096);
+        assert_eq!(buf.0, [7; 4096]);
+        assert_eq!((&reader.file).stream_position()?, 0);
         Ok(())
     }
 

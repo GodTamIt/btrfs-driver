@@ -32,19 +32,34 @@ trait Positional {
 /// A second handle cannot read through an exclusive Windows byte-range lock.
 #[cfg(windows)]
 pub(super) enum File {
-    /// Publication and reads share the original synchronous handle.
-    Lease(std::fs::File),
+    /// Reads and publication use the handle that owns the byte-range lock.
+    Image(btrfs_block_device::ExclusiveImage),
+    /// The volume lock and all raw transfers stay on the synchronous handle.
+    Volume(std::fs::File),
     /// A read-only member, including the shared lock for regular files.
     Shared(btrfs_block_device::SharedReader),
 }
 
 #[cfg(windows)]
 impl File {
-    fn writable(&self) -> io::Result<&std::fs::File> {
-        match self {
-            Self::Lease(file) => Ok(file),
-            Self::Shared(_) => Err(io::ErrorKind::PermissionDenied.into()),
+    /// Offline transactions never enter the volume open path.
+    pub(super) fn open_image(
+        path: &std::path::Path,
+    ) -> io::Result<(Self, btrfs_block_device::Geometry)> {
+        let (image, geometry) = btrfs_block_device::ExclusiveImage::open(path)?;
+        Ok((Self::Image(image), geometry))
+    }
+
+    /// Only explicit raw names can request a volume lock. Neither kind of
+    /// open falls back to the other on failure.
+    pub(super) fn open_for_mount(
+        path: &std::path::Path,
+    ) -> io::Result<(Self, btrfs_block_device::Geometry)> {
+        if !btrfs_block_device::is_raw_path(path) {
+            return Self::open_image(path);
         }
+        let (volume, geometry) = btrfs_block_device::open_for_update(path)?;
+        Ok((Self::Volume(volume), geometry))
     }
 }
 
@@ -66,7 +81,8 @@ impl Positional for System {
             #[cfg(windows)]
             match file {
                 File::Shared(reader) => reader.read_at(bytes, offset),
-                File::Lease(file) => std::os::windows::fs::FileExt::seek_read(file, bytes, offset),
+                File::Image(image) => image.read_at(bytes, offset),
+                File::Volume(file) => std::os::windows::fs::FileExt::seek_read(file, bytes, offset),
             }
         })
     }
@@ -83,15 +99,24 @@ impl Positional for System {
             std::os::unix::fs::FileExt::write_at(file, bytes, offset)
         }
         #[cfg(windows)]
-        {
-            std::os::windows::fs::FileExt::seek_write(file.writable()?, bytes, offset)
+        match file {
+            File::Image(image) => image.write_at(bytes, offset),
+            File::Volume(file) => std::os::windows::fs::FileExt::seek_write(file, bytes, offset),
+            File::Shared(_) => Err(io::ErrorKind::PermissionDenied.into()),
         }
     }
 
     fn sync(&mut self, file: &File) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            file.sync_all()
+        }
         #[cfg(windows)]
-        let file = file.writable()?;
-        file.sync_all()
+        match file {
+            File::Image(image) => image.sync_all(),
+            File::Volume(file) => file.sync_all(),
+            File::Shared(_) => Err(io::ErrorKind::PermissionDenied.into()),
+        }
     }
 }
 

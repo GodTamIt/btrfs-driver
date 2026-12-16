@@ -18,7 +18,7 @@ pub use exclusive::WriteDevice;
 pub(crate) use exclusive::{ExclusiveDevice, PublicationTarget};
 
 #[cfg(windows)]
-use self::backend::File::Lease;
+use self::backend::File as Lease;
 use self::backend::Worker;
 use crate::{DeviceOperation, Error, OpenOptions, Result, Volume, priority};
 
@@ -224,6 +224,15 @@ impl FilePool {
 #[cfg(not(windows))]
 struct Lease(File);
 
+#[cfg(target_os = "linux")]
+impl Lease {
+    /// Keeps the image or block-device lock through every worker's last I/O.
+    fn open_for_mount(path: &Path) -> io::Result<(Self, btrfs_block_device::Geometry)> {
+        let (file, geometry) = btrfs_block_device::open_for_update(path)?;
+        Ok((Self(file), geometry))
+    }
+}
+
 #[cfg(unix)]
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -234,10 +243,7 @@ impl Drop for Lease {
 /// One file or raw device, with byte ranges relative to its own start.
 #[derive(Clone)]
 struct Image {
-    #[cfg(not(windows))]
     file: Arc<Lease>,
-    #[cfg(windows)]
-    file: Arc<backend::File>,
     len: u64,
     sector: usize,
     alignment: usize,
@@ -279,7 +285,7 @@ impl Image {
             #[cfg(not(windows))]
             file: Arc::new(Lease(file)),
             #[cfg(windows)]
-            file: Arc::new(backend::File::Shared(file)),
+            file: Arc::new(Lease::Shared(file)),
             len,
             sector,
             alignment,
@@ -400,12 +406,24 @@ impl ExclusiveDevice {
 
     async fn open_image(path: &Path, pool: FilePool, index: usize) -> Result<Self> {
         let path = path.to_owned();
+        let operation = Some(DeviceOperation::Open(index));
+        #[cfg(windows)]
         let (file, len) = pool
             .run_with(
                 move |_| {
-                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    let (file, geometry) = Lease::open_image(&path)?;
+                    Ok((file, geometry.len_bytes))
+                },
+                operation,
+            )
+            .await?;
+        #[cfg(unix)]
+        let (file, len) = pool
+            .run_with(
+                move |_| {
+                    #[cfg(target_os = "linux")]
                     let file = btrfs_block_device::open_image_for_update(&path)?;
-                    #[cfg(all(unix, not(target_os = "linux")))]
+                    #[cfg(not(target_os = "linux"))]
                     let file = {
                         use std::os::unix::fs::MetadataExt;
                         let original = path.symlink_metadata()?;
@@ -424,13 +442,13 @@ impl ExclusiveDevice {
                         return Err(io::ErrorKind::InvalidInput.into());
                     }
                     file.try_lock().map_err(io::Error::from)?;
-                    Ok((file, metadata.len()))
+                    Ok((Lease(file), metadata.len()))
                 },
-                Some(DeviceOperation::Open(index)),
+                operation,
             )
             .await?;
         Ok(Self::file(Image {
-            file: Arc::new(Lease(file)),
+            file: Arc::new(file),
             len,
             sector: 1,
             alignment: 1,

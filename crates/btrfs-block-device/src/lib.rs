@@ -19,7 +19,9 @@ mod ring;
 #[cfg(target_os = "linux")]
 pub use disjoint::check_disjoint;
 #[cfg(target_os = "windows")]
-pub use reader::SharedReader;
+pub use host::is_raw_path;
+#[cfg(target_os = "windows")]
+pub use reader::{ExclusiveImage, SharedReader};
 #[cfg(target_os = "linux")]
 pub use ring::Ring;
 
