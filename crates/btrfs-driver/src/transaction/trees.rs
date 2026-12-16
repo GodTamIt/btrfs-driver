@@ -107,8 +107,19 @@ impl Catalog {
         Ok(())
     }
 
-    /// Recognizes only a prefix of matching newest copies starting with the
-    /// primary, followed by a suffix at one identical previous generation.
+    /// Publication order for one member. During replay the secondary must
+    /// become durable before the only log-bearing primary can be overwritten.
+    pub(super) fn publication_order(sb: &SuperBlock) -> Vec<SuperblockLocation> {
+        let mut copies: Vec<_> =
+            SuperblockLocation::candidates(sb.dev_item.total_bytes.get()).collect();
+        if sb.bytenr.get() == SUPERBLOCK_ADDRS[1] && copies.len() >= 2 {
+            copies.swap(0, 1);
+        }
+        copies
+    }
+
+    /// Recognizes only a prefix of matching newest copies followed by a
+    /// suffix at one identical previous generation, in publication order.
     pub(super) async fn mirrors(
         device: &dyn ReadDevice,
         sb: &SuperBlock,
@@ -117,13 +128,23 @@ impl Catalog {
         let mut primary = Vec::new();
         let mut stale: Vec<Vec<u8>> = Vec::new();
         let start = std::mem::offset_of!(SuperBlock, flags);
-        for location in SuperblockLocation::candidates(device.len_bytes()) {
+        let replay = sb.bytenr.get() == SUPERBLOCK_ADDRS[1];
+        if replay && sb.num_devices.get() != 1 {
+            return Err(Error::Corrupt.into());
+        }
+        for location in Self::publication_order(sb) {
             let mut bytes = vec![0; SuperblockLocation::BYTE_LEN];
             device
                 .read_exact_at(location.byte_offset(), &mut bytes)
                 .await?;
             let copy = SuperBlock::try_read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
-            if copy.log_root.get() != 0 {
+            let logged = replay && location.byte_offset() == SUPERBLOCK_ADDRS[0];
+            if logged != (copy.log_root.get() != 0)
+                || logged
+                    && (copy.generation.get().checked_add(1) != Some(sb.generation.get())
+                        || copy.log_root_transid.get() != 0
+                        || copy.log_root_level > 7)
+            {
                 return Err(Error::PendingLog.into());
             }
             let mut member = copy.dev_item;
@@ -142,6 +163,16 @@ impl Catalog {
                 || !crate::checksum::Checksum(sb.csum_type).metadata(&bytes)
             {
                 return Err(Error::Corrupt.into());
+            }
+            if logged {
+                // Compare the underlying commit with any later backup. The
+                // verified newer secondary has already superseded the log.
+                let prior =
+                    SuperBlock::try_mut_from_bytes(&mut bytes).map_err(|_| Error::Corrupt)?;
+                prior.log_root = 0.into();
+                prior.log_root_level = 0;
+                let (sum, body) = bytes.split_at_mut(CSUM_SIZE);
+                sum.copy_from_slice(&crate::checksum::Checksum(sb.csum_type).digest(body));
             }
             if primary.is_empty() {
                 if copy.generation != sb.generation {

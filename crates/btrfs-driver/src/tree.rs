@@ -952,6 +952,17 @@ impl Tree {
         ))
     }
 
+    /// Both the log directory and its per-subvolume trees use the log owner,
+    /// not the filesystem ID in the root item's offset.
+    pub(crate) fn log(addr: u64, generation: u64, level: u8) -> Self {
+        Self(Expected::root(
+            btrfs_diskformat::constants::TREE_LOG_OBJECTID,
+            addr,
+            generation,
+            level,
+        ))
+    }
+
     /// Returns the tree of roots for the selected commit.
     pub(crate) fn roots(sb: &SuperBlock) -> Self {
         Self(Expected::root(

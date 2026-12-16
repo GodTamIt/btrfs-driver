@@ -16,6 +16,7 @@ Commands:
   check --allocation     Check all metadata and references, not external payloads
   scrub                  Verify live metadata, checksummed data copies and parity
   --write discard        Deallocate free data ranges in sparse host images
+  --write replay         Replay a supported fsync log on one image
   --write repair-data    Repair verified data and parity sectors (8 MiB limit)
   --write repair-mirrors Finish verified interrupted superblock publication
   list                   List direct subvolume names and IDs read-only
@@ -49,6 +50,7 @@ enum Command<'a> {
     Scrub,
     RepairData,
     RepairMirrors,
+    Replay,
     Discard,
     Edit(Operation<'a>),
 }
@@ -452,13 +454,14 @@ fn run(args: &[OsString]) -> Result<String> {
         ["scrub"] => Command::Scrub,
         ["--write", "repair-data"] => Command::RepairData,
         ["--write", "discard"] => Command::Discard,
+        ["--write", "replay"] if paths.len() == 1 => Command::Replay,
         ["--write", "repair-mirrors"] => Command::RepairMirrors,
         args => Command::Edit(Operation::parse(args)?),
     };
     if selected.is_some()
         && !matches!(
             command,
-            Command::List | Command::Inventory | Command::Edit(_)
+            Command::List | Command::Inventory | Command::Replay | Command::Edit(_)
         )
     {
         return Err(USAGE.into());
@@ -489,6 +492,11 @@ fn run(args: &[OsString]) -> Result<String> {
             ))
         }
         Command::Scrub => scrub_report(execute(async || Volume::scrub_paths(paths).await)?),
+        Command::Replay => {
+            let tx = execute(async || top.replay_log().open_transaction(&paths[0]).await)?;
+            tx.abort();
+            Ok("no outstanding tree log\n".to_owned())
+        }
         Command::Discard => {
             let bytes = execute(async || Transaction::discard_images(paths).await)?;
             Ok(format!("physical bytes submitted for discard {bytes}\n"))

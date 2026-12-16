@@ -492,12 +492,15 @@ struct Options {
     ignore_log: bool,
     buffered: bool,
     degraded: bool,
+    replay_log: bool,
     staging_mib: u64,
 }
 
 impl Options {
     fn apply(&self, mut options: OpenOptions, writable: bool) -> Result<OpenOptions, Status> {
-        if (self.buffered && !writable) || ((self.ignore_log || self.degraded) && writable) {
+        if ((self.buffered || self.replay_log) && !writable)
+            || ((self.ignore_log || self.degraded) && writable)
+        {
             return Err(Status::InvalidOption);
         }
         if self.staging_mib != 0 {
@@ -510,6 +513,9 @@ impl Options {
         }
         if self.subvolume != 0 {
             options = options.subvolume(self.subvolume);
+        }
+        if self.replay_log {
+            options = options.replay_log();
         }
         if self.ignore_log {
             options = options.ignore_log();

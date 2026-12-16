@@ -10,6 +10,7 @@ struct MountRequest {
     private var deferWrites: Bool?
     var buffered: Bool { writable && deferWrites != false }
     private(set) var ignoreLog = false
+    private(set) var replayLog = false
     private(set) var degraded = false
     private var readOnly = false
     private var unsupported = false
@@ -65,6 +66,7 @@ struct MountRequest {
             for flag in flags.split(separator: ",", omittingEmptySubsequences: false) {
                 switch flag {
                 case "-W": request.writable = true
+                case "-R": request.replayLog = true
                 case "-D", "degraded", "--degraded": request.degraded = true
                 case "-B", "--buffered":
                     guard request.deferWrites != false else { throw Failure.invalid }
@@ -109,7 +111,7 @@ struct MountRequest {
                   (request.policy ?? "permissive") == "permissive" else {
                 throw Failure.unsupported
             }
-        } else if final && (request.deferWrites != nil || request.stagingMiB != nil) {
+        } else if final && (request.replayLog || request.deferWrites != nil || request.stagingMiB != nil) {
             throw Failure.invalid
         }
         return request

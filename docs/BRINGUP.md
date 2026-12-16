@@ -1,15 +1,12 @@
 # Read-only filesystem requirements
 
 The reader opens a complete, stable set of Btrfs members at one generation.
-Opening a volume does not replay a log, perform repairs, or modify any member.
-A pending tree log normally returns `Error::PendingLog`. For read-only
-inspection use `OpenOptions::ignore_log()` or `--ignore-log` on FUSE and
-WinFsp. This exposes only the last committed roots, like `ro,nologreplay`.
-Even recent changes acknowledged by `fsync` can be missing. The adapters
-warn on stderr when `Volume::has_pending_log()` is true. Replay the log on
-Linux before relying on the contents as current. Writable mounts, offline
-edits and repair never bypass a pending log.
-[Writable mounts and offline edits](TRANSACTIONS.md) have additional requirements.
+Read-only opens never replay a log or change a member. A pending tree log
+returns `Error::PendingLog` unless you request the last committed generation:
+`OpenOptions::ignore_log()`, FUSE or WinFsp `--ignore-log`, or FSKit `-L`.
+Check `Volume::has_pending_log()` before copying data. **Even changes
+acknowledged by `fsync` may be missing.** For recovery, use Linux on a private
+copy or check whether the log qualifies for [writable replay](TRANSACTIONS.md#tree-log-replay).
 
 ## Opening a volume
 

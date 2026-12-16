@@ -134,7 +134,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Space management               | 🟡     | Handle free-space extents, bitmaps and disabled caches. [Grow data, metadata and mixed groups](docs/TRANSACTIONS.md#chunk-growth) on single devices and arrays.                       |
 | Reflinks and deduplication     | 🟡     | [Clone](docs/TRANSACTIONS.md#reflinks) data and reservations via Rust or FUSE `copy_file_range`, including from read-only snapshots. [Offline restore and dedup](docs/ADMIN.md#restore-and-deduplicate-files) on all hosts. No native WinFsp or FSKit clone callback. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |
 | Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition across all members. |
-| Tree log and replay            | 🟡     | Read-only `--ignore-log` exposes committed roots. Recent fsynced data may be missing. No replay or writable bypass.                                                                          |
+| Tree log and replay            | 🟡     | [Opt-in replay](docs/TRANSACTIONS.md#tree-log-replay) for simple file writes and creation on one device. Read-only log inspection can omit fsynced changes. |
 | Special files and inode flags  | 🟡     | Inert special inodes and [inode flags](docs/TRANSACTIONS.md#inode-flags). Enforce immutable and append-only protection. No device activation or unchecked reads.                               |
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
 | Quotas                         | 🟡     | [Enable and enforce full or simple quotas](docs/TRANSACTIONS.md#quota-groups). Manage parent groups and limits. No repair of inconsistent counters. |
@@ -145,8 +145,10 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Zoned storage                  | 🟡     | [Read-only emulated zoned images](docs/BRINGUP.md#emulated-zoned-images) with fixed superblocks and 256 MiB zones. No native sequential allocation or zone reset. |
 | Additional storage formats     | 🟡     | Mixed data/metadata groups with equal node and sector sizes. No seed/sprout or RAID stripe tree.                         |
 
-[Linux performance measurements](docs/PERFORMANCE.md) compare first and
-repeat reads, batched overwrites and per-write `fsync` on disposable disks.
+[Mount benchmarks](docs/PERFORMANCE.md) cover copies, small files, document saves
+and explicit syncs. See [Windows results](docs/WINDOWS_PERFORMANCE.md) for
+per-commit timings and [Linux results](docs/PERFORMANCE.md#results) for a
+paired kernel comparison.
 
 See [read-only filesystem requirements](docs/BRINGUP.md) and
 [driver interfaces](docs/ARCHITECTURE.md). [btrfs-diskformat] defines the

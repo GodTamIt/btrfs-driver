@@ -38,6 +38,10 @@ struct MountOptionsTests {
                     "nologreplay=false", "--buffered", "-B", "-S"] {
             reject([bad])
         }
+        let replay = try initial.applying(["-R"]).applying(["-W"], final: true)
+        precondition(replay.writable && replay.replayLog && !replay.ignoreLog)
+        reject(["-R"])
+        reject(["-W", "-L", "-R"])
         reject(["-T=16"])
         reject(["-W", "-T=0"])
         reject(["-W", "-T=17592186044416"])

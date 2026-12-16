@@ -18,6 +18,9 @@ struct Args {
     /// Read the last committed roots, even if recent fsynced changes are missing.
     #[arg(long, conflicts_with = "write")]
     ignore_log: bool,
+    /// Replay a verified single-member file log before mounting.
+    #[arg(long, requires = "write")]
+    replay_log: bool,
     /// Read a redundant array with missing members. Absent devices may contain newer data.
     #[arg(long, conflicts_with = "write")]
     degraded: bool,

@@ -142,7 +142,7 @@ impl core::fmt::Display for Error {
                 match operation {
                     DeviceOperation::Open(index) => write!(f, "open member {index}: ")?,
                     DeviceOperation::Read(offset) => write!(f, "read at physical byte {offset}: ")?,
-                    DeviceOperation::Discard => f.write_str("discard image space: ")?,
+                    DeviceOperation::Discard => f.write_str("discard free space: ")?,
                 }
                 return match code {
                     Some(code) => std::io::Error::from_raw_os_error(*code).fmt(f),

@@ -120,6 +120,9 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .map(Mappings::load)
         .transpose()?;
     let mut options = OpenOptions::new();
+    if args.replay_log {
+        options = options.replay_log();
+    }
     if args.discard {
         options = options.discard();
     }

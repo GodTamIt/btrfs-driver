@@ -522,10 +522,41 @@ from the last group of the same class. Recovery repeats that choice against
 the previous generation. Device extent records point into the chunk tree. Backup slots leave the legacy extent and checksum
 pointers empty. Mounted publication rebuilds routing before the next edit.
 
+## Tree log replay
+
+A pending log blocks writable open by default. On a disposable copy, use
+`--write --replay-log` with FUSE or WinFsp, `-W -R` with FSKit, or
+`OpenOptions::new().replay_log()` in Rust. To replay without mounting:
+
+```sh
+btrfs-admin --write replay -- copy.img
+```
+
+Replay commits before the caller gets a mount or transaction. Aborting the
+returned transaction does **not** undo replay. If the image is clean, the
+flag has no effect. Do not combine it with read-only log inspection.
+
+The driver accepts a single member with `NO_HOLES`, no quotas, and a log for
+the selected subvolume only. The primary must name the log and the other
+superblocks must agree on the underlying commit. Supported operations are
+overwrites, appends and simple file creation. Names must have one ordinary
+inode reference. For a new file the recorded inode number and directory
+index must match the next available pair. The driver rejects directory
+changes beyond those new names, truncation, attributes, special flags,
+compressed or shared logged allocations and unknown log records. Use Linux
+on a separate copy for other logs.
+
+The allocator protects the log trees and every logged extent until publication.
+Every external sector needs a matching log checksum, including final-sector
+padding. Replay adopts the verified data, rebuilds allocation and checksum
+records, and clears the log pointer in the new superblocks. A validation
+failure leaves the image untouched. After an I/O error, follow the
+[interrupted publication procedure](#interrupted-publication).
+
 ## Eligibility and limits
 
 - Supply a device or image exactly the size of the formatted member, with at
-  least two matching valid superblocks. A pending log prevents opening.
+  least two matching valid superblocks. A pending log requires explicit replay.
 - Use clean filesystem trees without writable received roots or relocation
   in progress. [Received roots](REPLICATION.md)
   must be read-only with unique received UUIDs. Both legacy and skinny metadata

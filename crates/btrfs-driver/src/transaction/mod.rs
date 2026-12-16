@@ -15,6 +15,7 @@ mod names;
 mod quotas;
 mod receive;
 mod reflink;
+mod replay;
 mod scrub;
 mod shared;
 mod space;
@@ -232,7 +233,16 @@ impl Transaction {
 
     /// Establishes a common generation before admitting any array mutation.
     pub(crate) async fn begin(options: OpenOptions, images: Vec<ExclusiveDevice>) -> Result<Self> {
-        let mut tx = Self::reopen(options, images, None).await?;
+        let mut tx = Box::pin(Self::reopen(options.clone(), images, None)).await?;
+        if tx.base.has_pending_log() {
+            let images = tx.devices.values().cloned().collect();
+            Box::pin(tx.replay()).await?;
+            let mut clean = options;
+            clean.replay_log = false;
+            tx = Box::pin(Self::reopen(clean, images, None))
+                .await
+                .map_err(|_| WriteError::Indeterminate)?;
+        }
         if tx.devices.len() > 1 {
             // Identical roots and allocation maps can occur in two forks of
             // one image. A member holding only data could belong to either.
@@ -243,7 +253,7 @@ impl Transaction {
 
     /// Reassembles a generation while the original exclusive leases are
     /// still held. The set cannot change members between publications.
-    pub(crate) async fn reopen(
+    async fn reopen(
         options: OpenOptions,
         images: Vec<ExclusiveDevice>,
         previous: Option<(&Volume, HandleHistory, crate::tree::Written)>,
@@ -296,13 +306,16 @@ impl Transaction {
         let mut ids = Vec::with_capacity(images.len());
         let mut records = Vec::with_capacity(images.len());
         for image in images {
-            let selected = crate::superblock::select(image).await?;
-            let sb = selected.header;
+            let (sb, primary) = if options.replay_log && previous.is_none() && images.len() == 1 {
+                crate::superblock::replay_source(image).await?
+            } else {
+                let selected = crate::superblock::select(image).await?;
+                (selected.header, selected.primary()?)
+            };
             if sb.num_devices.get() != images.len() as u64 {
                 return Err(Error::Unsupported.into());
             }
             Catalog::eligible(image, &sb)?;
-            let primary = selected.primary()?;
             if let Some((_, ref bytes)) = common {
                 if !crate::superblock::agrees(bytes, &primary) {
                     return Err(Error::Corrupt.into());

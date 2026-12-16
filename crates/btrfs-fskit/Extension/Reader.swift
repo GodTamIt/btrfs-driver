@@ -195,6 +195,7 @@ final class Reader {
         var info = BtrfsInfo()
         var options = BtrfsOptions(subvolume: request.subvolume ?? 0, ignore_log: request.ignoreLog,
                                    buffered: request.buffered, degraded: request.degraded,
+                                   replay_log: request.replayLog,
                                    staging_mib: request.stagingMiB ?? 0)
         let status: BtrfsStatus
         if request.writable {

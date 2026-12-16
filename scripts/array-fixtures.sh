@@ -142,10 +142,8 @@ for profile in "$@"; do
             images=(kernel.img fuse.img)
             accel=kvm
             cache=,cache=none ;;
-        log-overwrite|log-append|log-new)
-            images=("$profile.img")
-            accel=kvm ;;
-        snapshot|deleted|legacy|quota|squota|zoned) images=("$profile.img") ;;
+        snapshot|deleted|legacy|quota|squota|zoned|log-overwrite|log-append|log-new)
+            images=("$profile.img") ;;
         raid0|raid1|fuse-raid1) images=("$profile"-{1,2}.img) ;;
         raid1c3|raid5|fuse-raid0|fuse-raid1c3|fuse-raid5) images=("$profile"-{1,2,3}.img) ;;
         raid10|raid1c4|raid6|fuse-raid10|fuse-raid1c4|fuse-raid6) images=("$profile"-{1,2,3,4}.img) ;;

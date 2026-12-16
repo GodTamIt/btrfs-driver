@@ -32,6 +32,9 @@ cargo test --locked -p btrfs-driver --test arrays --test write_rejection --test 
 BTRFS_GUEST_FUSE="${CARGO_TARGET_DIR:-target}/debug/btrfs-fuse" fixtures "$output/block-write" \
     fuse-write fuse-mixed fuse-nocache fuse-subvolume fuse-quota fuse-squota fuse-raid0 fuse-raid1 fuse-raid10 fuse-raid1c3 fuse-raid1c4 fuse-raid5 fuse-raid6
 
+fixtures "$output/logs" log-overwrite log-append log-new
+BTRFS_LOGS="$output/logs" cargo test --locked -p btrfs-driver --test replay -- --ignored
+
 fixtures "$output/replication" send
 
 fixtures "$output/zoned" zoned

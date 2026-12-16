@@ -80,9 +80,7 @@ impl Plan {
         for &id in &self.members {
             target.flush(id).map_err(|_| WriteError::Io)?;
         }
-        // Publish the primary first so Linux and the newest-mirror reader
-        // agree after a successful primary flush. Never tear both copies in
-        // the same durability interval.
+        // Never expose two superblock copies to the same torn write.
         for (at, bytes) in &self.superblocks {
             target
                 .write(*at, bytes)
@@ -557,6 +555,13 @@ impl Catalog {
             plan.add(store, addr, AllocationType::METADATA, bytes)?;
         }
         std::mem::take(&mut plan.stripes).finish(&store.storage, parity_space, &mut plan.blocks)?;
+        let replay = sb.log_root.get() != 0;
+        if replay {
+            let next =
+                SuperBlock::try_mut_from_bytes(&mut self.primary).map_err(|_| Error::Corrupt)?;
+            next.log_root = 0.into();
+            next.log_root_level = 0;
+        }
         advance(
             &mut self.primary,
             root.root,
@@ -581,6 +586,14 @@ impl Catalog {
         }
         plan.superblocks
             .sort_unstable_by_key(|(at, _)| (at.offset, at.device));
+        if replay {
+            // A torn primary must not leave only the previous, log-free
+            // generation. The log itself remains available until this flush.
+            if plan.members.len() != 1 || plan.superblocks.len() < 2 {
+                return Err(Error::Corrupt.into());
+            }
+            plan.superblocks.swap(0, 1);
+        }
         if let Some(mut pool) = next {
             self.checksums = saved_sums.ok_or(Error::Corrupt)?;
             pool.extents = self.allocation.extents;
@@ -699,11 +712,11 @@ fn backup(sb: &SuperBlock, roots: &Records) -> Result<RootBackup> {
 }
 
 /// An interrupted publication has one prefix of durable new copies in
-/// (mirror location, device ID) order. Never choose by majority.
+/// (publication ordinal, device ID) order. Never choose by majority.
 #[derive(Default)]
 struct History {
     generations: BTreeMap<u64, Vec<u8>>,
-    copies: BTreeMap<(u64, DeviceId), u64>,
+    copies: BTreeMap<(usize, DeviceId), (u64, u64)>,
     usage: BTreeMap<(u64, DeviceId), u64>,
 }
 
@@ -733,12 +746,12 @@ impl History {
 
     fn observe(&mut self, sb: &SuperBlock, primary: Vec<u8>, stale: Vec<Vec<u8>>) -> Result<()> {
         let id = DeviceId(sb.dev_item.devid.get());
-        let size = sb.dev_item.total_bytes.get();
-        let current = SuperblockLocation::candidates(size)
-            .count()
+        let copies = Catalog::publication_order(sb);
+        let current = copies
+            .len()
             .checked_sub(stale.len())
             .ok_or(Error::Corrupt)?;
-        for (index, location) in SuperblockLocation::candidates(size).enumerate() {
+        for (index, location) in copies.into_iter().enumerate() {
             let generation = sb
                 .generation
                 .get()
@@ -746,7 +759,7 @@ impl History {
                 .ok_or(Error::Corrupt)?;
             if self
                 .copies
-                .insert((location.byte_offset(), id), generation)
+                .insert((index, id), (location.byte_offset(), generation))
                 .is_some()
             {
                 return Err(Error::Corrupt.into());
@@ -789,7 +802,7 @@ impl History {
     /// current superblock. A torn or out-of-order history is not repairable.
     fn stale(&self, generation: u64) -> Result<Vec<Physical>> {
         let mut stale = Vec::new();
-        for (&(offset, device), &seen) in &self.copies {
+        for (&(_, device), &(offset, seen)) in &self.copies {
             if seen.checked_add(1) == Some(generation) {
                 stale.push(Physical { device, offset });
             } else if seen != generation || !stale.is_empty() {

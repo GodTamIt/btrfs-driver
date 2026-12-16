@@ -41,6 +41,7 @@ enum Selection {
 pub struct OpenOptions {
     root: Option<Selection>,
     ignore_log: bool,
+    pub(crate) replay_log: bool,
     degraded: bool,
     /// Only the regular-file path may opt into fixed zoned superblocks.
     pub(crate) emulated_zoned: bool,
@@ -57,6 +58,7 @@ impl Default for OpenOptions {
         Self {
             root: None,
             ignore_log: false,
+            replay_log: false,
             degraded: false,
             emulated_zoned: false,
             credential: None,
@@ -83,7 +85,10 @@ impl OpenOptions {
     }
 
     fn read_only(&self) -> bool {
-        self.degraded || self.emulated_zoned || self.credential.is_some()
+        self.degraded
+            || self.emulated_zoned
+            || self.credential.is_some()
+            || self.ignore_log && self.replay_log
     }
 
     /// Locks an offline image for editing with the configured decoders and cache.
@@ -127,7 +132,7 @@ impl OpenOptions {
     ///
     /// # Errors
     /// See [`crate::Mount::open_device`]. Rejects fixed credentials, read-only
-    /// selections and pending logs, including with [`Self::ignore_log`].
+    /// selections and pending logs unless [replay](Self::replay_log) succeeds.
     pub async fn open_writable_device(
         self,
         device: impl crate::WriteDevice + 'static,
@@ -280,6 +285,20 @@ impl OpenOptions {
     #[must_use]
     pub fn act_as(mut self, user: Credentials) -> Self {
         self.credential = Some(user);
+        self
+    }
+
+    /// Replays a supported pending tree log before returning a writable mount
+    /// or transaction. A successful replay publishes a separate generation,
+    /// even if the caller later aborts its own transaction.
+    ///
+    /// Only single-member logs for the selected root with ordinary file writes
+    /// or simple file creation are accepted. Unsupported records fail the open
+    /// before publication. Cannot be combined with [`Self::ignore_log`].
+    /// Read-only opens never replay a log.
+    #[must_use]
+    pub fn replay_log(mut self) -> Self {
+        self.replay_log = true;
         self
     }
 

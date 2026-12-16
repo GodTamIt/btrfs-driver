@@ -119,6 +119,39 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<Selected> {
     Ok(selected)
 }
 
+/// Linux publishes fsync logs through the primary alone. Require every
+/// secondary to describe exactly the same commit without a log. Never
+/// choose between two logs or accept a missing or stale superblock.
+pub(crate) async fn replay_source(device: &dyn ReadDevice) -> Result<(SuperBlock, Bytes)> {
+    let selected = committed(device, false).await?;
+    let sb = selected.header;
+    if sb.log_root.get() == 0 {
+        return Ok((sb, selected.primary()?));
+    }
+    if sb.bytenr.get() != SUPERBLOCK_ADDRS[0] || sb.log_root_transid.get() != 0 {
+        return Err(Error::Corrupt);
+    }
+    let mut clean = selected.bytes.to_vec();
+    let copy = SuperBlock::try_mut_from_bytes(&mut clean).map_err(|_| Error::Corrupt)?;
+    copy.log_root = 0.into();
+    copy.log_root_level = 0;
+    let body = std::mem::offset_of!(SuperBlock, flags);
+    for at in SuperblockLocation::candidates(device.len_bytes()).skip(1) {
+        let bytes = device
+            .read_bytes_at(at.byte_offset(), SuperblockLocation::BYTE_LEN)
+            .await?;
+        let mirror = SuperBlock::try_read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
+        if mirror.bytenr.get() != at.byte_offset()
+            || mirror.fsid != sb.fsid
+            || !Checksum(sb.csum_type).metadata(&bytes)
+            || bytes[body..] != clean[body..]
+        {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok((sb, selected.bytes))
+}
+
 /// Selects the latest committed roots without following any log pointer.
 /// Linux can update just the primary on fsync. Preserve a nonempty log
 /// indication from any copy of that generation, even a secondary.

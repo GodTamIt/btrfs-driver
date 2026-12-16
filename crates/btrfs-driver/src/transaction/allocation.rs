@@ -287,6 +287,37 @@ impl Allocation {
         self.data_gaps().map(|gap| gap.end - gap.start).sum()
     }
 
+    /// A pending log owns blocks that the committed allocation trees still
+    /// report as free. Remove them from the reservation pool before planning
+    /// so an interrupted replay leaves the original log readable.
+    pub(super) fn pin_log(
+        &mut self,
+        class: AllocationType,
+        start: Logical,
+        len: u64,
+    ) -> Result<()> {
+        let end = start.0.checked_add(len).ok_or(Error::Corrupt)?;
+        let i = self
+            .available
+            .partition_point(|(_, gap)| gap.end <= start.0);
+        let (flags, gap) = self.available.get_mut(i).ok_or(Error::Corrupt)?;
+        if len == 0 || *flags & class.bits() == 0 || start.0 < gap.start || end > gap.end {
+            return Err(Error::Corrupt.into());
+        }
+        let right = (*flags, end..gap.end);
+        gap.end = start.0;
+        if gap.is_empty() {
+            self.available.remove(i);
+        }
+        if !right.1.is_empty() {
+            let at = self
+                .available
+                .partition_point(|(_, gap)| gap.end <= start.0);
+            self.available.insert(at, right);
+        }
+        Ok(())
+    }
+
     /// Reserves a contiguous aligned range without crossing any physical
     /// superblock stripe, including the second copy of a DUP chunk.
     pub(super) fn reserve(

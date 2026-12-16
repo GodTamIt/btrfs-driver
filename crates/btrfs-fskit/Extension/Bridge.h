@@ -35,7 +35,7 @@ typedef struct {
 // only writable opens can defer file data publication until sync.
 typedef struct {
     uint64_t subvolume;
-    bool ignore_log, buffered, degraded;
+    bool ignore_log, buffered, degraded, replay_log;
     uint64_t staging_mib; // Zero selects the default.
 } BtrfsOptions;
 

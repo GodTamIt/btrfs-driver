@@ -41,6 +41,9 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let mountpoint = &args.mountpoint;
     let members = std::iter::once(&args.image).chain(&args.member);
     let mut options = OpenOptions::new();
+    if args.replay_log {
+        options = options.replay_log();
+    }
     if args.discard {
         options = options.discard();
     }
