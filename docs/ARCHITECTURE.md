@@ -33,9 +33,10 @@ all require device I/O. Volume properties and the selected root are resident.
 For a contiguous physical range and checksum run within a 128 KiB window,
 the file backend transfers its allocation through `ReadDevice::read_bytes_at`.
 The driver checks the returned length and verifies full sectors before slicing
-out the requested bytes. FUSE lends this buffer to the reply. A read-only
-mount can return a verified mirror's buffer after retry. An editor compares
-all replicas, reading the first pair concurrently. Contiguous tree blocks use
+out the requested bytes. FUSE lends this buffer to the reply. Ordinary reads on both read-only and writable mounts can return a verified
+mirror's buffer after retry. The editor still compares all replicas when
+loading the metadata graph or incorporating old file data into a change,
+reading the first pair concurrently. Contiguous tree blocks use
 the same path before parsing and caching. Cross-stripe reads, parity recovery
 and sector-by-sector retries still assemble a new buffer. Compressed data
 requires a decoded allocation. Returned bytes outlive the generation and do
@@ -242,7 +243,7 @@ checksum items remain pinned after checking their lengths and neighboring runs. 
 generation. Each sector must still pass its own checksum check.
 
 `Storage` checks allocation class and chunk bounds. A striped read splits at
-stripe boundaries. Read-only RAID0 requests can transfer two stripe units
+stripe boundaries. RAID0 requests can transfer two stripe units
 at a time. RAID1 variants rotate the first choice across devices. DUP and
 RAID1 variants retry the other copies on failure. RAID10
 pairs adjacent mirrors. RAID5 and RAID6 rotate data and parity by row and can

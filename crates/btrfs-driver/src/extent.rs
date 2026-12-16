@@ -7,7 +7,7 @@ use futures_lite::future::or;
 use moka::future::Cache;
 use zerocopy::TryFromBytes;
 
-use crate::{Codec, Decoded, Error, Result, compression::Codecs, file::Data, storage::Logical};
+use crate::{Codec, Decoded, Error, Result, compression::Codecs, file::Reader, storage::Logical};
 
 /// Btrfs compresses at most 128 KiB at a time, even for a larger file range.
 const MAX_COMPRESSED: u64 = 128 << 10;
@@ -229,7 +229,7 @@ impl Extents {
 
     /// Do not transmit hidden parts of an allocation or nonzero padding.
     /// A sliced mapping can contain unrelated data from a different file.
-    pub(crate) async fn encoded(&self, data: &Data, offset: u64) -> Result<Option<Encoded>> {
+    pub(crate) async fn encoded(&self, data: &Reader<'_>, offset: u64) -> Result<Option<Encoded>> {
         let index = self.items.partition_point(|extent| extent.end <= offset);
         let Some(Extent {
             start,
@@ -324,7 +324,7 @@ impl Extents {
     /// Slices of a compressed extent refer to decoded, not physical, offsets.
     pub(crate) async fn read_bytes(
         &self,
-        data: &Data,
+        data: &Reader<'_>,
         offset: u64,
         len: usize,
     ) -> Result<bytes::Bytes> {
@@ -379,8 +379,12 @@ impl Extents {
 
     /// Fills a range already clipped to the file size. The caller supplies
     /// all items intersecting the range, including any starting before it.
-    pub(crate) async fn read(&self, data: &Data, offset: u64, out: &mut [u8]) -> Result<()> {
-        self.read_with(data, offset, out, Data::read).await
+    pub(crate) async fn read(&self, data: &Reader<'_>, offset: u64, out: &mut [u8]) -> Result<()> {
+        let mode = data.mode;
+        self.read_with(data.data, offset, out, async move |source, addr, buf| {
+            source.access(mode).read(addr, buf).await
+        })
+        .await
     }
 
     /// Overlaps two extents, each with at most two windows of two RAID0

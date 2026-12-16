@@ -444,7 +444,7 @@ impl Volume {
             while at < end {
                 if stream.v2 && previous.is_none() {
                     let (extents, _) = self.file_range(id, at, 1).await?;
-                    if let Some(frame) = extents.encoded(&self.data, at).await? {
+                    if let Some(frame) = extents.encoded(&self.data.reader(), at).await? {
                         if frame.visible == 0 || frame.visible > end - at {
                             return Err(Error::Corrupt.into());
                         }

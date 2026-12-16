@@ -544,9 +544,10 @@ impl Transaction {
         for range in coverage {
             for pos in (range.start..range.end).step_by(window) {
                 let n = window.min((range.end - pos) as usize);
-                left.read(data, source_offset + pos, &mut a[..n]).await?;
+                left.read(&data.editor(), source_offset + pos, &mut a[..n])
+                    .await?;
                 right
-                    .read(data, destination_offset + pos, &mut b[..n])
+                    .read(&data.editor(), destination_offset + pos, &mut b[..n])
                     .await?;
                 if a[..n] != b[..n] {
                     return Ok(false);

@@ -306,9 +306,12 @@ impl Catalog {
         number: u64,
         offset: u64,
         out: &mut [u8],
+        mode: crate::storage::ReadMode,
     ) -> Result<usize> {
         let (extents, len) = self.file_range(data, number, offset, out.len())?;
-        extents.read(data, offset, &mut out[..len]).await?;
+        extents
+            .read(&data.access(mode), offset, &mut out[..len])
+            .await?;
         Ok(len)
     }
 
@@ -325,7 +328,7 @@ impl Catalog {
         if actual != len {
             return Err(Error::Corrupt.into());
         }
-        extents.read_bytes(data, offset, len).await?;
+        extents.read_bytes(&data.editor(), offset, len).await?;
         Ok(())
     }
 

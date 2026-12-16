@@ -632,14 +632,14 @@ impl Store {
         }
         if let Some((_, block)) = self
             .storage
-            .read_contiguous(expected.addr, &class, len, verify)
+            .read_contiguous(self.storage.mode, expected.addr, &class, len, verify)
             .await?
         {
             return Ok(block);
         }
         let mut bytes = vec![0; len];
         self.storage
-            .read(expected.addr, class, &mut bytes, verify)
+            .read(self.storage.mode, expected.addr, class, &mut bytes, verify)
             .await
     }
 

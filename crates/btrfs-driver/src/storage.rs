@@ -242,7 +242,8 @@ pub(crate) struct Storage {
     /// All members are present, including those without allocated stripes.
     pub(crate) members: Members,
     chunks: ChunkMap,
-    mode: ReadMode,
+    /// Metadata admission policy, fixed for the lifetime of this generation.
+    pub(crate) mode: ReadMode,
     next_mirror: AtomicUsize,
     recovered: AtomicU64,
 }
@@ -519,6 +520,7 @@ impl Storage {
     /// parity recovery use the assembling path instead.
     pub(crate) async fn read_contiguous<T>(
         &self,
+        mode: ReadMode,
         addr: Logical,
         class: &AllocationType,
         len: usize,
@@ -544,7 +546,7 @@ impl Storage {
         let at = addr.0 - start.0;
         let within = at % layout.unit;
         if (layout.data > 1 || layout.parity != 0) && len as u64 > layout.unit - within
-            || layout.parity != 0 && self.mode == ReadMode::Recover
+            || layout.parity != 0 && mode == ReadMode::Recover
         {
             return Ok(None);
         }
@@ -557,7 +559,7 @@ impl Storage {
                 len,
             )
         };
-        if self.mode == ReadMode::RequireAgreement && layout.copies > 1 {
+        if mode == ReadMode::RequireAgreement && layout.copies > 1 {
             let (data, mirror) = futures_lite::future::try_zip(read(0), read(1)).await?;
             if data != mirror {
                 return Err(Error::Corrupt);
@@ -603,6 +605,7 @@ impl Storage {
     /// pass the same verification as a direct read.
     pub(crate) async fn read<T>(
         &self,
+        mode: ReadMode,
         addr: Logical,
         class: AllocationType,
         buf: &mut [u8],
@@ -623,7 +626,7 @@ impl Storage {
             return Err(Error::Corrupt);
         }
         let layout = &mapping.layout;
-        if self.mode == ReadMode::RequireAgreement {
+        if mode == ReadMode::RequireAgreement {
             let at = addr.0 - start.0;
             self.transfer(mapping, at, 0, buf).await?;
             if layout.copies > 1 {
@@ -803,11 +806,7 @@ impl Storage {
                 let first = self
                     .members
                     .read(stripe.device, stripe.offset + offset, part);
-                if self.mode == ReadMode::Recover
-                    && layout.copies == 1
-                    && layout.parity == 0
-                    && !tail.is_empty()
-                {
+                if layout.copies == 1 && layout.parity == 0 && !tail.is_empty() {
                     // The second RAID0 unit starts at a stripe boundary, possibly
                     // on the next row. Both transfers borrow disjoint output.
                     let (second, rest) = tail.split_at_mut(tail.len().min(layout.unit as usize));

@@ -4,6 +4,7 @@ use async_lock::RwLockReadGuard;
 use bytes::Bytes;
 
 use super::{Error, InodeId, Metadata, Mount, Ordering, Result, SeekKind, Transaction, WriteError};
+use crate::storage::ReadMode;
 
 fn read_error(error: WriteError) -> Error {
     match error {
@@ -55,7 +56,7 @@ impl Mount {
             return state
                 .as_ref()
                 .ok_or(Error::Io)?
-                .read(id, offset, buf)
+                .read_with(id, offset, buf, ReadMode::Recover)
                 .await
                 .map_err(read_error);
         }
@@ -77,7 +78,12 @@ impl Mount {
             let mut out = Vec::new();
             out.try_reserve_exact(count).map_err(|_| Error::Io)?;
             out.resize(count, 0);
-            if tx.read(id, offset, &mut out).await.map_err(read_error)? != count {
+            if tx
+                .read_with(id, offset, &mut out, ReadMode::Recover)
+                .await
+                .map_err(read_error)?
+                != count
+            {
                 return Err(Error::Corrupt);
             }
             return Ok(out.into());

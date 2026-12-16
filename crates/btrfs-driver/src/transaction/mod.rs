@@ -451,11 +451,24 @@ impl Transaction {
     /// Rejects retired or unknown handles and non-files. Propagates errors
     /// reading or verifying unstaged data.
     pub async fn read(&self, id: InodeId, offset: u64, out: &mut [u8]) -> Result<usize> {
+        self.read_with(id, offset, out, ReadMode::RequireAgreement)
+            .await
+    }
+
+    /// A mounted reader may recover the unchanged prefix or suffix. Staging
+    /// and replication must verify agreement before reusing either one.
+    pub(crate) async fn read_with(
+        &self,
+        id: InodeId,
+        offset: u64,
+        out: &mut [u8],
+        mode: ReadMode,
+    ) -> Result<usize> {
         let number = self.number(id)?;
         let Some(edit) = self.edits.get(&number) else {
             return self
                 .catalog
-                .read(&self.base.data, number, offset, out)
+                .read(&self.base.data, number, offset, out, mode)
                 .await;
         };
         let len = edit.size.saturating_sub(offset).min(out.len() as u64) as usize;
@@ -470,7 +483,7 @@ impl Transaction {
         if before != 0
             && self
                 .catalog
-                .read(&self.base.data, number, offset, &mut out[..before])
+                .read(&self.base.data, number, offset, &mut out[..before], mode)
                 .await?
                 != before
         {
@@ -482,7 +495,7 @@ impl Transaction {
         if after != len
             && self
                 .catalog
-                .read(&self.base.data, number, right, &mut out[after..len])
+                .read(&self.base.data, number, right, &mut out[after..len], mode)
                 .await?
                 != len - after
         {

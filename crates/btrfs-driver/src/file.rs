@@ -9,7 +9,7 @@ use futures_lite::future::try_zip;
 
 use crate::{
     Error, Result,
-    storage::Logical,
+    storage::{Logical, ReadMode},
     tree::{Store, Tree},
 };
 
@@ -45,8 +45,6 @@ impl Runs {
 }
 
 impl Data {
-    const WINDOW: usize = 128 << 10;
-
     /// Each pinned run can keep a whole leaf live, including after eviction.
     pub(crate) fn new(store: Store, checksums: Tree, capacity: u64) -> Self {
         let limit = (capacity / u64::from(store.node_size)).min(64) as usize;
@@ -62,6 +60,40 @@ impl Data {
             }),
         }
     }
+
+    /// A bad replica need not make a verified file unreadable on a mount.
+    pub(crate) fn reader(&self) -> Reader<'_> {
+        self.access(ReadMode::Recover)
+    }
+
+    /// Edits that reuse bytes must not hide disagreements behind a good copy.
+    pub(crate) fn editor(&self) -> Reader<'_> {
+        self.access(ReadMode::RequireAgreement)
+    }
+
+    /// Use the same policy on both sides of a staged replacement interval.
+    pub(crate) fn access(&self, mode: ReadMode) -> Reader<'_> {
+        Reader { data: self, mode }
+    }
+}
+
+/// Reader and editor share only verified checksum records, never unchecked data.
+pub(crate) struct Reader<'a> {
+    /// Immutable checksum index of the current generation.
+    pub(crate) data: &'a Data,
+    /// Replica policy for all reads of this request.
+    pub(crate) mode: ReadMode,
+}
+
+impl std::ops::Deref for Reader<'_> {
+    type Target = Data;
+    fn deref(&self) -> &Self::Target {
+        self.data
+    }
+}
+
+impl Reader<'_> {
+    const WINDOW: usize = 128 << 10;
 
     /// Reads at most two 128 KiB windows concurrently. Interior windows start
     /// on sector boundaries so adjacent reads never need the same sector.
@@ -194,7 +226,7 @@ impl Data {
         let data = self
             .store
             .storage
-            .read_contiguous(start, &AllocationType::DATA, padded, |bytes| {
+            .read_contiguous(self.mode, start, &AllocationType::DATA, padded, |bytes| {
                 self.verified(bytes, sums).then_some(())
             })
             .await?;
@@ -214,7 +246,7 @@ impl Data {
             let result = self
                 .store
                 .storage
-                .read(start, AllocationType::DATA, run, |buf| {
+                .read(self.mode, start, AllocationType::DATA, run, |buf| {
                     self.verified(buf, sums).then_some(())
                 })
                 .await;
@@ -224,7 +256,7 @@ impl Data {
                 for (buf, sum) in run.chunks_exact_mut(sector).zip(sums.chunks_exact(width)) {
                     self.store
                         .storage
-                        .read(start, AllocationType::DATA, buf, |bytes| {
+                        .read(self.mode, start, AllocationType::DATA, buf, |bytes| {
                             checksum.matches(bytes, sum).then_some(())
                         })
                         .await?;

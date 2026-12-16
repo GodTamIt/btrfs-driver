@@ -634,7 +634,9 @@ impl Volume {
     /// ```
     pub async fn read(&self, id: InodeId, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let (extents, len) = self.file_range(id, offset, buf.len()).await?;
-        extents.read(&self.data, offset, &mut buf[..len]).await?;
+        extents
+            .read(&self.data.reader(), offset, &mut buf[..len])
+            .await?;
         Ok(len)
     }
 
@@ -656,7 +658,7 @@ impl Volume {
     /// ```
     pub async fn read_bytes(&self, id: InodeId, offset: u64, len: usize) -> Result<bytes::Bytes> {
         let (extents, len) = self.file_range(id, offset, len).await?;
-        extents.read_bytes(&self.data, offset, len).await
+        extents.read_bytes(&self.data.reader(), offset, len).await
     }
 
     /// Finds the first matching byte at or after `offset` without reading

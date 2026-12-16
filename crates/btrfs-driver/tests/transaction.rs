@@ -1111,7 +1111,7 @@ async fn scrub_counts_bad_replicas_without_repair_or_double_counting_reflinks() 
 }
 
 #[tokio::test]
-async fn punching_a_complete_sector_rejects_divergent_data_copies() {
+async fn mounted_reads_retry_a_bad_copy_but_overwriting_it_requires_agreement() {
     use std::os::unix::fs::FileExt;
 
     let (_dir, image) = fixture(&["-d", "dup", "-s", "4096", "-O", "no-holes"]);
@@ -1126,6 +1126,30 @@ async fn punching_a_complete_sector_rejects_divergent_data_copies() {
         .unwrap();
     disk.write_all_at(&[8], first + 4096).unwrap();
     drop(disk);
+    let mount = btrfs_driver::Mount::open_path(&image).await.unwrap();
+    let file = mount.lookup(mount.root(), b"large").await.unwrap();
+    assert_eq!(
+        mount.read_bytes(file, 4096, 4096).await.unwrap()[..],
+        [7; 4096]
+    );
+    let mut range = [0; 8192];
+    assert_eq!(mount.read(file, 1, &mut range).await, Ok(range.len()));
+    assert_eq!(range, [7; 8192]);
+    mount
+        .write_buffered(file, btrfs_driver::WritePosition::Offset(0), b"new")
+        .await
+        .unwrap();
+    assert_eq!(mount.read(file, 0, &mut range).await, Ok(range.len()));
+    assert_eq!(&range[..3], b"new");
+    assert!(range[3..].iter().all(|&byte| byte == 7));
+    mount.sync().await.unwrap();
+    assert_eq!(
+        mount
+            .write(file, btrfs_driver::WritePosition::Offset(4096), &[9; 4096])
+            .await,
+        Err(WriteError::Base(Error::Corrupt))
+    );
+    drop(mount);
     let mut tx = Transaction::open_image(&image).await.unwrap();
     let file = tx.lookup(tx.base().root(), b"large").unwrap();
     let before = tx.metadata(file).unwrap();
