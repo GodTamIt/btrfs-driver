@@ -290,6 +290,9 @@ impl Accounting {
             let id = QgroupId::new(0, root).ok_or(WriteError::Unsupported)?;
             self.ensure_group(id);
         }
+        if self.records.len() > crate::quota::MAX_ITEMS {
+            return Err(WriteError::NoSpace);
+        }
         self.groups = Quotas::decode(&self.records, self.groups.generation, self.simple.is_some())?;
         Ok(())
     }
@@ -442,7 +445,7 @@ impl Transaction {
         if quotas.records.contains_key(&info(id)) {
             return Err(WriteError::Exists);
         }
-        if quotas.records.len() + 2 > super::trees::MAX_ITEMS {
+        if quotas.records.len() + 2 > crate::quota::MAX_ITEMS {
             return Err(WriteError::NoSpace);
         }
         quotas.ensure_group(id);
@@ -531,7 +534,7 @@ impl Transaction {
             return Ok(());
         }
         if assigned {
-            if quotas.records.len() + 2 > super::trees::MAX_ITEMS {
+            if quotas.records.len() + 2 > crate::quota::MAX_ITEMS {
                 return Err(WriteError::NoSpace);
             }
             quotas.records.insert(forward, Vec::new());

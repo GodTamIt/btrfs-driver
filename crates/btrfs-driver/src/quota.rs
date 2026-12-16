@@ -11,6 +11,9 @@ use zerocopy::FromBytes;
 
 use crate::{Error, Result, Volume, tree::Order};
 
+/// Shared limit for the public quota reader and the published quota tree.
+pub(crate) const MAX_ITEMS: usize = 1 << 18;
+
 /// On-disk quota identity. Level zero identifies a subvolume; higher levels
 /// group other quota groups and can have overlapping membership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -92,6 +95,9 @@ impl Quotas {
         generation: u64,
         simple: bool,
     ) -> Result<Self> {
+        if records.len() > MAX_ITEMS {
+            return Err(Error::Unsupported);
+        }
         let status_key = (0, KeyType::QgroupStatus as u8, 0);
         let bytes = records.get(&status_key).ok_or(Error::Corrupt)?;
         let (status, tail) =
@@ -240,7 +246,7 @@ impl Volume {
             store,
             (0, 0, 0)..=(u64::MAX, u8::MAX, u64::MAX),
             |key, bytes| {
-                if bytes.len() > size_of::<QgroupLimitItem>() || records.len() >= 1 << 18 {
+                if bytes.len() > size_of::<QgroupLimitItem>() || records.len() >= MAX_ITEMS {
                     return Err(Error::Unsupported);
                 }
                 let key = (key.objectid.get(), key.key_type, key.offset.get());
