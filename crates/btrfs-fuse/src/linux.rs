@@ -37,6 +37,7 @@ const MAX_XATTR: usize = 64 << 10;
 /// Holds the selected members until unmount and completion of all deferred I/O.
 pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
+    let writes = Writes::new(args.policy());
     let mountpoint = &args.mountpoint;
     let members = std::iter::once(&args.image).chain(&args.member);
     let mut options = OpenOptions::new();
@@ -79,7 +80,6 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let volume = Arc::new(volume);
     let reads = Arc::new(ReadQueue::new(slots.clone()));
     let admission = runtime.spawn(Read::dispatch(reads.clone(), volume.clone()));
-    let writes = Writes::new(args.write && !args.sync, args.writeback);
     let filesystem = Image {
         permissions: args.permissions,
         writes: writes.clone(),
@@ -429,18 +429,8 @@ impl Filesystem for Image {
                 .map_err(|_| {
                     std::io::Error::other("FUSE cannot forward unmasked creation modes")
                 })?;
-            if self.writes.writeback() {
-                // Check the inode policy before an O_TRUNC can discard data.
-                config
-                    .add_capabilities(
-                        InitFlags::FUSE_WRITEBACK_CACHE | InitFlags::FUSE_ATOMIC_O_TRUNC,
-                    )
-                    .map_err(|_| {
-                        std::io::Error::other("FUSE needs writeback caching and atomic truncation")
-                    })?;
-            } else {
-                let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
-            }
+            self.writes
+                .negotiate(|flags| config.add_capabilities(flags))?;
         }
         Ok(())
     }

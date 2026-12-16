@@ -1,18 +1,22 @@
 //! Linux owns dirty pages and append placement only in writeback mode.
 
-use std::sync::Arc;
+use std::{
+    io,
+    sync::{Arc, OnceLock},
+};
 
 use btrfs_driver::{InodeId, Mount, WriteError, WritePosition};
-use fuser::{Errno, FopenFlags, OpenFlags, WriteFlags};
+use fuser::{Errno, FopenFlags, InitFlags, OpenFlags, WriteFlags};
 use tokio::sync::{Mutex, MutexGuard};
 
-/// The driver fences failed publications. A rejected page can also lose an
-/// acknowledged write before publication, so fence those failures here.
+use crate::Policy;
+
+/// A rejected page can lose an acknowledged write before publication. Install
+/// its error fence during INIT, shared with the final sync after unmount.
 #[derive(Clone)]
-pub(super) enum Writes {
-    Immediate,
-    Buffered,
-    Writeback(Arc<Mutex<Option<WriteError>>>),
+pub(super) struct Writes {
+    policy: Policy,
+    fence: Arc<OnceLock<Mutex<Option<WriteError>>>>,
 }
 
 /// Keeps the writeback error check and its associated mutation indivisible.
@@ -31,20 +35,42 @@ impl Mutation<'_> {
 }
 
 impl Writes {
-    /// Kernel writeback always includes driver buffering.
-    pub(super) fn new(buffered: bool, writeback: bool) -> Self {
-        if writeback {
-            Self::Writeback(Arc::default())
-        } else if buffered {
-            Self::Buffered
-        } else {
-            Self::Immediate
+    /// No dirty pages are accepted until negotiation succeeds.
+    pub(super) fn new(policy: Policy) -> Self {
+        Self {
+            policy,
+            fence: Arc::default(),
         }
+    }
+
+    /// Request both capabilities together so the server can reject a writable
+    /// open before `O_TRUNC` discards data on an unsupported inode.
+    pub(super) fn negotiate(
+        &self,
+        mut add: impl FnMut(InitFlags) -> Result<(), InitFlags>,
+    ) -> io::Result<()> {
+        let truncate = InitFlags::FUSE_ATOMIC_O_TRUNC;
+        if matches!(self.policy, Policy::Auto | Policy::Writeback) {
+            match add(InitFlags::FUSE_WRITEBACK_CACHE | truncate) {
+                Ok(()) => {
+                    self.fence.get_or_init(Mutex::default);
+                    return Ok(());
+                }
+                Err(_) if self.policy == Policy::Writeback => {
+                    return Err(io::Error::other(
+                        "FUSE needs writeback caching and atomic truncation",
+                    ));
+                }
+                Err(_) => eprintln!("btrfs-fuse: kernel writeback unavailable; using --buffered"),
+            }
+        }
+        let _ = add(truncate);
+        Ok(())
     }
 
     /// Whether the kernel owns dirty pages for this mount.
     pub(super) fn writeback(&self) -> bool {
-        matches!(self, Self::Writeback(_))
+        self.fence.get().is_some()
     }
 
     /// Use one policy for every open and create, including read-only aliases.
@@ -81,7 +107,7 @@ impl Writes {
     /// Order each mutation against the first failed page, including requests
     /// that were dispatched before the failure but have not started staging.
     pub(super) async fn enter(&self) -> Result<Mutation<'_>, WriteError> {
-        let Self::Writeback(state) = self else {
+        let Some(state) = self.fence.get() else {
             return Ok(Mutation(None));
         };
         let guard = state.lock().await;
@@ -113,7 +139,7 @@ impl Writes {
             };
             return guard.delayed(result);
         }
-        if !matches!(self, Self::Immediate)
+        if self.policy != Policy::Immediate
             && flags.0 & (libc::O_SYNC | libc::O_DSYNC | libc::O_DIRECT) == 0
         {
             volume.write_buffered_owned(id, position, bytes).await
@@ -145,10 +171,51 @@ impl Writes {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_auto_falls_back_when_either_capability_is_missing() {
+        let cache = InitFlags::FUSE_WRITEBACK_CACHE;
+        let truncate = InitFlags::FUSE_ATOMIC_O_TRUNC;
+        for available in [InitFlags::empty(), cache, truncate, cache | truncate] {
+            for policy in [
+                Policy::Auto,
+                Policy::Writeback,
+                Policy::Buffered,
+                Policy::Immediate,
+            ] {
+                let writes = Writes::new(policy);
+                let mut enabled = InitFlags::empty();
+                let result = writes.negotiate(|requested| {
+                    if !available.contains(requested) {
+                        return Err(requested - available);
+                    }
+                    enabled |= requested;
+                    Ok(())
+                });
+                let supported = available.contains(cache | truncate);
+                assert_eq!(result.is_err(), policy == Policy::Writeback && !supported);
+                let cached = supported && matches!(policy, Policy::Auto | Policy::Writeback);
+                assert_eq!(enabled.contains(cache), cached);
+                assert_eq!(writes.writeback(), cached);
+                if result.is_ok() {
+                    assert_eq!(enabled.contains(truncate), available.contains(truncate));
+                    assert_eq!(
+                        writes.open_flags(),
+                        if cached {
+                            FopenFlags::FOPEN_KEEP_CACHE
+                        } else {
+                            FopenFlags::FOPEN_DIRECT_IO
+                        }
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn failed_page_fences_other_handles_and_later_syncs() {
-        let writes = Writes::new(false, true);
+        let writes = Writes::new(Policy::Auto);
         let other = writes.clone();
+        writes.negotiate(|_| Ok(())).unwrap();
         let guard = writes.enter().await.unwrap();
         let failed: Result<(), _> = Err(WriteError::NoSpace);
         assert_eq!(guard.delayed(failed), failed);
@@ -158,7 +225,8 @@ mod tests {
 
     #[test]
     fn only_writeback_accepts_writepages_and_never_reappends_them() {
-        let writeback = Writes::new(false, true);
+        let writeback = Writes::new(Policy::Writeback);
+        writeback.negotiate(|_| Ok(())).unwrap();
         let append = OpenFlags(libc::O_WRONLY | libc::O_APPEND);
         let page = WriteFlags::FUSE_WRITE_CACHE;
         for flags in [OpenFlags(0), append] {
@@ -171,7 +239,9 @@ mod tests {
             writeback.position(4096, OpenFlags(0), WriteFlags::empty()),
             Err(Errno::EBADF)
         ));
-        for direct in [Writes::Immediate, Writes::Buffered] {
+        for policy in [Policy::Immediate, Policy::Buffered, Policy::Auto] {
+            let direct = Writes::new(policy);
+            direct.negotiate(Err).unwrap();
             assert!(matches!(
                 direct.position(4096, append, page),
                 Err(Errno::EIO)

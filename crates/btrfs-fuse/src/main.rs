@@ -30,21 +30,46 @@ struct Args {
     /// Have Linux enforce stored Unix modes and POSIX ACLs for the caller.
     #[arg(long, conflicts_with = "act_as")]
     permissions: bool,
-    /// Exclusively open all supplied members to edit files, names and attributes.
+    /// Open all members exclusively for writing. Use kernel writeback if available, otherwise --buffered.
     #[arg(long, conflicts_with = "act_as")]
     write: bool,
-    /// Batch ordinary writes until sync, close or a conflicting change (default with --write).
-    #[arg(long, requires = "write")]
+    /// Buffer ordinary writes in the driver only. Enables sparse seeks and append-only writes.
+    #[arg(long, requires = "write", conflicts_with = "writeback")]
     buffered: bool,
-    /// Publish each write before replying, including ordinary buffered file handles.
+    /// Bypass the kernel cache and publish each FUSE write before replying.
     #[arg(long, requires = "write", conflicts_with_all = ["buffered", "writeback"])]
     sync: bool,
     /// Maximum MiB of staged file data per transaction (1–64, default 8).
     #[arg(long, requires = "write", value_parser=clap::value_parser!(u8).range(1..=64))]
     staging_mib: Option<u8>,
-    /// Enable Linux page-cache writeback. Implies --buffered. Check fsync for delayed errors.
+    /// Require Linux page-cache writeback. Check fsync for delayed errors.
     #[arg(long, requires = "write")]
     writeback: bool,
+}
+
+/// Requested write policy, before the FUSE handshake.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Policy {
+    Immediate,
+    Buffered,
+    Auto,
+    Writeback,
+}
+
+#[cfg(target_os = "linux")]
+impl Args {
+    fn policy(&self) -> Policy {
+        if !self.write || self.sync {
+            Policy::Immediate
+        } else if self.buffered {
+            Policy::Buffered
+        } else if self.writeback {
+            Policy::Writeback
+        } else {
+            Policy::Auto
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -69,28 +94,34 @@ fn main() -> ExitCode {
 mod tests {
     use clap::{Parser, error::ErrorKind};
 
-    use super::Args;
+    use super::{Args, Policy};
 
     #[test]
-    fn writeback_is_explicit_and_requires_a_writer() {
+    fn write_policy_is_automatic_unless_one_override_is_given() {
         let args = ["btrfs-fuse", "image", "mnt"];
-        assert!(Args::try_parse_from(args.into_iter().chain(["--writeback"])).is_err());
         let writer = args.into_iter().chain(["--write"]);
-        let default = Args::try_parse_from(writer.clone()).unwrap();
-        assert!(!default.writeback && !default.sync);
-        assert!(
-            Args::try_parse_from(writer.clone().chain(["--sync"]))
-                .unwrap()
-                .sync
+        assert_eq!(
+            Args::try_parse_from(writer.clone()).unwrap().policy(),
+            Policy::Auto
         );
-        for option in ["--buffered", "--writeback"] {
-            assert!(Args::try_parse_from(writer.clone().chain(["--sync", option])).is_err());
+        let options = [
+            ("--sync", Policy::Immediate),
+            ("--buffered", Policy::Buffered),
+            ("--writeback", Policy::Writeback),
+        ];
+        for (option, policy) in options {
+            assert!(Args::try_parse_from(args.into_iter().chain([option])).is_err());
+            let selected = writer.clone().chain([option]);
+            assert_eq!(
+                Args::try_parse_from(selected.clone()).unwrap().policy(),
+                policy
+            );
+            for (other, _) in options {
+                if other != option {
+                    assert!(Args::try_parse_from(selected.clone().chain([other])).is_err());
+                }
+            }
         }
-        assert!(
-            Args::try_parse_from(writer.clone().chain(["--buffered", "--writeback"]))
-                .unwrap()
-                .writeback
-        );
         assert!(
             Args::try_parse_from(writer.chain(["--writeback", "--act-as", "uid=1,gid=1"])).is_err()
         );
@@ -112,12 +143,6 @@ mod tests {
         assert_eq!(multi.member.len(), 2);
         let selected = Args::try_parse_from(write.clone().chain(["257"])).unwrap();
         assert_eq!(selected.subvolume_id, Some(257));
-        assert!(Args::try_parse_from(args.into_iter().chain(["--buffered"])).is_err());
-        assert!(
-            Args::try_parse_from(write.clone().chain(["--buffered"]))
-                .unwrap()
-                .buffered
-        );
         let enforced = Args::try_parse_from(write.clone().chain(["--permissions"])).unwrap();
         assert!(enforced.permissions);
         let result = Args::try_parse_from(args.into_iter().chain([

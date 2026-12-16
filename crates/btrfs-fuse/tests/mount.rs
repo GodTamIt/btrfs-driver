@@ -94,7 +94,13 @@ fn mount_read_only() -> Result<()> {
 #[test]
 #[ignore = "requires btrfs-progs, /dev/fuse and fusermount3; modifies a private copy"]
 fn write_files_and_names_then_reopen() -> Result<()> {
-    write::test_mount(edit_and_remount)
+    write::test_mount(|image| edit_and_remount(image, false))
+}
+
+#[test]
+#[ignore = "requires btrfs-progs, /dev/fuse and fusermount3; modifies a private copy"]
+fn driver_buffering_preserves_sparse_seeks_and_sync_flags() -> Result<()> {
+    write::test_mount(|image| edit_and_remount(image, true))
 }
 
 #[test]
@@ -151,6 +157,14 @@ fn ordinary_writes_share_a_commit_unless_the_mount_or_handle_requests_sync() -> 
     for (options, flags, name, sync) in [
         (vec!["--write"], 0, "ordinary", false),
         (vec!["--write"], libc::O_SYNC, "sync-handle", true),
+        (vec!["--write"], libc::O_DSYNC, "dsync-handle", true),
+        (vec!["--write", "--buffered"], 0, "driver-only", false),
+        (
+            vec!["--write", "--buffered"],
+            libc::O_DSYNC,
+            "driver-dsync-handle",
+            true,
+        ),
         (vec!["--write", "--sync"], 0, "sync-mount", true),
     ] {
         let disk = File::open(&image)?;
@@ -197,7 +211,7 @@ fn metadata_progresses_during_concurrent_direct_reads() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let image = temp.path().join("reads.img");
     empty_image(&image)?;
-    // Writable opens bypass Linux's page cache even for repeated reads.
+    // Driver-only buffering bypasses Linux's page cache even for repeated reads.
     with_options(&image, ["--write", "--buffered"], |root| {
         let path = root.join("file");
         let file = File::create_new(&path)?;
@@ -241,6 +255,7 @@ fn open_alias_observes_range_changes_and_truncation() -> Result<()> {
     for (index, options) in [
         &["--write"][..],
         &["--write", "--buffered"],
+        &["--write", "--sync"],
         &["--write", "--writeback"],
     ]
     .into_iter()
@@ -309,15 +324,11 @@ fn writeback_mappings_share_pages_and_survive_remount() -> Result<()> {
         fs::create_dir(root.join("work"))?;
         Ok(())
     })?;
-    with_options(
-        &image,
-        ["--write", "--writeback", "--permissions"],
-        |root| {
-            let status = writeback_probe("mapped").arg(root.join("work")).status()?;
-            assert!(status.success(), "shared mmap: {status}");
-            Ok(())
-        },
-    )?;
+    with_options(&image, ["--write", "--permissions"], |root| {
+        let status = writeback_probe("mapped").arg(root.join("work")).status()?;
+        assert!(status.success(), "shared mmap: {status}");
+        Ok(())
+    })?;
     with_mount(&image, None, |root| {
         let mut expected = [b'A'; 8192];
         expected[..5].copy_from_slice(b"DIRTY");
@@ -344,7 +355,7 @@ fn failed_writeback_reaches_sync_close_mutation_and_server_exit() -> Result<()> 
     let log = thread::spawn(move || std::io::read_to_string(diagnostic));
     let mut server = writeback_probe("limit");
     server.arg(env!("CARGO_BIN_EXE_btrfs-fuse")).stderr(stderr);
-    let status = with_server(server, &image, ["--write", "--writeback"], |root| {
+    let status = with_server(server, &image, ["--write"], |root| {
         let result = writeback_probe("failed").arg(root.join("file")).status()?;
         assert!(result.success(), "delayed errors: {result}");
         assert_eq!(
@@ -368,6 +379,45 @@ fn failed_writeback_reaches_sync_close_mutation_and_server_exit() -> Result<()> 
     })
 }
 
+#[tokio::test]
+#[ignore = "requires mkfs.btrfs, /dev/fuse and fusermount3"]
+async fn append_only_requires_driver_placement_even_through_an_alias() -> Result<()> {
+    use btrfs_driver::{FileFlags, Transaction};
+    let temp = tempfile::tempdir()?;
+    let image = temp.path().join("append.img");
+    empty_image(&image)?;
+    let mut tx = Transaction::open_image(&image).await?;
+    let root = tx.base().root();
+    let log = tx.create_file(root, b"log", 1, 2, 0o600).await?;
+    tx.write(log, 0, b"start").await?;
+    tx.hard_link(log, root, b"alias")?;
+    tx.set_protection(log, FileFlags::APPEND)?;
+    tx.commit().await?;
+
+    with_options(&image, ["--write"], |root| {
+        assert!(File::create(root.join("log")).is_err());
+        assert!(
+            File::options()
+                .append(true)
+                .open(root.join("alias"))
+                .is_err()
+        );
+        assert_eq!(fs::read(root.join("log"))?, b"start");
+        Ok(())
+    })?;
+    with_options(&image, ["--write", "--buffered"], |root| {
+        assert!(File::create(root.join("log")).is_err());
+        let mut file = File::options().append(true).open(root.join("alias"))?;
+        file.write_all(b"end")?;
+        file.sync_all()?;
+        Ok(())
+    })?;
+    with_mount(&image, None, |root| {
+        assert_eq!(fs::read(root.join("log"))?, b"startend");
+        Ok(())
+    })
+}
+
 #[test]
 #[ignore = "requires mkfs.btrfs, /dev/fuse and fusermount3"]
 fn writeback_refuses_unreliable_sparse_seeks_and_sync_inode_writes() -> Result<()> {
@@ -375,29 +425,34 @@ fn writeback_refuses_unreliable_sparse_seeks_and_sync_inode_writes() -> Result<(
     let temp = tempfile::tempdir()?;
     let image = temp.path().join("sync.img");
     empty_image(&image)?;
-    with_options(&image, ["--write"], |root| {
+    with_options(&image, ["--write", "--buffered"], |root| {
         let file = File::create_new(root.join("sync"))?;
-        file.write_all_at(b"preserve", 0)?;
         ioctl_setflags(&file, IFlags::SYNC)?;
+        file.write_all_at(b"preserve", 0)?;
         Ok(())
     })?;
-    with_options(&image, ["--write", "--writeback"], |root| {
-        let path = root.join("sync");
-        assert!(File::create(&path).is_err());
-        assert_eq!(fs::read(path)?, b"preserve");
-        let file = File::create_new(root.join("sparse"))?;
-        file.write_all_at(b"dirty", 8192)?;
-        for whence in [SeekFrom::Data(0), SeekFrom::Hole(0)] {
-            assert_eq!(seek(&file, whence), Err(rustix::io::Errno::OPNOTSUPP));
-        }
-        assert!(ioctl_setflags(&file, IFlags::SYNC).is_err());
-        Ok(())
-    })
+    for options in [&["--write"][..], &["--write", "--writeback"]] {
+        with_options(&image, options, |root| {
+            let path = root.join("sync");
+            assert!(File::create(&path).is_err());
+            assert_eq!(fs::read(path)?, b"preserve");
+            let file = File::create_new(root.join("sparse"))?;
+            file.write_all_at(b"dirty", 8192)?;
+            for whence in [SeekFrom::Data(0), SeekFrom::Hole(0)] {
+                assert_eq!(seek(&file, whence), Err(rustix::io::Errno::OPNOTSUPP));
+            }
+            assert!(ioctl_setflags(&file, IFlags::SYNC).is_err());
+            fs::remove_file(root.join("sparse"))?;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
-fn edit_and_remount(image: &Path) -> Result<()> {
+fn edit_and_remount(image: &Path, driver_only: bool) -> Result<()> {
     let backing = File::open(image)?;
-    with_options(image, ["--write"], move |root| {
+    let options = std::iter::once("--write").chain(driver_only.then_some("--buffered"));
+    with_options(image, options, move |root| {
         use std::os::unix::fs::PermissionsExt;
 
         write::check_mount(root)?;
@@ -447,14 +502,20 @@ fn edit_and_remount(image: &Path) -> Result<()> {
         assert_eq!(buf, [0; 5]);
         let cursor = File::open(&sparse)?;
         let first = 1 << 30;
-        assert_eq!(
-            seek(&cursor, SeekFrom::Data(0)),
-            Err(rustix::io::Errno::NXIO)
-        );
-        assert_eq!(seek(&cursor, SeekFrom::Hole(first))?, first);
+        if driver_only {
+            assert_eq!(
+                seek(&cursor, SeekFrom::Data(0)),
+                Err(rustix::io::Errno::NXIO)
+            );
+            assert_eq!(seek(&cursor, SeekFrom::Hole(first))?, first);
+        }
         data.write_all_at(&[0xab; 12288], first)?;
-        assert_eq!(seek(&cursor, SeekFrom::Data(0))?, first);
-        assert_eq!(seek(&cursor, SeekFrom::Hole(first + 1))?, first + 12288);
+        if driver_only {
+            assert_eq!(seek(&cursor, SeekFrom::Data(0))?, first);
+            assert_eq!(seek(&cursor, SeekFrom::Hole(first + 1))?, first + 12288);
+        } else {
+            data.sync_data()?;
+        }
         fallocate(
             &data,
             FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
@@ -462,12 +523,14 @@ fn edit_and_remount(image: &Path) -> Result<()> {
             4096,
         )?;
         assert_eq!(data.metadata()?.blocks(), 16);
-        assert_eq!(seek(&cursor, SeekFrom::Hole(first))?, first + 4096);
-        assert_eq!(seek(&cursor, SeekFrom::Data(first + 4096))?, first + 8192);
-        assert_eq!(
-            seek(&cursor, SeekFrom::Hole(first + 12288)),
-            Err(rustix::io::Errno::NXIO)
-        );
+        if driver_only {
+            assert_eq!(seek(&cursor, SeekFrom::Hole(first))?, first + 4096);
+            assert_eq!(seek(&cursor, SeekFrom::Data(first + 4096))?, first + 8192);
+            assert_eq!(
+                seek(&cursor, SeekFrom::Hole(first + 12288)),
+                Err(rustix::io::Errno::NXIO)
+            );
+        }
         // Both surviving slices still pin the same three-sector allocation.
         assert_eq!(statvfs(root)?.f_bavail, free - 3);
         let clone = File::create_new(root.join("clone"))?;
@@ -476,6 +539,9 @@ fn edit_and_remount(image: &Path) -> Result<()> {
         assert_eq!(clone.metadata()?.blocks(), 16);
         assert_eq!(statvfs(root)?.f_bavail, free - 3);
         clone.write_all_at(b"clone", 1 << 30)?;
+        if !driver_only {
+            clone.sync_data()?;
+        }
         assert_eq!(statvfs(root)?.f_bavail, free - 4);
         let range = File::create_new(root.join("range"))?;
         range.write_all_at(&[0x52; 16384], 0)?;
@@ -545,7 +611,11 @@ fn edit_and_remount(image: &Path) -> Result<()> {
         fs::write(policy.join("child"), vec![0x41; 131072])?;
         let child = File::open(policy.join("child"))?;
         assert_eq!(ioctl_getflags(&child)?, IFlags::COMPRESSED);
-        ioctl_setflags(&child, IFlags::SYNC | IFlags::NOATIME | IFlags::COMPRESSED)?;
+        let mut flags = IFlags::NOATIME | IFlags::COMPRESSED;
+        if driver_only {
+            flags |= IFlags::SYNC;
+        }
+        ioctl_setflags(&child, flags)?;
         assert!(ioctl_setflags(&child, IFlags::IMMUTABLE).is_err());
         assert!(
             Command::new("setfattr")
@@ -644,7 +714,7 @@ fn edit_and_remount(image: &Path) -> Result<()> {
         assert_eq!(draft.metadata()?.mode() & 0o777, 0o640);
         Ok(())
     })?;
-    with_mount(image, None, |root| {
+    with_mount(image, None, move |root| {
         write::check_remount(root)?;
         assert_eq!(statvfs(root)?.f_bavail, 0);
         assert_eq!(fs::read(root.join("hello.txt"))?, b"new data");
@@ -685,10 +755,9 @@ fn edit_and_remount(image: &Path) -> Result<()> {
         let child = root.join("policy/child");
         use rustix::fs::{IFlags, ioctl_getflags, ioctl_setflags};
         let file = File::open(&child)?;
-        assert_eq!(
-            ioctl_getflags(&file)?,
-            IFlags::SYNC | IFlags::NOATIME | IFlags::COMPRESSED
-        );
+        let flags = ioctl_getflags(&file)?;
+        assert_eq!(flags.contains(IFlags::SYNC), driver_only);
+        assert_eq!(flags - IFlags::SYNC, IFlags::NOATIME | IFlags::COMPRESSED);
         assert!(ioctl_setflags(&file, IFlags::empty()).is_err());
         let property = Command::new("getfattr")
             .args(["--only-values", "-n", "btrfs.compression"])
@@ -896,6 +965,9 @@ fn kernel_permissions_use_named_acls_for_writes_and_search() -> Result<()> {
         for name in ["file", "private"] {
             std::os::unix::fs::chown(root.join(name), Some(uid ^ 1), None)?;
         }
+        let own = root.join("own");
+        fs::write(&own, b"allowed")?;
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o200))?;
         Ok(())
     })?;
     with_options(&image, ["--write", "--permissions"], |root| {
@@ -921,8 +993,17 @@ fn kernel_permissions_use_named_acls_for_writes_and_search() -> Result<()> {
                 .raw_os_error(),
             Some(libc::EACCES)
         );
+        // A cold partial page requires a kernel read through a write-only handle.
         let own = root.join("own");
-        fs::write(&own, b"allowed")?;
+        let writer = File::options().write(true).open(&own)?;
+        writer.write_all_at(b"LL", 1)?;
+        writer.sync_data()?;
+        assert_eq!(
+            File::open(&own).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        drop(writer);
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o600))?;
         for (path, allowed) in [(&file, false), (&own, true)] {
             let output = Command::new("setfattr")
                 .args(["-n", "btrfs.compression", "-v", "zlib"])
@@ -935,7 +1016,7 @@ fn kernel_permissions_use_named_acls_for_writes_and_search() -> Result<()> {
             fs::write(&own, b"not allowed").unwrap_err().raw_os_error(),
             Some(libc::EACCES)
         );
-        assert_eq!(fs::read(&own)?, b"allowed");
+        assert_eq!(fs::read(&own)?, b"aLLowed");
         let parent = root.join("inherited");
         fs::create_dir(&parent)?;
         assert!(

@@ -61,7 +61,9 @@ fences the mount. Unmount and inspect a copy before proceeding.
 
 Use `Mount::write_buffered`, `Mount::write_buffered_owned` and
 `Mount::set_len_buffered` for the same deferred publication policy in Rust.
-`--buffered` and FSKit `-B` explicitly select the native default. Appends, constrained
+`--buffered` selects driver-only buffering instead of the default host
+writeback on Linux and Windows. FSKit `-B` explicitly selects the default
+buffered policy on macOS. Appends, constrained
 writes, reads, seeks and metadata queries see the staged data and size,
 including through hard links. Data timestamps are finalized on commit.
 A staged resize can precede page writeback. Unwritten portions remain holes;
@@ -77,7 +79,10 @@ reports the error and fences further I/O, including on allocation failure.
 
 With [FUSE writeback](../crates/btrfs-fuse/README.md#kernel-writeback) or
 [WinFsp writeback](../crates/btrfs-winfsp/README.md#windows-writeback),
-the host can also retain dirty pages above the driver. Only a host file sync
+the host can also retain dirty pages above the driver. Linux negotiates
+writeback and atomic truncation together, falling back to driver buffering
+if either is unavailable. Windows bypasses host caching for case-folded
+mounts and ineligible handles. Only a host file sync
 can request those pages before the device barriers. The Linux adapter stages
 kernel-supplied inode times with dirty pages, including when the timestamp
 arrives first. FSKit `-W` can delay cached metadata writes until the

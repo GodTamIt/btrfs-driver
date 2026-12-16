@@ -52,11 +52,13 @@ publication on unmounted image copies. No native mount runtime is required.
 ## Native mounts
 
 Use `--write` on FUSE or WinFsp and `-W` on FSKit to request writes explicitly.
-**Writable mounts buffer ordinary file writes by default.** Use `--write --sync`
-or FSKit `-W -Y` to publish every write before replying. For kernel
-file caching on writable [FUSE](crates/btrfs-fuse/README.md#kernel-writeback)
-or [WinFsp](crates/btrfs-winfsp/README.md#windows-writeback) mounts, use
-`--write --writeback`. **Check file synchronization errors.** A successful
+**Writable mounts buffer ordinary writes by default.** [WinFsp](crates/btrfs-winfsp/README.md#windows-writeback)
+uses the Windows Cache Manager for eligible handles. [FUSE](crates/btrfs-fuse/README.md#kernel-writeback)
+negotiates kernel writeback when available. Use `--write --buffered` for
+driver-only buffering, including Linux sparse seeks and writes to synchronous
+or append-only inodes. FSKit `-W` batches data and uses the resource metadata
+cache. Use `--write --sync` or FSKit `-W -Y` to publish each write before
+replying. **Check file synchronization errors.** A successful
 cached write alone does not establish durability.
 FUSE accepts one or more exclusive Linux block devices or images. WinFsp accepts
 complete sets of regular images or one lockable single-partition Windows volume,
@@ -131,7 +133,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Subvolumes                     | 🟡     | Select by ID on all adapters. Move roots via Rust or FUSE. [Create, rename, delete and change defaults or read-only flags](docs/ADMIN.md#subvolumes-and-snapshots) offline on all hosts.                          |
 | Snapshots                      | 🟡     | Create snapshots and edit branches with shared internal nodes and leaves, including deleted-source snapshots. Writes privatize affected trees.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Grow and shrink multilevel trees. Support legacy and skinny metadata. Retain unchanged leaves and complete internal branches.                                         |
-| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. Buffered by default, with optional kernel file writeback on Linux and Windows. Configurable staging budget.                            |
+| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. Kernel writeback by default where supported on Linux and Windows. Configurable staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move, exchange or replace names, link, unlink and remove empty directories. No cross-root moves.                    |
 | Space management               | 🟡     | Handle free-space extents, bitmaps and disabled caches. [Grow data, metadata and mixed groups](docs/TRANSACTIONS.md#chunk-growth) on single devices and arrays.                       |
 | Reflinks and deduplication     | 🟡     | [Clone](docs/TRANSACTIONS.md#reflinks) data and reservations via Rust or FUSE `copy_file_range`, including from read-only snapshots. [Offline restore and dedup](docs/ADMIN.md#restore-and-deduplicate-files) on all hosts. No native WinFsp or FSKit clone callback. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |

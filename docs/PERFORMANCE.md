@@ -52,9 +52,10 @@ comparisons, close and unmount.
 | `overwrite-batch` | Overwrite a 4 MiB file in 32 blocks, then `fsync` once. |
 | `overwrite-sync` | Overwrite a second 4 MiB file, calling `fsync` after each block. |
 
-Linux can serve repeats from its file page cache. By default writable FUSE
+Both Linux and the default writable FUSE policy can serve repeats from the
+kernel page cache. `bench-writeback` requires this capability. `bench-buffered`
 uses direct I/O at the FUSE boundary, not necessarily at the underlying block
-device. `bench-writeback` enables the kernel file cache on the FUSE mount.
+device, and batches writes in the driver.
 The driver's metadata cache and guest block cache can still help. QEMU uses
 `cache=none` to request direct host I/O, not to flush host or hardware caches.
 The first pass is not a cold-storage measurement.
@@ -88,7 +89,7 @@ Writeback did not beat driver buffering on the median batch write. Batched
 writeback ranged from 186.45 to 214.11 MiB/s; buffered results ranged from
 154.28 to 258.27 MiB/s. Control throughput also varied across runs.
 
-### Default write policy
+### Driver-buffered write policy
 
 At `91b5c1f` twelve more KVM trials used one pair of release binaries and
 rotated the three modes, four trials per mode. All passed Linux remount and
@@ -101,7 +102,7 @@ checksum verification. Median MiB/s with each mode's kernel control:
 | `overwrite-batch` | 202.44 | 42.14 | 241.00 | 266.89 | 250.76 | 149.97 |
 | `overwrite-sync` | 63.89 | 43.32 | 64.68 | 48.80 | 64.47 | 45.55 |
 
-The default trades the kernel's repeat-read speed for direct delivery of
+The driver-only default at that revision traded kernel repeat-read speed for direct delivery of
 writes to the driver batch. Its batch write rate ranged from 154.66 to
 280.54 MiB/s, overlapping the paired kernel range of 205.44–275.74 MiB/s.
 These short trials do not establish an advantage over kernel Btrfs.
@@ -227,7 +228,7 @@ Windows workload, see [WinFsp measurements](WINDOWS_PERFORMANCE.md#cache-manager
 
 ### Buffered write comparison
 
-`bench` and `bench-buffered` both measure the default FUSE `--write` policy.
+`bench` measures FUSE `--write`. Use `bench-buffered` for driver-only buffering.
 The immediate columns below correspond to `bench-sync`.
 Four verified pairs in alternating order used identical release binaries on
 Linux `7.3.6-xanmod1` and fresh disks for each trial. Median MiB/s:

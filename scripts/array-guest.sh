@@ -176,7 +176,8 @@ if [ "$profile" = bench ] || [ "$profile" = bench-sync ] || [ "$profile" = bench
             case $profile in
                 bench-sync) start_fuse "$device" --sync ;;
                 bench-writeback) start_fuse "$device" --writeback ;;
-                bench|bench-buffered) start_fuse "$device" ;;
+                bench-buffered) start_fuse "$device" --buffered ;;
+                bench) start_fuse "$device" ;;
             esac
         fi
         (cd /mnt && mount-bench "$backend")
@@ -435,7 +436,8 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
         grep -m1 ' EXTENT_DATA_REF ' /backrefs
     fi
     btrfs inspect-internal dump-tree -t chunk /dev/vda > /oldchunks
-    start_fuse /dev/vda
+    # These profiles set +S and fuse-write appends to an append-only inode.
+    start_fuse /dev/vda --buffered
     if [ "$profile" = fuse-write ]; then
         lsattr -d /mnt/journal | grep -q 'C'
         if dd if=/mnt/journal of=/dev/null bs=4096 count=1; then exit 1; fi
