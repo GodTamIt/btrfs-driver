@@ -326,6 +326,11 @@ impl OpenOptions {
             simple_quota: sb.incompat_flags.get() & IncompatFlags::SIMPLE_QUOTA.bits() != 0,
             label: String::from_utf8_lossy(&sb.label[..end]).into_owned(),
             total_bytes: sb.total_bytes.get(),
+            used_bytes: sb.bytes_used.get(),
+            separate_groups: sb.compat_ro_flags.get()
+                & btrfs_diskformat::CompatRoFlags::BLOCK_GROUP_TREE.bits()
+                != 0,
+            free: async_lock::OnceCell::new(),
             namespace,
             credential: self.credential,
             data: Data::new(store, checksums, self.capacity),
@@ -354,6 +359,9 @@ pub struct Volume {
     pub(crate) simple_quota: bool,
     label: String,
     total_bytes: u64,
+    used_bytes: u64,
+    separate_groups: bool,
+    free: async_lock::OnceCell<u64>,
     /// Registry of identifiers issued to this volume's callers.
     pub(crate) namespace: Namespace,
     /// Immutable access policy shared by all handles in the mount.
@@ -457,6 +465,68 @@ impl Volume {
     /// Returns total formatted member capacity in bytes, including redundancy and metadata.
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    /// Estimates logical data space, including growth into aligned member tails.
+    /// This is a filesystem statistic even on read-only volumes, not permission
+    /// to write or a reservation. Future metadata growth, quotas, fragmentation
+    /// and parity placement can all reduce usable space.
+    ///
+    /// # Errors
+    /// The first query reads block group usage. Fails if the records cannot
+    /// be verified against the chunk map and superblock total.
+    pub async fn estimated_free_bytes(&self) -> Result<u64> {
+        let bytes = self.free.get_or_try_init(|| self.free_in_groups()).await?;
+        Ok(bytes
+            .saturating_add(self.data.store.storage.data_growth()?)
+            .min(self.total_bytes))
+    }
+
+    async fn free_in_groups(&self) -> Result<u64> {
+        use btrfs_diskformat::{
+            AllocationType, BlockGroupItem,
+            constants::{
+                BLOCK_GROUP_TREE_OBJECTID, EXTENT_TREE_OBJECTID, FIRST_CHUNK_TREE_OBJECTID,
+            },
+        };
+        use zerocopy::FromBytes;
+        let store = &self.data.store;
+        let owner = if self.separate_groups {
+            BLOCK_GROUP_TREE_OBJECTID
+        } else {
+            EXTENT_TREE_OBJECTID
+        };
+        let (groups, _) = store.root_tree().0.resolve(store, owner).await?;
+        let mut used = 0u64;
+        let mut free = 0u64;
+        for (start, len, flags) in store.storage.groups() {
+            let key = (start.0, KeyType::BlockGroupItem as u8, len);
+            let bytes = groups.get(store, key).await?.ok_or(Error::Corrupt)?;
+            let group = BlockGroupItem::read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
+            if group.flags.get() != flags
+                || group.chunk_objectid.get() != FIRST_CHUNK_TREE_OBJECTID
+                || group.used.get() > len
+            {
+                return Err(Error::Corrupt);
+            }
+            used = used.checked_add(group.used.get()).ok_or(Error::Corrupt)?;
+            if flags & AllocationType::DATA.bits() == 0 {
+                continue;
+            }
+            let mut available = len - group.used.get();
+            let mut cursor = start.0;
+            // Different replicas can exclude the very same logical stripe.
+            for skip in store.storage.exclusions(start)? {
+                available =
+                    available.saturating_sub(skip.end.saturating_sub(skip.start.max(cursor)));
+                cursor = cursor.max(skip.end);
+            }
+            free = free.checked_add(available).ok_or(Error::Corrupt)?;
+        }
+        if used != self.used_bytes {
+            return Err(Error::Corrupt);
+        }
+        Ok(free)
     }
 
     /// Returns the attributes of `id` without following symbolic links.

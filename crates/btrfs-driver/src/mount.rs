@@ -434,6 +434,24 @@ impl Mount {
             .map_or(0, |writer| writer.free_data.load(Ordering::Acquire))
     }
 
+    /// Estimates free data space including unused member tails. On a writable
+    /// mount, subtracts pending data charges without forcing publication.
+    /// Read-only mounts report free space, not writable capacity.
+    ///
+    /// # Errors
+    /// See [`Volume::estimated_free_bytes`]. A fenced mount returns [`Error::Io`].
+    pub async fn estimated_free_bytes(&self) -> Result<u64> {
+        let view = self.published().await?;
+        if !self.is_writable() {
+            return view.estimated_free_bytes().await;
+        }
+        let growth = view.data.store.storage.data_growth()?;
+        Ok(self
+            .available_data_bytes()
+            .saturating_add(growth)
+            .min(self.total))
+    }
+
     /// Returns the selected tree's on-disk object ID.
     pub fn subvolume_id(&self) -> u64 {
         self.subvolume

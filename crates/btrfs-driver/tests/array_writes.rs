@@ -332,6 +332,8 @@ async fn recovery_accepts_only_complete_prefixes_in_device_and_mirror_order() {
     let mount = Mount::open_paths(&paths).await.unwrap();
     // Cross two new RAID1C3 groups, including a cut between member primaries.
     let reserve = mount.available_data_bytes() + (40 << 20);
+    let projected = mount.estimated_free_bytes().await.unwrap();
+    assert!((reserve..=mount.total_bytes() / 3).contains(&projected));
     drop(mount);
     let before = mirrors(&paths);
     let mut tx = Transaction::open_images(paths.iter().rev()).await.unwrap();

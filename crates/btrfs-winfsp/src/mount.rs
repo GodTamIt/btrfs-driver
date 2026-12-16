@@ -712,7 +712,10 @@ impl FileSystemContext for Btrfs {
             .block_on(self.volume.current_label())
             .map_err(status)?;
         info.total_size = self.volume.total_bytes();
-        info.free_size = self.volume.available_data_bytes();
+        info.free_size = self
+            .runtime
+            .block_on(self.volume.estimated_free_bytes())
+            .map_err(status)?;
         info.set_volume_label(label);
         Ok(())
     }
@@ -729,7 +732,10 @@ impl FileSystemContext for Btrfs {
             .block_on(self.volume.set_label(&label))
             .map_err(write_status)?;
         info.total_size = self.volume.total_bytes();
-        info.free_size = self.volume.available_data_bytes();
+        info.free_size = self
+            .runtime
+            .block_on(self.volume.estimated_free_bytes())
+            .unwrap_or(0);
         info.set_volume_label(label);
         Ok(())
     }

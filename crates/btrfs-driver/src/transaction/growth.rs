@@ -40,7 +40,6 @@ impl Index {
         sb: &SuperBlock,
         class: AllocationType,
     ) -> Result<(Logical, u64)> {
-        const MIB: u64 = 1 << 20;
         if self.appended >= 8 {
             return Err(WriteError::NoSpace);
         }
@@ -48,44 +47,19 @@ impl Index {
         // can see this intermediate map and any failure discards the plan.
         let previous = self.expanded.take();
         let store = previous.as_deref().unwrap_or(store);
-        let mut logical = 0;
-        let mut tails = BTreeMap::<DeviceId, u64>::new();
-        let mut source = None;
-        for (start, len, flags) in store.storage.groups() {
-            logical = logical.max(start.0 + len);
-            let (stripes, span) = store.storage.stripes(start)?;
-            for stripe in stripes {
-                let end = tails.entry(stripe.device).or_insert(MIB);
-                *end = (*end).max(stripe.offset + span);
-            }
-            if flags & class.bits() != 0 {
-                if source.is_some_and(|(_, previous, _)| previous != flags) {
-                    return Err(WriteError::Unsupported);
-                }
-                source = Some((start, flags, len / span));
-            }
-        }
-        let (template, _, width) = source.ok_or(WriteError::NoSpace)?;
-        let align = |n: u64| n.checked_next_multiple_of(MIB).ok_or(WriteError::NoSpace);
-        let start = align(logical)?;
-        // Preserve column order and redundancy. DUP consumes two disjoint
-        // spans on a single member; parity columns consume a full span too.
-        let mut columns = BTreeMap::<DeviceId, u64>::new();
-        for stripe in store.storage.stripes(template)?.0 {
-            *columns.entry(stripe.device).or_default() += 1;
-        }
-        let mut units = (32 / width).max(1);
-        for (&id, &count) in &columns {
-            let tail = tails.get_mut(&id).ok_or(Error::Corrupt)?;
-            *tail = align(*tail)?;
-            let capacity = store.storage.members.item(id)?.total_bytes.get();
-            units = units.min(capacity.saturating_sub(*tail) / count / MIB);
-        }
-        let span = units * MIB;
-        let len = span * width;
-        if len == 0 || start.checked_add(len).is_none() {
-            return Err(WriteError::NoSpace);
-        }
+        let placement = store
+            .storage
+            .tails(class)
+            .map_err(|error| match error {
+                Error::Unsupported => WriteError::Unsupported,
+                other => other.into(),
+            })?
+            .ok_or(WriteError::NoSpace)?;
+        let (span, len) = placement.next();
+        let template = placement.template;
+        let start = placement.start;
+        let mut tails = placement.tails;
+        let columns = placement.columns;
         let chunk_key = |offset| (FIRST_CHUNK_TREE_OBJECTID, KeyType::ChunkItem as u8, offset);
         let mut bytes = self
             .chunks

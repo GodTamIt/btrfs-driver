@@ -1,4 +1,5 @@
 mod parity;
+mod tails;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -124,6 +125,7 @@ impl Mapping {
 pub(crate) struct ChunkMap {
     ranges: BTreeMap<Logical, Mapping>,
     physical: BTreeMap<(DeviceId, u64), u64>,
+    growth: std::sync::OnceLock<Result<u64>>,
 }
 
 impl ChunkMap {

@@ -1170,7 +1170,7 @@ unsafe extern "C" fn btrfs_fskit_set_xattr(
 // SAFETY: This is the sole definition of the namespaced Bridge.h available_bytes symbol.
 #[unsafe(no_mangle)]
 extern "C" fn btrfs_fskit_available_bytes(volume: &Session) -> u64 {
-    volume.mount.available_data_bytes()
+    block_on(volume.mount.estimated_free_bytes()).unwrap_or(0)
 }
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h sync symbol.

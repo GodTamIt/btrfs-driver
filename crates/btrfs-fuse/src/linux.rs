@@ -1201,12 +1201,15 @@ impl Filesystem for Image {
         self.sync(req, reply);
     }
 
-    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        let free = self.volume.available_data_bytes() / 4096;
+    fn statfs(&self, req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let free = match self.wait(req, self.volume.estimated_free_bytes()) {
+            Ok(bytes) => bytes / 4096,
+            Err(error) => return reply.error(errno(error)),
+        };
         reply.statfs(
             self.volume.total_bytes() / 4096,
             free,
-            free,
+            if self.volume.is_writable() { free } else { 0 },
             0,
             0,
             4096,

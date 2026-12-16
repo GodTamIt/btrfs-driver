@@ -1339,6 +1339,11 @@ async fn data_growth_publishes_the_new_mapping_and_recovers_an_interrupted_mirro
             .await
             .unwrap();
         let original = 4 << 20;
+        let projected = mount.estimated_free_bytes().await.unwrap();
+        assert!(projected >= mount.available_data_bytes() + original);
+        if profile == "dup" {
+            assert!(projected <= mount.total_bytes() / 2);
+        }
         mount
             .preallocate(
                 other,
@@ -1356,12 +1361,17 @@ async fn data_growth_publishes_the_new_mapping_and_recovers_an_interrupted_mirro
             .await
             .unwrap();
         assert!(mount.available_data_bytes() > original);
+        let after_growth = mount.estimated_free_bytes().await.unwrap();
+        assert!(after_growth < projected);
         assert_eq!(
             mount.read_bytes(file, original - 2, 4).await.unwrap()[..],
             data[original as usize - 2..original as usize + 2]
         );
         drop(mount);
         check(&image);
+        let view = Volume::open_image(&image).await.unwrap();
+        assert_eq!(view.estimated_free_bytes().await.unwrap(), after_growth);
+        drop(view);
         let mut after = [0; SuperblockLocation::BYTE_LEN];
         disk.read_exact_at(&mut after, mirror).unwrap();
         disk.write_all_at(&before, mirror).unwrap();

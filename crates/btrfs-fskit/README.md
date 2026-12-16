@@ -513,8 +513,9 @@ Other namespaces, including ACL and security attributes, cannot be written.
 Timestamps retain nanosecond precision. The extension reports birth time
 only if recorded. The volume advertises sparse files. `allocSize` reports
 bytes charged to the inode, excluding holes and extra physical replicas,
-not compressed physical storage. Writable mounts report free logical data
-bytes in existing chunks.
+not compressed physical storage. `freeBytes` estimates logical data space
+including profile-preserving growth into the unused device tail. Read-only
+mounts report free bytes but zero `availableBytes`.
 
 Cargo builds the bridge and its tests only on macOS. The callback tests use
 memory and private files, not FSKit or physical media. They cover overlapping

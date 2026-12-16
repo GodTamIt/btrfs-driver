@@ -36,8 +36,9 @@ supports FUSE `statx`. Block counts reflect the inode's allocated bytes.
 Except with `--writeback`, `SEEK_DATA` and `SEEK_HOLE` distinguish written
 sectors from holes and unwritten reservations. A seek at or beyond EOF
 returns `ENXIO`.
-Read-only mounts report zero available space. Writable mounts report [free
-data space](../../docs/TRANSACTIONS.md#mounted-writes) in existing chunks.
+`statfs` estimates [free data space](../../docs/TRANSACTIONS.md#mounted-writes)
+including growth into unused member tails. On read-only mounts `f_bavail` is
+zero even when `f_bfree` is positive.
 
 Each mount runs file transfers on its own Tokio runtime. Up to 16 reads and
 writes in total, each at most 1 MiB, can be in flight. If all slots are busy,

@@ -96,9 +96,17 @@ chunks after subtracting all reserved superblock stripes. Mirrored data counts
 once. Buffered writes deduct the sector-rounded replacement runs until
 publication settles the actual charge. This can underestimate space when
 compression or reservation reuse saves allocations. The estimate is
-zero on read-only and fenced mounts. Space outside existing chunks is not
-available for allocation. Fragmentation, metadata space and transaction
-limits can prevent a write even with enough free data bytes.
+zero on read-only and fenced mounts.
+
+The adapters use `Mount::estimated_free_bytes` to include possible growth
+on unused member tails. `Volume::estimated_free_bytes` obtains committed
+usage from block groups, checking each against the chunk map and the sum
+against the superblock. It does not import the full allocation graph. Both
+estimates project the current profile and stripe order, accounting for DUP,
+replication, parity and superblock exclusions. The limiting member bounds
+growth. Fragmentation, quotas, mixed-group metadata, partial parity rows
+and transaction limits can reduce usable capacity. Neither statistic grants
+permission to write or reserves space.
 
 ## Offline image edits
 
@@ -530,8 +538,9 @@ During recovery a member may lack a copy from one of the generations.
 The driver checks every surviving allocation counter against its generation's
 chunk tree and reproduces each append in order from the previous maps.
 The final chunk and device records must match exactly.
-The free-space report includes the new group only after commit. Unallocated
-device space is not a promise that growth will succeed.
+Only a committed group enters the allocation pool reported by
+`Mount::available_data_bytes`. Projected space is not a promise that growth
+will succeed.
 
 ## Parity writes
 

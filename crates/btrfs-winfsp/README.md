@@ -27,7 +27,9 @@ The adapter reports creation, access, modification, and change times in
 100-nanosecond intervals, rounded down to the preceding tick and clamped
 to the signed Windows time range. A missing creation time is reported as zero.
 
-Available space is zero. By default anyone with access to the mount can read
+Free space estimates include possible [profile-preserving growth](../../docs/TRANSACTIONS.md#chunk-growth).
+A positive figure on a read-only mount does not grant write access.
+By default anyone with access to the mount can read
 its contents. Select at most one [access policy](../../docs/ARCHITECTURE.md#access-policy):
 
 - `--act-as uid=1000,gid=1000,groups=10:20` enforces one credential for all callers.
