@@ -50,7 +50,7 @@ pub(super) struct Catalog {
     pub(super) files: Records,
     pub(super) original: BTreeMap<u64, Vec<OriginalLeaf>>,
     pub(super) names: Names,
-    /// Structural changes require a full import after publication.
+    /// Changes outside the data and attribute patches require a new handle map.
     pub(super) dirty: bool,
     /// Inode and xattr keys changed independently of data replacement.
     pub(super) attribute_keys: BTreeSet<Order>,
@@ -684,36 +684,47 @@ impl TreeImage {
     /// Preserve unchanged leaves even when inserts or deletes shift the
     /// packing of earlier keys. Merge adjacent dirty ranges before repacking.
     pub(super) fn changed(
-        mut records: Records,
+        records: &Records,
         node: usize,
         original: &[OriginalLeaf],
     ) -> Result<Vec<Leaf>> {
-        if original.is_empty() || records.is_empty() {
-            return Self::pack(records, node);
-        }
-        let count = records.len();
-        if count > MAX_ITEMS {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        if records.len() > MAX_ITEMS {
             return Err(WriteError::NoSpace);
         }
-        let mut dirty = Records::new();
         let mut leaves = Vec::new();
+        let mut pending = Unbounded;
         for (i, leaf) in original.iter().enumerate() {
-            let remaining = original
-                .get(i + 1)
-                .map(|next| records.split_off(&next.first()))
-                .unwrap_or_default();
-            if records.len() < count && leaf.matches(records.iter()) {
-                if !dirty.is_empty() {
-                    leaves.extend(Self::pack(std::mem::take(&mut dirty), node)?);
-                }
-                leaves.push(Leaf::Retained(leaf.child.clone()));
+            let lower = if i == 0 {
+                Unbounded
             } else {
-                dirty.extend(records);
+                Included(leaf.first())
+            };
+            let upper = original
+                .get(i + 1)
+                .map_or(Unbounded, |next| Excluded(next.first()));
+            // A sole surviving leaf becomes the new root and must carry the
+            // new generation, even when every item compares equal.
+            if leaf.items()?.len() >= records.len() || !leaf.matches(records.range((lower, upper)))
+            {
+                continue;
             }
-            records = remaining;
+            if i != 0 {
+                let dirty = records.range((pending, Excluded(leaf.first())));
+                if dirty.clone().next().is_some() {
+                    leaves.extend(Self::pack_items(dirty, node)?);
+                }
+            }
+            leaves.push(Leaf::Retained(leaf.child.clone()));
+            let Some(next) = original.get(i + 1) else {
+                Self::levels(leaves.len(), node)?;
+                return Ok(leaves);
+            };
+            pending = Included(next.first());
         }
-        if !dirty.is_empty() {
-            leaves.extend(Self::pack(dirty, node)?);
+        let dirty = records.range((pending, Unbounded));
+        if leaves.is_empty() || dirty.clone().next().is_some() {
+            leaves.extend(Self::pack_items(dirty, node)?);
         }
         Self::levels(leaves.len(), node)?;
         Ok(leaves)
@@ -724,12 +735,19 @@ impl TreeImage {
         if records.len() > MAX_ITEMS {
             return Err(WriteError::NoSpace);
         }
+        Self::pack_items(records.iter(), node)
+    }
+
+    fn pack_items<'a>(
+        records: impl Iterator<Item = (&'a Order, &'a Vec<u8>)>,
+        node: usize,
+    ) -> Result<Vec<Leaf>> {
         let mut leaves = Vec::new();
         let mut leaf = vec![0; node];
         let capacity = node - size_of::<Header>();
         let mut end = capacity;
         let mut count = 0;
-        for (order, bytes) in records {
+        for (&order, bytes) in records {
             if bytes.len() + size_of::<Item>() > capacity {
                 return Err(WriteError::NoSpace);
             }
@@ -749,7 +767,7 @@ impl TreeImage {
                 offset: (end as u32).into(),
                 size: (bytes.len() as u32).into(),
             };
-            body[end..end + bytes.len()].copy_from_slice(&bytes);
+            body[end..end + bytes.len()].copy_from_slice(bytes);
             count += 1;
             header.num_items = (count as u32).into();
         }

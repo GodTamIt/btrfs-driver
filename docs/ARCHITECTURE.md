@@ -396,8 +396,10 @@ copies its borrowed request once before deferred dispatch. `Mount::write_owned`
 can move that buffer through staging and publication for a full replacement
 window. A partial edit merges into verified old bytes; inline encoding, padding
 growth or raw-device alignment can require another allocation. Adjacent dirty
-pages can fill the final 128 KiB encoder run without copying earlier runs,
-even when the host has already extended EOF. `CommitTarget`
+pages and short appends can fill the final 128 KiB encoder run without
+copying earlier runs, even when the host has already extended EOF. Patches
+entirely covered by owned bytes can reuse them in place. The writer proves
+coverage of the entire patch before modifying any byte. `CommitTarget`
 accepts positional writes and durability barriers. `PublicationTarget` routes
 them by the same on-disk device numbers used for reads. The planner maps
 superblock exclusions from every physical stripe back into logical space.
@@ -414,16 +416,20 @@ and barriers, not a device readback. The temporary references expire before
 another edit. Failed commits, independent opens, scrub and recovery never
 use pending blocks.
 
-A cached data or attribute commit on a single top-level tree with skinny metadata,
-implicit holes, no quotas and no orphan transitions can continue in memory.
-The planner patches inode, xattr and extent key ranges against verified child leaves
-without regenerating name buckets. It transfers the edited indexes, the final
-free pool and the unchanged member bindings only after durable publication.
-The successor verifies tree paths against the new roots and rebinds existing
-handles lazily. No old extent validation, reader window or tree pointer is
-valid for a changed file. Chunk growth or a change to any of the other indexes
-uses full reassembly. Allocation planning and path verification still scale
-with metadata size; this is not a general incremental writer.
+A cached commit on a single top-level tree with skinny metadata, implicit
+holes, no quotas and no retained orphans can continue in memory. For data
+and attribute updates the planner patches inode, xattr and extent key ranges
+against verified child leaves without regenerating name buckets. A namespace
+edit serializes the three name indexes, compares borrowed record ranges with
+original leaves and repacks only changed spans. The in-memory catalog drops
+the serialized name records and keeps the edited graph. It transfers this
+state, the final free pool and the unchanged member bindings only after durable
+publication. The successor verifies tree paths against the new roots and
+rebuilds handle registrations from the graph after structural changes. Other
+edits rebind handles lazily. No old extent validation, reader window or tree
+pointer is valid for a changed file. Chunk growth, extent tree v2, quota and
+subvolume changes use full reassembly. Name encoding, allocation planning
+and path verification still scale with metadata size.
 
 The offline editor holds one staged directory graph. It checks both directory
 indexes, ordinary and extended inode references, parent reachability, link counts and sizes

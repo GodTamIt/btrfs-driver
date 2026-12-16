@@ -146,7 +146,7 @@ impl Layout {
                 .get(&slot.owner)
                 .filter(|_| slot.selector == 0)
                 .map_or(&[][..], Vec::as_slice);
-            TreeImage::changed(records, node, old)
+            TreeImage::changed(&records, node, old)
         };
         for _ in 0..16 {
             let shape_before = shape(trees);
@@ -277,7 +277,7 @@ impl Catalog {
         let generation = next_generation(self.generation())?;
         let local = !edits.is_empty() || !self.attribute_keys.is_empty();
         let carry = written.enabled()
-            && local
+            && (local || self.dirty)
             && store.global_root_count().is_none()
             && self.can_continue();
         let mut plan = Plan {
@@ -308,14 +308,22 @@ impl Catalog {
             self.retire_data(number, 0..u64::MAX)?;
         }
         if !removed.is_empty() {
-            self.files.retain(|key, _| !removed.contains(&key.0));
+            let mut retired = 0;
+            self.files.retain(|key, bytes| {
+                let remove = removed.contains(&key.0);
+                if remove && key.1 == KeyType::XattrItem as u8 {
+                    retired += bytes.len();
+                }
+                !remove
+            });
+            self.attr_bytes = self.attr_bytes.checked_sub(retired).ok_or(Error::Corrupt)?;
         }
         let mut ranges = Vec::new();
         if patch {
             ranges.extend(self.attribute_keys.iter().map(|&key| (key, key)));
         }
         self.attribute_keys.clear();
-        if !patch && !carry {
+        if !patch {
             self.names.encode(&mut self.files)?;
         }
         for (number, data) in edits {
@@ -346,18 +354,14 @@ impl Catalog {
         let sums = self.checksums.records(max_sum);
         let files = if patch {
             TreeImage::patch(&self.original[&selected], &self.files, &ranges, node)?
-        } else if carry {
-            // A root leaf has no reusable children and fits one node before
-            // the edit. Keep the in-memory inode map free of name records.
-            let mut records = self.files.clone();
-            self.names.encode(&mut records)?;
-            TreeImage::pack(records, node)?
         } else {
-            TreeImage::changed(
-                std::mem::take(&mut self.files),
-                node,
-                &self.original[&selected],
-            )?
+            let leaves = TreeImage::changed(&self.files, node, &self.original[&selected])?;
+            if carry {
+                self.names.discard_encoded(&mut self.files);
+            } else {
+                self.files.clear();
+            }
+            leaves
         };
         let mut trees = BTreeMap::from([(selected, files)]);
         if self.subvolumes.uuid_dirty {
@@ -396,7 +400,7 @@ impl Catalog {
                 .map_or(&[][..], Vec::as_slice);
             trees.insert(
                 QUOTA_TREE_OBJECTID,
-                TreeImage::changed(records, node, original)?,
+                TreeImage::changed(&records, node, original)?,
             );
         }
         let mut trees: BTreeMap<_, _> = trees
@@ -416,7 +420,7 @@ impl Catalog {
                 .get(&slot.owner)
                 .filter(|_| slot.selector == 0)
                 .map_or(&[][..], Vec::as_slice);
-            trees.insert(slot, TreeImage::changed(records, node, old)?);
+            trees.insert(slot, TreeImage::changed(&records, node, old)?);
             trees.insert(Slot::root(EXTENT_TREE_OBJECTID, slot.selector), Vec::new());
             if space {
                 trees.insert(
@@ -440,7 +444,7 @@ impl Catalog {
             }
             trees.insert(
                 Slot::primary(ROOT_TREE_OBJECTID),
-                TreeImage::changed(self.roots.clone(), node, original_roots)?,
+                TreeImage::changed(&self.roots, node, original_roots)?,
             );
             Ok(())
         };
@@ -547,7 +551,7 @@ impl Catalog {
                 plan.add(store, addr, AllocationType::METADATA, bytes)?;
             }
         }
-        let roots = TreeImage::changed(self.roots.clone(), node, original_roots)?;
+        let roots = TreeImage::changed(&self.roots, node, original_roots)?;
         let retained = |leaf: &Leaf| match leaf {
             Leaf::Retained(child) => Some(child.pointer.block_pointer.get()),
             Leaf::New(_) => None,

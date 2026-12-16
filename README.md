@@ -77,7 +77,7 @@ do not establish that an operating system mounted the filesystem.
 
 ✅ Supported within the stated scope · 🟡 Partial · ⬜ Not implemented
 
-**Writable size limits:** [local inode handoff](docs/ARCHITECTURE.md#offline-transactions)
+**Writable size limits:** [local generation handoff](docs/ARCHITECTURE.md#offline-transactions)
 can avoid reassembly, but writable open still visits all editable trees.
 Each tree must fit 64 MiB of packed blocks and 1,048,576 items. All filesystem
 trees together must fit 64 MiB of blocks. In-memory indexes use additional RAM.
@@ -133,7 +133,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Subvolumes                     | ✅      | Select by ID on all adapters. [List nested roots, create, move, delete and change defaults or read-only flags](docs/ADMIN.md#subvolumes-and-snapshots) offline on all hosts. Only the selected tree accepts file edits.                          |
 | Snapshots                      | ✅      | [List, create, fork and delete](docs/TRANSACTIONS.md#subvolumes-and-snapshots) read-only and writable snapshots via Rust or offline tools. Shared data, private metadata on edit, deleted-source support and nonrecursive nested stubs. No native Finder or Explorer snapshot controls.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Grow and shrink multilevel trees. Support legacy and skinny metadata. Retain unchanged leaves and complete internal branches.                                         |
-| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. Kernel writeback by default where supported on Linux and Windows. Configurable staging budget.                            |
+| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. Retain displaced inodes through final close on FUSE, FSKit and WinFsp writeback. Kernel writeback by default where supported on Linux and Windows. Configurable staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move, exchange or replace names, link, unlink and remove empty directories. No cross-root moves.                    |
 | Space management               | 🟡     | Handle free-space extents, bitmaps and disabled caches. [Grow data, metadata and mixed groups](docs/TRANSACTIONS.md#chunk-growth) on single devices and arrays.                       |
 | Reflinks and deduplication     | 🟡     | [Clone](docs/TRANSACTIONS.md#reflinks) data and reservations via Rust or FUSE `copy_file_range`, including from read-only snapshots. [Offline restore and dedup](docs/ADMIN.md#restore-and-deduplicate-files) on all hosts. No native WinFsp or FSKit clone callback. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |

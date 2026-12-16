@@ -333,6 +333,21 @@ impl Names {
         })
     }
 
+    /// Restore the staged representation after packing a mounted edit.
+    /// The name graph remains authoritative for subsequent mutations.
+    pub(super) fn discard_encoded(&self, files: &mut Records) {
+        files.retain(|&(_, kind, _), _| {
+            !matches!(
+                KeyType::try_from(kind),
+                Ok(KeyType::DirIndex
+                    | KeyType::DirItem
+                    | KeyType::InodeRef
+                    | KeyType::InodeExtRef
+                    | KeyType::OrphanItem)
+            )
+        });
+    }
+
     /// Visit all three views of each edge in the same order during validation
     /// and publication, including hash collisions and repeated hard links.
     fn emit(&self, mut visit: impl FnMut(Order, &[u8], &[u8]) -> Result<()>) -> Result<()> {
@@ -590,6 +605,7 @@ impl Names {
     pub(super) fn retire(&mut self, number: u64) {
         // Keep the ID reserved: distinct inode numbers can hash to the same handle.
         self.orphans.remove(&number);
+        self.handles.remove(&self.id(number));
         self.history.retired.insert(self.id(number));
         self.removed.insert(number);
         self.directories.remove(&number);

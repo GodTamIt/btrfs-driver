@@ -51,7 +51,7 @@ and enters through `Mount::open_device` or `Mount::open_devices`. Device transfe
 power of two no greater than 4 KiB. Native writable mounts buffer ordinary
 file writes by default. `--write --sync` on Linux and Windows, `-W -Y` on
 FSKit, and the explicit Rust `Mount::write` and `Mount::write_owned` methods
-return after publication, flush and verification of the new generation. Eligible data and attribute commits
+return after publication, flush and verification of the new generation. Eligible data, attribute and namespace commits
 [continue in memory](ARCHITECTURE.md#offline-transactions); other commits
 reassemble the volume. Append and constrained
 writes evaluate EOF under the same lock as the mutation. Application writes

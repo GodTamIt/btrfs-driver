@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use btrfs_diskformat::{
     SuperBlock,
-    constants::{FS_TREE_OBJECTID, ROOT_TREE_OBJECTID},
+    constants::{FS_TREE_OBJECTID, QUOTA_TREE_OBJECTID, ROOT_TREE_OBJECTID},
 };
 use zerocopy::TryFromBytes;
 
@@ -21,19 +21,19 @@ pub(crate) struct Handoff {
 }
 
 impl Catalog {
-    /// Data and attribute edits preserve the namespace. Growth and shared
-    /// metadata privatization require a new physical inventory instead.
+    /// A private filesystem tree can rebuild its handles from the edited
+    /// names. Quota transitions, growth and shared metadata privatization
+    /// require a fresh inventory instead.
     pub(super) fn can_continue(&self) -> bool {
-        !self.dirty
-            && self.label.is_none()
+        self.label.is_none()
             && self.no_holes
             && self.names.owner == FS_TREE_OBJECTID
             && self.names.orphans.is_empty()
-            && self.names.removed.is_empty()
             && self.subvolumes.others.is_empty()
             && self.subvolumes.removed.is_empty()
             && !self.subvolumes.uuid_dirty
             && self.quotas.is_none()
+            && !self.original.contains_key(&QUOTA_TREE_OBJECTID)
             && self.metadata_format.all_skinny()
     }
 
@@ -96,7 +96,12 @@ impl Handoff {
         let staging = options.staging;
         let mut base = options.resolve(store, &sb).await?;
         catalog.refresh_paths(&base).await?;
-        base.namespace.inherit_handles(&previous.namespace)?;
+        if catalog.dirty {
+            catalog.register(&base).await?;
+            catalog.dirty = false;
+        } else {
+            base.namespace.inherit_handles(&previous.namespace)?;
+        }
         base.data.store.finish_handoff();
         catalog.names.history = history;
         Ok(Transaction {

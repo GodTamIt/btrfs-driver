@@ -127,6 +127,36 @@ caching disabled, the listing alone drops from 72,562 to 1,465 reads. The
 subsequent per-entry queries still make 72,360 reads in that configuration.
 This isolates the shared driver path, not Explorer or Finder latency.
 
+### Namespace publication
+
+On the same 12,060-name image, six paired release trials use a new copy per
+arm. Each trial creates an empty file, renames it and unlinks it four times
+through `Mount`. Arm order alternates. Every final image passes `btrfs check
+--readonly --check-data-csum`. The table gives medians over 72 generations
+per arm from `Mount::on_publication`, in milliseconds. The last column is
+the median of each generation's combined time, not a sum of medians.
+
+| Path | Planning | Device and barriers | Handoff | Combined |
+| --- | ---: | ---: | ---: | ---: |
+| Full reassembly (`e8c033a`) | 10.86 | 2.30 | 35.98 | 50.77 |
+| Carry verified namespace | 9.13 | 2.15 | 6.31 | 17.63 |
+
+Both paths wrote a median 126,976 physical bytes. The reduction mainly
+comes from avoiding reimport of the allocation and directory indexes.
+These are local image timings, not native mount or application timings.
+
+### Small writes within a transaction
+
+A separate release-mode experiment times only staging from an already open
+transaction. A patch trial overwrites 513 bytes at each of 2,500 offsets
+inside an already staged 4 MiB run. An append trial adds 8,192 records of
+513 bytes each to an empty file. Across nine runs per binary, median patch
+staging fell from 307.34 ms (`e2adc42`) to 0.36 ms (`eba5fb1`); append
+staging fell from 597.28 to 5.49 ms. The old path repeatedly copied the
+staged prefix. These trials **abort** and exclude all device barriers.
+The integration tests separately commit, reopen and verify sparse edges,
+unaligned appends and writes across encoder boundaries.
+
 ## Example results
 
 Median MiB/s over five verified trials per build with guest

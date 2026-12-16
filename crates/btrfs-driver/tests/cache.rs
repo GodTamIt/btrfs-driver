@@ -135,6 +135,62 @@ async fn listing_batches_inode_paths_and_skips_unrelated_subtrees_without_a_cach
 }
 
 #[tokio::test]
+async fn namespace_handoff_registers_aliases_and_moved_parents_without_reopening() {
+    use btrfs_driver::{Mount, WritePosition, XattrMode};
+    let dir = tempdir().unwrap();
+    let path = format(dir.path(), 800, "");
+    let trace = Arc::new(Trace::default());
+    let disk = File::options().read(true).write(true).open(&path).unwrap();
+    let mount = Mount::open_device(Device(disk, trace.clone()))
+        .await
+        .unwrap();
+    let root = mount.root();
+    trace.calls.store(0, Relaxed);
+    // The entire previous layout fits in the handoff cache. A full
+    // reassembly would issue fresh superblock reads on every edit.
+    let folder = mount
+        .create_dir(root, b"folder", 1, 2, 0o755)
+        .await
+        .unwrap();
+    let child = mount.create_dir(root, b"child", 1, 2, 0o755).await.unwrap();
+    mount
+        .rename(root, b"child", folder, b"moved", false)
+        .await
+        .unwrap();
+    assert_eq!(mount.lookup(child, b"..").await.unwrap(), folder);
+    let file = mount.create_file(child, b"new", 1, 2, 0o600).await.unwrap();
+    mount
+        .write(file, WritePosition::Append, b"short")
+        .await
+        .unwrap();
+    mount.hard_link(file, root, b"alias").await.unwrap();
+    let old = mount.lookup(root, b"250").await.unwrap();
+    mount
+        .set_xattr(old, b"user.retired", &[1; 512], XattrMode::Create)
+        .await
+        .unwrap();
+    mount
+        .rename(root, b"alias", root, b"250", true)
+        .await
+        .unwrap();
+    assert_eq!(mount.metadata(old).await, Err(Error::NotFound));
+    assert_eq!(mount.lookup(root, b"250").await.unwrap(), file);
+    assert_eq!(mount.metadata(file).await.unwrap().nlink, 2);
+    mount.unlink(child, b"new").await.unwrap();
+    mount.remove_dir(folder, b"moved").await.unwrap();
+    assert_eq!(mount.lookup(child, b"..").await, Err(Error::NotFound));
+    assert_eq!(trace.calls.load(Relaxed), 0);
+    drop(mount);
+    let view = Volume::open_image(&path).await.unwrap();
+    let file = view.lookup(root, b"250").await.unwrap();
+    assert_eq!(&view.read_bytes(file, 0, 32).await.unwrap()[..], b"short");
+    assert_eq!(view.metadata(file).await.unwrap().nlink, 1);
+    assert!(view.list_xattrs(file).await.unwrap().is_empty());
+    drop(view);
+    assert!(Volume::scrub_image(path).await.unwrap().is_clean());
+}
+
+#[tokio::test]
 async fn local_inode_edits_handoff_the_verified_layout_without_device_reads() {
     use btrfs_driver::{Mount, WritePosition};
     let dir = tempdir().unwrap();
