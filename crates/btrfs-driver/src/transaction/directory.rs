@@ -268,6 +268,27 @@ impl Transaction {
             .collect())
     }
 
+    /// Capture the parent and every verified directory edge under one mount
+    /// guard. Handles outside the selected tree require the volume reader.
+    pub(crate) fn directory_snapshot(&self, id: InodeId) -> Option<(InodeId, Vec<(Entry, Kind)>)> {
+        let names = &self.catalog.names;
+        let dir = names.directory(names.number(id).ok()?).ok()?;
+        let entries = dir
+            .entries
+            .iter()
+            .map(|(name, &link)| {
+                (
+                    Entry {
+                        id: names.target(link),
+                        name: name.clone(),
+                    },
+                    link.kind,
+                )
+            })
+            .collect();
+        Some((names.id(dir.parent), entries))
+    }
+
     /// Returns staged ownership, mode, length and link count. For dirty files
     /// allocation is the planned charge; data timestamps are finalized at commit.
     ///

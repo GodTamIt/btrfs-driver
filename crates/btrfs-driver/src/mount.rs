@@ -483,18 +483,86 @@ impl Mount {
     readers! {
         quotas() -> Option<crate::Quotas>;
         subvolumes() -> Vec<crate::Subvolume>;
-        lookup(parent: InodeId, name: &[u8]) -> InodeId;
-        entries(parent: InodeId) -> Vec<Entry>;
         read_link(id: InodeId) -> Vec<u8>;
         compression_property(id: InodeId) -> Option<crate::CompressionProperty>;
-        get_xattr(id: InodeId, name: &[u8]) -> Option<Vec<u8>>;
-        list_xattrs(id: InodeId) -> Vec<Vec<u8>>;
-        user_xattrs(id: InodeId) -> BTreeMap<Vec<u8>, Vec<u8>>;
         acl(id: InodeId, kind: AclKind) -> Option<Vec<u8>>;
         checked_acl(id: InodeId, kind: AclKind) -> Option<Vec<u8>>;
         permissions(id: InodeId, user: &Credentials) -> Permissions;
         check_read(id: InodeId) -> ();
         check_search(id: InodeId) -> ();
+    }
+
+    /// Writable opens verify and register the entire selected tree. Reuse
+    /// that graph without delaying readers behind a publication. Nested
+    /// trees and contended lookups still use the published volume.
+    fn catalog<T>(&self, query: impl FnOnce(&Transaction) -> Option<T>) -> Option<T> {
+        let writer = self.writer.as_ref()?;
+        let state = writer.transaction.try_read()?;
+        if self.fenced.load(Ordering::Acquire) {
+            return None;
+        }
+        query(state.as_deref()?)
+    }
+
+    /// Resolves a single name without following symbolic links.
+    ///
+    /// # Errors
+    /// See [`Volume::lookup`]. A fenced mount returns [`Error::Io`].
+    pub async fn lookup(&self, parent: InodeId, name: &[u8]) -> Result<InodeId> {
+        if let Some(id) = self.catalog(|tx| tx.lookup(parent, name).ok()) {
+            return Ok(id);
+        }
+        self.published().await?.lookup(parent, name).await
+    }
+
+    /// Lists the current directory in bytewise name order, without dot entries.
+    ///
+    /// # Errors
+    /// See [`Volume::entries`]. A fenced mount returns [`Error::Io`].
+    pub async fn entries(&self, parent: InodeId) -> Result<Vec<Entry>> {
+        if let Some(entries) = self.catalog(|tx| tx.entries(parent).ok()) {
+            return Ok(entries);
+        }
+        self.published().await?.entries(parent).await
+    }
+
+    /// Reads one `user.*` attribute, distinguishing empty and absent values.
+    ///
+    /// # Errors
+    /// See [`Volume::get_xattr`]. A fenced mount returns [`Error::Io`].
+    pub async fn get_xattr(&self, id: InodeId, name: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(value) = self.catalog(|tx| tx.get_xattr(id, name).ok()) {
+            return Ok(value);
+        }
+        self.published().await?.get_xattr(id, name).await
+    }
+
+    /// Lists user attribute names in bytewise order.
+    ///
+    /// # Errors
+    /// See [`Volume::list_xattrs`]. A fenced mount returns [`Error::Io`].
+    pub async fn list_xattrs(&self, id: InodeId) -> Result<Vec<Vec<u8>>> {
+        if let Some(attrs) = self.catalog(|tx| {
+            tx.mounted_xattrs(id, crate::namespace::Attributes::Names)
+                .ok()
+        }) {
+            return Ok(attrs.into_keys().collect());
+        }
+        self.published().await?.list_xattrs(id).await
+    }
+
+    /// Returns user attribute names and values from one generation.
+    ///
+    /// # Errors
+    /// See [`Volume::user_xattrs`]. A fenced mount returns [`Error::Io`].
+    pub async fn user_xattrs(&self, id: InodeId) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+        if let Some(attrs) = self.catalog(|tx| {
+            tx.mounted_xattrs(id, crate::namespace::Attributes::User)
+                .ok()
+        }) {
+            return Ok(attrs);
+        }
+        self.published().await?.user_xattrs(id).await
     }
 
     /// Looks up a name, checks its metadata and takes a lookup reference for
@@ -509,6 +577,12 @@ impl Mount {
         name: &[u8],
     ) -> Result<(InodeId, Metadata)> {
         if self.is_writable() {
+            if let Some(pair) = self.catalog(|tx| {
+                let id = tx.lookup(parent, name).ok()?;
+                Some((id, tx.metadata(id).ok()?))
+            }) {
+                return Ok(pair);
+            }
             let id = self.lookup(parent, name).await?;
             return Ok((id, self.metadata(id).await?));
         }
@@ -544,6 +618,9 @@ impl Mount {
     /// # Errors
     /// See [`Self::lookup`] and [`Self::entries`].
     pub async fn directory_snapshot(&self, id: InodeId) -> Result<(InodeId, Vec<(Entry, Kind)>)> {
+        if let Some(snapshot) = self.catalog(|tx| tx.directory_snapshot(id)) {
+            return Ok(snapshot);
+        }
         let generation = self.published().await?;
         let parent = generation.lookup(id, b"..").await?;
         let entries = generation

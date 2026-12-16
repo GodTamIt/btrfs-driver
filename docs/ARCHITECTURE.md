@@ -471,10 +471,16 @@ sees the old generation.
 
 Acknowledging a [buffered write](TRANSACTIONS.md#mounted-writes) sets a pending
 flag under the writer lock. Reads, seeks and metadata queries on edited files
-use a shared transaction guard to see staged ranges and EOF. Untouched files,
-nested trees, listings, open counts and access checks use the published view.
-Only successful handoff clears the flag. A publication guard fences the mount
-on failure, uncertain completion or cancellation during publication.
+use a shared transaction guard to see staged ranges and EOF. Only successful
+handoff clears the flag. A publication guard fences the mount on failure,
+uncertain completion or cancellation during publication.
+
+A data batch cannot change names or user attributes. On a writable mount,
+lookups, directory scans and attribute queries can use the verified catalog
+of the selected tree. If publication holds the transaction lock, clean reads
+use the published volume instead of waiting. Nested trees and read-only
+mounts use the volume reader. A fixed credential policy never admits a
+writable mount.
 
 ### Handle lifetime
 
@@ -496,6 +502,11 @@ and snapshots, not open counts.
 on a dedicated worker. The adapter owns resource lifetime, alignment,
 exclusivity and host flush requirements. Raw file backends submit whole
 aligned transfers. The publication plan does not depend on the device API.
+
+Continuous discard subtracts the old free intervals from the new ones after
+publication. The mount drains old readers first. A device worker retains
+exclusive access through the final discard barrier even if the caller stops
+waiting, so no subsequent write can overtake it.
 
 ## Host adapters
 

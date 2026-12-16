@@ -384,6 +384,34 @@ pub(crate) enum Attributes<'a> {
     Named(&'a [u8]),
 }
 
+impl Attributes<'_> {
+    /// Project one packed hash bucket with identical filtering for a
+    /// verified leaf and an editor's in-memory copy of the same records.
+    pub(crate) fn collect_bucket(
+        self,
+        hash: u64,
+        mut bytes: &[u8],
+        result: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<()> {
+        if bytes.is_empty() {
+            return Err(Error::Corrupt);
+        }
+        while !bytes.is_empty() {
+            let r = Record::attribute(&mut bytes, hash)?;
+            let value = match self {
+                Self::Names if r.name.starts_with(b"user.") => Vec::new(),
+                Self::User if r.name.starts_with(b"user.") => r.value.to_vec(),
+                Self::Named(requested) if requested == r.name => r.value.to_vec(),
+                _ => continue,
+            };
+            if result.insert(r.name.to_vec(), value).is_some() {
+                return Err(Error::Corrupt);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Decoded headers share the store's lifetime, never an inherited handle's.
 /// Only a complete walk through the last possible xattr key proves absence.
 #[derive(Clone, Copy)]
@@ -555,23 +583,8 @@ impl Object {
         };
         let mut result = BTreeMap::new();
         self.tree()
-            .range(store, range, |key, mut bytes| {
-                if bytes.is_empty() {
-                    return Err(Error::Corrupt);
-                }
-                while !bytes.is_empty() {
-                    let r = Record::attribute(&mut bytes, key.offset.get())?;
-                    let value = match query {
-                        Attributes::Names if r.name.starts_with(b"user.") => Vec::new(),
-                        Attributes::User if r.name.starts_with(b"user.") => r.value.to_vec(),
-                        Attributes::Named(requested) if requested == r.name => r.value.to_vec(),
-                        _ => continue,
-                    };
-                    if result.insert(r.name.to_vec(), value).is_some() {
-                        return Err(Error::Corrupt);
-                    }
-                }
-                Ok(())
+            .range(store, range, |key, bytes| {
+                query.collect_bucket(key.offset.get(), bytes, &mut result)
             })
             .await?;
         Ok(result)

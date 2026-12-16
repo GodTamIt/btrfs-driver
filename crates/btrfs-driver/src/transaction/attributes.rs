@@ -13,7 +13,7 @@ use super::{
 use crate::{
     AclKind, Codec, CompressionProperty, Error, FileFlags, InodeId, Kind, Timestamp,
     acl::AccessAcl,
-    namespace::{Record, name_hash},
+    namespace::{Attributes, Record, name_hash},
     tree::Order,
 };
 
@@ -410,6 +410,25 @@ impl Transaction {
             .map(|(key, bytes)| Bucket { key, bytes, total })
             .collect();
         Ok((mode, buckets))
+    }
+
+    /// Read the selected inode's user attributes without walking the
+    /// committed tree again. Name-only queries leave the values borrowed.
+    pub(crate) fn mounted_xattrs(
+        &self,
+        id: InodeId,
+        query: Attributes<'_>,
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+        let number = self.number(id)?;
+        let mut attrs = BTreeMap::new();
+        for (&(_, _, hash), bytes) in self
+            .catalog
+            .files
+            .range(attr(number, 0)..=attr(number, u64::MAX))
+        {
+            query.collect_bucket(hash, bytes, &mut attrs)?;
+        }
+        Ok(attrs)
     }
 
     /// Returns a staged `user.*` value. `None` distinguishes absence from an

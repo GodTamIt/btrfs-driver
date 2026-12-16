@@ -93,11 +93,14 @@ impl Mount {
     }
 
     /// Returns the staged size and allocation of a dirty file. Data timestamps
-    /// are finalized at publication. Other handles use [`crate::Volume::metadata`].
+    /// are finalized at publication. Clean inodes use the committed attributes.
     ///
     /// # Errors
     /// See [`crate::Volume::metadata`]. A fenced mount returns [`Error::Io`].
     pub async fn metadata(&self, id: InodeId) -> Result<Metadata> {
+        if let Some(metadata) = self.catalog(|tx| tx.metadata(id).ok()) {
+            return Ok(metadata);
+        }
         if let Some(state) = self.pending_file(id).await? {
             return state
                 .as_ref()

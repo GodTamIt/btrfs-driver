@@ -1,4 +1,4 @@
-//! Metadata I/O through a traced, read-only image device.
+//! Metadata I/O through a traced image device.
 #![cfg(target_os = "linux")]
 
 use std::{
@@ -101,6 +101,61 @@ async fn listing_reclamation_respects_counted_aliases_and_reloads_the_same_ident
     assert_eq!(again, id);
     assert_eq!(meta.generation, after.generation);
     assert_eq!(&mount.read_bytes(again, 0, 6).await.unwrap()[..], b"cached");
+}
+
+#[tokio::test]
+async fn writable_catalog_tracks_names_and_staged_sizes_without_rereading_the_tree() {
+    use btrfs_driver::{Kind, WritePosition};
+    let dir = tempdir().unwrap();
+    let path = format(dir.path(), 256, "-item");
+    let trace = Arc::new(Trace::default());
+    let file = File::options().read(true).write(true).open(path).unwrap();
+    let mount = OpenOptions::new()
+        .cache_bytes(0)
+        .open_writable_device(Device(file, trace.clone()))
+        .await
+        .unwrap();
+    let root = mount.root();
+    let file = mount.lookup(root, b"121-item").await.unwrap();
+    mount.hard_link(file, root, b"alias").await.unwrap();
+    mount
+        .set_xattr(file, b"user.tag", b"x\0y", btrfs_driver::XattrMode::Set)
+        .await
+        .unwrap();
+    mount
+        .write_buffered(file, WritePosition::Append, b"tail")
+        .await
+        .unwrap();
+    trace.calls.store(0, Relaxed);
+    let (parent, listing) = mount.directory_snapshot(root).await.unwrap();
+    assert_eq!(parent, root);
+    assert_eq!(listing.len(), 257);
+    for (entry, kind) in listing {
+        let (id, metadata) = mount.lookup_counted(root, &entry.name).await.unwrap();
+        assert_eq!(id, entry.id);
+        assert_eq!(kind, Kind::File);
+        let attrs = mount.user_xattrs(id).await.unwrap();
+        assert_eq!(attrs.len(), usize::from(id == file));
+        if id == file {
+            assert_eq!(mount.list_xattrs(id).await.unwrap(), [b"user.tag"]);
+            assert_eq!(
+                mount.get_xattr(id, b"user.tag").await.unwrap(),
+                Some(b"x\0y".to_vec())
+            );
+        }
+        assert_eq!(
+            metadata.size,
+            size_of::<usize>() as u64 + if id == file { 4 } else { 0 }
+        );
+    }
+    assert_eq!(trace.calls.load(Relaxed), 0);
+    mount.unlink(root, b"121-item").await.unwrap();
+    assert_eq!(mount.lookup(root, b"121-item").await, Err(Error::NotFound));
+    assert_eq!(mount.lookup(root, b"alias").await.unwrap(), file);
+    assert_eq!(mount.metadata(file).await.unwrap().nlink, 1);
+    let entries = mount.entries(root).await.unwrap();
+    let view = mount.pin().await.unwrap();
+    assert_eq!(entries, view.entries(root).await.unwrap());
 }
 
 #[tokio::test]
