@@ -38,6 +38,7 @@ operation.
 | [`set-default`](#subvolumes-and-snapshots) | Yes | Select the tree for default opens. |
 | [`set-read-only`, `set-writable`](#subvolumes-and-snapshots) | Yes | Change a tree's read-only flag. |
 | [`delete`](#subvolumes-and-snapshots) | Yes | Delete a subvolume and all its files. |
+| [`add-device`](#add-a-device) | Yes | Add an all-zero image to a complete set. |
 | [`resize`](#resize-a-device) | Yes | Change the formatted capacity of a member. |
 | [`balance`](#balance-data-groups) | Yes | Free one data block group or [move a group to fresh stripes](#move-or-convert-a-group). |
 | [`convert`](#move-or-convert-a-group) | Yes | Change the profile of one group. |
@@ -267,6 +268,26 @@ regardless of the filesystem default, so select a writable root for edits.
 - `list` uses verified read-only root handles without building the editing
   catalog.
 - Empty snapshot stubs do not identify live subvolumes.
+
+## Add a device
+
+Supply a separate, entirely zero-filled image with room for two superblock
+copies. The driver checks the full image before writing. For example:
+
+```sh
+target/debug/btrfs-admin --write add-device blank.img -- copy.img
+target/debug/btrfs-admin check --allocation -- copy.img blank.img
+```
+
+Keep the new image with the old set. It gets a new ID and UUID. Growth
+can use its space, but existing groups keep their stripes. Use
+[conversion](#move-or-convert-a-group) to change redundancy.
+
+In Rust, call `Mount::add_image` on a writable image mount or
+`Mount::add_device` on a writable set of adapter-supplied devices. No
+remount is needed. To reconnect a missing member on a degraded read-only
+mount, use `attach_path` or `attach_device` instead. Those methods never
+format a device.
 
 ## Resize a device
 

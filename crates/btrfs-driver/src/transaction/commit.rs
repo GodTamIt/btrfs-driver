@@ -4,7 +4,7 @@ use btrfs_diskformat::{
     AllocationType, Header, Item, KeyType, RootBackup, RootItem, SuperBlock, constants::*,
 };
 use bytes::Bytes;
-use zerocopy::{FromBytes, FromZeros, TryFromBytes};
+use zerocopy::{FromBytes, FromZeros, IntoBytes, TryFromBytes};
 
 use super::{
     Result, WriteError,
@@ -379,6 +379,7 @@ impl Catalog {
         written: crate::tree::Written,
     ) -> Result<Plan> {
         let generation = next_generation(self.generation())?;
+        let original_members = store.storage.members.len();
         let local = !edits.is_empty() || !self.attribute_keys.is_empty();
         let carry = written.enabled() && (local || self.dirty) && self.can_continue();
         let mut plan = Plan {
@@ -713,8 +714,15 @@ impl Catalog {
                 )?;
             }
         }
+        // A new member has no previous generation to fall back to. Make all
+        // of its copies durable before changing any member of the old set.
+        let added = plan
+            .members
+            .last()
+            .copied()
+            .filter(|_| plan.members.len() > original_members);
         plan.superblocks
-            .sort_unstable_by_key(|(at, _)| (at.offset, at.device));
+            .sort_unstable_by_key(|(at, _)| (Some(at.device) != added, at.offset, at.device));
         if replay {
             // A torn primary must not leave only the previous, log-free
             // generation. The log itself remains available until this flush.
@@ -937,9 +945,15 @@ impl History {
 
     /// Returns the exact suffix that can be published without changing a
     /// current superblock. A torn or out-of-order history is not repairable.
-    fn stale(&self, generation: u64) -> Result<Vec<Physical>> {
+    fn stale(&self, generation: u64, added: Option<DeviceId>) -> Result<Vec<Physical>> {
         let mut stale = Vec::new();
         for (&(_, device), &(offset, seen)) in &self.copies {
+            if Some(device) == added {
+                if seen != generation {
+                    return Err(Error::Corrupt.into());
+                }
+                continue;
+            }
             if seen.checked_add(1) == Some(generation) {
                 stale.push(Physical { device, offset });
             } else if seen != generation || !stale.is_empty() {
@@ -992,7 +1006,6 @@ impl super::Transaction {
             leases.insert(DeviceId(sb.dev_item.devid.get()), device);
         }
         let (generation, primary) = history.generations.pop_last().ok_or(Error::NotFound)?;
-        let stale = history.stale(generation)?;
         let sb = SuperBlock::try_read_from_bytes(&primary).map_err(|_| Error::Corrupt)?;
         let previous = history.generations.pop_last().map(|(_, bytes)| bytes);
         let old = previous
@@ -1003,6 +1016,17 @@ impl super::Transaction {
         let remapped = old
             .as_ref()
             .is_some_and(|old| old.chunk_root != sb.chunk_root);
+        let added = if let Some(old) = &old
+            && old.num_devices != sb.num_devices
+        {
+            if !remapped || old.num_devices.get().checked_add(1) != Some(sb.num_devices.get()) {
+                return Err(Error::Corrupt.into());
+            }
+            leases.keys().next_back().copied()
+        } else {
+            None
+        };
+        let stale = history.stale(generation, added)?;
         let members = if remapped {
             Members::recovering(&sb, records)?
         } else {
@@ -1032,6 +1056,7 @@ impl super::Transaction {
         // generation's extent tree. The new one may have retired all of them.
         let old_records = leases
             .iter()
+            .filter(|(id, _)| Some(**id) != added)
             .map(|(&id, device)| {
                 Ok((
                     *store.storage.members.item(id)?,
@@ -1061,7 +1086,26 @@ impl super::Transaction {
         .await?;
         super::global::verify_transition(store, &prior.roots, &catalog.roots)?;
         let mapping = if remapped {
-            if let Some((start, len)) = prior.physical.verify_change(
+            if let Some(id) = added {
+                let header =
+                    SuperBlock::try_mut_from_bytes(&mut predicted).map_err(|_| Error::Corrupt)?;
+                let (expected, index) = prior.physical.with_member(
+                    &old_volume.data.store,
+                    header,
+                    leases.get(&id).ok_or(Error::Corrupt)?.clone(),
+                    store.storage.members.item(id)?.uuid,
+                )?;
+                if expected != id
+                    || index.chunks != catalog.physical.chunks
+                    || index.devices != catalog.physical.devices
+                    || index.chunks[&(DEV_ITEMS_OBJECTID, KeyType::DevItem as u8, id.0)]
+                        != store.storage.members.item(id)?.as_bytes()
+                {
+                    return Err(Error::Corrupt.into());
+                }
+                prior.physical = index;
+                prior.verify_contents(&mut catalog)?;
+            } else if let Some((start, len)) = prior.physical.verify_change(
                 &old_volume.data.store,
                 &mut predicted,
                 &catalog.physical,

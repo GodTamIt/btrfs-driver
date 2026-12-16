@@ -19,6 +19,7 @@ Commands:
   scrub                  Verify live metadata, checksummed data copies and parity
   --write discard        Deallocate free data ranges in sparse host images
   --write replay         Replay a supported fsync log on one image
+  --write add-device NEW_IMAGE
   --write resize DEVID BYTES
                          Resize the formatted member within its backing image
   --write balance CLASS [--from BYTE] [--budget-mib N]
@@ -63,6 +64,7 @@ enum Command<'a> {
     RepairData(usize),
     RepairMirrors,
     Replay,
+    AddDevice(&'a Path),
     Resize {
         device: u64,
         bytes: u64,
@@ -525,6 +527,7 @@ fn run(args: &[OsString]) -> Result<String> {
         ["--write", "repair-data", args @ ..] => Command::RepairData(budget(args)?),
         ["--write", "discard"] => Command::Discard,
         ["--write", "replay"] if paths.len() == 1 => Command::Replay,
+        ["--write", "add-device", image] => Command::AddDevice(Path::new(image)),
         ["--write", "resize", device, bytes] => Command::Resize {
             device: device.parse()?,
             bytes: bytes.parse()?,
@@ -581,6 +584,14 @@ fn run(args: &[OsString]) -> Result<String> {
             let tx = execute(async || top.replay_log().open_transaction(&paths[0]).await)?;
             tx.abort();
             Ok("no outstanding tree log\n".to_owned())
+        }
+        Command::AddDevice(image) => {
+            check_image(image)?;
+            let id = execute(async || {
+                let mount = top.open_writable_images(paths).await?;
+                mount.add_image(image).await
+            })?;
+            Ok(format!("added device {id}\n"))
         }
         Command::Resize { device, bytes } => {
             let generation =

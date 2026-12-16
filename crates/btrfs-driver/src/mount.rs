@@ -6,7 +6,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -122,13 +122,12 @@ pub struct Mount {
     root: InodeId,
     label: String,
     uuid: [u8; 16],
-    total: u64,
+    total: AtomicU64,
     subvolume: u64,
 }
 
 struct Writer {
     options: OpenOptions,
-    devices: Vec<ExclusiveDevice>,
     space: std::sync::Mutex<Space>,
     /// Set after accepting a buffered write, cleared only after handoff.
     pending: AtomicBool,
@@ -244,7 +243,7 @@ impl Mount {
     fn new(volume: Arc<Volume>, writer: Option<Writer>) -> Self {
         Self {
             root: volume.root(),
-            total: volume.total_bytes(),
+            total: AtomicU64::new(volume.total_bytes()),
             label: volume.label().to_owned(),
             uuid: volume.uuid(),
             subvolume: volume.subvolume_id(),
@@ -343,14 +342,13 @@ impl Mount {
         options: OpenOptions,
         devices: Vec<ExclusiveDevice>,
     ) -> std::result::Result<Self, WriteError> {
-        let mut tx = Transaction::begin(options.clone(), devices.clone()).await?;
+        let mut tx = Transaction::begin(options.clone(), devices).await?;
         // Changing the default affects future mounts, not handles on this one.
         let options = options.subvolume(tx.base().subvolume_id());
         Ok(Self::new(
             tx.mounted_view(),
             Some(Writer {
                 options,
-                devices,
                 space: std::sync::Mutex::new(Space {
                     free: tx.free_data(),
                     pending: 0,
@@ -388,6 +386,51 @@ impl Mount {
         let mut current = self.current.write().await;
         let volume = Arc::get_mut(&mut current).ok_or(Error::Io)?;
         Ok(volume.data.store.storage.members.rejoin(returning)?.0)
+    }
+
+    /// Adds an all-zero regular image to a writable image mount. Returns the
+    /// new on-disk device ID. The image stays exclusively leased until unmount.
+    /// Existing data keeps its layout. Include the new image on every reopen.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # async fn extend() -> Result<(), btrfs_driver::WriteError> {
+    /// let mount = btrfs_driver::OpenOptions::new().open_writable_images(["copy.img"]).await?;
+    /// let id = mount.add_image("blank.img").await?;
+    /// assert_eq!(mount.pin().await?.device_count(), 2);
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    /// Rejects nonempty media, raw volumes, read-only mounts and unsupported
+    /// geometry. See [`Self::add_device`] for publication and cancellation.
+    pub async fn add_image(&self, path: impl AsRef<Path>) -> std::result::Result<u64, WriteError> {
+        self.add_member(ExclusiveDevice::open(path.as_ref()).await?)
+            .await
+    }
+
+    /// Adds an all-zero, exclusively owned device to a writable callback
+    /// mount. The caller must guarantee disjoint storage and uphold the
+    /// [`WriteDevice`] contract. Returns the newly assigned on-disk ID.
+    ///
+    /// # Errors
+    /// The new device must be sector-aligned and hold at least two superblock
+    /// copies. An interrupted publication can fence the mount. Keep all
+    /// devices together until you have checked the published generation.
+    pub async fn add_device(
+        &self,
+        device: impl WriteDevice + 'static,
+    ) -> std::result::Result<u64, WriteError> {
+        self.add_member(ExclusiveDevice::callback(device)?).await
+    }
+
+    async fn add_member(&self, device: ExclusiveDevice) -> std::result::Result<u64, WriteError> {
+        if !self.is_writable() {
+            return Err(WriteError::Unsupported);
+        }
+        device.check_blank().await?;
+        self.change(async move |tx| tx.add_member(device).await)
+            .await
     }
 
     /// Whether this mount was opened for mutations.
@@ -468,7 +511,7 @@ impl Mount {
     }
     /// Returns the filesystem capacity in bytes, not the available space.
     pub fn total_bytes(&self) -> u64 {
-        self.total
+        self.total.load(Ordering::Acquire)
     }
     /// Returns free logical bytes in existing writable data chunks, excluding
     /// reserved superblock stripes and duplicate physical copies. Read-only
@@ -493,7 +536,7 @@ impl Mount {
             return view.estimated_free_bytes().await;
         };
         let growth = view.data.store.storage.data_growth()?;
-        Ok(writer.available(growth).min(self.total))
+        Ok(writer.available(growth).min(self.total_bytes()))
     }
 
     /// Returns the selected tree's on-disk object ID.
@@ -1859,6 +1902,7 @@ impl Mount {
             .then(|| tx.discard_baseline());
         let history = std::mem::take(tx.handle_history());
         let previous = tx.mounted_view();
+        let mut leases = tx.leases();
         let mut publication = Publication {
             fenced: &self.fenced,
             installed: false,
@@ -1873,14 +1917,13 @@ impl Mount {
         {
             return Err(error);
         }
-        let next = Box::pin(successor.install(
-            writer.options.clone(),
-            &writer.devices,
-            &previous,
-            history,
-        ))
-        .await
-        .map_err(|_| WriteError::Indeterminate)?;
+        if result.is_err() {
+            // Failed additions never become part of the committed lease set.
+            leases.retain(|id, _| previous.data.store.storage.members.attached(*id));
+        }
+        let next = Box::pin(successor.install(writer.options.clone(), leases, &previous, history))
+            .await
+            .map_err(|_| WriteError::Indeterminate)?;
         if let Ok(number) = result
             && next.generation() != number
         {
@@ -1890,6 +1933,7 @@ impl Mount {
         // allocator may reclaim any block retired by this publication.
         let mut current = self.current.write().await;
         *current = next.mounted_view();
+        self.total.store(current.total_bytes(), Ordering::Release);
         *writer.space() = Space {
             free: next.free_data(),
             pending: 0,

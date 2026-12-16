@@ -119,6 +119,83 @@ async fn recovering_resize_when_only_another_members_primary_was_published() {
 }
 
 #[tokio::test]
+async fn add_image_keeps_live_handles_and_places_growth_on_the_new_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = format(dir.path(), "single", 1);
+    let mount = Mount::open_path(&paths[0]).await.unwrap();
+    let file = mount
+        .create_file(mount.root(), b"live", 1, 2, 0o600)
+        .await
+        .unwrap();
+    mount
+        .write_buffered(file, WritePosition::Append, b"before")
+        .await
+        .unwrap();
+    let image = dir.path().join("new");
+    let disk = File::create_new(&image).unwrap();
+    disk.set_len(384 << 20).unwrap();
+    disk.write_all_at(b"x", 123 << 20).unwrap();
+    assert_eq!(mount.add_image(&image).await, Err(WriteError::Exists));
+    assert_eq!(mount.total_bytes(), 256 << 20);
+    disk.write_all_at(&[0], 123 << 20).unwrap();
+    drop(disk);
+    assert_eq!(mount.add_image(&image).await.unwrap(), 2);
+    assert_eq!(mount.total_bytes(), 640 << 20);
+    assert_eq!(mount.pin().await.unwrap().device_count(), 2);
+    assert!(Transaction::open_image(&image).await.is_err());
+    let offset = mount.available_data_bytes() + 65536;
+    mount.preallocate(file, 0, offset, false).await.unwrap();
+    mount
+        .write(file, WritePosition::Offset(offset), &vec![0x39; 131072])
+        .await
+        .unwrap();
+    assert_eq!(&mount.read_bytes(file, 0, 6).await.unwrap()[..], b"before");
+    drop(mount);
+    lane(std::slice::from_ref(&image), 0x39);
+    paths.push(image);
+    let view = OpenOptions::new()
+        .open_paths(paths.iter().rev())
+        .await
+        .unwrap();
+    let file = view.lookup(view.root(), b"live").await.unwrap();
+    assert_eq!(
+        view.read_bytes(file, offset, 65536).await.unwrap(),
+        vec![0x39; 65536]
+    );
+}
+
+#[tokio::test]
+async fn interrupted_addition_recovers_only_after_all_new_member_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = format(dir.path(), "raid1", 2);
+    let before = mirrors(&paths);
+    let mount = Mount::open_paths(&paths).await.unwrap();
+    let image = dir.path().join("third");
+    File::create_new(&image)
+        .unwrap()
+        .set_len(128 << 20)
+        .unwrap();
+    assert_eq!(mount.add_image(&image).await.unwrap(), 3);
+    drop(mount);
+    paths.push(image);
+    let committed = mirrors(&paths);
+    for (i, old) in before.iter().enumerate() {
+        File::options()
+            .write(true)
+            .open(&paths[i / 2])
+            .unwrap()
+            .write_all_at(old, btrfs_diskformat::constants::SUPERBLOCK_ADDRS[i % 2])
+            .unwrap();
+    }
+    assert!(Transaction::open_images(&paths).await.is_err());
+    Transaction::repair_images(paths.iter().rev())
+        .await
+        .unwrap();
+    assert_eq!(mirrors(&paths), committed);
+    assert!(Volume::scrub_paths(&paths).await.unwrap().is_clean());
+}
+
+#[tokio::test]
 async fn concurrent_member_returns_merge_into_one_open_mount() {
     let dir = tempfile::tempdir().unwrap();
     let paths = format(dir.path(), "raid1c3", 3);

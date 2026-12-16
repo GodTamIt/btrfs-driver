@@ -591,6 +591,18 @@ impl Store {
         } else {
             self.storage.members.with_usage(usage)?
         };
+        self.remapped_members(sb, members, change, records)
+    }
+
+    /// Rebuild a prospective map, checking every device item against the new leases.
+    pub(crate) fn remapped_members<'a>(
+        &self,
+        sb: &SuperBlock,
+        members: Members,
+        change: ChunkChange,
+        records: impl Iterator<Item = (Key, &'a [u8])>,
+    ) -> Result<Self> {
+        self.writable_identity()?;
         let mut chunks = ChunkMap::default();
         let mut devices = 0;
         for (key, bytes) in records {

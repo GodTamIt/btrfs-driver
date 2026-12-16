@@ -21,7 +21,7 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct Handoff {
     pub(super) written: Written,
-    pub(super) next: Option<(Box<Catalog>, BTreeMap<DeviceId, ExclusiveDevice>)>,
+    pub(super) next: Option<Box<Catalog>>,
 }
 
 impl Catalog {
@@ -90,14 +90,14 @@ impl Handoff {
     pub(crate) async fn install(
         self,
         options: OpenOptions,
-        images: &[ExclusiveDevice],
+        devices: BTreeMap<DeviceId, ExclusiveDevice>,
         previous: &Volume,
         history: HandleHistory,
     ) -> Result<Transaction> {
-        let Some((mut catalog, devices)) = self.next else {
+        let Some(mut catalog) = self.next else {
             return Box::pin(Transaction::reopen(
                 options,
-                images.to_vec(),
+                devices.into_values().collect(),
                 Some((previous, history, self.written)),
             ))
             .await;

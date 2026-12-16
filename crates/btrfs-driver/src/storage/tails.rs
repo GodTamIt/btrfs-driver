@@ -1,6 +1,9 @@
 //! Physical gap placement shared by chunk growth, balance and free-space estimates.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use btrfs_diskformat::AllocationType;
 
@@ -9,12 +12,14 @@ use crate::{Error, Result, SuperblockLocation};
 
 const MIB: u64 = 1 << 20;
 
-/// A new logical group backed by disjoint physical gaps on the template members.
+/// A new logical group backed by disjoint physical gaps with the template's width.
 pub(crate) struct Placement {
     /// Logical address of the group supplying the stripe order.
     pub(crate) template: Logical,
     /// First available aligned logical address.
     pub(crate) start: u64,
+    /// Destination of each template device, preserving lane order and DUP pairs.
+    pub(crate) targets: BTreeMap<DeviceId, DeviceId>,
     /// Physical cursor for each participating device. DUP uses consecutive spans.
     pub(crate) offsets: BTreeMap<DeviceId, u64>,
     /// Number of physical spans charged to each device per group.
@@ -24,6 +29,14 @@ pub(crate) struct Placement {
     /// Logical bytes in the new group.
     pub(crate) len: u64,
     capacity: u64,
+}
+
+struct Candidate {
+    id: DeviceId,
+    total: u64,
+    largest: u64,
+    exclusions: u64,
+    gaps: Vec<(u64, u64)>,
 }
 
 impl Storage {
@@ -89,15 +102,13 @@ impl Storage {
         };
         let (stripes, _) = self.stripes(template)?;
         let width = self.chunks.ranges[&template].layout.data as u64;
-        let mut columns = BTreeMap::<DeviceId, u64>::new();
-        for stripe in stripes {
-            *columns.entry(stripe.device).or_default() += 1;
-        }
-        let mut capacity = (u64::MAX - start) / width / MIB;
-        let mut units = capacity.min((32 / width).max(1));
-        let mut exclusions = 0;
-        let mut candidates = BTreeMap::new();
-        for (&id, &count) in &columns {
+        let sources: BTreeSet<_> = stripes.iter().map(|s| s.device).collect();
+        let limit = (u64::MAX - start) / width / MIB;
+        let mut units = limit.min((32 / width).max(1));
+        let count = (stripes.len() / sources.len()) as u64;
+        let mut candidates = Vec::new();
+        for (id, _) in self.members.items() {
+            let mut exclusions = 0;
             let mut total = 0;
             let mut largest = 0;
             let mut gaps = Vec::new();
@@ -118,24 +129,57 @@ impl Storage {
                     }
                 }
             }
-            capacity = capacity.min(total);
-            units = units.min(largest);
-            candidates.insert(id, gaps);
+            candidates.push(Candidate {
+                id,
+                total,
+                largest,
+                exclusions,
+                gaps,
+            });
+        }
+        if candidates.len() < sources.len() {
+            return Ok(None);
+        }
+        // Spare devices can take a lane without changing the stripe width.
+        // Prefer room for a full group, then the most remaining capacity.
+        candidates
+            .sort_unstable_by_key(|c| (std::cmp::Reverse((c.largest.min(units), c.total)), c.id));
+        let selected = &candidates[..sources.len()];
+        for c in selected {
+            units = units.min(c.largest);
         }
         if units == 0 {
             return Ok(None);
         }
+        // SINGLE and DUP can use every device independently. For striped
+        // groups project only the currently selected set of distinct lanes.
+        let (capacity, exclusions) = if sources.len() == 1 {
+            (
+                candidates.iter().map(|c| c.total).sum::<u64>().min(limit),
+                candidates.iter().map(|c| c.exclusions).sum(),
+            )
+        } else {
+            (
+                selected.iter().fold(limit, |n, c| n.min(c.total)),
+                selected.iter().map(|c| c.exclusions).sum(),
+            )
+        };
+        let mut columns = BTreeMap::new();
         let mut offsets = BTreeMap::new();
-        for (id, gaps) in candidates {
-            let (offset, _) = gaps
-                .into_iter()
-                .find(|&(_, size)| size >= units)
+        for c in selected {
+            columns.insert(c.id, count);
+            let &(offset, _) = c
+                .gaps
+                .iter()
+                .find(|&&(_, size)| size >= units)
                 .ok_or(Error::Corrupt)?;
-            offsets.insert(id, offset);
+            offsets.insert(c.id, offset);
         }
+        let targets = sources.into_iter().zip(offsets.keys().copied()).collect();
         Ok(Some(Placement {
             template,
             start,
+            targets,
             offsets,
             columns,
             span: units * MIB,

@@ -143,10 +143,11 @@ impl Mount {
             };
             let previous = tx.mounted_view();
             let history = std::mem::take(tx.handle_history());
+            let leases = tx.leases();
             drop(tx);
             let next = Box::pin(committed.handoff.install(
                 writer.options.clone(),
-                &writer.devices,
+                leases,
                 &previous,
                 history,
             ))

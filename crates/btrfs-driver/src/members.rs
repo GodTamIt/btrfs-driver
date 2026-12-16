@@ -252,6 +252,25 @@ impl Members {
         Ok(())
     }
 
+    /// Bind a new, as yet unallocated device without changing the live reader.
+    pub(crate) fn with_added(
+        &self,
+        item: DevItem,
+        device: impl ReadDevice + 'static,
+    ) -> Result<Self> {
+        if !self.missing.is_empty()
+            || self.items().any(|(_, old)| old.uuid == item.uuid)
+            || self.attached.contains_key(&DeviceId(item.devid.get()))
+        {
+            return Err(Error::Corrupt);
+        }
+        let mut members = self.clone();
+        members
+            .attached
+            .insert(DeviceId(item.devid.get()), (item, Arc::new(device)));
+        Ok(members)
+    }
+
     /// A private view over the same leases. Planning and recovery both check
     /// these counters against the complete physical extent map before use.
     pub(crate) fn with_usage(&self, usage: &BTreeMap<DeviceId, u64>) -> Result<Self> {

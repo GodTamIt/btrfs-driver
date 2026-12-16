@@ -11,6 +11,7 @@ mod global;
 mod growth;
 mod handoff;
 mod holes;
+mod membership;
 mod metadata;
 mod names;
 mod quotas;
@@ -257,7 +258,7 @@ impl Transaction {
     }
 
     /// Reassembles a generation while the original exclusive leases are
-    /// still held. The set cannot change members between publications.
+    /// still held, including any newly published member.
     async fn reopen(
         options: OpenOptions,
         images: Vec<ExclusiveDevice>,
@@ -352,6 +353,11 @@ impl Transaction {
     /// all readers before allowing a later generation to reuse old blocks.
     pub(crate) fn mounted_view(&self) -> std::sync::Arc<Volume> {
         self.base.clone()
+    }
+
+    /// Keep the transaction's exact publication targets for mounted handoff.
+    pub(crate) fn leases(&self) -> BTreeMap<DeviceId, ExclusiveDevice> {
+        self.devices.clone()
     }
 
     /// Transfers handle reservations across a mounted commit. Take the history
@@ -1185,10 +1191,7 @@ impl Transaction {
         plan.finish_partial(&base.data.store).await?;
         drop(base);
         let timing = timing.map(|(bytes, start)| (bytes, start.elapsed()));
-        let next = plan
-            .next
-            .take()
-            .map(|catalog| (catalog, self.devices.clone()));
+        let next = plan.next.take();
         ExclusiveDevice::publish(self.devices, move |target| {
             let mut stats = timing.map(|(staged_bytes, planning)| PublicationStats {
                 staged_bytes,

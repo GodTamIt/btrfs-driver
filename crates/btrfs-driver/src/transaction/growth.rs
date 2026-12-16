@@ -84,9 +84,13 @@ impl Index {
         };
         chunk.length = len.into();
         for stripe in &mut chunk.stripe {
-            let tail = offsets
-                .get_mut(&DeviceId(stripe.devid.get()))
+            let id = *placement
+                .targets
+                .get(&DeviceId(stripe.devid.get()))
                 .ok_or(Error::Corrupt)?;
+            stripe.devid = id.0.into();
+            stripe.dev_uuid = store.storage.members.item(id)?.uuid;
+            let tail = offsets.get_mut(&id).ok_or(Error::Corrupt)?;
             let offset = *tail;
             *tail = tail.checked_add(span).ok_or(WriteError::NoSpace)?;
             stripe.offset = offset.into();

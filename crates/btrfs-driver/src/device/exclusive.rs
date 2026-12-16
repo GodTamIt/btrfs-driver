@@ -256,6 +256,16 @@ impl ExclusiveDevice {
         }
     }
 
+    /// Do not mix a path with raw volumes or an adapter's private resources:
+    /// file locking alone cannot establish that their storage is disjoint.
+    pub(crate) fn compatible_addition(&self, other: &Self) -> bool {
+        match (&self.access, &other.access) {
+            (Access::File(a), Access::File(b)) => a.sector == 1 && b.sector == 1,
+            (Access::Callback(_), Access::Callback(_)) => true,
+            _ => false,
+        }
+    }
+
     /// Run CPU-bound placement and encoding off the calling executor. This
     /// job has no write target: a cancelled planner can only discard its plan.
     pub(crate) async fn prepare<T: Send + 'static>(

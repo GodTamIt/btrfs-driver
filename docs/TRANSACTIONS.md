@@ -177,7 +177,7 @@ There are two estimates of free space:
   graph. It checks each group against the chunk map and the total against the
   superblock.
 
-Both estimates project the current profile and stripe order, accounting for
+Both estimates project the current profile and stripe width, accounting for
 DUP, replication, parity and superblock exclusions, and the limiting member
 bounds growth. Fragmentation, quotas, mixed-group metadata, partial parity rows
 and transaction limits can reduce usable capacity. Estimates neither reserve
@@ -794,7 +794,9 @@ or change the system chunk array. [Resize](ADMIN.md#resize-a-device) changes
 the formatted capacity separately.
 
 - The highest-addressed group of the class supplies stripe order, width and
-  redundancy.
+  redundancy. With spare members, the allocator prefers devices with
+  room for a full group, then those with more free space. DUP keeps both
+  copies together. Other profiles use distinct members.
 - Each member uses the first aligned gap between physical extents or at the
   end of the device that fits the chosen span. DUP needs two adjacent spans.
 - The target is at most 32 MiB of logical space, or 1 MiB per data column on
@@ -1010,6 +1012,10 @@ and agree on the immediately preceding commit.
 - **Ordinary commit:** order copies by superblock offset, then ascending device
   ID. The first new copy must be the lowest device ID's primary. Other members
   can still have stale primaries.
+- **Device addition:** all copies on the new member precede the ordinary
+  sequence on existing members. If the new member has incomplete copies,
+  check the original set separately: none of its superblocks should have
+  changed. Never join a partially initialized device to a writable set.
 - **Single-member log replay:** a complete new secondary and an intact old
   primary still pointing to the log allow `Mount::repair_mirrors` to finish
   publication. Repair uses the verified replay result, not a second replay.

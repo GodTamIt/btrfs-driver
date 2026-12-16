@@ -652,6 +652,7 @@ Superblock order depends on the commit:
 | Commit | Order |
 | --- | --- |
 | Ordinary | Publish primaries first. |
+| Add a device | Flush every copy on the blank device before publishing any original member. |
 | Log replay | Write and flush the new secondary before replacing the only log-bearing primary, then update any remaining backup. |
 
 [Mirror repair](TRANSACTIONS.md#interrupted-publication) can finish an

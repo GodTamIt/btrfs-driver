@@ -358,11 +358,11 @@ impl Storage {
     pub(crate) fn preserves(&self, previous: &Self) -> bool {
         self.mode == ReadMode::RequireAgreement
             && previous.mode == self.mode
-            && self
-                .members
-                .items()
-                .map(|(id, item)| (id, item.uuid))
-                .eq(previous.members.items().map(|(id, item)| (id, item.uuid)))
+            && previous.members.items().all(|(id, item)| {
+                self.members.item(id).is_ok_and(|next| {
+                    next.uuid == item.uuid && next.total_bytes == item.total_bytes
+                })
+            })
             && previous
                 .chunks
                 .ranges
