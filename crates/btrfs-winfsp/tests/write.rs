@@ -60,6 +60,71 @@ fn write_and_reopen() -> Result<()> {
 
 #[test]
 #[ignore = "requires WinFsp, NTFS temporary storage and BTRFS_FIXTURES"]
+fn folded_edits_preserve_spelling_and_never_choose_an_ambiguous_name() -> Result<()> {
+    write::test_mount(|image| {
+        let runtime = Runtime::new()?;
+        runtime.block_on(async {
+            let mut tx = Transaction::open_image(image).await?;
+            let root = tx.base().root();
+            let id = tx.create_file(root, b"Ambiguous", 1, 2, 0o600).await?;
+            tx.write(id, 0, b"preserved").await?;
+            tx.hard_link(id, root, b"ambiguous")?;
+            tx.commit().await?;
+            Result::Ok(())
+        })?;
+        let point = image.with_file_name("mount");
+        let mut server = Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"));
+        server
+            .args(["--write", "--ignore-case"])
+            .arg(image)
+            .arg(&point);
+        common::mount(server, &point, |root| {
+            for name in ["Ambiguous", "ambiguous", "AMBIGUOUS"] {
+                let path = root.join(name);
+                assert!(fs::File::open(&path).is_err());
+                assert!(fs::File::create_new(&path).is_err());
+                assert!(fs::remove_file(&path).is_err());
+            }
+            fs::create_dir(root.join("Records"))?;
+            let parent = root.join("rECORDS");
+            fs::write(parent.join("Résumé"), b"original")?;
+            assert!(fs::File::create_new(parent.join("résumé")).is_err());
+            let mut file = fs::File::options()
+                .append(true)
+                .open(parent.join("RÉSUMÉ"))?;
+            file.write_all(b" edited")?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(parent.join("résumé"), root.join("records").join("Final"))?;
+            assert_eq!(fs::read(parent.join("final"))?, b"original edited");
+            fs::write(parent.join("Temp"), b"remove")?;
+            fs::remove_file(parent.join("TEMP"))?;
+            assert_eq!(fs::read_dir(parent)?.count(), 1);
+            Ok(())
+        })?;
+        runtime.block_on(async {
+            let volume = Volume::open_image(image).await?;
+            let root = volume.root();
+            let directory = volume.lookup(root, b"Records").await?;
+            let file = volume.lookup(directory, b"Final").await?;
+            assert_eq!(volume.entries(directory).await?.len(), 1);
+            assert_eq!(
+                &volume.read_bytes(file, 0, 32).await?[..],
+                b"original edited"
+            );
+            let collision = volume.lookup(root, b"Ambiguous").await?;
+            assert_eq!(collision, volume.lookup(root, b"ambiguous").await?);
+            assert_eq!(
+                &volume.read_bytes(collision, 0, 32).await?[..],
+                b"preserved"
+            );
+            Result::Ok(())
+        })
+    })
+}
+
+#[test]
+#[ignore = "requires WinFsp, NTFS temporary storage and BTRFS_FIXTURES"]
 fn buffered_cleanup_publishes_the_final_write() -> Result<()> {
     write::test_mount(|image| {
         let point = image.with_file_name("mount");

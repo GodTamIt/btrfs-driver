@@ -1,17 +1,18 @@
-//! Optional ordinal lookup on an immutable, unrestricted Windows namespace.
+//! Optional ordinal lookup on an unrestricted Windows namespace.
 
 use std::{cmp::Ordering, sync::Arc};
 
 use btrfs_driver::{Entry, InodeId};
 use windows::Win32::{
     Foundation::{
-        STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+        STATUS_NAME_TOO_LONG, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID,
+        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
     },
     Globalization::{CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal},
 };
 use winfsp::Result;
 
-use super::{Btrfs, Node, cache::Cache, status, visible};
+use super::{Btrfs, Node, OpenFileInfo, cache::Cache, status, visible};
 
 /// Limit both the number of cached directories and the entries per directory.
 pub(super) type Directories = Cache<InodeId, Arc<Index>, 8>;
@@ -69,8 +70,32 @@ impl Index {
     }
 }
 
+/// Return the stored spelling to WinFsp. Check the byte capacity before
+/// creating a name: the response cannot fail after publication.
+pub(super) fn normalized(info: &mut OpenFileInfo, name: &[u16]) -> Result<()> {
+    let bytes = size_of_val(name);
+    if bytes > usize::from(info.normalized_name_size())
+        || bytes >= winfsp::constants::FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX
+    {
+        return Err(STATUS_NAME_TOO_LONG.into());
+    }
+    info.set_normalized_name(name, None);
+    Ok(())
+}
+
+impl Node {
+    /// Convert a normalized response back into a path for a live binding.
+    pub(super) fn spelling(&self) -> Result<String> {
+        let units = self
+            .canonical
+            .strip_prefix(&[u16::from(b'\\')])
+            .ok_or(STATUS_OBJECT_NAME_INVALID)?;
+        String::from_utf16(units).map_err(|_| STATUS_OBJECT_NAME_INVALID.into())
+    }
+}
+
 impl Btrfs {
-    /// Keep small directory indexes across opens, scoped to the mount.
+    /// Keep small directory indexes across opens only on immutable mounts.
     pub(super) async fn case_index(
         &self,
         dirs: &Directories,
@@ -85,6 +110,50 @@ impl Btrfs {
             dirs.insert(parent, index.clone());
         }
         Ok(index)
+    }
+
+    /// Resolve a live source again under the mutation lock. The caller also
+    /// checks the binding token, so an old cleanup cannot target a reused name.
+    pub(super) async fn existing<'a>(&self, path: &'a str) -> Result<std::borrow::Cow<'a, str>> {
+        match &self.folded {
+            Some(dirs) if !path.is_empty() => {
+                Ok(self.folded_path(dirs, path).await?.spelling()?.into())
+            }
+            _ => Ok(path.into()),
+        }
+    }
+
+    /// Resolve parents and reject duplicate folded names in the same critical
+    /// section as the edit. A case-only move may rename its own source. A
+    /// replacement must use the victim's exact spelling: a bytewise rename
+    /// with another spelling would silently leave both names on disk.
+    pub(super) async fn destination(&self, path: String, source: Option<&str>) -> Result<String> {
+        let Some(dirs) = &self.folded else {
+            return Ok(path);
+        };
+        let (prefix, leaf) = path.rsplit_once('\\').unwrap_or(("", &path));
+        if leaf.is_empty() || leaf.len() > 255 {
+            return Err(STATUS_OBJECT_NAME_INVALID.into());
+        }
+        let (parent, mut result) = if prefix.is_empty() {
+            (self.volume.root(), String::new())
+        } else {
+            let node = self.folded_path(dirs, prefix).await?;
+            let mut spelling = node.spelling()?;
+            spelling.push('\\');
+            (node.id, spelling)
+        };
+        let index = self.case_index(dirs, parent).await?;
+        if let Some((_, stored)) = index.find(leaf)? {
+            let stored = String::from_utf16(stored).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
+            if source.is_none_or(|old| {
+                leaf != stored && old.strip_prefix(result.as_str()) != Some(stored.as_str())
+            }) {
+                return Err(STATUS_OBJECT_NAME_COLLISION.into());
+            }
+        }
+        result.push_str(leaf);
+        Ok(result)
     }
 
     /// Resolve the literal components without following an intermediate link.

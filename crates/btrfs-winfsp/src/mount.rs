@@ -43,7 +43,7 @@ mod write;
 
 use cache::Lookups;
 use link::Link;
-use namespace::{State, create_kind, literal};
+use namespace::{State, create_kind};
 use security::{Descriptor, Mappings};
 use write::{Access, basic_attributes, write_status};
 
@@ -543,20 +543,17 @@ impl FileSystemContext for Btrfs {
         if self.mappings.is_some() {
             self.check_mapped_open(options)?;
         }
-        let name = self.lookup_name(path)?;
+        let mut name = self.lookup_name(path)?;
         let mut state = self
             .volume
             .is_writable()
             .then(|| self.mutation.blocking_write());
         let (mut node, descriptor) = self.runtime.block_on(self.resolve_open(&name))?;
         if !node.canonical.is_empty() {
-            let bytes = size_of_val(node.canonical.as_slice());
-            if bytes > usize::from(info.normalized_name_size())
-                || bytes >= winfsp::constants::FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX
-            {
-                return Err(windows::Win32::Foundation::STATUS_NAME_TOO_LONG.into());
+            case::normalized(info, &node.canonical)?;
+            if state.is_some() {
+                name = node.spelling()?;
             }
-            info.set_normalized_name(&node.canonical, None);
         }
         let access = Access::open(
             self.volume.is_writable(),
@@ -784,19 +781,17 @@ impl FileSystemContext for Btrfs {
         if !self.volume.is_writable() {
             return Err(self.denied().into());
         }
-        let name = literal(path)?;
+        let name = self.lookup_name(path)?;
         self.check_create_security()?;
         let kind = create_kind(options, attributes, allocation_size, is_reparse_point)?;
         let initial = ea::Initial::new(allocation_size, extra)?;
-        let access = Access::open(true, kind, options, granted_access)?;
-        self.configure_cache(kind, options, &access, true)?;
         let handle = self.runtime.block_on(self.create_node(
             name,
             kind,
-            access,
             granted_access,
             options,
             initial,
+            info,
         ))?;
         *info.as_mut() = handle.node.info.clone();
         Ok(handle)
@@ -804,7 +799,7 @@ impl FileSystemContext for Btrfs {
 
     fn set_delete(&self, handle: &Handle, path: &U16CStr, delete: bool) -> Result<()> {
         self.runtime
-            .block_on(self.disposition(handle, &literal(path)?, delete))
+            .block_on(self.disposition(handle, &self.lookup_name(path)?, delete))
     }
 
     fn cleanup(&self, handle: &Handle, path: Option<&U16CStr>, flags: u32) {
@@ -824,7 +819,7 @@ impl FileSystemContext for Btrfs {
                 return Ok(());
             }
             let name = match path {
-                Some(path) => literal(path)?,
+                Some(path) => self.lookup_name(path)?,
                 None => state.path(handle)?.to_owned(),
             };
             self.remove(&mut state, handle, &name).await
@@ -836,8 +831,12 @@ impl FileSystemContext for Btrfs {
     }
 
     fn rename(&self, handle: &Handle, path: &U16CStr, new: &U16CStr, replace: bool) -> Result<()> {
-        self.runtime
-            .block_on(self.move_name(handle, &literal(path)?, literal(new)?, replace))
+        self.runtime.block_on(self.move_name(
+            handle,
+            &self.lookup_name(path)?,
+            self.lookup_name(new)?,
+            replace,
+        ))
     }
 
     fn overwrite(

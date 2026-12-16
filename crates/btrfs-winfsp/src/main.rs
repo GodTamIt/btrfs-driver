@@ -47,8 +47,8 @@ struct Args {
     /// Cache policy for unrestricted read-only mounts (default: full).
     #[arg(long, value_enum, conflicts_with_all = ["write", "act_as", "identity_map"])]
     read_cache: Option<ReadCache>,
-    /// Match unique Windows ordinal names on an unrestricted read-only mount.
-    #[arg(long, conflicts_with_all = ["write", "act_as", "identity_map", "symlink_root"])]
+    /// Match unique Windows ordinal names. Excludes mapped access, link roots and writeback.
+    #[arg(long, conflicts_with_all = ["writeback", "act_as", "identity_map", "symlink_root"])]
     ignore_case: bool,
     /// Supply another member of the same filesystem. Repeat for each member.
     #[arg(long)]

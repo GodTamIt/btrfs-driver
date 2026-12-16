@@ -263,7 +263,11 @@ pub(super) fn create_kind(
 impl Btrfs {
     /// Decode a lookup request using the mount's host component limit.
     pub(super) fn lookup_name(&self, path: &U16CStr) -> Result<String> {
-        component_path(path, self.folded.is_some())
+        if self.folded.is_some() {
+            component_path(path, true)
+        } else {
+            literal(path)
+        }
     }
 
     /// Do not let a move or removal redirect the configured absolute-link root.
@@ -401,15 +405,24 @@ impl Btrfs {
         &self,
         path: String,
         kind: Kind,
-        access: Access,
         granted: u32,
         flags: u32,
         initial: super::ea::Initial<'_>,
+        info: &mut super::OpenFileInfo,
     ) -> Result<Handle> {
+        let access = Access::open(true, kind, flags, granted)?;
+        self.configure_cache(kind, flags, &access, true)?;
         let lease = self.file_lease(kind)?;
         let buffered = self.buffer_writes(flags, &access, kind);
         let on_close = flags & FILE_DELETE_ON_CLOSE.0 != 0;
         let mut state = self.mutation.write().await;
+        let path = self.destination(path, None).await?;
+        if self.folded.is_some() {
+            let canonical: Vec<_> = std::iter::once(u16::from(b'\\'))
+                .chain(path.encode_utf16())
+                .collect();
+            super::case::normalized(info, &canonical)?;
+        }
         let (parent, name) = self.parent(&path).await?;
         state.check_parent(parent)?;
         if on_close {
@@ -462,6 +475,8 @@ impl Btrfs {
     ) -> Result<()> {
         self.check_source(handle, path)?;
         let mut state = self.mutation.write().await;
+        let spelling = self.existing(path).await?;
+        let path = spelling.as_ref();
         let binding = state.binding(handle, path)?;
         if delete {
             let id = handle.node.id;
@@ -494,6 +509,8 @@ impl Btrfs {
         handle: &Handle,
         path: &str,
     ) -> Result<()> {
+        let spelling = self.existing(path).await?;
+        let path = spelling.as_ref();
         let binding = state.binding(handle, path)?;
         if !std::mem::take(&mut binding.pending) {
             return Err(STATUS_ACCESS_DENIED.into());
@@ -523,11 +540,14 @@ impl Btrfs {
     ) -> Result<()> {
         self.check_source(handle, path)?;
         let mut state = self.mutation.write().await;
+        let spelling = self.existing(path).await?;
+        let path = spelling.as_ref();
         if state.binding(handle, path)?.pending {
             return Err(STATUS_DELETE_PENDING.into());
         }
         let id = handle.node.id;
         let (from, name) = self.source(id, path).await?;
+        let new = self.destination(new, Some(path)).await?;
         if path == new {
             return Ok(());
         }

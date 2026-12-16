@@ -20,8 +20,15 @@ reserved DOS device names, and names ending in a dot or space.
 preserves the stored spelling. It neither normalizes Unicode nor picks a
 winner when two names compare equal. Both names are omitted from listings
 and opening either spelling fails, even for hard links. A lookup may need a
-complete directory scan. This mode requires an unrestricted read-only mount
-without `--symlink-root`, `--act-as` or `--identity-map`.
+complete directory scan. This mode requires an unrestricted mount without
+`--symlink-root`, `--act-as`, `--identity-map` or `--writeback`.
+
+On a writable mount, lookup and mutation share the same namespace lock.
+Create preserves the requested leaf spelling and cannot add a second name
+that compares equal. Rename can change the case of the source name. To
+replace an existing destination, use its exact spelling. Ambiguous names
+cannot be removed or replaced in this mode. Mount case-sensitively to
+resolve collisions.
 
 The adapter reports creation, access, modification, and change times in
 100-nanosecond intervals, rounded down to the preceding tick and clamped
