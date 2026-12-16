@@ -225,7 +225,7 @@ fn buffered_device(write: Write, flush_ok: bool) -> (Device, Arc<Transfers>) {
     let callback = Callback {
         context: Box::into_raw(resource).cast(),
         read: read_block,
-        writer: Some(Writer::new(write, flush, release, true)),
+        access: Access::Writable(Writer::new(write, flush, release, true)),
         data: Arc::from([0..12288, 16384..20480]),
     };
     // SAFETY: The private file is owned by the callbacks until release.
@@ -509,6 +509,56 @@ fn staged_reads_and_attributes_do_not_publish_but_final_closes_do() {
         }),
         Status::Ok
     );
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn read_only_sessions_reuse_direct_windows_without_trusting_prefetched_sectors() {
+    let image = fixture();
+    let resource = Resource {
+        file: File::open(image.path()).unwrap(),
+        barrier: Box::new(|| panic!("unexpected barrier")),
+        released: mpsc::channel().0,
+        transfers: Arc::default(),
+        pending: Mutex::default(),
+    };
+    for damage in [false, true] {
+        let mut info = Info::default();
+        let transfers = &resource.transfers;
+        transfers.direct_reads.store(0, Ordering::Relaxed);
+        transfers.damage_suffix.store(damage, Ordering::Relaxed);
+        // SAFETY: The borrowed resource stays live until synchronous close.
+        let status = unsafe {
+            btrfs_fskit_open_with_policy(
+                ptr::from_ref(&resource).cast_mut().cast(),
+                read_block,
+                resource.file.metadata().unwrap().len(),
+                c"permissive".as_ptr(),
+                &Options::default(),
+                &TransferRanges::default(),
+                &mut info,
+            )
+        };
+        assert_eq!(status, Status::Ok);
+        // SAFETY: Successful open returns a live session until the sole close below.
+        let session = unsafe { &*info.handle };
+        let file = InodeId(hello(session, session.mount.root().0));
+        let read = |page| block_on(session.mount.read_bytes(file, page * 4096u64, 4096));
+        for page in 0..24u64 {
+            if damage && page == 2 {
+                assert_eq!(read(page), Err(Error::Corrupt));
+                break;
+            }
+            let data = read(page).unwrap();
+            assert_eq!(&data[..4], &((page * 1024) as u32).to_le_bytes());
+        }
+        let count = transfers.direct_reads.load(Ordering::Relaxed);
+        assert_eq!(count, 2);
+        assert_eq!(read(0).unwrap().len(), 4096);
+        assert_eq!(transfers.direct_reads.load(Ordering::Relaxed), count);
+        // SAFETY: All reads have completed and there are no more session borrows.
+        assert_eq!(unsafe { btrfs_fskit_close(info.handle) }, Status::Ok);
+    }
 }
 
 #[test]

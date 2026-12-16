@@ -87,10 +87,17 @@ impl Writer {
     }
 }
 
+/// Immutable sessions retain verified-on-use physical windows without
+/// acquiring any write, barrier or resource-release capability.
+enum Access {
+    ReadOnly(ReadAhead),
+    Writable(Writer),
+}
+
 struct Callback {
     context: *mut c_void,
     read: Read,
-    writer: Option<Writer>,
+    access: Access,
     data: Arc<[Range<u64>]>,
 }
 
@@ -133,13 +140,11 @@ unsafe extern "C" fn btrfs_fskit_free_ranges(ranges: *mut TransferRanges) {
 
 impl Callback {
     fn read_ahead(&self) -> Result<Option<&ReadAhead>, Error> {
-        let Some(writer) = &self.writer else {
-            return Ok(None);
-        };
-        if writer.state == CacheState::Failed {
-            return Err(Error::Io);
+        match &self.access {
+            Access::ReadOnly(cache) => Ok(Some(cache)),
+            Access::Writable(writer) if writer.state == CacheState::Failed => Err(Error::Io),
+            Access::Writable(writer) => Ok(writer.buffered.as_ref()),
         }
-        Ok(writer.buffered.as_ref())
     }
 
     /// Length and transfer class of the prefix before the next range boundary.
@@ -163,7 +168,7 @@ unsafe impl Sync for Callback {}
 
 impl Drop for Callback {
     fn drop(&mut self) {
-        if let Some(writer) = &mut self.writer {
+        if let Access::Writable(writer) = &mut self.access {
             // Even an aborted plan can leave unpublished blocks in the cache.
             if writer.state == CacheState::Dirty {
                 writer.barrier(self.context);
@@ -240,7 +245,7 @@ impl Device {
     /// `Bridge.h`. Writable opens transfer one retain even on failure.
     unsafe fn new(callback: Callback, bytes: u64, sector: u32) -> Result<Self, Error> {
         // Do not advertise a tail that cannot be fetched as a complete cache block.
-        if !bytes.is_multiple_of(4096) && callback.writer.is_some() {
+        if !bytes.is_multiple_of(4096) && matches!(callback.access, Access::Writable(_)) {
             return Err(Error::Unsupported);
         }
         let bytes = bytes - bytes % 4096;
@@ -278,10 +283,9 @@ impl Device {
             .callback
             .write()
             .map_err(|_| io::Error::other(Error::Io))?;
-        let writer = callback
-            .writer
-            .as_ref()
-            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let Access::Writable(writer) = &callback.access else {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        };
         if writer.state == CacheState::Failed {
             return Err(io::Error::other(Error::Io));
         }
@@ -291,7 +295,7 @@ impl Device {
         // The driver stops issuing writes on the first error, so it may not
         // reach the barrier for buffers already accepted by FSKit.
         let context = callback.context;
-        if let Some(writer) = &mut callback.writer
+        if let Access::Writable(writer) = &mut callback.access
             && writer.state == CacheState::Dirty
         {
             writer.barrier(context);
@@ -367,7 +371,7 @@ impl WriteDevice for Device {
             if len != bytes.len() {
                 return false;
             }
-            let Some(writer) = &mut callback.writer else {
+            let Access::Writable(writer) = &mut callback.access else {
                 return false;
             };
             let mut mode = if direct {
@@ -405,11 +409,9 @@ impl WriteDevice for Device {
     }
 
     fn sync_all(&self) -> io::Result<()> {
-        self.publish(|callback| {
-            callback
-                .writer
-                .as_mut()
-                .is_some_and(|writer| writer.barrier(callback.context))
+        self.publish(|callback| match &mut callback.access {
+            Access::Writable(writer) => writer.barrier(callback.context),
+            Access::ReadOnly(_) => false,
         })
     }
 }
@@ -738,7 +740,7 @@ unsafe extern "C" fn btrfs_fskit_open_with_policy(
                 context,
                 read,
                 data: Arc::default(),
-                writer: None,
+                access: Access::ReadOnly(ReadAhead::default()),
             },
             bytes,
             0,
@@ -777,7 +779,7 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
         context,
         read,
         data: Arc::default(),
-        writer: Some(Writer::new(write, flush, release, request.buffered)),
+        access: Access::Writable(Writer::new(write, flush, release, request.buffered)),
     };
     // Validate after taking ownership so even a rejected request releases its retain.
     let options = match request.apply(OpenOptions::new(), true) {
@@ -1301,7 +1303,7 @@ mod tests {
                     context,
                     read: paused_read,
                     data: Arc::from([0..4096, 4096..8192]),
-                    writer: None,
+                    access: Access::ReadOnly(ReadAhead::default()),
                 },
                 8192,
                 0,
@@ -1457,7 +1459,7 @@ mod tests {
             context: Box::into_raw(Box::new(file)).cast(),
             read: data_read,
             data: Arc::from([START..START + LEN as u64, 262144..327680]),
-            writer: Some(Writer::new(data_write, flush_image, release_image, false)),
+            access: Access::Writable(Writer::new(data_write, flush_image, release_image, false)),
         };
         // SAFETY: The device owns a private file and no buffer escapes a callback.
         let device = unsafe { Device::new(callback, 1 << 20, 4096) }.unwrap();
@@ -1494,7 +1496,7 @@ mod tests {
             context: ptr::from_ref::<Trace>(&trace).cast_mut().cast(),
             read: record,
             data: Arc::from([4096..8192, 8192..16384, 20480..24576]),
-            writer: None,
+            access: Access::ReadOnly(ReadAhead::default()),
         };
         // SAFETY: The sender stays live until both read workers have stopped.
         let device = unsafe { Device::new(callback, 28672, 0) }.unwrap();
@@ -1524,7 +1526,7 @@ mod tests {
             context: Box::into_raw(Box::new(file)).cast(),
             read: read_image,
             data: Arc::default(),
-            writer: Some(Writer::new(write_image, flush_image, release_image, false)),
+            access: Access::Writable(Writer::new(write_image, flush_image, release_image, false)),
         };
         // SAFETY: The callbacks own the private file and retain no buffers.
         let device = unsafe { Device::new(callback, 8192, 4096) }.unwrap();

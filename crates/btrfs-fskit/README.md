@@ -463,8 +463,9 @@ The extension distinguishes three FSKit interfaces:
   would bypass checksum verification and decompression. Such writes could
   overwrite live or shared blocks instead of publishing new CoW extents.
 
-For direct data ranges the default buffered writer keeps up to eight physical read windows of at
-most 128 KiB each. A read immediately following a window can fetch ahead
+Read-only and default writable mounts keep up to eight physical read
+windows of at most 128 KiB each for direct data ranges. Windows belong to
+one session, not to a resource that can later be remounted. A read immediately following a window can fetch ahead
 within the same direct range. If the longer transfer fails, the worker
 tries only the requested bytes, still by direct I/O. Writes invalidate
 overlapping windows before submission. Barriers discard all windows. The
