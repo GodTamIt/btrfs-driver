@@ -15,10 +15,11 @@ use windows::Win32::{
         WAIT_OBJECT_0, WIN32_ERROR,
     },
     Storage::FileSystem::{
-        FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, GetFileSizeEx,
-        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, ReOpenFile, ReadFile,
-        WriteFile,
+        FILE_ALIGNMENT_INFO, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_STORAGE_INFO, FileAlignmentInfo, FileStorageInfo, FlushFileBuffers,
+        GetFileInformationByHandleEx, GetFileSizeEx, LOCKFILE_EXCLUSIVE_LOCK,
+        LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, ReOpenFile, ReadFile, WriteFile,
     },
     System::{
         IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0},
@@ -153,10 +154,65 @@ impl ExclusiveImage {
     /// Returns an error if the checked image cannot be opened for overlapped
     /// access, locked immediately or measured.
     pub fn open(path: &Path) -> io::Result<(Self, Geometry)> {
-        let file = super::host::reopen_for_update(path, true)?;
+        let file = super::host::reopen_for_update(path, FILE_FLAG_OVERLAPPED)?;
         Request::new(&file)?.run(Operation::Lock, 0)?;
         let image = Self(file);
         let geometry = Geometry::image(image.len_bytes()?);
+        Ok((image, geometry))
+    }
+
+    /// Opens an exclusive regular image without Windows file data caching.
+    /// Keep transfers aligned to the returned [`Geometry`] and issue the same
+    /// [durability barriers](Self::sync_all) as for a cached handle.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported geometry or if the exclusive,
+    /// overlapped, noncached handle cannot be acquired. Never retries a
+    /// failed transfer on a cached handle.
+    #[allow(
+        unsafe_code,
+        reason = "Windows exposes per-file alignment through GetFileInformationByHandleEx"
+    )]
+    pub fn open_direct(path: &Path) -> io::Result<(Self, Geometry)> {
+        let file =
+            super::host::reopen_for_update(path, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING)?;
+        Request::new(&file)?.run(Operation::Lock, 0)?;
+        let handle = HANDLE(file.as_raw_handle());
+        let mut storage = FILE_STORAGE_INFO::default();
+        let mut alignment = FILE_ALIGNMENT_INFO::default();
+        // SAFETY: Each information class is paired with its exact output
+        // type and size. Both queries finish before the handle moves.
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileStorageInfo,
+                (&raw mut storage).cast(),
+                size_of_val(&storage) as u32,
+            )
+            .map_err(io_error)?;
+            GetFileInformationByHandleEx(
+                handle,
+                FileAlignmentInfo,
+                (&raw mut alignment).cast(),
+                size_of_val(&alignment) as u32,
+            )
+            .map_err(io_error)?;
+        }
+        let logical = storage.LogicalBytesPerSector;
+        let required = alignment
+            .AlignmentRequirement
+            .checked_add(1)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        if logical > 4096 || !required.is_power_of_two() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let physical = storage
+            .PhysicalBytesPerSectorForPerformance
+            .max(storage.PhysicalBytesPerSectorForAtomicity)
+            .max(required)
+            .max(logical);
+        let image = Self(file);
+        let geometry = Geometry::disk(image.len_bytes()?, logical, physical)?;
         Ok((image, geometry))
     }
 
@@ -450,6 +506,29 @@ mod tests {
         drop(image);
         assert_eq!(fs::read(&alias)?, data);
         ExclusiveImage::open(&alias)?;
+        Ok(())
+    }
+
+    #[test]
+    fn direct_image_locks_and_persists_aligned_writes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("disk.img");
+        let mut expected = vec![5; 3 * BLOCK];
+        fs::write(&path, &expected)?;
+        let (image, geometry) = ExclusiveImage::open_direct(&path)?;
+        assert!(SharedReader::open(&path).is_err());
+        assert!(ExclusiveImage::open(&path).is_err());
+        let mut bytes = vec![0u8; BLOCK + geometry.alignment];
+        let start = bytes.as_ptr().align_offset(geometry.alignment);
+        let block = &mut bytes[start..start + BLOCK];
+        assert_eq!(image.read_at(block, BLOCK as u64)?, BLOCK);
+        assert_eq!(block, &expected[BLOCK..2 * BLOCK]);
+        block.fill(8);
+        assert_eq!(image.write_at(block, BLOCK as u64)?, BLOCK);
+        image.sync_all()?;
+        drop(image);
+        expected[BLOCK..2 * BLOCK].fill(8);
+        assert_eq!(fs::read(&path)?, expected);
         Ok(())
     }
 

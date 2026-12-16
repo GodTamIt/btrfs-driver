@@ -116,6 +116,13 @@ use `--ignore-log`; recent fsynced changes may be missing.
 Use [`--trim` or `--discard`](../../docs/ADMIN.md#device-trim-and-continuous-discard)
 only if you can give up recovery of deleted files. Both require `--write`.
 
+Use `--direct-image` with `--write` to bypass Windows data caching on the
+backing images. This is independent of the cache policy for files on the
+mount. The driver checks sector and buffer alignment on the locked handle
+and still flushes at each publication barrier. The option rejects raw volumes
+and does not fall back to cached I/O. Use [paired trials](../../docs/WINDOWS_PERFORMANCE.md)
+to measure the tradeoff on your storage.
+
 `btrfs-winfsp --write IMAGE MOUNTPOINT` **changes backing storage in place**.
 Use private disposable copies.
 Anyone who can reach the mount can request writes. Restrict access: Windows

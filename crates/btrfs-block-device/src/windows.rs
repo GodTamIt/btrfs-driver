@@ -13,8 +13,8 @@ use windows::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE},
     Storage::FileSystem::{
         FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DEVICE_DISK,
-        FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
-        FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
+        FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
         FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
         ReOpenFile,
     },
@@ -123,7 +123,7 @@ pub(super) fn image_len(file: &File) -> io::Result<u64> {
 }
 
 pub(super) fn open_image_for_update(path: &Path) -> io::Result<File> {
-    reopen_for_update(path, false).map(File::from)
+    reopen_for_update(path, FILE_FLAGS_AND_ATTRIBUTES::default()).map(File::from)
 }
 
 /// Only synchronous handles may be used with `std::fs::File` transfers.
@@ -131,12 +131,11 @@ pub(super) fn open_image_for_update(path: &Path) -> io::Result<File> {
     unsafe_code,
     reason = "ReOpenFile changes access rights without resolving the path again"
 )]
-pub(super) fn reopen_for_update(path: &Path, overlapped: bool) -> io::Result<OwnedHandle> {
+pub(super) fn reopen_for_update(
+    path: &Path,
+    flags: FILE_FLAGS_AND_ATTRIBUTES,
+) -> io::Result<OwnedHandle> {
     let pinned = pin_image(path)?;
-    let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
-    if overlapped {
-        flags |= FILE_FLAG_OVERLAPPED;
-    }
     // SAFETY: pinned owns the original handle throughout the call. On success
     // ReOpenFile returns a new handle owned solely by the caller.
     unsafe {
@@ -144,7 +143,7 @@ pub(super) fn reopen_for_update(path: &Path, overlapped: bool) -> io::Result<Own
             HANDLE(pinned.as_raw_handle()),
             (GENERIC_READ | GENERIC_WRITE).0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            flags,
+            flags | FILE_FLAG_OPEN_REPARSE_POINT,
         )?;
         Ok(OwnedHandle::from_raw_handle(handle.0))
     }

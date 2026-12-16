@@ -59,6 +59,9 @@ struct Args {
     /// Publish each write and size change before replying.
     #[arg(long, requires = "write", conflicts_with_all = ["buffered", "writeback"])]
     sync: bool,
+    /// Bypass the Windows data cache for the backing image, not the mounted files.
+    #[arg(long, requires = "write")]
+    direct_image: bool,
     /// Trim free data space once before mounting. May destroy deleted data.
     #[arg(long, requires = "write")]
     trim: bool,

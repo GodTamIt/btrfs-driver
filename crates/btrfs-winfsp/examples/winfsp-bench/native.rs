@@ -28,8 +28,8 @@ use super::{trial::Trial, workload};
 struct Args {
     /// Path to the release btrfs-winfsp.exe from this build.
     server: PathBuf,
-    /// Number of paired trials. Use a multiple of six to balance both orders.
-    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=20))]
+    /// Number of paired trials. Use a multiple of eight to balance both orders.
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u8).range(1..=20))]
     trials: u8,
 }
 

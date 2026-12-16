@@ -162,6 +162,25 @@ impl OpenOptions {
         crate::Mount::writable(self, devices).await
     }
 
+    /// Like [`Self::open_writable_images`], but bypasses the Windows file
+    /// cache for transfers to the backing images. Does not bypass the host
+    /// cache of the mounted files or change publication barriers.
+    ///
+    /// # Errors
+    /// Rejects raw devices and unsupported image geometry. Does not fall
+    /// back to cached transfers on an I/O error.
+    #[cfg(windows)]
+    pub async fn open_writable_direct_images(
+        self,
+        paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
+    ) -> std::result::Result<crate::Mount, crate::WriteError> {
+        if self.read_only() {
+            return Err(crate::WriteError::Unsupported);
+        }
+        let devices = crate::device::ExclusiveDevice::open_direct_images(paths).await?;
+        crate::Mount::writable(self, devices).await
+    }
+
     /// Exclusively leases all paths for a writable mount of the selected root.
     /// Nested roots remain readable but cannot be edited via their parent.
     ///

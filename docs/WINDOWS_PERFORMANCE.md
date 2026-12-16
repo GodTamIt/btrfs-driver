@@ -63,27 +63,29 @@ use a trusted [fixture set](VALIDATION.md#1-get-the-fixture-set) and put
 $env:BTRFS_FIXTURES = (Resolve-Path target/fixtures).Path
 cargo build --locked --release -p btrfs-winfsp --bin btrfs-winfsp --example winfsp-bench
 if ($LASTEXITCODE) { throw 'Build failed' }
-& target/release/examples/winfsp-bench.exe target/release/btrfs-winfsp.exe --trials 6 2>&1 | Tee-Object bench.log
+& target/release/examples/winfsp-bench.exe target/release/btrfs-winfsp.exe --trials 8 2>&1 | Tee-Object bench.log
 if ($LASTEXITCODE) { throw 'Benchmark failed' }
 cargo test --locked --release -p btrfs-winfsp --test workload -- --ignored --nocapture
 ```
 
 Alternatively, dispatch [WinFsp benchmark](../.github/workflows/winfsp-bench.yml)
 and download `winfsp-bench`. Require both `VERIFIED winfsp-bench` and
-`VERIFIED winfsp-workload`. After a failure, confirm the server has exited
+`VERIFIED winfsp-workload`. Check `VERIFIED winfsp-direct-workload` for
+noncached backing images. After a failure, confirm the server has exited
 and the directory mount has detached before removing any retained copies.
 
 ## Interpret the log
 
-Each trial starts six servers in turn, each with a new, synchronized copy of
+Each trial starts seven servers in turn, each with a new, synchronized copy of
 the same 256 MiB image. Read-only modes are `off` (no caching), `lookups`
 (adapter path and EA sizes) and `full` (also host caching). Writable modes
-are `writable` (`--sync`), `buffered` and `writeback` (default). Each arm
+are `writable` (`--sync`), `buffered`, `writeback` (default) and `direct`
+(default plus `--direct-image`). Each arm
 checks reads, handle lengths, names and EA size. Read-only arms must leave
 the image unchanged. Writable arms verify overwrites through another handle
 and reopen the image with the Rust reader after unmount.
 
-Use a multiple of six trials to balance read-only order, writable rotation
+Use a multiple of eight trials to balance read-only order, writable rotation
 and overwrite order. Pair `BENCH` records by trial and operation. `arm_order`
 identifies the server's position and `target_order` identifies which overwrite
 ran first. Application syncs and server barriers are different counts.

@@ -293,13 +293,13 @@ impl Image {
     }
 
     fn supports_discard(&self) -> bool {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(target_os = "linux")]
         if self.sector != 1 {
             return self.raw_discard.is_some();
         }
         #[cfg(windows)]
         {
-            matches!(&*self.file, Lease::Image(_))
+            self.raw_discard.is_some() || matches!(&*self.file, Lease::Image(_))
         }
         #[cfg(not(windows))]
         {
@@ -309,12 +309,8 @@ impl Image {
 
     fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
         #[cfg(any(target_os = "linux", windows))]
-        if self.sector != 1 {
-            return self
-                .raw_discard
-                .as_ref()
-                .ok_or(io::ErrorKind::Unsupported)?
-                .discard(offset, len);
+        if let Some(raw) = &self.raw_discard {
+            return raw.discard(offset, len);
         }
         #[cfg(windows)]
         if let Lease::Image(image) = &*self.file {
@@ -515,6 +511,34 @@ impl ExclusiveDevice {
             images.push(Self::open_image(path.as_ref(), pool.clone(), images.len()).await?);
         }
         Ok(images)
+    }
+
+    /// Bind noncached image handles to the same aligned workers used for
+    /// raw transfers. A direct image never grants a device TRIM capability.
+    #[cfg(windows)]
+    pub(crate) async fn open_direct_images(
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> Result<Vec<Self>> {
+        let pool = FilePool::new()?;
+        let mut devices = Vec::new();
+        for path in paths {
+            let path = path.as_ref().to_owned();
+            let (file, geometry) = pool
+                .run_with(
+                    move |_| btrfs_block_device::ExclusiveImage::open_direct(&path),
+                    Some(DeviceOperation::Open(devices.len())),
+                )
+                .await?;
+            devices.push(Self::file(Image {
+                file: Arc::new(Lease::Image(file)),
+                raw_discard: None,
+                len: geometry.len_bytes,
+                sector: geometry.sector_bytes,
+                alignment: geometry.alignment,
+                pool: pool.clone(),
+            }));
+        }
+        Ok(devices)
     }
 
     async fn open_image(path: &Path, pool: FilePool, index: usize) -> Result<Self> {

@@ -145,7 +145,11 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         options = options.act_as(user);
     }
     let members = std::iter::once(&args.image).chain(&args.member);
-    let volume = if args.write && !args.member.is_empty() {
+    let volume = if args.direct_image {
+        runtime
+            .block_on(options.open_writable_direct_images(members))
+            .map_err(btrfs_driver::MountError::Filesystem)
+    } else if args.write && !args.member.is_empty() {
         // A volume lock alone cannot prove that an image on another volume
         // does not overlap that partition. Arrays require image-only leases.
         runtime
