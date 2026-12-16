@@ -307,31 +307,22 @@ impl Session {
         target: Option<&[u8]>,
     ) -> Result<InodeId> {
         let _edit = self.writable([Names(parent)])?;
-        if !attrs.has_uid
-            || !attrs.has_gid
-            || attrs.has_accessed
-            || attrs.has_modified
-            || attrs.has_created
-            || attrs.has_changed
-            || (attrs.has_size && (kind != ItemKind::File || attrs.size != 0))
-        {
+        if !attrs.has_uid || !attrs.has_gid || (attrs.has_size && kind != ItemKind::File) {
             return Err(Status::Unsupported);
         }
         // FSKit supplies a mode, not an unmasked mode/umask pair. The mount
         // still applies the parent's Linux ACL in the creation transaction.
-        let (uid, gid, mode) = (attrs.uid, attrs.gid, attrs.mode);
-        let id = match (kind, target) {
-            (ItemKind::File, None) if attrs.has_mode => {
-                block_on(self.mount.create_file(parent, name, uid, gid, mode))?
-            }
-            (ItemKind::Directory, None) if attrs.has_mode => {
-                block_on(self.mount.create_dir(parent, name, uid, gid, mode))?
-            }
-            (ItemKind::Symlink, Some(target)) if !attrs.has_mode || mode == 0o777 => {
-                block_on(self.mount.symlink(parent, name, target, uid, gid))?
-            }
+        let kind = match (kind, target) {
+            (ItemKind::File, None) if attrs.has_mode => Kind::File,
+            (ItemKind::Directory, None) if attrs.has_mode => Kind::Directory,
+            (ItemKind::Symlink, Some(_)) if !attrs.has_mode || attrs.mode == 0o777 => Kind::Symlink,
             _ => return Err(Status::Unsupported),
         };
+        let id =
+            block_on(
+                self.mount
+                    .create_with_attributes(parent, name, kind, target, attrs.into()),
+            )?;
         let mut namespace = self.lock()?;
         namespace.remember(id, parent, name);
         namespace.changed(parent);

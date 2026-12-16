@@ -128,15 +128,17 @@ value for an absent timestamp. Invalid values such as set-ID bits on regular
 files still fail before publication.
 
 Files and directories support binary `user.*` attributes and selected
-[macOS attribute names](#macos-attribute-names). Create empty
-files and directories with an explicit numeric UID, GID and nine permission
+[macOS attribute names](#macos-attribute-names). Create files and
+directories with an explicit numeric UID, GID and nine permission
 bits. The extension uses FSKit's supplied mode without applying another umask.
 The shared writer applies the parent's Linux default ACL, which can further
 restrict the mode. New directories inherit that template too. Symbolic links
 require a UID and GID, use mode `0777` and store the raw target without
-resolution. A conflicting mode, missing owner or nonzero initial file size
-rejects the request. Initial timestamps and flags are left unconsumed. The
-extension never substitutes its own credentials.
+resolution. A conflicting mode or missing owner rejects the request. A
+nonzero initial file size creates a sparse file. The extension commits
+initial access, modification, change and nonzero birth times with the name
+and inherited ACL. It leaves unsupported flags unconsumed and never
+substitutes its own credentials.
 
 Create hard links to regular files. Unlink individual names, remove empty
 directories or rename across directories. A plain rename can atomically

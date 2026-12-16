@@ -33,10 +33,10 @@ private extension BtrfsSetAttributes {
         has_uid = request.isValid(.uid)
         has_gid = request.isValid(.gid)
         has_size = request.isValid(.size) && (type == nil || type == .file)
-        has_accessed = type == nil && request.isValid(.accessTime)
-        has_modified = type == nil && request.isValid(.modifyTime)
-        has_changed = type == nil && request.isValid(.changeTime)
-        has_created = type == nil && request.isValid(.birthTime)
+        has_accessed = request.isValid(.accessTime)
+        has_modified = request.isValid(.modifyTime)
+        has_changed = request.isValid(.changeTime)
+        has_created = request.isValid(.birthTime)
         if has_mode { mode = request.mode }
         if has_uid { uid = request.uid }
         if has_gid { gid = request.gid }
@@ -537,6 +537,10 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
                 var used: FSItem.Attribute = [.uid, .gid]
                 if changes.has_mode { used.insert(.mode) }
                 if changes.has_size { used.insert(.size) }
+                if changes.has_accessed { used.insert(.accessTime) }
+                if changes.has_modified { used.insert(.modifyTime) }
+                if changes.has_changed { used.insert(.changeTime) }
+                if changes.has_created { used.insert(.birthTime) }
                 if attributes.isValid(.type) { used.insert(.type) }
                 attributes.consumedAttributes = used
                 return item(inode, parent: directory.inode)

@@ -412,25 +412,29 @@ fn creation_requires_representable_attributes_and_inherits_the_parent_acl() {
                     has_mode: false,
                     ..base()
                 },
-                Changes {
-                    has_accessed: true,
-                    ..base()
-                },
+            ] {
+                assert_eq!(file(attrs), Err(Status::Unsupported));
+            }
+            for attrs in [
                 Changes {
                     has_created: true,
                     ..base()
                 },
                 Changes {
-                    has_changed: true,
+                    has_modified: true,
+                    modified: Timestamp {
+                        seconds: 42,
+                        nanos: 1_000_000_000,
+                    },
                     ..base()
                 },
                 Changes {
                     has_size: true,
-                    size: 1,
+                    size: u64::MAX,
                     ..base()
                 },
             ] {
-                assert_eq!(file(attrs), Err(Status::Unsupported));
+                assert_eq!(file(attrs), Err(Status::InvalidOption));
             }
             assert_eq!(file(attributes(0o4755)), Err(Status::InvalidOption));
             for name in [b"..".as_slice(), b"a/b", b"a\0b", b""] {
@@ -458,6 +462,24 @@ fn creation_requires_representable_attributes_and_inherits_the_parent_acl() {
             .unwrap();
             let id = file(Changes {
                 has_size: true,
+                size: (1 << 32) + 23,
+                has_created: true,
+                created: Timestamp {
+                    seconds: -5,
+                    nanos: 100,
+                },
+                has_changed: true,
+                changed: Timestamp {
+                    seconds: 72,
+                    nanos: 230,
+                },
+                has_modified: true,
+                modified: Timestamp {
+                    seconds: 45,
+                    nanos: 984,
+                },
+                has_accessed: true,
+                accessed: Timestamp::default(),
                 ..base()
             })
             .unwrap();
@@ -465,9 +487,35 @@ fn creation_requires_representable_attributes_and_inherits_the_parent_acl() {
             assert_eq!(file(base()), Err(Status::Exists));
         },
         |volume, root| {
+            let id = lookup(volume, root, b"test").unwrap();
+            let info = metadata(volume, id);
+            assert_eq!(info.mode, 0o100640);
+            assert_eq!((info.size, info.allocated), ((1 << 32) + 23, 0));
             assert_eq!(
-                metadata(volume, lookup(volume, root, b"test").unwrap()).mode,
-                0o100640
+                info.created,
+                Timestamp {
+                    seconds: -5,
+                    nanos: 100
+                }
+            );
+            assert_eq!(
+                info.changed,
+                Timestamp {
+                    seconds: 72,
+                    nanos: 230
+                }
+            );
+            assert_eq!(
+                info.modified,
+                Timestamp {
+                    seconds: 45,
+                    nanos: 984
+                }
+            );
+            assert_eq!(info.accessed, Timestamp::default());
+            assert_eq!(
+                &block_on(volume.mount.read_bytes(InodeId(id), 1 << 32, 32)).unwrap()[..],
+                &[0; 23]
             );
         },
     );
