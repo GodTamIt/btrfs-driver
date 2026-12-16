@@ -152,7 +152,11 @@ impl Image {
         assert!(
             matches!(
                 error,
-                Some(WriteError::Base(Error::Corrupt) | WriteError::Unsupported)
+                Some(
+                    WriteError::Base(
+                        Error::Corrupt | Error::CorruptBlock { .. } | Error::Layout(_)
+                    ) | WriteError::Unsupported
+                )
             ),
             "unexpected result: {error:?}"
         );
@@ -292,10 +296,20 @@ async fn invalid_or_unadvertised_free_space_trees_are_not_cacheless() {
             bytes[..4].copy_from_slice(&sum.to_le_bytes());
             file.write_all_at(&bytes, at).unwrap();
         }
-        assert!(matches!(
-            Transaction::open_image(image.file.path()).await,
-            Err(WriteError::Base(Error::Corrupt) | WriteError::Unsupported)
-        ));
+        let error = Transaction::open_image(image.file.path())
+            .await
+            .err()
+            .unwrap();
+        if hide {
+            assert_eq!(error, WriteError::Base(Error::Corrupt));
+        } else {
+            assert_eq!(
+                error,
+                WriteError::Base(Error::Layout(btrfs_driver::LayoutError::FreeSpaceFlags(
+                    CompatRoFlags::FREE_SPACE_TREE.bits()
+                )))
+            );
+        }
     }
 }
 

@@ -78,7 +78,14 @@ impl Catalog {
             0o040000 => allowed |= InodeFlags::DIR_SYNC.bits(),
             _ => (),
         }
-        if flags & !allowed != 0 || hint == HINTS || inode.mode.get() & 0o6000 != 0 {
+        if flags & !allowed != 0 {
+            return Err(WriteError::InodeFlags {
+                tree: self.names.owner,
+                inode: number,
+                flags: flags & !allowed,
+            });
+        }
+        if hint == HINTS || inode.mode.get() & 0o6000 != 0 {
             return Err(WriteError::Unsupported);
         }
         if let Some(property) = self.edit_policy(number)?

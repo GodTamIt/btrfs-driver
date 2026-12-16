@@ -13,7 +13,7 @@ use super::{
     subvolumes::{Branch, Subvolumes, filesystem},
 };
 use crate::{
-    Error, ReadDevice, SuperblockLocation,
+    Error, LayoutError, ReadDevice, SuperblockLocation,
     members::DeviceId,
     storage::Logical,
     tree::{Child, Inventory, Order, OriginalLeaf, Store, Tree, TreeBlock},
@@ -78,15 +78,27 @@ impl Catalog {
         let flags = CompatRoFlags::from_bits_retain(sb.compat_ro_flags.get());
         // A disabled space cache has neither a v2 tree nor a live v1
         // generation. Never interpret an invalid v2 tree as a cacheless image.
-        let uncached = flags.is_empty() && matches!(sb.cache_generation.get(), 0 | u64::MAX);
-        if sb.flags.get() != 1
-            || sb.compat_flags.get() != 0
-            || !uncached && (flags - CompatRoFlags::BLOCK_GROUP_TREE).bits() != required.bits()
-            || sb.dev_item.total_bytes.get() != device.len_bytes()
+        if flags.is_empty() {
+            if !matches!(sb.cache_generation.get(), 0 | u64::MAX) {
+                return Err(LayoutError::SpaceCacheV1(sb.cache_generation.get()).into());
+            }
+        } else if (flags - CompatRoFlags::BLOCK_GROUP_TREE).bits() != required.bits() {
+            return Err(LayoutError::FreeSpaceFlags(sb.compat_ro_flags.get()).into());
+        }
+        if sb.flags.get() != 1 || sb.compat_flags.get() != 0 {
+            return Err(LayoutError::Superblock {
+                flags: sb.flags.get(),
+                compat: sb.compat_flags.get(),
+            }
+            .into());
+        }
+        if sb.dev_item.total_bytes.get() != device.len_bytes()
             || SuperblockLocation::candidates(device.len_bytes()).count() < 2
-            || sb.generation.get() == u64::MAX
         {
-            return Err(WriteError::Unsupported);
+            return Err(LayoutError::DeviceGeometry(sb.dev_item.devid.get()).into());
+        }
+        if sb.generation.get() == u64::MAX {
+            return Err(LayoutError::GenerationExhausted.into());
         }
         Ok(())
     }
@@ -227,7 +239,7 @@ impl Catalog {
                 | QUOTA_TREE_OBJECTID
                 | BLOCK_GROUP_TREE_OBJECTID => true,
                 DEV_TREE_OBJECTID | UUID_TREE_OBJECTID | DATA_RELOC_TREE_OBJECTID => false,
-                _ => return Err(WriteError::Unsupported),
+                _ => return Err(LayoutError::UnknownTree(owner).into()),
             };
             let (tree, item) = root.resolve(store, owner).await?;
             if filesystem(owner) {
@@ -242,34 +254,38 @@ impl Catalog {
                     || item.last_snapshot.get() > sb.generation.get()
                     || owner == FS_TREE_OBJECTID && (offset != 0 || item.parent_uuid != [0; 16])
                 {
-                    return Err(WriteError::Unsupported);
+                    return Err(LayoutError::RootItem(owner).into());
                 }
             } else if offset != 0
                 || item.flags.get() != 0
                 || item.parent_uuid != [0; 16]
                 || item.last_snapshot.get() != 0
             {
-                return Err(WriteError::Unsupported);
+                return Err(LayoutError::RootItem(owner).into());
             }
-            if item.generation_v2 != item.generation
-                || item.refs.get() != 1
+            if item.generation_v2 != item.generation {
+                return Err(LayoutError::RootItem(owner).into());
+            }
+            if item.refs.get() != 1
                 || item.drop_level != 0
                 || item.drop_progress.objectid.get() != 0
                 || item.drop_progress.key_type != 0
                 || item.drop_progress.offset.get() != 0
             {
-                return Err(WriteError::Unsupported);
+                return Err(LayoutError::RootRemoval(owner).into());
             }
             let retain = mutable;
             let (records, Inventory { blocks, leaves }) = items(&tree, store, retain).await?;
             if item.bytes_used.get() != node * blocks.len() as u64 {
-                return Err(WriteError::Unsupported);
+                return Err(LayoutError::TreeUsage(owner).into());
             }
             if filesystem(owner) {
                 uses.record(owner, &blocks)?;
                 fs_blocks += blocks.len();
                 if fs_blocks > super::subvolumes::MAX_FS_BLOCKS {
-                    return Err(WriteError::Unsupported);
+                    return Err(
+                        LayoutError::FilesystemBlocks(super::subvolumes::MAX_FS_BLOCKS).into(),
+                    );
                 }
             }
             for block in blocks {
@@ -295,7 +311,7 @@ impl Catalog {
             if owner == DATA_RELOC_TREE_OBJECTID
                 && records.keys().any(|k| k.1 == KeyType::ExtentData as u8)
             {
-                return Err(WriteError::Unsupported);
+                return Err(LayoutError::Relocation.into());
             }
             if filesystem(owner) {
                 filesystems.insert(owner, records);
@@ -512,7 +528,10 @@ async fn items(tree: &Tree, store: &Store, retain: bool) -> Result<(Records, Inv
     let inventory = tree
         .inventory(store, MAX_BLOCKS, retain, |key, bytes| {
             if items.len() >= MAX_ITEMS {
-                return Err(Error::Unsupported);
+                return Err(Error::Layout(LayoutError::TreeItems {
+                    tree: tree.owner(),
+                    limit: MAX_ITEMS,
+                }));
             }
             if items.insert(key, bytes.to_vec()).is_some() {
                 return Err(Error::Corrupt);

@@ -33,6 +33,7 @@ mod compression;
 mod device;
 mod extent;
 mod file;
+mod layout;
 mod members;
 mod mount;
 mod namespace;
@@ -48,6 +49,7 @@ mod volume;
 pub use acl::{AclKind, Credentials, Permissions};
 pub use compression::{Codec, Compression, CompressionProperty, Decoded};
 pub use device::{ReadDevice, WriteDevice};
+pub use layout::LayoutError;
 pub use mount::{Mount, MountError, ReadView, WritePosition, XattrMode};
 pub use namespace::{DeviceNumber, Entry, FileFlags, InodeId, Kind, Metadata, Special, Timestamp};
 pub use quota::{Qgroup, QgroupId, Quotas};
@@ -88,6 +90,15 @@ pub enum Error {
     Incompatible(u64),
     /// Opening the device, obtaining its length, or reading a requested range failed.
     Io,
+    /// A checked walk cannot admit this layout for editing or scrub.
+    Layout(LayoutError),
+    /// A complete walk could not verify a tree block or its incoming edge.
+    CorruptBlock {
+        /// Expected tree ID.
+        tree: u64,
+        /// Logical byte address from the incoming pointer.
+        logical: u64,
+    },
     /// A checksum or structural check failed.
     Corrupt,
     /// The volume or requested operation requires an unsupported feature.
@@ -134,6 +145,13 @@ impl core::fmt::Display for Error {
                 return write!(f, "unsupported Btrfs incompatibility flags {bits:#x}");
             }
             Self::Io => "device I/O failed",
+            Self::Layout(issue) => return issue.fmt(f),
+            Self::CorruptBlock { tree, logical } => {
+                return write!(
+                    f,
+                    "invalid Btrfs tree {tree} block at logical byte {logical}"
+                );
+            }
             Self::Corrupt => "invalid Btrfs metadata or checksum",
             Self::Unsupported => "unsupported Btrfs feature or volume geometry",
             Self::NotFound => "no such file or directory",
@@ -144,6 +162,13 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Layout(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 type Result<T> = core::result::Result<T, Error>;

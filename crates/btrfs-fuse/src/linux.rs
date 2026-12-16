@@ -1360,7 +1360,9 @@ fn file_attr(ino: INodeNo, metadata: Metadata) -> Result<StatxAttr, Errno> {
 
 fn errno(error: Error) -> Errno {
     match error {
-        Error::Unsupported | Error::Incompatible(_) | Error::PendingLog => Errno::EOPNOTSUPP,
+        Error::Unsupported | Error::Incompatible(_) | Error::PendingLog | Error::Layout(_) => {
+            Errno::EOPNOTSUPP
+        }
         Error::NotFound => Errno::ENOENT,
         Error::NotDirectory => Errno::ENOTDIR,
         Error::IsDirectory => Errno::EISDIR,
@@ -1372,14 +1374,14 @@ fn errno(error: Error) -> Errno {
 fn write_errno(error: WriteError) -> Errno {
     match error {
         WriteError::Base(error) => errno(error),
-        WriteError::Unsupported => Errno::EOPNOTSUPP,
+        WriteError::Unsupported | WriteError::InodeFlags { .. } => Errno::EOPNOTSUPP,
         WriteError::Exists => Errno::EEXIST,
         WriteError::NotEmpty => Errno::ENOTEMPTY,
         WriteError::Busy => Errno::EBUSY,
         WriteError::InvalidInput => Errno::EINVAL,
         WriteError::NoSpace => Errno::ENOSPC,
         WriteError::QuotaExceeded => Errno::EDQUOT,
-        WriteError::Io | WriteError::Indeterminate => Errno::EIO,
+        _ => Errno::EIO,
     }
 }
 

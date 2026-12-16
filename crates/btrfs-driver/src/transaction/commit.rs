@@ -577,7 +577,7 @@ fn next_generation(current: u64) -> Result<u64> {
     current
         .checked_add(1)
         .filter(|&next| next != u64::MAX)
-        .ok_or(WriteError::Unsupported)
+        .ok_or_else(|| crate::LayoutError::GenerationExhausted.into())
 }
 
 /// The only superblock fields an ordinary transaction changes, apart from

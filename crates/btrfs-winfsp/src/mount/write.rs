@@ -160,14 +160,14 @@ fn timestamp(ticks: u64) -> Result<Option<Timestamp>> {
 pub(super) fn write_status(error: WriteError) -> NTSTATUS {
     match error {
         WriteError::Base(error) => status(error),
-        WriteError::Unsupported => STATUS_NOT_SUPPORTED,
+        WriteError::Unsupported | WriteError::InodeFlags { .. } => STATUS_NOT_SUPPORTED,
         WriteError::Exists => STATUS_OBJECT_NAME_COLLISION,
         WriteError::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
         WriteError::Busy => windows::Win32::Foundation::STATUS_SHARING_VIOLATION,
         WriteError::InvalidInput => STATUS_INVALID_PARAMETER,
         WriteError::NoSpace => STATUS_DISK_FULL,
         WriteError::QuotaExceeded => STATUS_QUOTA_EXCEEDED,
-        WriteError::Io | WriteError::Indeterminate => STATUS_IO_DEVICE_ERROR,
+        _ => STATUS_IO_DEVICE_ERROR,
     }
 }
 

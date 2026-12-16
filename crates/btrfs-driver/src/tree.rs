@@ -875,6 +875,11 @@ pub(crate) struct Inventory {
 pub(crate) struct Tree(Expected);
 
 impl Tree {
+    /// Root owner expected by this walk, even on a shared snapshot path.
+    pub(crate) fn owner(&self) -> u64 {
+        self.0.owner
+    }
+
     /// Returns the system tree supplying this generation's chunk map.
     pub(crate) fn chunks(sb: &SuperBlock) -> Self {
         Self(Expected::root(
@@ -984,12 +989,25 @@ impl Tree {
     ) -> Result<Inventory> {
         let mut blocks = Vec::new();
         let mut leaves = Vec::new();
+        let over_limit = Error::Layout(crate::LayoutError::TreeBlocks {
+            tree: self.owner(),
+            limit,
+        });
         let mut pending = vec![(self.0.clone(), None, None)];
         while let Some((expected, parent, child)) = pending.pop() {
             if blocks.len() >= limit {
-                return Err(Error::Unsupported);
+                return Err(over_limit);
             }
-            let block = store.block(expected.clone()).await?;
+            let block = store
+                .block(expected.clone())
+                .await
+                .map_err(|error| match error {
+                    Error::Corrupt => Error::CorruptBlock {
+                        tree: self.owner(),
+                        logical: expected.addr.0,
+                    },
+                    other => other,
+                })?;
             let (owner, bounds) = match &*block {
                 Block::Node { owner, .. } => (*owner, None),
                 Block::Leaf { owner, items, .. } => (
@@ -1011,7 +1029,7 @@ impl Tree {
             match &*block {
                 Block::Node { pointers, .. } => {
                     if blocks.len() + pending.len() + pointers.len() > limit {
-                        return Err(Error::Unsupported);
+                        return Err(over_limit);
                     }
                     let path = child.map(Arc::new);
                     for (i, &pointer) in pointers.iter().enumerate().rev() {

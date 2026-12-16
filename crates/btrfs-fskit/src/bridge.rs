@@ -442,14 +442,14 @@ impl From<WriteError> for Status {
     fn from(error: WriteError) -> Self {
         match error {
             WriteError::Base(error) => error.into(),
-            WriteError::Unsupported => Self::Unsupported,
+            WriteError::Unsupported | WriteError::InodeFlags { .. } => Self::Unsupported,
             WriteError::InvalidInput => Self::InvalidOption,
             WriteError::NoSpace => Self::NoSpace,
             WriteError::QuotaExceeded => Self::QuotaExceeded,
-            WriteError::Io | WriteError::Indeterminate => Self::Io,
             WriteError::Exists => Self::Exists,
             WriteError::NotEmpty => Self::NotEmpty,
             WriteError::Busy => Self::Busy,
+            _ => Self::Io,
         }
     }
 }
@@ -457,8 +457,10 @@ impl From<WriteError> for Status {
 impl From<Error> for Status {
     fn from(error: Error) -> Self {
         match error {
-            Error::Corrupt => Self::Corrupt,
-            Error::Unsupported | Error::Incompatible(_) | Error::PendingLog => Self::Unsupported,
+            Error::Corrupt | Error::CorruptBlock { .. } => Self::Corrupt,
+            Error::Unsupported | Error::Incompatible(_) | Error::PendingLog | Error::Layout(_) => {
+                Self::Unsupported
+            }
             Error::NotFound => Self::NotFound,
             Error::NotDirectory => Self::NotDirectory,
             Error::IsDirectory => Self::IsDirectory,
@@ -780,7 +782,11 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
     let callback = device.callback.clone();
     match block_on(options.open_writable_device(device)) {
         Ok(volume) => install(volume, &callback, ranges, request.buffered, out),
-        Err(error) => error.into(),
+        Err(error) => {
+            use std::io::Write;
+            let _ = writeln!(io::stderr().lock(), "btrfs: writable open: {error}");
+            error.into()
+        }
     }
 }
 

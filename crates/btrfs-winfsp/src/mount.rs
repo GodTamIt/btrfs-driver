@@ -1096,8 +1096,10 @@ fn file_info(id: InodeId, metadata: Metadata) -> Result<FileInfo> {
 fn status(error: Error) -> NTSTATUS {
     match error {
         Error::PermissionDenied => STATUS_ACCESS_DENIED,
-        Error::Corrupt => STATUS_FILE_CORRUPT_ERROR,
-        Error::Unsupported | Error::PendingLog | Error::Incompatible(_) => STATUS_NOT_SUPPORTED,
+        Error::Corrupt | Error::CorruptBlock { .. } => STATUS_FILE_CORRUPT_ERROR,
+        Error::Unsupported | Error::PendingLog | Error::Incompatible(_) | Error::Layout(_) => {
+            STATUS_NOT_SUPPORTED
+        }
         Error::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
         Error::NotDirectory => STATUS_NOT_A_DIRECTORY,
         Error::IsDirectory => STATUS_FILE_IS_A_DIRECTORY,

@@ -49,11 +49,21 @@ use crate::{
 /// A staging or publication failure. Only [`Self::Indeterminate`] can indicate
 /// that the new generation is visible despite an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WriteError {
     /// Opening, reading or validating the base generation failed.
     Base(Error),
     /// The image layout or mutation is outside the writable subset.
     Unsupported,
+    /// The editor cannot preserve the specified inode flags.
+    InodeFlags {
+        /// Filesystem tree ID.
+        tree: u64,
+        /// Inode number within that tree, not a mount-local handle.
+        inode: u64,
+        /// Unsupported bits in the on-disk flags.
+        flags: u64,
+    },
     /// A file with this name already exists.
     Exists,
     /// A directory must be empty before removal or replacement.
@@ -84,6 +94,12 @@ impl fmt::Display for WriteError {
         f.write_str(match self {
             Self::Base(error) => return error.fmt(f),
             Self::Unsupported => "unsupported Btrfs write operation or image layout",
+            Self::InodeFlags { tree, inode, flags } => {
+                return write!(
+                    f,
+                    "tree {tree}, inode {inode}: unsupported inode flags {flags:#x}"
+                );
+            }
             Self::Exists => "file already exists",
             Self::NotEmpty => "directory not empty",
             Self::Busy => "directory or subvolume in use",

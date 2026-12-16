@@ -89,7 +89,7 @@ impl ScrubReport {
         // A data-only member from a fork cannot be authenticated if any of
         // its allocations has no checksum. Recovery needs the same proof.
         if catalog.checksums.unchecked_allocations != 0 {
-            return Err(WriteError::Unsupported);
+            return Err(crate::LayoutError::UncheckedData.into());
         }
         let report = Self::scan_live(base, catalog, |_, _| Ok(())).await?;
         if report.read_errors != 0 || report.parity_unreadable != 0 {
