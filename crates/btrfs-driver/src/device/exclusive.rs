@@ -225,6 +225,35 @@ impl ExclusiveDevice {
         self.pool.run(move |_| Ok(job())).await
     }
 
+    /// Keep the complete set locked across every deallocation and barrier,
+    /// including if the requesting future is dropped during the first call.
+    pub(crate) async fn discard(
+        devices: BTreeMap<DeviceId, Self>,
+        ranges: Vec<(Physical, u64)>,
+    ) -> Result<()> {
+        let pool = devices.values().next().ok_or(Error::NotFound)?.pool.clone();
+        pool.run_with(
+            move |worker| {
+                for (at, len) in ranges {
+                    let Some(Access::File(image)) =
+                        devices.get(&at.device).map(|device| &device.access)
+                    else {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    };
+                    image.discard(at.offset, len)?;
+                }
+                for device in devices.values() {
+                    if let Access::File(image) = &device.access {
+                        worker.target(image).flush_device()?;
+                    }
+                }
+                Ok(())
+            },
+            Some(crate::DeviceOperation::Discard),
+        )
+        .await
+    }
+
     /// Dispatches a complete plan as one non-cancellable job. No device is
     /// unlocked between the first transfer and the last durability barrier.
     pub(crate) async fn publish<T: Send + 'static>(

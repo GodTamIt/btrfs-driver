@@ -144,7 +144,8 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Quotas                         | 🟡     | [Enable and enforce full or simple quotas](docs/TRANSACTIONS.md#quota-groups). Manage parent groups and limits. No repair of inconsistent counters. |
 | Replication                    | 🟡     | [Full and incremental v1/v2 streams](docs/REPLICATION.md), including v2 encoded writes, preallocation and selected inode flags. Bounded receive; no encryption.                                                                                      |
 | Maintenance                    | 🟡     | [Metadata and allocation checks, scrub and offline repair](docs/ADMIN.md), labels and [bounded defrag](docs/TRANSACTIONS.md#file-defragmentation). No balance, relocation or resize. |
-| Additional storage formats     | 🟡     | Mixed data/metadata groups with equal node and sector sizes. No zoned allocation, seed/sprout, extent tree v2, RAID stripe tree or discard.                         |
+| Image discard                  | ✅     | [Reclaim verified free data space](docs/ADMIN.md#discard-free-image-space) offline in sparse Linux, Windows and macOS images. Includes mirrors and complete parity rows. No device TRIM or continuous discard. |
+| Additional storage formats     | 🟡     | Mixed data/metadata groups with equal node and sector sizes. No zoned allocation, seed/sprout, extent tree v2 or RAID stripe tree.                         |
 
 [Linux performance measurements](docs/PERFORMANCE.md) compare first and
 repeat reads, batched overwrites and per-write `fsync` on disposable disks.

@@ -467,6 +467,52 @@ impl Storage {
         Ok(reserved)
     }
 
+    /// Project a free interval onto each member exactly once per stripe.
+    /// For rotating parity only whole rows are independent of live data.
+    pub(crate) fn free_stripes(
+        &self,
+        gap: Range<u64>,
+        mut visit: impl FnMut(Physical, u64) -> Result<()>,
+    ) -> Result<()> {
+        let (&origin, map) = self
+            .chunks
+            .ranges
+            .range(..=Logical(gap.start))
+            .next_back()
+            .ok_or(Error::Corrupt)?;
+        if gap.is_empty() || gap.end > map.end {
+            return Err(Error::Corrupt);
+        }
+        let layout = &map.layout;
+        let width = layout.unit * layout.data as u64;
+        let start = gap.start - origin.0;
+        let end = gap.end - origin.0;
+        if layout.parity != 0 && (!start.is_multiple_of(width) || !end.is_multiple_of(width)) {
+            return Err(Error::Corrupt);
+        }
+        for (column, &stripe) in map.stripes.iter().enumerate() {
+            // Count bytes of this stripe preceding each endpoint. Replicas
+            // share a column; complete parity rows use only the first term.
+            let prefix = |at: u64| {
+                let lane = (column / layout.copies) as u64 * layout.unit;
+                at / width * layout.unit + (at % width).saturating_sub(lane).min(layout.unit)
+            };
+            let first = prefix(start);
+            let len = prefix(end) - first;
+            if len == 0 {
+                continue;
+            }
+            let offset = stripe.offset + first;
+            if SuperblockLocation::candidates(u64::MAX)
+                .any(|sb| offset < sb.byte_offset() + 65536 && sb.byte_offset() < offset + len)
+            {
+                return Err(Error::Corrupt);
+            }
+            visit(Physical { offset, ..stripe }, len)?;
+        }
+        Ok(())
+    }
+
     /// Visits every physical copy of a checked range in one chunk, splitting
     /// at stripe boundaries. The range passed to `visit` indexes the payload.
     pub(crate) fn destinations(

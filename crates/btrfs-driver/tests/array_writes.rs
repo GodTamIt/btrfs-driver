@@ -168,6 +168,76 @@ async fn mounted_labels_follow_publication_and_preserve_the_opening_view() {
 }
 
 #[tokio::test]
+async fn discard_retains_frozen_data_and_reclaims_only_after_the_last_reference() {
+    for (profile, count) in [
+        ("single", 1),
+        ("dup", 1),
+        ("raid0", 3),
+        ("raid1", 2),
+        ("raid10", 4),
+        ("raid1c3", 3),
+        ("raid1c4", 4),
+        ("raid5", 3),
+        ("raid6", 4),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = format(dir.path(), profile, count);
+        let mut tx = Transaction::open_images(&paths).await.unwrap();
+        let root = tx.base().root();
+        let file = tx.create_file(root, b"keep", 1, 2, 0o600).await.unwrap();
+        let first = vec![0x39; (2 << 20) + 4096];
+        tx.write(file, 0, &first).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = Transaction::open_images(&paths).await.unwrap();
+        let backup = tx.snapshot(5, root, b"frozen", true).unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = Transaction::open_images(&paths).await.unwrap();
+        tx.write(file, 0, &vec![0x64; first.len()]).await.unwrap();
+        tx.commit().await.unwrap();
+        let before = mirrors(&paths);
+        assert!(
+            Transaction::discard_images(paths.iter().rev())
+                .await
+                .unwrap()
+                > 0
+        );
+        assert_eq!(mirrors(&paths), before);
+        let view = OpenOptions::new()
+            .subvolume(backup)
+            .open_paths(&paths)
+            .await
+            .unwrap();
+        let frozen = view.lookup(root, b"keep").await.unwrap();
+        assert_eq!(
+            &view.read_bytes(frozen, 0, first.len()).await.unwrap()[..],
+            first
+        );
+        drop(view);
+        let mut tx = Transaction::open_images(&paths).await.unwrap();
+        tx.delete_subvolume(root, b"frozen").unwrap();
+        tx.commit().await.unwrap();
+        let before = mirrors(&paths);
+        let (image, at) = lane(&paths, 0x39);
+        let bytes = Transaction::discard_images(&paths).await.unwrap();
+        assert!(bytes >= 2 << 20, "{profile}");
+        let mut retired = [0xff; 4096];
+        image.read_exact_at(&mut retired, at).unwrap();
+        assert!(
+            retired.iter().all(|&b| b == 0),
+            "{profile}: retired lane remains allocated"
+        );
+        assert_eq!(mirrors(&paths), before);
+        assert!(Volume::scrub_paths(&paths).await.unwrap().is_clean());
+        let view = OpenOptions::new().open_paths(&paths).await.unwrap();
+        let live = view.lookup(root, b"keep").await.unwrap();
+        assert_eq!(
+            &view.read_bytes(live, 0, first.len()).await.unwrap()[..],
+            vec![0x64; first.len()]
+        );
+    }
+}
+
+#[tokio::test]
 async fn striped_and_mirrored_publication_preserves_every_device_identity() {
     for (profile, count) in [
         ("raid0", 3),

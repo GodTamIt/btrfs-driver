@@ -101,6 +101,16 @@ fn restore_a_snapshot_file_to_another_branch() {
         tx.write(copy, 0, b"edit").await.unwrap();
         tx.commit().await.unwrap();
         edit(&["dedup", "docs/copy", "docs/existing"], false);
+        let discard = run(&["--write", "discard"], true);
+        assert!(
+            discard
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
         let view = selected.open_image(&image).await.unwrap();
         let docs = view.lookup(root, b"docs").await.unwrap();
         let copy = view.lookup(docs, b"copy").await.unwrap();
@@ -450,6 +460,7 @@ mod images {
         let commands = [
             &["--write", "repair-mirrors"][..],
             &["--write", "repair-data"],
+            &["--write", "discard"],
             &["check"],
             &["scrub"],
         ];

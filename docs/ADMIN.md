@@ -154,6 +154,29 @@ change reports the resulting generation. Check `list` again before deletion:
 IDs can be reused. A snapshot shares storage with its source and is not an
 independent backup. See [subvolumes and snapshots](TRANSACTIONS.md#subvolumes-and-snapshots).
 
+## Discard free image space
+
+Use `btrfs-admin --write discard -- copy.img` to reclaim host storage after
+large deletions. Supply all member images for an array. The command obtains
+exclusive leases and validates the complete committed allocation graph,
+including every snapshot and reservation. It uses the top level even when
+the default subvolume is read-only. It never changes a Btrfs superblock or
+publishes a new generation.
+
+Only free sectors in existing data and mixed groups are eligible. The plan
+excludes superblock stripes, includes all mirrors and limits RAID5/6 discard
+to whole free rows. A plan with more than 1,048,576 physical ranges fails
+before submission. The reported byte count includes replicas, parity and
+ranges that may already be sparse. It is not a measurement of host space
+released. The backing filesystem must support hole punching (Linux or
+macOS) or sparse file zeroing (Windows). Windows can mark the file sparse
+even if a subsequent operation fails.
+
+**Discard can destroy deleted data and older recovery points.** Do not use
+it on a forensic copy. An interrupted operation or host error can leave a
+partially discarded image set. This is not a secure erase, a raw device
+TRIM command or continuous discard at mount time.
+
 ## Restore and deduplicate files
 
 Use `--write clone SOURCE_ID SOURCE_PATH NEW_PATH` to restore one file from

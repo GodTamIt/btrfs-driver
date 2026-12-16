@@ -253,6 +253,22 @@ struct Image {
 }
 
 impl Image {
+    fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Lease::Image(image) = &*self.file {
+            return image.discard(offset, len);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            btrfs_block_device::discard_image(&self.file.0, offset, len)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (offset, len);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
     /// Keep path order for diagnostics. All members share a bounded pool.
     async fn open_all(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Result<Vec<Self>> {
         let pool = FilePool::new()?;

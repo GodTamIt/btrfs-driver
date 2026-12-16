@@ -15,6 +15,7 @@ Commands:
   check                  Check reachable metadata only, not a full filesystem check
   check --allocation     Check all metadata and references, not external payloads
   scrub                  Verify live metadata, checksummed data copies and parity
+  --write discard        Deallocate free data ranges in sparse host images
   --write repair-data    Repair verified data and parity sectors (8 MiB limit)
   --write repair-mirrors Finish verified interrupted superblock publication
   list                   List direct subvolume names and IDs read-only
@@ -45,6 +46,7 @@ enum Command<'a> {
     Scrub,
     RepairData,
     RepairMirrors,
+    Discard,
     Edit(Operation<'a>),
 }
 
@@ -399,6 +401,7 @@ async fn run(args: &[OsString]) -> Result<String> {
         ["check", "--allocation"] => Command::Allocation,
         ["scrub"] => Command::Scrub,
         ["--write", "repair-data"] => Command::RepairData,
+        ["--write", "discard"] => Command::Discard,
         ["--write", "repair-mirrors"] => Command::RepairMirrors,
         args => Command::Edit(Operation::parse(args)?),
     };
@@ -424,6 +427,10 @@ async fn run(args: &[OsString]) -> Result<String> {
             ))
         }
         Command::Scrub => scrub_report(Volume::scrub_paths(paths).await?),
+        Command::Discard => {
+            let bytes = Transaction::discard_images(paths).await?;
+            Ok(format!("physical bytes submitted for discard {bytes}\n"))
+        }
         Command::RepairData => {
             let count = Transaction::repair_data_images(paths).await?;
             Ok(format!("repaired physical sectors {count}\n"))

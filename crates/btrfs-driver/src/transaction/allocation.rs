@@ -238,6 +238,30 @@ impl Allocation {
         Ok(())
     }
 
+    /// Project only the verified reservation pool, never bitmap bits in
+    /// isolation. Keep this bounded even for highly fragmented striped data.
+    fn discard_plan(&self, storage: &Storage) -> Result<Vec<(crate::storage::Physical, u64)>> {
+        let mut ranges = Vec::new();
+        for (class, gap) in &self.available {
+            if class & AllocationType::DATA.bits() == 0 {
+                continue;
+            }
+            storage.free_stripes(gap.clone(), |at, len| {
+                if !at.offset.is_multiple_of(4096) || !len.is_multiple_of(4096) {
+                    return Err(Error::Unsupported);
+                }
+                if ranges.len() >= super::trees::MAX_ITEMS {
+                    return Err(Error::Unsupported);
+                }
+                ranges.try_reserve(1).map_err(|_| Error::Unsupported)?;
+                ranges.push((at, len));
+                Ok(())
+            })?;
+        }
+        ranges.sort_unstable();
+        Ok(ranges)
+    }
+
     /// Free logical bytes in existing data chunks, counting replicas only once.
     pub(super) fn free_data(&self) -> u64 {
         self.available
@@ -268,5 +292,44 @@ impl Allocation {
             }
         }
         Err(WriteError::NoSpace)
+    }
+}
+
+impl super::Transaction {
+    /// Punches sparse holes in the verified free data space of a complete
+    /// set of unmounted regular images. Returns physical bytes submitted,
+    /// including replicas and parity, not the space reclaimed by the host.
+    /// Does not publish a generation, shrink an image or change live data.
+    /// This can destroy deleted data and older recovery points.
+    ///
+    /// # Errors
+    /// Requires the same exclusive leases and validation as [`Self::open_images`].
+    /// Rejects unsupported layouts before submission. A host error or cancellation
+    /// after submission may leave some or all free ranges discarded. The worker
+    /// keeps all locks until it finishes. No raw device discard is attempted.
+    pub async fn discard_images(
+        paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
+    ) -> Result<u64> {
+        let options =
+            crate::OpenOptions::new().subvolume(btrfs_diskformat::constants::FS_TREE_OBJECTID);
+        let tx = options.open_transaction_images(paths).await?;
+        let ranges = tx
+            .catalog
+            .allocation
+            .discard_plan(&tx.base.data.store.storage)?;
+        let mut total = 0u64;
+        for (at, len) in &ranges {
+            total = total.checked_add(*len).ok_or(Error::Unsupported)?;
+            let device = tx.devices.get(&at.device).ok_or(Error::Corrupt)?;
+            if at
+                .offset
+                .checked_add(*len)
+                .is_none_or(|end| end > crate::ReadDevice::len_bytes(device))
+            {
+                return Err(Error::Corrupt.into());
+            }
+        }
+        crate::device::ExclusiveDevice::discard(tx.devices, ranges).await?;
+        Ok(total)
     }
 }

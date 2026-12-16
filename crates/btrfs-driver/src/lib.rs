@@ -71,6 +71,8 @@ pub enum DeviceOperation {
     Open(usize),
     /// Reading at a requested physical byte offset within a member.
     Read(u64),
+    /// Deallocating verified free image ranges or flushing their metadata.
+    Discard,
 }
 
 /// An error returned by a device or filesystem operation.
@@ -138,6 +140,7 @@ impl core::fmt::Display for Error {
                 match operation {
                     DeviceOperation::Open(index) => write!(f, "open member {index}: ")?,
                     DeviceOperation::Read(offset) => write!(f, "read at physical byte {offset}: ")?,
+                    DeviceOperation::Discard => f.write_str("discard image space: ")?,
                 }
                 return match code {
                     Some(code) => std::io::Error::from_raw_os_error(*code).fmt(f),
