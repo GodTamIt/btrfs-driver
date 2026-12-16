@@ -1,0 +1,199 @@
+//! Extent-tree-v2 partitions three global indexes by block group. The key
+//! offset of a global root is its selector, not a snapshot transaction.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use btrfs_diskformat::{
+    BlockGroupItem, CompatRoFlags, IncompatFlags, KeyType, RootItem, SuperBlock,
+    constants::{
+        BLOCK_GROUP_TREE_OBJECTID, CSUM_TREE_OBJECTID, EXTENT_TREE_OBJECTID,
+        FREE_SPACE_TREE_OBJECTID,
+    },
+};
+use zerocopy::FromBytes;
+
+use super::{Expected, Store, Tree};
+use crate::{Error, Result, storage::Logical};
+
+/// Extension of the diskformat superblock view. In the experimental v2
+/// format the first reserved little-endian word holds num_global_roots.
+pub(crate) trait GlobalRoots {
+    /// `None` denotes the original single-index format, not v2 selector zero.
+    fn global_roots(&self) -> Option<u64>;
+}
+
+impl GlobalRoots for SuperBlock {
+    fn global_roots(&self) -> Option<u64> {
+        (self.incompat_flags.get() & IncompatFlags::EXTENT_TREE_V2.bits() != 0)
+            .then(|| self._reserved[0].get())
+    }
+}
+
+/// Adjacent groups can share a checksum item only with the same selector.
+struct Region {
+    end: u64,
+    selector: usize,
+}
+
+/// Global roots and the block-group selector map for one generation.
+pub(super) struct Global {
+    extents: Vec<Tree>,
+    checksums: Vec<Tree>,
+    regions: BTreeMap<Logical, Region>,
+}
+
+impl Global {
+    /// Validate the complete set of root descriptors, even unused siblings.
+    /// The selected trees still verify every block on demand.
+    pub(super) async fn load(store: &Store, sb: &SuperBlock, count: u64) -> Result<Self> {
+        if count == 0 {
+            return Err(Error::Corrupt);
+        }
+        if count > 4096 {
+            return Err(Error::Unsupported);
+        }
+        let required = CompatRoFlags::BLOCK_GROUP_TREE | CompatRoFlags::FREE_SPACE_TREE;
+        if sb.compat_ro_flags.get() & required.bits() != required.bits() {
+            return Err(Error::Unsupported);
+        }
+        let mut seen = BTreeSet::new();
+        let mut indexes = async |owner: u64, count: u64| {
+            let mut trees = Vec::with_capacity(count as usize);
+            let key = |id| (owner, KeyType::RootItem as u8, id);
+            store
+                .roots
+                .range(store, key(0)..=key(u64::MAX), |key, bytes| {
+                    let item = RootItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+                    if key.offset.get() != trees.len() as u64
+                        || key.offset.get() >= count
+                        || item.generation.get() > sb.generation.get()
+                        || item.level > 7
+                        || item.refs.get() != 1
+                        || item.parent_uuid != [0; 16]
+                        || !seen.insert(item.bytenr.get())
+                        || item.bytenr.get() == 0
+                        || !item.bytenr.get().is_multiple_of(store.sector)
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    trees.push(Tree(Expected::root(
+                        owner,
+                        item.bytenr.get(),
+                        item.generation.get(),
+                        item.level,
+                    )));
+                    Ok(())
+                })
+                .await?;
+            if trees.len() as u64 != count {
+                return Err(Error::Corrupt);
+            }
+            Ok::<_, Error>(trees)
+        };
+        let extents = indexes(EXTENT_TREE_OBJECTID, count).await?;
+        let checksums = indexes(CSUM_TREE_OBJECTID, count).await?;
+        indexes(FREE_SPACE_TREE_OBJECTID, count).await?;
+        let groups = indexes(BLOCK_GROUP_TREE_OBJECTID, 1)
+            .await?
+            .pop()
+            .ok_or(Error::Corrupt)?;
+        let mut regions = BTreeMap::<Logical, Region>::new();
+        let mut usage = 0u64;
+        let mut chunks = store.storage.groups();
+        groups
+            .range(
+                store,
+                (0, 0, 0)..=(u64::MAX, u8::MAX, u64::MAX),
+                |key, bytes| {
+                    let (start, len, flags) = chunks.next().ok_or(Error::Corrupt)?;
+                    let group =
+                        BlockGroupItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+                    if super::order(key) != (start.0, KeyType::BlockGroupItem as u8, len)
+                        || group.flags.get() != flags
+                        || group.used.get() > len
+                        || group.chunk_objectid.get() >= count
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    usage = usage.checked_add(group.used.get()).ok_or(Error::Corrupt)?;
+                    let selector = group.chunk_objectid.get() as usize;
+                    let end = start.0 + len;
+                    if let Some(mut prior) = regions.last_entry()
+                        && prior.get().selector == selector
+                        && prior.get().end == start.0
+                    {
+                        prior.get_mut().end = end;
+                    } else {
+                        regions.insert(start, Region { end, selector });
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+        if chunks.next().is_some() || usage != sb.bytes_used.get() {
+            return Err(Error::Corrupt);
+        }
+        Ok(Self {
+            extents,
+            checksums,
+            regions,
+        })
+    }
+
+    fn region(&self, at: Logical) -> Result<(&Logical, &Region)> {
+        self.regions
+            .range(..=at)
+            .next_back()
+            .filter(|(_, region)| at.0 < region.end)
+            .ok_or(Error::Corrupt)
+    }
+
+    /// Resolve the only index allowed to prove a metadata backreference.
+    pub(super) fn extent(&self, at: Logical) -> Result<&Tree> {
+        Ok(&self.extents[self.region(at)?.1.selector])
+    }
+}
+
+impl Store {
+    /// Exact v2 checksum index and its exclusive routing bounds, or `None`
+    /// for the original format. A predecessor from another region is invalid.
+    pub(crate) fn checksum_region(
+        &self,
+        at: Logical,
+    ) -> Result<Option<(&Tree, std::ops::Range<u64>)>> {
+        let Some(global) = &self.global else {
+            return Ok(None);
+        };
+        let (&start, region) = global.region(at)?;
+        Ok(Some((
+            &global.checksums[region.selector],
+            start.0..region.end,
+        )))
+    }
+
+    /// In v1 the field names the first chunk object. In v2 it selects a
+    /// global index and must agree with the independently verified map.
+    pub(crate) fn group_owner(&self, start: Logical) -> Result<u64> {
+        match &self.global {
+            Some(global) => Ok(global.region(start)?.1.selector as u64),
+            None => Ok(btrfs_diskformat::constants::FIRST_CHUNK_TREE_OBJECTID),
+        }
+    }
+
+    /// Number of global indexes per kind on an extent-tree-v2 filesystem.
+    pub(crate) fn global_root_count(&self) -> Option<usize> {
+        self.global.as_ref().map(|global| global.checksums.len())
+    }
+
+    /// The legacy reader uses a single tree. Its v2 counterpart always
+    /// selects the actual sibling by logical address at the point of use.
+    pub(crate) async fn checksum_tree(&self) -> Result<Tree> {
+        if let Some(global) = &self.global {
+            return Ok(global.checksums[0].clone());
+        }
+        self.roots
+            .resolve(self, CSUM_TREE_OBJECTID)
+            .await
+            .map(|(tree, _)| tree)
+    }
+}

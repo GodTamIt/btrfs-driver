@@ -134,7 +134,13 @@ impl Reader<'_> {
 
     /// Checks both neighbors so a batch and a single-sector read cannot use
     /// different checksums for the same logical address across a leaf boundary.
-    async fn check_run(&self, base: u64, bytes: usize) -> Result<()> {
+    async fn check_run(
+        &self,
+        tree: &Tree,
+        bounds: std::ops::Range<u64>,
+        base: u64,
+        bytes: usize,
+    ) -> Result<()> {
         let key = |offset| (EXTENT_CSUM_OBJECTID, KeyType::ExtentCsum as u8, offset);
         let end = |start: u64, len: usize| {
             let width = self.store.checksum.width();
@@ -146,20 +152,22 @@ impl Reader<'_> {
                 .ok_or(Error::Corrupt)
         };
         let limit = end(base, bytes)?;
+        if base < bounds.start || limit > bounds.end {
+            return Err(Error::Corrupt);
+        }
         if base != 0
             && let Some(((owner, kind, start), previous)) =
-                self.checksums.floor(&self.store, key(base - 1)).await?
+                tree.floor(&self.store, key(base - 1)).await?
             && owner == EXTENT_CSUM_OBJECTID
             && kind == KeyType::ExtentCsum as u8
             && end(start, previous.len())? > base
         {
             return Err(Error::Corrupt);
         }
-        self.checksums
-            .range(&self.store, key(base + 1)..=key(limit - 1), |_, _| {
-                Err(Error::Corrupt)
-            })
-            .await
+        tree.range(&self.store, key(base + 1)..=key(limit - 1), |_, _| {
+            Err(Error::Corrupt)
+        })
+        .await
     }
 
     /// Pins a verified checksum run and locates its first requested digest.
@@ -175,15 +183,16 @@ impl Reader<'_> {
             }
         }
         let key = (EXTENT_CSUM_OBJECTID, KeyType::ExtentCsum as u8, start.0);
-        let ((owner, kind, base), sums) = self
-            .checksums
-            .floor(&self.store, key)
-            .await?
-            .ok_or(Error::Corrupt)?;
+        let (tree, bounds) = self
+            .store
+            .checksum_region(start)?
+            .unwrap_or((&self.checksums, 0..u64::MAX));
+        let ((owner, kind, base), sums) =
+            tree.floor(&self.store, key).await?.ok_or(Error::Corrupt)?;
         if owner != key.0 || kind != key.1 {
             return Err(Error::Corrupt);
         }
-        self.check_run(base, sums.len()).await?;
+        self.check_run(tree, bounds, base, sums.len()).await?;
         let index =
             usize::try_from((start.0 - base) / self.store.sector).map_err(|_| Error::Corrupt)?;
         if index >= sums.len() / width {

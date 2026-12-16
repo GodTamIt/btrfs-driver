@@ -55,6 +55,8 @@ impl Members {
                 || sb.stripesize != common.stripesize
                 || { sb.csum_type } != { common.csum_type }
                 || sb.incompat_flags != common.incompat_flags
+                || crate::tree::GlobalRoots::global_roots(&sb)
+                    != crate::tree::GlobalRoots::global_roots(common)
                 || sb.compat_ro_flags != common.compat_ro_flags
                 || sb.sys_chunk_array_size != common.sys_chunk_array_size
                 || sb.sys_chunk_array != common.sys_chunk_array

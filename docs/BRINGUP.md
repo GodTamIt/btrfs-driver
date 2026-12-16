@@ -41,6 +41,22 @@ edits and repair never bypass a pending log.
   follows the superblock's default-subvolume flag. Explicit ID 5 selects the
   top-level tree. Tree levels range from 0 through 7.
 
+## Extent tree v2
+
+The experimental `EXTENT_TREE_V2` reader accepts 1 to 4,096 global roots
+per index, with separate block group and free space trees. Each global ID
+must have an extent, checksum and free space root. The group map must agree
+with the verified chunks and total usage. The group selector determines
+which checksum tree supplies a data digest and which extent tree can prove a
+deleted-source metadata reference. No lookup retries another selector. A
+checksum run can span adjacent groups only when the selector is unchanged.
+`Volume::global_root_count()` reports the declared count for this format.
+
+To test on disposable images, place a build of btrfs-progs 7.3 configured
+with `--enable-experimental` first on `PATH` and run
+`cargo test --locked -p btrfs-driver --test global_roots -- --ignored`.
+The ordinary tools can reject these images. This is not a kernel mount test.
+
 ## Reading files
 
 Directory lookup compares one component at a time as raw bytes. The host

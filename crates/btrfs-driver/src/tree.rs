@@ -1,3 +1,4 @@
+mod global;
 use std::{
     collections::{BTreeMap, HashMap},
     marker::PhantomData,
@@ -13,6 +14,7 @@ use btrfs_diskformat::{
         LAST_FREE_OBJECTID, ROOT_TREE_OBJECTID, UUID_TREE_OBJECTID,
     },
 };
+pub(crate) use global::GlobalRoots;
 use moka::future::Cache;
 use zerocopy::{FromBytes, TryFromBytes};
 
@@ -321,6 +323,7 @@ pub(crate) struct Store {
     pub(crate) sector: u64,
     metadata_uuid: [u8; 16],
     roots: Tree,
+    global: Option<Box<global::Global>>,
     /// Size of each complete leaf or internal node, in bytes.
     pub(crate) node_size: u32,
     cache: Option<Blocks>,
@@ -351,6 +354,7 @@ impl Store {
             sector: sb.sectorsize.get().into(),
             metadata_uuid: crate::superblock::metadata_uuid(sb),
             roots: Tree::roots(sb),
+            global: None,
             node_size,
             proofs: OnceLock::new(),
             previous: None,
@@ -470,6 +474,11 @@ impl Store {
             return Err(Error::Corrupt);
         }
         store.storage.install(chunks)?;
+        if let Some(count) = sb.global_roots() {
+            store.global = Some(Box::new(
+                Box::pin(global::Global::load(&store, sb, count)).await?,
+            ));
+        }
         Ok(store)
     }
 
@@ -498,6 +507,7 @@ impl Store {
             sector: self.sector,
             metadata_uuid: uuid,
             roots: Tree::roots(sb),
+            global: None,
             node_size: node,
             inodes: crate::namespace::Inodes::new(capacity),
             cache: Some(
@@ -585,6 +595,7 @@ impl Store {
             sector: self.sector,
             metadata_uuid: self.metadata_uuid,
             roots: self.roots.clone(),
+            global: None,
             node_size: self.node_size,
             cache: None,
             inodes: crate::namespace::Inodes::new(0),
@@ -671,7 +682,11 @@ impl Store {
             parent,
             ..
         } = reference;
-        let extents = Tree(self.roots.root_item(self, EXTENT_TREE_OBJECTID).await?.0);
+        let extents = if let Some(global) = &self.global {
+            global.extent(expected.addr)?.clone()
+        } else {
+            Tree(self.roots.root_item(self, EXTENT_TREE_OBJECTID).await?.0)
+        };
         let key = (
             expected.addr.0,
             KeyType::MetadataItem as u8,

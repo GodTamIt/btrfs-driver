@@ -3,10 +3,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use btrfs_diskformat::{
-    IncompatFlags, KeyType,
-    constants::{CSUM_TREE_OBJECTID, FS_TREE_OBJECTID},
-};
+use btrfs_diskformat::{IncompatFlags, KeyType, constants::FS_TREE_OBJECTID};
 use moka::future::Cache;
 
 use crate::{
@@ -362,16 +359,13 @@ impl OpenOptions {
         {
             return Err(Error::Corrupt);
         }
-        let (checksums, _) = roots
-            .resolve(&store, CSUM_TREE_OBJECTID)
-            .await
-            .map_err(|e| {
-                if e == Error::NotFound {
-                    Error::Corrupt
-                } else {
-                    e
-                }
-            })?;
+        let checksums = store.checksum_tree().await.map_err(|e| {
+            if e == Error::NotFound {
+                Error::Corrupt
+            } else {
+                e
+            }
+        })?;
         let end = sb
             .label
             .iter()
@@ -535,6 +529,12 @@ impl Volume {
         self.data.store.storage.recovered_reads()
     }
 
+    /// Returns the number of global roots per index in the experimental
+    /// extent-tree-v2 format, or `None` for the original format.
+    pub fn global_root_count(&self) -> Option<usize> {
+        self.data.store.global_root_count()
+    }
+
     /// Returns total formatted member capacity in bytes, including redundancy and metadata.
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
@@ -558,9 +558,7 @@ impl Volume {
     async fn free_in_groups(&self) -> Result<u64> {
         use btrfs_diskformat::{
             AllocationType, BlockGroupItem,
-            constants::{
-                BLOCK_GROUP_TREE_OBJECTID, EXTENT_TREE_OBJECTID, FIRST_CHUNK_TREE_OBJECTID,
-            },
+            constants::{BLOCK_GROUP_TREE_OBJECTID, EXTENT_TREE_OBJECTID},
         };
         use zerocopy::FromBytes;
         let store = &self.data.store;
@@ -577,7 +575,7 @@ impl Volume {
             let bytes = groups.get(store, key).await?.ok_or(Error::Corrupt)?;
             let group = BlockGroupItem::read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
             if group.flags.get() != flags
-                || group.chunk_objectid.get() != FIRST_CHUNK_TREE_OBJECTID
+                || group.chunk_objectid.get() != store.group_owner(start)?
                 || group.used.get() > len
             {
                 return Err(Error::Corrupt);

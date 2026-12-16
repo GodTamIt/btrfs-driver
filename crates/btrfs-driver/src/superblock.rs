@@ -199,6 +199,7 @@ pub(super) async fn committed(device: &dyn ReadDevice) -> Result<Selected> {
         | IncompatFlags::NO_HOLES
         | IncompatFlags::METADATA_UUID
         | IncompatFlags::SIMPLE_QUOTA
+        | IncompatFlags::EXTENT_TREE_V2
         | IncompatFlags::RAID1C34
         | IncompatFlags::RAID56;
     let unsupported = sb.incompat_flags.get() & !supported.bits();
