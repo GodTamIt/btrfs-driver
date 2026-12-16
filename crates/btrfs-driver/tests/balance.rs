@@ -83,6 +83,98 @@ async fn formatted_resize_preserves_the_host_length_and_recovers_a_stale_mirror(
 }
 
 #[tokio::test]
+async fn shrink_moves_metadata_and_replays_the_same_offsets_after_interruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shrink.img");
+    let disk = File::create_new(&path).unwrap();
+    disk.set_len(512 << 20).unwrap();
+    assert!(
+        Command::new("mkfs.btrfs")
+            .args(["-q", "-m", "dup", "-d", "single"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let file = tx
+        .create_file(tx.base().root(), b"live", 1, 2, 0o600)
+        .await
+        .unwrap();
+    tx.write(file, 0, &vec![0x6a; 65536]).await.unwrap();
+    tx.commit().await.unwrap();
+    OpenOptions::new()
+        .balance_group_images([&path], GroupKind::Metadata, 0, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let stale = header(&disk, 1);
+    let generation = Transaction::resize_images([&path], 1, 144 << 20)
+        .await
+        .unwrap();
+    disk.write_all_at(&stale, SUPERBLOCK_ADDRS[1]).unwrap();
+    assert_eq!(
+        Transaction::repair_images([&path]).await.unwrap(),
+        generation
+    );
+    disk.set_len(144 << 20).unwrap();
+    check(&path);
+    assert!(Volume::scrub_image(&path).await.unwrap().is_clean());
+}
+
+#[tokio::test]
+async fn repack_into_blank_image_preserves_source_and_written_and_reserved_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.img");
+    let disk = File::create_new(&path).unwrap();
+    disk.set_len(512 << 20).unwrap();
+    assert!(
+        Command::new("mkfs.btrfs")
+            .args(["-q", "-m", "dup", "-d", "single"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let file = tx
+        .create_file(tx.base().root(), b"live", 1, 2, 0o600)
+        .await
+        .unwrap();
+    tx.preallocate(file, 0, 10 << 20, false).await.unwrap();
+    tx.write(file, 9 << 20, &vec![0x6a; 65536]).await.unwrap();
+    tx.commit().await.unwrap();
+    let before = header(&disk, 0);
+    let target = dir.path().join("smaller.img");
+    let blank = File::create_new(&target).unwrap();
+    blank.set_len(80 << 20).unwrap();
+    assert_eq!(
+        Transaction::resize_into_images([&path], 1, &target).await,
+        Err(WriteError::NoSpace)
+    );
+    assert_eq!(header(&blank, 0), [0; 4096]);
+    blank.set_len(160 << 20).unwrap();
+    Transaction::resize_into_images([&path], 1, &target)
+        .await
+        .unwrap();
+    assert_eq!(header(&disk, 0), before);
+    check(&path);
+    check(&target);
+    let volume = Volume::open_image(&target).await.unwrap();
+    assert_eq!(volume.total_bytes(), 160 << 20);
+    let file = volume.lookup(volume.root(), b"live").await.unwrap();
+    assert_eq!(
+        volume.read_bytes(file, 9 << 20, 65536).await.unwrap(),
+        vec![0x6a; 65536]
+    );
+    assert_eq!(
+        volume.read_bytes(file, 0, 65536).await.unwrap(),
+        vec![0; 65536]
+    );
+    assert_eq!(volume.metadata(file).await.unwrap().allocated, 10 << 20);
+}
+
+#[tokio::test]
 async fn growth_reuses_the_physical_hole_left_by_an_interior_group() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("holes.img");

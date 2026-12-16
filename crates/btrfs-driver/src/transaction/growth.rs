@@ -40,6 +40,7 @@ impl Index {
         store: &Store,
         sb: &SuperBlock,
         class: AllocationType,
+        template_only: bool,
     ) -> Result<(Logical, u64)> {
         // The replacement map includes reservations made by earlier appends.
         if self.relocation.is_some() {
@@ -50,7 +51,7 @@ impl Index {
         let store = previous.as_deref().unwrap_or(store);
         let placement = store
             .storage
-            .placement(class)
+            .placement(class, template_only)
             .map_err(|error| match error {
                 Error::Unsupported => WriteError::Unsupported,
                 other => other.into(),
@@ -133,58 +134,6 @@ impl Index {
         Ok((Logical(start), len))
     }
 
-    /// Adjust only the formatted length, never the host file or the device extents.
-    fn resize(
-        &mut self,
-        store: &Store,
-        sb: &mut SuperBlock,
-        id: DeviceId,
-        size: u64,
-    ) -> Result<()> {
-        let old = store.storage.members.item(id)?.total_bytes.get();
-        if size == old || !size.is_multiple_of(store.sector) {
-            return Err(WriteError::InvalidInput);
-        }
-        for (start, _, _) in store.storage.groups() {
-            let (stripes, span) = store.storage.stripes(start)?;
-            if stripes
-                .iter()
-                .any(|s| s.device == id && s.offset + span > size)
-            {
-                return Err(WriteError::NoSpace);
-            }
-        }
-        let key = (DEV_ITEMS_OBJECTID, KeyType::DevItem as u8, id.0);
-        let item = DevItem::mut_from_bytes(self.chunks.get_mut(&key).ok_or(Error::Corrupt)?)
-            .map_err(|_| Error::Corrupt)?;
-        item.total_bytes = size.into();
-        sb.total_bytes = sb
-            .total_bytes
-            .get()
-            .checked_sub(old)
-            .and_then(|n| n.checked_add(size))
-            .ok_or(WriteError::InvalidInput)?
-            .into();
-        let usage = store
-            .storage
-            .members
-            .items()
-            .map(|(id, item)| (id, item.bytes_used.get()))
-            .collect();
-        let next = store.remapped(
-            sb,
-            &usage,
-            crate::tree::ChunkChange::Resize(id, size),
-            self.chunks
-                .iter()
-                .map(|(&order, bytes)| (super::trees::key(order), bytes.as_slice())),
-        )?;
-        verify_devices(&next, &self.devices)?;
-        self.replacement = Some(Box::new(next));
-        self.relocation = Some(Vec::new());
-        Ok(())
-    }
-
     /// The newest mapping identifies the group class, not the permitted
     /// placement. Recompute all addresses and usage from the old generation.
     pub(super) fn verify_change(
@@ -193,7 +142,6 @@ impl Index {
         predicted: &mut [u8],
         new: &Index,
     ) -> Result<Option<(Logical, u64)>> {
-        use std::ops::Bound::{Excluded, Unbounded};
         let sb = SuperBlock::try_mut_from_bytes(predicted).map_err(|_| Error::Corrupt)?;
         if self.chunks.len() == new.chunks.len() {
             let resized = store.storage.members.items().find_map(|(id, item)| {
@@ -202,7 +150,7 @@ impl Index {
                 (item.total_bytes != record.total_bytes).then_some((id, record.total_bytes.get()))
             });
             if let Some((id, size)) = resized {
-                self.resize(store, sb, id, size)?;
+                self.resize(store, sb, id, size, None)?;
             } else {
                 let (&(_, _, start), bytes) = new
                     .chunks
@@ -233,6 +181,32 @@ impl Index {
             }
             return Ok(Some((Logical(start), len)));
         }
+        // Older writers always reused the template's devices. Accept only
+        // a complete replay of one policy, never a mixture chosen per chunk.
+        let mut trial = Self {
+            chunks: self.chunks.clone(),
+            devices: self.devices.clone(),
+            blocks: Vec::new(),
+            replacement: None,
+            relocation: None,
+        };
+        if trial.verify_growth(store, sb, new, false).is_ok() {
+            trial.blocks = std::mem::take(&mut self.blocks);
+            *self = trial;
+        } else {
+            self.verify_growth(store, sb, new, true)?;
+        }
+        Ok(None)
+    }
+
+    fn verify_growth(
+        &mut self,
+        store: &Store,
+        sb: &SuperBlock,
+        new: &Index,
+        template_only: bool,
+    ) -> Result<()> {
+        use std::ops::Bound::{Excluded, Unbounded};
         let (&last, _) = self.chunks.last_key_value().ok_or(Error::Corrupt)?;
         let mut metadata = false;
         for (&(owner, kind, offset), bytes) in new.chunks.range((Excluded(last), Unbounded)) {
@@ -250,7 +224,7 @@ impl Index {
                 metadata = true;
                 AllocationType::METADATA
             };
-            let (start, _) = self.append(store, sb, class)?;
+            let (start, _) = self.append(store, sb, class, template_only)?;
             if start.0 != offset {
                 return Err(Error::Corrupt.into());
             }
@@ -258,7 +232,7 @@ impl Index {
         if self.replacement.is_none() || self.chunks != new.chunks || self.devices != new.devices {
             return Err(Error::Corrupt.into());
         }
-        Ok(None)
+        Ok(())
     }
 
     pub(super) fn grow(
@@ -269,57 +243,11 @@ impl Index {
         class: AllocationType,
     ) -> Result<()> {
         let sb = SuperBlock::try_read_from_bytes(primary).map_err(|_| Error::Corrupt)?;
-        let (start, len) = self.append(store, &sb, class)?;
+        let (start, len) = self.append(store, &sb, class, false)?;
         let next = self.replacement.as_deref().ok_or(Error::Corrupt)?;
         // Preserve the reservation cursors of earlier writes in this plan.
         let free = Records::from([((start.0, KeyType::FreeSpaceExtent as u8, len), Vec::new())]);
         allocation.initialize(&next.storage, &free)
-    }
-}
-
-impl super::Transaction {
-    /// Changes the formatted capacity of one member and returns the committed generation.
-    ///
-    /// Supply all images. `device` is the on-disk ID, not the path position.
-    /// Extend the backing image before growing and truncate it only after a
-    /// successful shrink. The driver does not change the length of the file.
-    ///
-    /// # Examples
-    /// Grow a member of a disposable array after extending its image to 2 GiB:
-    ///
-    /// ```no_run
-    /// # async fn grow() -> Result<(), btrfs_driver::WriteError> {
-    /// let generation = btrfs_driver::Transaction::resize_images(
-    ///     ["copy-a.img", "copy-b.img"], 2, 2 << 30,
-    /// ).await?;
-    /// println!("generation {generation}");
-    /// # Ok(()) }
-    /// ```
-    ///
-    /// # Errors
-    /// Rejects unaligned lengths, changes to the set of superblock locations,
-    /// and shrinking across a device extent. See [`Self::open_images`] and
-    /// [`Self::commit`] for lease and publication errors.
-    pub async fn resize_images(
-        paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
-        device: u64,
-        bytes: u64,
-    ) -> Result<u64> {
-        let mut tx = crate::OpenOptions::new()
-            .subvolume(FS_TREE_OBJECTID)
-            .open_transaction_images(paths)
-            .await?;
-        let store = &tx.base.data.store;
-        let id = DeviceId(device);
-        if store.storage.members.item(id)?.total_bytes.get() == bytes {
-            return Ok(tx.catalog.generation());
-        }
-        tx.catalog.check_physical_edit()?;
-        let sb =
-            SuperBlock::try_mut_from_bytes(&mut tx.catalog.primary).map_err(|_| Error::Corrupt)?;
-        tx.catalog.physical.resize(store, sb, id, bytes)?;
-        tx.catalog.dirty = true;
-        tx.commit().await
     }
 }
 

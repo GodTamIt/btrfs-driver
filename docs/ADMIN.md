@@ -39,7 +39,7 @@ operation.
 | [`set-read-only`, `set-writable`](#subvolumes-and-snapshots) | Yes | Change a tree's read-only flag. |
 | [`delete`](#subvolumes-and-snapshots) | Yes | Delete a subvolume and all its files. |
 | [`add-device`](#add-a-device) | Yes | Add an all-zero image to a complete set. |
-| [`resize`](#resize-a-device) | Yes | Change the formatted capacity of a member. |
+| [`resize`, `resize-into`](#resize-a-device) | Yes | Change formatted capacity or migrate an intact member to a blank image. |
 | [`balance`](#balance-data-groups) | Yes | Free one data block group or [move a group to fresh stripes](#move-or-convert-a-group). |
 | [`convert`](#move-or-convert-a-group) | Yes | Change the profile of one group. |
 | [`discard`](#discard-free-image-space) | Yes | Return free image space to the host. |
@@ -300,11 +300,35 @@ target/debug/btrfs-admin --write resize 1 1073741824 -- copy-a.img copy-b.img
 
 `Transaction::resize_images` changes the Btrfs capacity, not the backing file.
 Extend the file first to grow. To shrink, reduce the formatted size first and
-truncate the file only after success. The new size must be sector-aligned,
-cover all allocated stripes, fit the file and preserve the number of superblock
-copies. The driver won't move a stripe to make a shrink fit. Resize and
-physical relocation reject pending orphan cleanup. If a previous mount left
-open files unlinked, commit an ordinary edit to reap them first.
+truncate the file only after success. The new size must fit the file, be
+sector-aligned and preserve the number of superblock copies. The driver moves
+stripes beyond the new end into unused gaps, including on spare members
+when the profile allows it. No old stripe is reused in the same commit.
+
+To move an intact member to a smaller image, supply an existing all-zero
+file of the desired size. For example, to migrate device 2:
+
+```sh
+target/debug/btrfs-admin --write resize-into 2 smaller.img -- copy-a.img copy-b.img
+target/debug/btrfs-admin scrub -- copy-a.img smaller.img
+```
+
+`Transaction::resize_into_images` reads the complete target to check it,
+copies allocated stripes and verifies the new set. The copy can include
+deleted bytes inside a stripe. Keep it as private as the original.
+
+- **Single image:** the driver repacks the stripes on the new image without
+  changing the source. The new image must hold at least two superblocks.
+- **Array:** the driver first commits an in-place resize on the original set,
+  then copies the resized member. If copying fails, the original set can
+  already have the new size. Keep it together and check it before retrying.
+- **After migration:** use the destination **instead of** the original member.
+  They share an ID and UUID. Never expose both to a device scan.
+
+Both operations need space for whole stripes, not just live file bytes.
+If a shrink runs out of space, try [balance](#balance-data-groups) first.
+Resize and physical relocation reject pending orphan cleanup. If a previous
+mount left open files unlinked, commit an ordinary edit to reap them first.
 
 ## Balance data groups
 

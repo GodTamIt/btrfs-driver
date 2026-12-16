@@ -35,9 +35,7 @@ pub(crate) enum ChunkChange {
     Append(Logical),
     /// Drop one group without changing any surviving selector.
     Release(Logical, u64),
-    /// A member capacity change leaves all logical addresses in place.
-    Resize(crate::members::DeviceId, u64),
-    /// Replace the physical stripes of one existing group.
+    /// Change only physical stripes or membership, preserving logical groups.
     Restripe,
 }
 
@@ -168,7 +166,7 @@ impl Global {
         let mut next = Box::new(self.clone());
         let template = match change {
             ChunkChange::Append(template) => template,
-            ChunkChange::Resize(..) | ChunkChange::Restripe => return Ok(next),
+            ChunkChange::Restripe => return Ok(next),
             ChunkChange::Release(start, len) => {
                 let (&first, region) = self.region(start)?;
                 let end = start.0.checked_add(len).ok_or(Error::Corrupt)?;

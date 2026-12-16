@@ -609,6 +609,13 @@ re-encodes live data and allocated metadata, and rebuilds the chunk tree.
 Moving SYSTEM space also replaces the packed bootstrap array. Recovery derives
 all destinations again from the previous map.
 
+A shrink preserves the stripe order and moves only displaced lanes. The
+planner reserves disjoint gaps largest stripe first. After planning, the
+writer streams each old span into its new location, reads it back, then
+writes the new tree blocks and publishes the roots. The old generation stays
+readable throughout the move. For a single image, `resize-into` can repack
+all stripes independently on the blank target.
+
 ### Planning
 
 The device pool runs placement, compression and block encoding off the

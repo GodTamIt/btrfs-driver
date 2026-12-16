@@ -18,6 +18,7 @@ mod quotas;
 mod receive;
 mod reflink;
 mod replay;
+mod resize;
 mod restripe;
 mod scrub;
 mod shared;
@@ -1150,7 +1151,7 @@ impl Transaction {
     /// publication or its flush returns [`WriteError::Indeterminate`]. Reopen the image
     /// after this error or a cancelled commit; do not assume rollback.
     pub async fn commit(self) -> Result<u64> {
-        self.commit_with(Default::default(), false)
+        self.commit_with(Default::default(), false, Vec::new())
             .await
             .map(|result| result.generation)
     }
@@ -1158,10 +1159,15 @@ impl Transaction {
     /// Transfer new blocks and optional device timings only after all barriers succeed.
     pub(crate) async fn commit_mounted(self, measure: bool) -> Result<Published> {
         let written = self.base.data.store.publication_cache();
-        self.commit_with(written, measure).await
+        self.commit_with(written, measure, Vec::new()).await
     }
 
-    async fn commit_with(self, written: crate::tree::Written, measure: bool) -> Result<Published> {
+    async fn commit_with(
+        self,
+        written: crate::tree::Written,
+        measure: bool,
+        copies: Vec<resize::Copy>,
+    ) -> Result<Published> {
         use std::time::Instant;
         if !self.is_dirty() {
             return Ok(Published {
@@ -1189,6 +1195,10 @@ impl Transaction {
             })
             .await??;
         plan.finish_partial(&base.data.store).await?;
+        for copy in copies {
+            copy.transfer(&base.data.store.storage.members, &self.devices)
+                .await?;
+        }
         drop(base);
         let timing = timing.map(|(bytes, start)| (bytes, start.elapsed()));
         let next = plan.next.take();

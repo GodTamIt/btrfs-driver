@@ -21,6 +21,7 @@ Commands:
   --write replay         Replay a supported fsync log on one image
   --write add-device NEW_IMAGE
   --write resize DEVID BYTES
+  --write resize-into DEVID NEW_IMAGE
                          Resize the formatted member within its backing image
   --write balance CLASS [--from BYTE] [--budget-mib N]
                          Move one data, metadata, system or mixed group to fresh stripes
@@ -65,6 +66,7 @@ enum Command<'a> {
     RepairMirrors,
     Replay,
     AddDevice(&'a Path),
+    ResizeInto(u64, &'a Path),
     Resize {
         device: u64,
         bytes: u64,
@@ -528,6 +530,9 @@ fn run(args: &[OsString]) -> Result<String> {
         ["--write", "discard"] => Command::Discard,
         ["--write", "replay"] if paths.len() == 1 => Command::Replay,
         ["--write", "add-device", image] => Command::AddDevice(Path::new(image)),
+        ["--write", "resize-into", device, image] => {
+            Command::ResizeInto(device.parse()?, Path::new(image))
+        }
         ["--write", "resize", device, bytes] => Command::Resize {
             device: device.parse()?,
             bytes: bytes.parse()?,
@@ -592,6 +597,12 @@ fn run(args: &[OsString]) -> Result<String> {
                 mount.add_image(image).await
             })?;
             Ok(format!("added device {id}\n"))
+        }
+        Command::ResizeInto(device, image) => {
+            check_image(image)?;
+            let generation =
+                execute(async || Transaction::resize_into_images(paths, device, image).await)?;
+            Ok(format!("generation {generation}\n"))
         }
         Command::Resize { device, bytes } => {
             let generation =

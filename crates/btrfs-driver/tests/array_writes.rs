@@ -165,34 +165,79 @@ async fn add_image_keeps_live_handles_and_places_growth_on_the_new_member() {
 }
 
 #[tokio::test]
-async fn interrupted_addition_recovers_only_after_all_new_member_copies() {
+async fn interrupted_addition_retains_the_new_lease_and_recovers_from_its_mirrors() {
     let dir = tempfile::tempdir().unwrap();
     let mut paths = format(dir.path(), "raid1", 2);
     let before = mirrors(&paths);
-    let mount = Mount::open_paths(&paths).await.unwrap();
+    let mount = traced(&paths, Event::Write(1, 65536), &Default::default()).await;
     let image = dir.path().join("third");
-    File::create_new(&image)
-        .unwrap()
-        .set_len(128 << 20)
-        .unwrap();
-    assert_eq!(mount.add_image(&image).await.unwrap(), 3);
+    let file = File::create_new(&image).unwrap();
+    file.set_len(128 << 20).unwrap();
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let lease = Arc::downgrade(&trace);
+    let added = Traced {
+        file,
+        number: 3,
+        fail: Event::Flush(0),
+        trace,
+    };
+    assert_eq!(
+        mount.add_device(added).await,
+        Err(WriteError::Indeterminate)
+    );
+    assert_eq!(mirrors(&paths), before);
+    assert!(lease.upgrade().is_some());
     drop(mount);
+    assert!(lease.upgrade().is_none());
     paths.push(image);
-    let committed = mirrors(&paths);
-    for (i, old) in before.iter().enumerate() {
-        File::options()
-            .write(true)
-            .open(&paths[i / 2])
-            .unwrap()
-            .write_all_at(old, btrfs_diskformat::constants::SUPERBLOCK_ADDRS[i % 2])
-            .unwrap();
-    }
     assert!(Transaction::open_images(&paths).await.is_err());
     Transaction::repair_images(paths.iter().rev())
         .await
         .unwrap();
-    assert_eq!(mirrors(&paths), committed);
     assert!(Volume::scrub_paths(&paths).await.unwrap().is_clean());
+    assert_eq!(
+        Transaction::open_images(&paths)
+            .await
+            .unwrap()
+            .base()
+            .total_bytes(),
+        640 << 20
+    );
+}
+
+#[tokio::test]
+async fn migrate_a_parity_member_to_a_smaller_image_and_read_without_the_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = format(dir.path(), "raid5", 3);
+    let mut tx = Transaction::open_images(&paths).await.unwrap();
+    let file = tx
+        .create_file(tx.base().root(), b"live", 1, 2, 0o600)
+        .await
+        .unwrap();
+    let payload: Vec<u8> = (0..(512 << 10)).map(|n| (n % 251) as u8).collect();
+    tx.write(file, 0, &payload).await.unwrap();
+    tx.commit().await.unwrap();
+    let smaller = dir.path().join("smaller");
+    File::create_new(&smaller)
+        .unwrap()
+        .set_len(160 << 20)
+        .unwrap();
+    Transaction::resize_into_images(paths.iter().rev(), 2, &smaller)
+        .await
+        .unwrap();
+    paths[1] = smaller;
+    assert!(Volume::scrub_paths(&paths).await.unwrap().is_clean());
+    let view = OpenOptions::new()
+        .degraded()
+        .open_paths(&paths[1..])
+        .await
+        .unwrap();
+    assert_eq!(view.total_bytes(), 672 << 20);
+    let file = view.lookup(view.root(), b"live").await.unwrap();
+    assert_eq!(
+        view.read_bytes(file, 0, payload.len()).await.unwrap(),
+        payload
+    );
 }
 
 #[tokio::test]

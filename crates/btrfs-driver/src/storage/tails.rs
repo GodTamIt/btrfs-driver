@@ -73,7 +73,7 @@ impl Storage {
         *self
             .chunks
             .growth
-            .get_or_init(|| match self.placement(AllocationType::DATA) {
+            .get_or_init(|| match self.placement(AllocationType::DATA, false) {
                 Ok(Some(placement)) => Ok(placement.capacity),
                 Ok(None) | Err(Error::Unsupported) => Ok(0),
                 Err(error) => Err(error),
@@ -82,7 +82,12 @@ impl Storage {
 
     /// Choose the first gap on each device that fits a common stripe length.
     /// Total free space can exceed the largest contiguous placement.
-    pub(crate) fn placement(&self, class: AllocationType) -> Result<Option<Placement>> {
+    /// `template_only` reproduces pre-hotplug placement for mirror repair.
+    pub(crate) fn placement(
+        &self,
+        class: AllocationType,
+        template_only: bool,
+    ) -> Result<Option<Placement>> {
         let mut logical = 0;
         let mut source = None;
         for (start, len, flags) in self.groups() {
@@ -108,6 +113,9 @@ impl Storage {
         let count = (stripes.len() / sources.len()) as u64;
         let mut candidates = Vec::new();
         for (id, _) in self.members.items() {
+            if template_only && !sources.contains(&id) {
+                continue;
+            }
             let mut exclusions = 0;
             let mut total = 0;
             let mut largest = 0;

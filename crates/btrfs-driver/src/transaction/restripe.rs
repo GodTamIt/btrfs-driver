@@ -117,7 +117,7 @@ fn fit(gap: Range<u64>, len: u64) -> Option<u64> {
 impl Index {
     /// The array is a packed sequence of full key/chunk pairs, not just the
     /// chunk containing the new root. Bootstrap must cover every SYSTEM group.
-    fn bootstrap(&self, sb: &mut SuperBlock) -> Result<()> {
+    pub(super) fn bootstrap(&self, sb: &mut SuperBlock) -> Result<()> {
         sb.sys_chunk_array.fill(0);
         let mut used = 0;
         for (&order, bytes) in &self.chunks {

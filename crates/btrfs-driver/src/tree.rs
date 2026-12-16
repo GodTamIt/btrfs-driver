@@ -583,14 +583,7 @@ impl Store {
         change: ChunkChange,
         records: impl Iterator<Item = (Key, &'a [u8])>,
     ) -> Result<Self> {
-        self.writable_identity()?;
-        let members = if let ChunkChange::Resize(id, size) = change {
-            let mut members = self.storage.members.clone();
-            members.resize(id, size, self.sector)?;
-            members.with_usage(usage)?
-        } else {
-            self.storage.members.with_usage(usage)?
-        };
+        let members = self.storage.members.with_usage(usage)?;
         self.remapped_members(sb, members, change, records)
     }
 

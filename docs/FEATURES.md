@@ -102,10 +102,10 @@ disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 | --- | :---: |
 | Degraded read-only inspection | ✅ |
 | Degraded writes | ❌ |
-| Rebuild onto a new device | ❌ |
+| Rebuild a missing device | ❌ |
 | [Add a device](ADMIN.md#add-a-device) | ✅ Blank image or exclusive adapter resource |
 | Remove a device | ❌ |
-| [Resize a device](ADMIN.md#resize-a-device) | 🟡 Grow or shrink within the same mirror geometry, without moving allocated stripes |
+| [Resize a device](ADMIN.md#resize-a-device) | 🟡 Move displaced stripes during shrink or migrate an intact member to a smaller image. In-place resize preserves the number of superblock copies. |
 | Hotplug | 🟡 `add_device` or `add_image` on a writable `Mount`; `attach_device` or `attach_path` on a degraded read-only `Volume` or `Mount` |
 
 ## Filesystem features

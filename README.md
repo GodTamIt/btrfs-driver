@@ -29,8 +29,8 @@ platform's userspace filesystem interface, and edits unmounted images offline.
 | Send and receive | ✅ full and incremental, v1 and v2 |
 | Extent tree v2 | 🧪 |
 | [Hotplug](docs/ADMIN.md#add-a-device) | 🟡 add blank members to a writable mount or reattach missing members on degraded reads |
-| [Resize](docs/ADMIN.md#resize-a-device) and chunk growth | 🟡 resize within mirror geometry; growth reuses gaps |
-| Device add/remove/replace, degraded writes | ❌ |
+| [Resize](docs/ADMIN.md#resize-a-device) and chunk growth | 🟡 relocate stripes on shrink, migrate to smaller images and reuse gaps |
+| Device removal, degraded writes and replacement of missing devices | ❌ |
 | [Metadata and system balance, profile conversion](docs/ADMIN.md#move-or-convert-a-group) | 🟡 one group at a time |
 | [fs-verity](docs/TRANSACTIONS.md#fs-verity) | 🟡 verify, measure and enable unsigned files |
 | Encryption, native zoned devices | ❌ |

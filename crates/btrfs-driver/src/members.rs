@@ -156,7 +156,14 @@ impl Members {
         if records.len() as u64 != sb.num_devices.get() {
             return Err(Error::Unsupported);
         }
-        Self::attach(sb, records, true)
+        let mut members = Self::attach(sb, records, true)?;
+        // A shrink can move the old SYSTEM stripes past the new end. Use
+        // the leased lengths just for bootstrap; recovery_members then
+        // installs and validates the sizes from this generation's chunk tree.
+        for (item, device) in members.attached.values_mut() {
+            item.total_bytes = device.len_bytes().into();
+        }
+        Ok(members)
     }
 
     fn attach(
