@@ -800,6 +800,21 @@ impl Mount {
         self.accept(writer, &mut state, sync).await
     }
 
+    /// Commits a truncate, replacement reservation and user attribute edits
+    /// atomically. This is not a replacement of the directory entry.
+    ///
+    /// # Errors
+    /// See [`Transaction::overwrite_file`] and [`Transaction::commit`].
+    pub async fn overwrite_file(
+        &self,
+        id: InodeId,
+        allocation: u64,
+        attributes: &[crate::XattrEdit<'_>],
+    ) -> std::result::Result<(), WriteError> {
+        self.change(async |tx| tx.overwrite_file(id, allocation, attributes))
+            .await
+    }
+
     /// Reserves unwritten space for holes, preserving EOF when `keep_size` is true.
     ///
     /// # Errors

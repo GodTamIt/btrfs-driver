@@ -1411,6 +1411,52 @@ async fn data_growth_publishes_the_new_mapping_and_recovers_an_interrupted_mirro
 }
 
 #[tokio::test]
+async fn combined_overwrite_is_atomic_through_aliases_and_replaces_hidden_reservations() {
+    use btrfs_driver::XattrEdit;
+    let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.lookup(root, b"hello").unwrap();
+    tx.preallocate(file, 1 << 20, 65536, true).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let alias = tx.lookup(root, b"alias").unwrap();
+    tx.write(alias, 0, b"prior").await.unwrap();
+    let prior = tx.metadata(alias).unwrap();
+    let attr = XattrEdit {
+        name: b"user.seed",
+        value: Some(b"x\0y"),
+    };
+    assert!(tx.overwrite_file(alias, 4097, &[attr, attr]).is_err());
+    assert_eq!(tx.metadata(alias).unwrap(), prior);
+    assert_eq!(tx.get_xattr(alias, b"user.seed").unwrap(), None);
+    let mut buf = [0; 5];
+    assert_eq!(tx.read(alias, 0, &mut buf).await.unwrap(), 5);
+    assert_eq!(&buf, b"prior");
+    tx.overwrite_file(alias, 512 << 20, &[attr]).unwrap();
+    assert_eq!(tx.commit().await, Err(WriteError::NoSpace));
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let alias = tx.lookup(root, b"alias").unwrap();
+    assert_eq!(tx.get_xattr(alias, b"user.seed").unwrap(), None);
+    assert_eq!(
+        &tx.base().read_bytes(alias, 0, 8).await.unwrap()[..],
+        b"hello"
+    );
+    assert!(tx.metadata(alias).unwrap().allocated >= 65536);
+    tx.overwrite_file(alias, 4097, &[attr]).unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let view = Volume::open_image(image).await.unwrap();
+    let file = view.lookup(root, b"hello").await.unwrap();
+    let meta = view.metadata(file).await.unwrap();
+    assert_eq!((meta.nlink, meta.size, meta.allocated), (2, 0, 8192));
+    assert_eq!(
+        view.get_xattr(file, b"user.seed").await.unwrap().as_deref(),
+        Some(b"x\0y".as_slice())
+    );
+}
+
+#[tokio::test]
 async fn abort_and_failed_planning_leave_the_image_identical() {
     let (_dir, image) = fixture(&["-O", "no-holes"]);
     let hash = || {

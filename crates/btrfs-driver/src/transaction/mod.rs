@@ -911,6 +911,34 @@ impl Transaction {
         self.stage(id, len..len, Change::Resize).await
     }
 
+    /// Truncates a regular file to zero and replaces all its reservations
+    /// with `allocation` bytes starting at zero, rounded up to a sector.
+    /// Applies the supplied user attribute edits in the same operation.
+    /// Other attributes, identity and hard links survive the overwrite.
+    ///
+    /// # Errors
+    /// Rejects protected files, unsupported reservations and invalid attributes
+    /// before discarding any staged bytes. Placement is checked at commit.
+    pub fn overwrite_file(
+        &mut self,
+        id: InodeId,
+        allocation: u64,
+        attributes: &[XattrEdit<'_>],
+    ) -> Result<()> {
+        self.writable_file(id)?;
+        let number = self.number(id)?;
+        let mut edit = files::Edit::initial(&self.base.data.store, allocation)?.unwrap_or_default();
+        // KEEP_SIZE may have left allocations well beyond the visible EOF.
+        edit.range = 0..1 << 63;
+        self.check_items(
+            edit.items()
+                .saturating_sub(self.edits.get(&number).map_or(0, files::Edit::items)),
+        )?;
+        self.edit_xattrs(id, attributes)?;
+        self.edits.insert(number, edit);
+        Ok(())
+    }
+
     /// Reserves whole sectors for holes in a nonempty byte range. Existing
     /// contents are preserved. Unless `keep_size` is true, EOF grows to cover
     /// the range. Unwritten sectors read as zeros and have no data checksums.

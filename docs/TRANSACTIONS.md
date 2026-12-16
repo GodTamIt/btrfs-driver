@@ -253,6 +253,11 @@ the first name. A directory cannot request a reservation. The new file's
 length stays zero. These operations validate the combined attribute buckets,
 including ACL and compression inheritance, before modifying the namespace.
 
+`Transaction::overwrite_file` and `Mount::overwrite_file` truncate to zero,
+replace all reservations including those past EOF and apply a batch of
+`user.*` changes atomically. They keep the same inode and hard links. The
+replacement reservation starts at offset zero and does not extend EOF.
+
 Use `tx.preallocate(id, offset, len, keep_size)` to reserve unwritten
 sectors. To clear existing data as well, use `tx.zero_range` with the same
 arguments. The latter verifies discarded sectors and keeps partial-sector
