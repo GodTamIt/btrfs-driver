@@ -1,29 +1,45 @@
 //! Offline administration of complete sets of disposable Btrfs images.
 
-use std::{env, error::Error, ffi::OsString, fmt::Write, path::Path, process::ExitCode};
+use std::{
+    collections::HashSet, env, error::Error, ffi::OsString, fmt::Write, path::Path,
+    process::ExitCode,
+};
 
 use btrfs_diskformat::constants::FS_TREE_OBJECTID;
-use btrfs_driver::{OpenOptions, Transaction, WriteError};
+use btrfs_driver::{Kind, OpenOptions, ScrubReport, SeekKind, Transaction, Volume, WriteError};
 use futures_lite::future::block_on;
 
 const USAGE: &str = "Usage: btrfs-admin COMMAND -- IMAGE [IMAGE ...]
 
 Commands:
-  list
+  check                  Check reachable metadata only, not a full filesystem check
+  scrub                  Verify live metadata, checksummed data copies and parity
+  --write repair-data    Repair verified data and parity sectors (8 MiB limit)
+  --write repair-mirrors Finish verified interrupted superblock publication
+  list                   List subvolumes (requires exclusive read/write access)
   --write create NAME
   --write snapshot [--writable] SOURCE_ID NAME
   --write set-default ID
   --write set-read-only ID
   --write set-writable ID
   --write delete NAME --confirm-id ID
-  --write repair-mirrors
 
-Supply every member once. Use only unmounted, disposable regular files.
+Supply every member once. Use only private, unmounted, disposable regular files.
+Check and scrub open read-only. Scrub exits nonzero even for recoverable errors.
+Repairs are not atomic. No other command attempts repair.
 Names are direct children of the top level (ID 5). Snapshots default to read-only.
-Delete removes the entire named tree. Repair only finishes verified interrupted
-superblock publication; no other command attempts recovery.";
+Delete removes the entire named tree.";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// Only subvolume operations need an ordinary editable transaction.
+enum Command<'a> {
+    Check,
+    Scrub,
+    RepairData,
+    RepairMirrors,
+    Subvolume(Operation<'a>),
+}
 
 /// One transaction at the top level, independent of the current default root.
 enum Operation<'a> {
@@ -134,8 +150,83 @@ impl<'a> Operation<'a> {
     }
 }
 
-/// Name the offending path in diagnostics. The image-only lease checks
-/// the opened file independently of this preliminary check.
+/// Walk the namespace from tree 5, including nested roots, without following
+/// symlinks. A successful retry still indicates a problem with a replica.
+async fn check(volume: &Volume) -> Result<String> {
+    let mut pending = vec![volume.root()];
+    let mut seen = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let metadata = volume.metadata(id).await?;
+        volume.list_xattrs(id).await?;
+        match metadata.kind {
+            Kind::Directory => {
+                pending.extend(volume.entries(id).await?.into_iter().map(|entry| entry.id));
+            }
+            Kind::File => {
+                // The first seek checks the extent map without reading external data.
+                volume.seek(id, 0, SeekKind::Data).await?;
+            }
+            Kind::Symlink => {
+                volume.read_link(id).await?;
+            }
+            Kind::Special(_) => {}
+        }
+    }
+    let recovered = volume.recovered_reads();
+    if recovered != 0 {
+        return Err(format!("metadata check: recovered reads {recovered}; run scrub").into());
+    }
+    Ok(format!(
+        "checked reachable metadata (not a full filesystem check)\ninodes {}\n",
+        seen.len()
+    ))
+}
+
+/// A completed scrub can still report damage. Preserve the counters on failure.
+fn scrub_report(report: ScrubReport) -> Result<String> {
+    let status = if report.is_clean() {
+        "clean"
+    } else {
+        "found errors"
+    };
+    let mut output = format!(
+        "scrub {status}\ngeneration {}\n\
+         logical data sectors {} physical data sectors {}\n\
+         read errors {} checksum errors {}\n\
+         uncorrectable sectors {} reconstructed sectors {}\n\
+         parity sectors {} mismatches {} unreadable {}",
+        report.generation,
+        report.data_sectors,
+        report.physical_sectors,
+        report.read_errors,
+        report.checksum_errors,
+        report.uncorrectable_sectors,
+        report.reconstructed_sectors,
+        report.parity_sectors,
+        report.parity_mismatches,
+        report.parity_unreadable,
+    );
+    if report.is_clean() {
+        output.push('\n');
+        return Ok(output);
+    }
+    if let Some(address) = report.first_error {
+        write!(output, "\nfirst data error at logical byte {address}")?;
+    }
+    if let Some(address) = report.first_parity_error {
+        write!(
+            output,
+            "\nfirst parity error at first-lane logical byte {address}"
+        )?;
+    }
+    Err(output.into())
+}
+
+/// Name the offending path in diagnostics. For writes, the image-only lease
+/// checks the opened file independently of this preliminary check.
 fn check_image(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -153,7 +244,7 @@ fn check_image(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run(args: &[OsString]) -> Result<String> {
+async fn run(args: &[OsString]) -> Result<String> {
     if args == ["--help"] || args == ["-h"] {
         return Ok(format!("{USAGE}\n"));
     }
@@ -167,29 +258,38 @@ fn run(args: &[OsString]) -> Result<String> {
         .map(|arg| arg.to_str())
         .collect::<Option<Vec<_>>>()
         .ok_or("commands and subvolume names must be UTF-8")?;
-    let repair = command == ["--write", "repair-mirrors"];
-    let operation = if repair {
-        None
-    } else {
-        Some(Operation::parse(&command)?)
+    let command = match command.as_slice() {
+        ["check"] => Command::Check,
+        ["scrub"] => Command::Scrub,
+        ["--write", "repair-data"] => Command::RepairData,
+        ["--write", "repair-mirrors"] => Command::RepairMirrors,
+        args => Command::Subvolume(Operation::parse(args)?),
     };
     for path in paths {
         check_image(Path::new(path))?;
     }
-    let Some(operation) = operation else {
-        let generation = block_on(Transaction::repair_images(paths))?;
-        return Ok(format!("generation {generation}\n"));
-    };
-    let tx = block_on(
-        OpenOptions::new()
-            .subvolume(FS_TREE_OBJECTID)
-            .open_transaction_images(paths),
-    )?;
-    block_on(operation.execute(tx))
+    let top = OpenOptions::new().subvolume(FS_TREE_OBJECTID);
+    match command {
+        Command::Check => check(&top.open_paths(paths).await?).await,
+        Command::Scrub => scrub_report(Volume::scrub_paths(paths).await?),
+        Command::RepairData => {
+            let count = Transaction::repair_data_images(paths).await?;
+            Ok(format!("repaired physical sectors {count}\n"))
+        }
+        Command::RepairMirrors => {
+            let generation = Transaction::repair_images(paths).await?;
+            Ok(format!("generation {generation}\n"))
+        }
+        Command::Subvolume(operation) => {
+            operation
+                .execute(top.open_transaction_images(paths).await?)
+                .await
+        }
+    }
 }
 
 fn main() -> ExitCode {
-    match run(&env::args_os().skip(1).collect::<Vec<_>>()) {
+    match block_on(run(&env::args_os().skip(1).collect::<Vec<_>>())) {
         Ok(output) => {
             print!("{output}");
             ExitCode::SUCCESS

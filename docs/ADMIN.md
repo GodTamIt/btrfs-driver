@@ -1,6 +1,6 @@
 # Offline image administration
 
-`btrfs-admin` edits Btrfs image files without a native mount. It needs no
+`btrfs-admin` checks and edits Btrfs images without a native mount. It needs no
 WinFsp, FSKit or FUSE runtime. Build it from the workspace root:
 
 ```sh
@@ -13,10 +13,10 @@ private directory and keep paths and backing files stable until the command
 exits. File locks are advisory on Unix and cannot exclude another host.
 
 Put `--` before the image paths. Supply every member exactly once, in any
-order, from the same copy of the filesystem. Nothing scans for devices or
-dismounts a volume. Even `list` requires exclusive read/write access and an
-[editable layout](TRANSACTIONS.md#eligibility-and-limits), but it discards
-the transaction without writing. The editor does not enforce Unix credentials.
+order, from the same copy of the filesystem. Nothing scans for devices, checks
+for mounts or dismounts a volume. `check` and `scrub` open the files read-only.
+Every command that can change bytes requires `--write` and exclusive access.
+The editor does not enforce Unix credentials.
 
 ## Examples
 
@@ -28,6 +28,8 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/btrfs-admin.XXXXXX")
 image="$scratch/work.img"
 cp target/fixtures/populated.img "$image"
 admin=target/debug/btrfs-admin
+"$admin" check -- "$image"
+"$admin" scrub -- "$image"
 "$admin" --write snapshot 5 before -- "$image"
 "$admin" --write create work -- "$image"
 "$admin" list -- "$image"
@@ -40,10 +42,70 @@ $dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid(
 $image = Join-Path $dir.FullName 'work.img'
 Copy-Item .\target\fixtures\populated.img $image
 $admin = '.\target\debug\btrfs-admin.exe'
+& $admin check -- $image
+& $admin scrub -- $image
 & $admin --write snapshot 5 before -- $image
 & $admin --write create work -- $image
 & $admin list -- $image
 ```
+
+## Read-only diagnostics
+
+`check` walks the namespace from the top level (tree ID `5`), including
+reachable subvolumes and snapshots. It checks directory indexes and references,
+reads inode metadata, lists user attributes, checks extent maps of nonempty
+files and reads symlink targets without following them. It keeps a handle for
+each inode visited and counts hard-linked inodes once. The command fails if
+the walk encounters unsupported records, cannot read metadata or needs a
+mirror or parity retry to recover a tree block.
+
+**This is not a full filesystem check.** The reader can select a surviving
+superblock and leave other replicas untried. The walk does not check unreachable
+trees, reconcile allocation or free-space indexes, or verify external file data.
+A successful `check` does not imply a clean `scrub`.
+
+`scrub` uses `Volume::scrub_paths`. It requires the editor's
+[layout and size limits](TRANSACTIONS.md#eligibility-and-limits), checks the
+metadata and allocation graph and requires superblock and tree copies to agree.
+A metadata error stops the scan without a complete report. Otherwise, scrub
+reports the generation, logical data sectors and physical copies examined, read
+and checksum errors, uncorrectable sectors and verified parity reconstructions.
+It checks stored bytes including compression padding, not decoded contents.
+Shared data counts once. Inline data is covered by metadata checks; holes and
+unwritten sectors have no data checksums.
+
+RAID5/6 parity counts cover positions protecting live metadata or checksummed
+data. Each P or Q equation counts separately. A mismatch does not identify a
+bad member. The first data error is a logical byte address; the first parity
+error identifies a position in the row's first logical data lane. Neither is a
+physical offset. A clean report goes to standard output. **Any reported damage,
+even if recoverable, sends the report to standard error and exits nonzero.**
+
+## Data and parity repair
+
+Make another private copy of **every** image. Inspect the scrub report before
+requesting repair. For example, for a two-member mirror:
+
+```sh
+target/debug/btrfs-admin scrub -- copy-a.img copy-b.img
+target/debug/btrfs-admin --write repair-data -- copy-a.img copy-b.img
+target/debug/btrfs-admin scrub -- copy-a.img copy-b.img
+```
+
+`--write repair-data` calls `Transaction::repair_data_images` under exclusive
+locks. It rescans rather than trusting an earlier report. A replacement needs
+an agreeing good data copy or a checksum-verified reconstruction. The same
+command can rebuild P/Q only when no data requires parity reconstruction.
+Unreadable sectors, conflicting valid copies, uncorrectable data, more than
+8 MiB of proposed repairs across all members, or a failed scrub of the proposed
+result prevent all writes.
+
+The command reports physical sectors replaced (zero on a clean set). After
+writing, the driver flushes all members and scrubs again. It does not change
+the generation, metadata blocks or superblocks. [Repair](TRANSACTIONS.md#scrub-and-repair)
+is **not atomic**: interruption or a failed write, flush or final verification
+can leave some or all replacements in place. Preserve the set and inspect a
+separate copy before deciding whether to retry.
 
 ## Subvolumes and snapshots
 
@@ -51,7 +113,10 @@ Use `btrfs-admin COMMAND -- IMAGE [IMAGE ...]`. Each invocation performs one
 operation. Names refer to direct children of the top level (tree ID `5`),
 even when the default is a read-only snapshot. Supply a single UTF-8 name of
 at most 255 bytes, not `.` or `..`, a path, or a name starting with `-`.
-Neither `/` nor `\` is accepted in a name.
+Neither `/` nor `\` is accepted in a name. These commands require an
+[editable layout](TRANSACTIONS.md#eligibility-and-limits). Even `list` needs
+exclusive read/write access to resolve nested tree IDs through the transaction
+catalog. It discards the transaction without writing.
 
 | Command | Effect |
 | --- | --- |
@@ -62,15 +127,15 @@ Neither `/` nor `\` is accepted in a name.
 | `--write set-read-only ID` or `--write set-writable ID` | Change the tree's read-only flag. The top level cannot be changed. |
 | `--write delete NAME --confirm-id ID` | Delete the named tree **and all its files** only if the ID matches under the exclusive lock. The default and trees containing live subvolumes cannot be deleted. |
 
-Creation and snapshot commands print the new tree ID. Each successful write
-command reports the resulting generation. Check `list` again before deletion:
+Creation and snapshot commands print the new tree ID. Each successful subvolume
+change reports the resulting generation. Check `list` again before deletion:
 IDs can be reused. A snapshot shares storage with its source and is not an
 independent backup. See [subvolumes and snapshots](TRANSACTIONS.md#subvolumes-and-snapshots).
 
 ## Interrupted superblock publication
 
 Only `--write repair-mirrors` calls `Transaction::repair_images`. No failed open or
-other command triggers recovery. If a commit stopped **between complete
+other command triggers superblock recovery. If a commit stopped **between complete
 superblock writes**, make another disposable copy of every member first.
 For a single image or a complete two-member array, respectively:
 

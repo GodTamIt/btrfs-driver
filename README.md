@@ -130,7 +130,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
 | Quotas                         | 🟡     | [Enable and enforce full or simple quotas](docs/TRANSACTIONS.md#quota-groups). Manage parent groups and limits. No repair of inconsistent counters. |
 | Replication                    | 🟡     | [Full and incremental v1/v2 streams](docs/REPLICATION.md), including v2 encoded writes, preallocation and selected inode flags. Bounded receive; no encryption.                                                                                      |
-| Maintenance                    | 🟡     | Array scrub, offline repair, mounted label changes and [bounded file defrag](docs/TRANSACTIONS.md#file-defragmentation). No balance, relocation or resize. |
+| Maintenance                    | 🟡     | [Reachable metadata checks, scrub and offline repair](docs/ADMIN.md), labels and [bounded defrag](docs/TRANSACTIONS.md#file-defragmentation). No balance, relocation or resize. |
 | Additional storage formats     | 🟡     | Mixed data/metadata groups with equal node and sector sizes. No zoned allocation, seed/sprout, extent tree v2, RAID stripe tree or discard.                         |
 
 [Linux performance measurements](docs/PERFORMANCE.md) compare first and
