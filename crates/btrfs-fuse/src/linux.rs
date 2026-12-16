@@ -1259,12 +1259,12 @@ fn file_attr(ino: INodeNo, metadata: Metadata) -> Result<StatxAttr, Errno> {
 
 fn errno(error: Error) -> Errno {
     match error {
-        Error::Io | Error::Corrupt => Errno::EIO,
-        Error::Unsupported => Errno::EOPNOTSUPP,
+        Error::Unsupported | Error::Incompatible(_) | Error::PendingLog => Errno::EOPNOTSUPP,
         Error::NotFound => Errno::ENOENT,
         Error::NotDirectory => Errno::ENOTDIR,
         Error::IsDirectory => Errno::EISDIR,
         Error::PermissionDenied => Errno::EACCES,
+        _ => Errno::EIO,
     }
 }
 

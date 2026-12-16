@@ -58,9 +58,33 @@ pub use transaction::{
 };
 pub use volume::{OpenOptions, SeekKind, Volume};
 
+/// Location of a native file operation that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeviceOperation {
+    /// Opening, locking or querying a member by zero-based input position.
+    Open(usize),
+    /// Reading at a requested physical byte offset within a member.
+    Read(u64),
+}
+
 /// An error returned by a device or filesystem operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
+    /// Native file I/O failed. The operating system need not supply a code.
+    Device {
+        /// Operation and location in the original request.
+        operation: DeviceOperation,
+        /// Portable I/O error classification.
+        kind: std::io::ErrorKind,
+        /// Host-specific OS error number if available.
+        code: Option<i32>,
+    },
+    /// The selected generation requires tree log replay.
+    PendingLog,
+    /// Unsupported incompatibility bits in the selected superblock.
+    Incompatible(u64),
     /// Opening the device, obtaining its length, or reading a requested range failed.
     Io,
     /// A checksum or structural check failed.
@@ -77,10 +101,38 @@ pub enum Error {
     PermissionDenied,
 }
 
+impl Error {
+    fn device(operation: DeviceOperation, error: std::io::Error) -> Self {
+        Self::Device {
+            operation,
+            kind: error.kind(),
+            code: error.raw_os_error(),
+        }
+    }
+}
+
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            Self::Io => "device read failed",
+            Self::Device {
+                operation,
+                kind,
+                code,
+            } => {
+                match operation {
+                    DeviceOperation::Open(index) => write!(f, "open member {index}: ")?,
+                    DeviceOperation::Read(offset) => write!(f, "read at physical byte {offset}: ")?,
+                }
+                return match code {
+                    Some(code) => std::io::Error::from_raw_os_error(*code).fmt(f),
+                    None => kind.fmt(f),
+                };
+            }
+            Self::PendingLog => "Btrfs tree log needs replay",
+            Self::Incompatible(bits) => {
+                return write!(f, "unsupported Btrfs incompatibility flags {bits:#x}");
+            }
+            Self::Io => "device I/O failed",
             Self::Corrupt => "invalid Btrfs metadata or checksum",
             Self::Unsupported => "unsupported Btrfs feature or volume geometry",
             Self::NotFound => "no such file or directory",

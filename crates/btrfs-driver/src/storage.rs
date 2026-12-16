@@ -556,8 +556,14 @@ impl Storage {
         }
         let mut error = Error::Io;
         for copy in 0..layout.copies {
-            let Ok(data) = read(copy).await else {
-                continue;
+            let data = match read(copy).await {
+                Ok(data) => data,
+                Err(failure) => {
+                    if error == Error::Io {
+                        error = failure;
+                    }
+                    continue;
+                }
             };
             if let Some(value) = verify(&data) {
                 if copy != 0 {
@@ -617,19 +623,19 @@ impl Storage {
         let mut failure = Error::Io;
         let attempts = layout.copies + usize::from(layout.parity > 0);
         for copy in 0..attempts {
-            if self
-                .transfer(mapping, addr.0 - start.0, copy, buf)
-                .await
-                .is_ok()
-            {
-                if let Some(value) = verify(buf) {
-                    if copy != 0 {
-                        self.recovered.fetch_add(1, Ordering::Relaxed);
-                    }
-                    return Ok(value);
+            if let Err(error) = self.transfer(mapping, addr.0 - start.0, copy, buf).await {
+                if failure == Error::Io {
+                    failure = error;
                 }
-                failure = Error::Corrupt;
+                continue;
             }
+            if let Some(value) = verify(buf) {
+                if copy != 0 {
+                    self.recovered.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(value);
+            }
+            failure = Error::Corrupt;
         }
         let at = addr.0 - start.0;
         // Verification applies to the entire request. The checksum reader

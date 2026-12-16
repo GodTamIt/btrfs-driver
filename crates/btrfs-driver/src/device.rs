@@ -20,7 +20,7 @@ pub(crate) use exclusive::{ExclusiveDevice, PublicationTarget};
 #[cfg(windows)]
 use self::backend::File::Lease;
 use self::backend::Worker;
-use crate::{Error, OpenOptions, Result, Volume, priority};
+use crate::{DeviceOperation, Error, OpenOptions, Result, Volume, priority};
 
 type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 
@@ -60,7 +60,7 @@ pub trait ReadDevice: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] if the device cannot fill `buf`, including when
+    /// Returns [`Error::Device`] or [`Error::Io`] if the device cannot fill `buf`, including when
     /// the range extends past the end of the device. On error or cancellation,
     /// the contents of `buf` are unspecified.
     async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()>;
@@ -71,7 +71,7 @@ pub trait ReadDevice: Send + Sync {
     /// The default fills a new allocation through [`Self::read_exact_at`].
     ///
     /// # Errors
-    /// Returns [`Error::Io`] for an allocation or transfer failure.
+    /// Returns [`Error::Device`] or [`Error::Io`] for an allocation or transfer failure.
     async fn read_bytes_at(&self, offset: u64, len: usize) -> Result<Bytes> {
         let mut data = Vec::new();
         data.try_reserve_exact(len).map_err(|_| Error::Io)?;
@@ -187,6 +187,16 @@ impl FilePool {
         &self,
         f: impl FnOnce(&mut Worker) -> io::Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.run_with(f, |_| Error::Io).await
+    }
+
+    /// A closed worker channel has no OS error. Preserve the host error only
+    /// when the worker actually returned a failed operation.
+    async fn run_with<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Worker) -> io::Result<T> + Send + 'static,
+        failure: impl FnOnce(io::Error) -> Error,
+    ) -> Result<T> {
         let (reply, result) = bounded(1);
         self.jobs
             .send(Box::new(move |worker| {
@@ -195,11 +205,7 @@ impl FilePool {
                 }
             }))
             .await?;
-        result
-            .recv()
-            .await
-            .map_err(|_| Error::Io)?
-            .map_err(|_| Error::Io)
+        result.recv().await.map_err(|_| Error::Io)?.map_err(failure)
     }
 }
 
@@ -339,15 +345,18 @@ impl ReadDevice for Image {
         // The system call can outlive the future, but not the worker's buffer.
         let buffers = self.pool.buffers.clone();
         self.pool
-            .run(move |worker| {
-                #[cfg(not(windows))]
-                let mut io = worker.file(&file.0);
-                #[cfg(windows)]
-                let mut io = worker.file(&file);
-                Self::read_aligned(&buffers, offset, len, sector, alignment, |at, bytes| {
-                    io.read(at, bytes)
-                })
-            })
+            .run_with(
+                move |worker| {
+                    #[cfg(not(windows))]
+                    let mut io = worker.file(&file.0);
+                    #[cfg(windows)]
+                    let mut io = worker.file(&file);
+                    Self::read_aligned(&buffers, offset, len, sector, alignment, |at, bytes| {
+                        io.read(at, bytes)
+                    })
+                },
+                |error| Error::device(DeviceOperation::Read(offset), error),
+            )
             .await
     }
 }
@@ -364,7 +373,7 @@ pub(crate) trait CommitTarget {
 impl ExclusiveDevice {
     /// Never create, truncate or follow an explicit device path for a transaction.
     pub(crate) async fn open(path: &Path) -> Result<Self> {
-        Self::open_image(path, FilePool::new()?).await
+        Self::open_image(path, FilePool::new()?, 0).await
     }
 
     /// Acquires one lease per supplied image, using one bounded worker pool.
@@ -374,38 +383,41 @@ impl ExclusiveDevice {
         let pool = FilePool::new()?;
         let mut images = Vec::new();
         for path in paths {
-            images.push(Self::open_image(path.as_ref(), pool.clone()).await?);
+            images.push(Self::open_image(path.as_ref(), pool.clone(), images.len()).await?);
         }
         Ok(images)
     }
 
-    async fn open_image(path: &Path, pool: FilePool) -> Result<Self> {
+    async fn open_image(path: &Path, pool: FilePool, index: usize) -> Result<Self> {
         let path = path.to_owned();
         let (file, len) = pool
-            .run(move |_| {
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
-                let file = btrfs_block_device::open_image_for_update(&path)?;
-                #[cfg(all(unix, not(target_os = "linux")))]
-                let file = {
-                    use std::os::unix::fs::MetadataExt;
-                    let original = path.symlink_metadata()?;
-                    if !original.is_file() {
+            .run_with(
+                move |_| {
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    let file = btrfs_block_device::open_image_for_update(&path)?;
+                    #[cfg(all(unix, not(target_os = "linux")))]
+                    let file = {
+                        use std::os::unix::fs::MetadataExt;
+                        let original = path.symlink_metadata()?;
+                        if !original.is_file() {
+                            return Err(io::ErrorKind::InvalidInput.into());
+                        }
+                        let file = File::options().read(true).write(true).open(path)?;
+                        let opened = file.metadata()?;
+                        if opened.dev() != original.dev() || opened.ino() != original.ino() {
+                            return Err(io::ErrorKind::InvalidInput.into());
+                        }
+                        file
+                    };
+                    let metadata = file.metadata()?;
+                    if !metadata.is_file() {
                         return Err(io::ErrorKind::InvalidInput.into());
                     }
-                    let file = File::options().read(true).write(true).open(path)?;
-                    let opened = file.metadata()?;
-                    if opened.dev() != original.dev() || opened.ino() != original.ino() {
-                        return Err(io::ErrorKind::InvalidInput.into());
-                    }
-                    file
-                };
-                let metadata = file.metadata()?;
-                if !metadata.is_file() {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-                file.try_lock().map_err(io::Error::from)?;
-                Ok((file, metadata.len()))
-            })
+                    file.try_lock().map_err(io::Error::from)?;
+                    Ok((file, metadata.len()))
+                },
+                |error| Error::device(DeviceOperation::Open(index), error),
+            )
             .await?;
         Ok(Self::file(Image {
             file: Arc::new(Lease(file)),
@@ -459,7 +471,14 @@ impl Volume {
         for path in paths {
             let path = path.as_ref().to_owned();
             let shared = pool.clone();
-            images.push(pool.run(move |_| Image::open(&path, shared)).await?);
+            let op = DeviceOperation::Open(images.len());
+            images.push(
+                pool.run_with(
+                    move |_| Image::open(&path, shared),
+                    |err| Error::device(op, err),
+                )
+                .await?,
+            );
         }
         crate::ScrubReport::scan(&images).await
     }
@@ -471,8 +490,8 @@ impl Volume {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] if starting the workers, opening the file, or
-    /// obtaining its length fails. Propagates any error from [`Self::open`].
+    /// Returns [`Error::Io`] if a worker fails and [`Error::Device`] for a
+    /// native open, lock or length query failure. Propagates any error from [`Self::open`].
     ///
     /// # Examples
     ///
@@ -513,8 +532,8 @@ impl OpenOptions {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] if a path cannot be opened, its geometry cannot
-    /// be determined, or a worker fails. Propagates errors from
+    /// Returns [`Error::Device`] if a path cannot be opened or its geometry
+    /// cannot be determined, and [`Error::Io`] for a failed worker. Propagates errors from
     /// [`Self::open_devices`], including [`Error::NotFound`] for an empty set.
     ///
     /// # Examples
@@ -540,7 +559,13 @@ impl OpenOptions {
         let mut devices: Vec<Box<dyn ReadDevice>> = Vec::with_capacity(paths.len());
         for path in paths {
             let shared = pool.clone();
-            let image = pool.run(move |_| Image::open(&path, shared)).await?;
+            let op = DeviceOperation::Open(devices.len());
+            let image = pool
+                .run_with(
+                    move |_| Image::open(&path, shared),
+                    |err| Error::device(op, err),
+                )
+                .await?;
             devices.push(Box::new(image));
         }
         self.open_devices(devices).await
@@ -635,6 +660,13 @@ mod tests {
             Err(Error::Io)
         );
         std::fs::write(&path, b"ab").unwrap();
-        assert_eq!(image.read_exact_at(1, &mut buf).await, Err(Error::Io));
+        assert_eq!(
+            image.read_exact_at(1, &mut buf).await,
+            Err(Error::Device {
+                operation: DeviceOperation::Read(1),
+                kind: io::ErrorKind::UnexpectedEof,
+                code: None
+            })
+        );
     }
 }

@@ -155,7 +155,7 @@ impl ExclusiveDevice {
         let pool = FilePool::new()?;
         let mut devices = Vec::new();
         for path in paths {
-            devices.push(Self::mount_with(path.as_ref(), pool.clone()).await?);
+            devices.push(Self::mount_with(path.as_ref(), pool.clone(), devices.len()).await?);
         }
         #[cfg(target_os = "linux")]
         if devices.len() > 1 {
@@ -179,6 +179,7 @@ impl ExclusiveDevice {
     async fn mount_with(
         path: &Path,
         pool: FilePool,
+        _index: usize,
     ) -> std::result::Result<Self, crate::MountError> {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
@@ -203,7 +204,9 @@ impl ExclusiveDevice {
             }))
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        Self::open_image(path, pool).await.map_err(Into::into)
+        Self::open_image(path, pool, _index)
+            .await
+            .map_err(Into::into)
     }
 
     pub(super) fn file(image: Image) -> Self {

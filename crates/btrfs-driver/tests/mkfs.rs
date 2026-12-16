@@ -421,6 +421,26 @@ async fn mixed_feature_must_match_the_chunk_classes() {
 }
 
 #[tokio::test]
+async fn agreeing_mirrors_distinguish_log_replay_from_incompatible_features() {
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("feature.img");
+    format(&image, &[], None);
+    for expected in [Error::PendingLog, Error::Incompatible(1 << 63)] {
+        let device = Fault(File::open(&image).unwrap(), move |offset, buf| {
+            assert!(SUPERBLOCK_ADDRS.contains(&offset));
+            let sb = SuperBlock::try_mut_from_bytes(buf).unwrap();
+            if let Error::Incompatible(bits) = expected {
+                sb.incompat_flags = (sb.incompat_flags.get() | bits).into();
+            } else {
+                sb.log_root = 4096.into();
+            }
+            reseal(buf);
+        });
+        assert_eq!(Volume::open(device).await.err(), Some(expected));
+    }
+}
+
+#[tokio::test]
 async fn conflicting_mirrors_cannot_hide_a_pending_log() {
     let dir = tempdir().unwrap();
     let image = dir.path().join("conflict.img");

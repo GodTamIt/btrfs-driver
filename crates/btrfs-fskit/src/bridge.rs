@@ -317,13 +317,13 @@ impl From<WriteError> for Status {
 impl From<Error> for Status {
     fn from(error: Error) -> Self {
         match error {
-            Error::Io => Self::Io,
             Error::Corrupt => Self::Corrupt,
-            Error::Unsupported => Self::Unsupported,
+            Error::Unsupported | Error::Incompatible(_) | Error::PendingLog => Self::Unsupported,
             Error::NotFound => Self::NotFound,
             Error::NotDirectory => Self::NotDirectory,
             Error::IsDirectory => Self::IsDirectory,
             Error::PermissionDenied => Self::PermissionDenied,
+            _ => Self::Io,
         }
     }
 }

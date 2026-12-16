@@ -124,9 +124,9 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<Selected> {
             .await
         {
             Ok(bytes) if bytes.len() == SuperblockLocation::BYTE_LEN => bytes,
-            _ => {
-                failure = Error::Io;
-                agreement = Err(Error::Io);
+            result => {
+                failure = result.err().unwrap_or(Error::Io);
+                agreement = Err(failure);
                 continue;
             }
         };
@@ -178,8 +178,12 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<Selected> {
         | IncompatFlags::SIMPLE_QUOTA
         | IncompatFlags::RAID1C34
         | IncompatFlags::RAID56;
-    if sb.log_root.get() != 0 || sb.incompat_flags.get() & !supported.bits() != 0 {
-        return Err(Error::Unsupported);
+    if sb.log_root.get() != 0 {
+        return Err(Error::PendingLog);
+    }
+    let unsupported = sb.incompat_flags.get() & !supported.bits();
+    if unsupported != 0 {
+        return Err(Error::Incompatible(unsupported));
     }
     let sector = sb.sectorsize.get();
     let node = sb.nodesize.get();

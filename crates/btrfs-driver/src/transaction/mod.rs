@@ -93,7 +93,15 @@ impl fmt::Display for WriteError {
     }
 }
 
-impl std::error::Error for WriteError {}
+impl std::error::Error for WriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Self::Base(error) = self {
+            Some(error)
+        } else {
+            None
+        }
+    }
+}
 
 type Result<T> = std::result::Result<T, WriteError>;
 const LIMIT: usize = 8 * 1024 * 1024;

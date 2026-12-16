@@ -8,7 +8,7 @@ use std::{
     process::Command,
 };
 
-use btrfs_driver::{Error, OpenOptions, Volume};
+use btrfs_driver::{DeviceOperation, Error, OpenOptions, Volume};
 use tempfile::tempdir;
 
 #[tokio::test]
@@ -28,9 +28,20 @@ async fn path_errors_are_distinct_from_invalid_metadata() {
     for invalid in [missing.as_path(), socket.as_path(), dir.path()] {
         assert!(matches!(
             options.clone().open_paths([image.as_path(), invalid]).await,
-            Err(Error::Io)
+            Err(Error::Device {
+                operation: DeviceOperation::Open(1),
+                ..
+            })
         ));
     }
+    assert!(matches!(
+        Volume::open_image(missing).await,
+        Err(Error::Device {
+            operation: DeviceOperation::Open(0),
+            kind: std::io::ErrorKind::NotFound,
+            code: Some(_)
+        })
+    ));
     assert!(matches!(
         Volume::open_image(&image).await,
         Err(Error::Corrupt)

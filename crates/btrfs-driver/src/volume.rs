@@ -198,9 +198,11 @@ impl OpenOptions {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::NotFound`] for an absent subvolume, [`Error::Unsupported`]
-    /// for unsupported features or a pending log, [`Error::Corrupt`] for invalid
-    /// metadata, or [`Error::Io`] for unreadable device ranges.
+    /// Returns [`Error::NotFound`] for an absent subvolume, [`Error::Incompatible`]
+    /// for unsupported incompatibility flags, [`Error::PendingLog`] for a tree
+    /// log requiring replay, or [`Error::Unsupported`] for other unsupported
+    /// layouts. Invalid metadata returns [`Error::Corrupt`]. Unreadable ranges
+    /// return [`Error::Io`] or [`Error::Device`].
     pub async fn open(self, device: impl ReadDevice + 'static) -> Result<Volume> {
         self.open_devices(vec![Box::new(device)]).await
     }
