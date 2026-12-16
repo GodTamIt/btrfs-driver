@@ -252,7 +252,7 @@ impl Transaction {
         let (previous, history) = previous
             .map(|(view, history, written)| ((view, written), history))
             .unzip();
-        let (base, mut catalog, ids) = Self::verified(options, &images, previous).await?;
+        let (base, mut catalog, ids) = Box::pin(Self::verified(options, &images, previous)).await?;
         if catalog
             .subvolumes
             .item(&catalog.roots, catalog.names.owner)?

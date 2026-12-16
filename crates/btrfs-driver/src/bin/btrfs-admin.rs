@@ -418,7 +418,13 @@ fn check_image(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn run(args: &[OsString]) -> Result<String> {
+// Instantiate only the selected command's future on the small Windows main
+// stack. One async dispatch body needs space for every arm's open and scan.
+fn execute<T>(operation: impl AsyncFnOnce() -> T) -> T {
+    block_on(Box::pin(operation()))
+}
+
+fn run(args: &[OsString]) -> Result<String> {
     if args == ["--help"] || args == ["-h"] {
         return Ok(format!("{USAGE}\n"));
     }
@@ -468,11 +474,11 @@ async fn run(args: &[OsString]) -> Result<String> {
         top = top.emulated_zoned();
     }
     match command {
-        Command::List => list(&top.open_paths(paths).await?).await,
-        Command::Inventory => inventory(&top.open_paths(paths).await?).await,
-        Command::Check => check(&top.open_paths(paths).await?).await,
+        Command::List => execute(async || list(&top.open_paths(paths).await?).await),
+        Command::Inventory => execute(async || inventory(&top.open_paths(paths).await?).await),
+        Command::Check => execute(async || check(&top.open_paths(paths).await?).await),
         Command::Allocation => {
-            let report = Volume::check_metadata_paths(paths).await?;
+            let report = execute(async || Volume::check_metadata_paths(paths).await)?;
             Ok(format!(
                 "checked metadata and allocation indexes (external data not read)\ngeneration {}\ndevices {} filesystem trees {}\nfree data bytes in existing groups {}\nunchecked NODATASUM allocations {}\n",
                 report.generation,
@@ -482,29 +488,30 @@ async fn run(args: &[OsString]) -> Result<String> {
                 report.unchecked_allocations
             ))
         }
-        Command::Scrub => scrub_report(Volume::scrub_paths(paths).await?),
+        Command::Scrub => scrub_report(execute(async || Volume::scrub_paths(paths).await)?),
         Command::Discard => {
-            let bytes = Transaction::discard_images(paths).await?;
+            let bytes = execute(async || Transaction::discard_images(paths).await)?;
             Ok(format!("physical bytes submitted for discard {bytes}\n"))
         }
         Command::RepairData => {
-            let count = Transaction::repair_data_images(paths).await?;
+            let count = execute(async || Transaction::repair_data_images(paths).await)?;
             Ok(format!("repaired physical sectors {count}\n"))
         }
         Command::RepairMirrors => {
-            let generation = Transaction::repair_images(paths).await?;
+            let generation = execute(async || Transaction::repair_images(paths).await)?;
             Ok(format!("generation {generation}\n"))
         }
-        Command::Edit(operation) => {
+        Command::Edit(operation) => execute(async || {
             operation
                 .execute(top.open_transaction_images(paths).await?)
                 .await
-        }
+        }),
     }
 }
 
 fn main() -> ExitCode {
-    match block_on(run(&env::args_os().skip(1).collect::<Vec<_>>())) {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match run(&args) {
         Ok(output) => {
             print!("{output}");
             ExitCode::SUCCESS
