@@ -120,6 +120,9 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .map(Mappings::load)
         .transpose()?;
     let mut options = OpenOptions::new();
+    if args.discard {
+        options = options.discard();
+    }
     if let Some(mib) = args.staging_mib {
         options = options.staging_bytes((mib as usize) << 20)?;
     }
@@ -163,6 +166,12 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
             .map_err(Into::into)
     }
     .map_err(|e| format!("{}: {e}", args.image.display()))?;
+    if args.trim {
+        let bytes = runtime
+            .block_on(volume.trim())
+            .map_err(|e| format!("trim: {e}"))?;
+        eprintln!("btrfs-winfsp: submitted {bytes} physical bytes for discard");
+    }
     let volume = if std::env::var_os("BTRFS_TRACE_PUBLICATION").as_deref()
         == Some(std::ffi::OsStr::new("1"))
     {
@@ -254,6 +263,9 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
     if volume.is_writable() {
         runtime.block_on(volume.sync())?;
         mutation.blocking_read().check_cleanup()?;
+    }
+    if let Some(error) = volume.discard_error() {
+        eprintln!("btrfs-winfsp: continuous discard stopped: {error}");
     }
     flushed.transpose()?;
     input?;

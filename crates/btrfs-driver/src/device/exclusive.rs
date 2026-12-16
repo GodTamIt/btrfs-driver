@@ -51,9 +51,9 @@ impl PublicationTarget for Targets<'_> {
 /// All members must have disjoint backing storage, including through aliases,
 /// overlapping partitions, virtual disks and nested mappings.
 ///
-/// The driver invokes writes and barriers serially on a blocking worker.
-/// Reads can overlap, including after a calling future is cancelled.
-/// A cancelled commit can retain the device until publication finishes.
+/// The driver invokes writes, discards and barriers serially on a blocking
+/// worker. Reads can overlap, including after a calling future is cancelled.
+/// A cancelled operation can retain the device until its last barrier.
 pub trait WriteDevice: ReadDevice {
     /// Returns the required transfer granularity in bytes. Use a power of
     /// two no greater than 4096. Buffer addresses need not be aligned.
@@ -70,6 +70,24 @@ pub trait WriteDevice: ReadDevice {
     /// # Errors
     /// Return an error if the barrier cannot be guaranteed.
     fn sync_all(&self) -> io::Result<()>;
+
+    /// Returns whether this device accepts [`Self::discard`]. The default is
+    /// `false`. The answer must remain stable for the lifetime of the lease.
+    fn supports_discard(&self) -> bool {
+        false
+    }
+
+    /// Releases `len` free bytes starting at physical byte `offset`. Both are
+    /// multiples of 4 KiB. Do not round the range or retain a request past
+    /// return. Subsequent reads need not return zeros. Implement this together
+    /// with [`Self::supports_discard`] to opt in.
+    ///
+    /// # Errors
+    /// Report any failed request, even if some space was released. The
+    /// default returns [`io::ErrorKind::Unsupported`].
+    fn discard(&self, _offset: u64, _len: u64) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 impl CommitTarget for &dyn WriteDevice {
@@ -184,24 +202,15 @@ impl ExclusiveDevice {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             let path = path.to_owned();
-            let (file, geometry) = pool
-                .run(move |_| Ok(super::Lease::open_for_mount(&path)))
+            let image = pool
+                .clone()
+                .run(move |_| Ok(Image::open_for_mount(&path, pool)))
                 .await?
                 .map_err(crate::MountError::Device)?;
-            if geometry.sector_bytes > 4096
-                || !geometry
-                    .len_bytes
-                    .is_multiple_of(geometry.sector_bytes as u64)
-            {
+            if image.sector > 4096 || !image.len.is_multiple_of(image.sector as u64) {
                 return Err(Error::Unsupported.into());
             }
-            Ok(Self::file(Image {
-                file: Arc::new(file),
-                len: geometry.len_bytes,
-                sector: geometry.sector_bytes,
-                alignment: geometry.alignment,
-                pool,
-            }))
+            Ok(Self::file(image))
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         Self::open_image(path, pool, _index)
@@ -225,26 +234,60 @@ impl ExclusiveDevice {
         self.pool.run(move |_| Ok(job())).await
     }
 
-    /// Keep the complete set locked across every deallocation and barrier,
-    /// including if the requesting future is dropped during the first call.
+    /// Punches verified free ranges only in a set of regular images.
     pub(crate) async fn discard(
         devices: BTreeMap<DeviceId, Self>,
         ranges: Vec<(Physical, u64)>,
     ) -> Result<()> {
+        if !devices
+            .values()
+            .all(|device| matches!(&device.access, Access::File(image) if image.sector == 1))
+        {
+            return Err(Error::Unsupported);
+        }
+        Self::discard_ranges(devices, ranges).await
+    }
+
+    /// Submits verified free physical byte ranges under the writer's lease.
+    /// Keep the allocation plan current until submission. A worker retains
+    /// every lease and excludes later publications through the final barrier,
+    /// even after cancellation. A host error can leave a partial discard.
+    pub(crate) async fn discard_ranges(
+        devices: BTreeMap<DeviceId, Self>,
+        ranges: Vec<(Physical, u64)>,
+    ) -> Result<()> {
         let pool = devices.values().next().ok_or(Error::NotFound)?.pool.clone();
-        pool.run_with(
+        if !devices.values().all(|device| match &device.access {
+            Access::File(image) => image.supports_discard(),
+            Access::Callback(device) => device.supports_discard(),
+        }) {
+            return Err(Error::Unsupported);
+        }
+        pool.run_exclusive(
             move |worker| {
-                for (at, len) in ranges {
-                    let Some(Access::File(image)) =
-                        devices.get(&at.device).map(|device| &device.access)
-                    else {
+                for &(at, len) in &ranges {
+                    let device = devices.get(&at.device).ok_or(io::ErrorKind::InvalidInput)?;
+                    if len == 0
+                        || !at.offset.is_multiple_of(4096)
+                        || !len.is_multiple_of(4096)
+                        || at
+                            .offset
+                            .checked_add(len)
+                            .is_none_or(|end| end > device.len_bytes() || end > i64::MAX as u64)
+                    {
                         return Err(io::ErrorKind::InvalidInput.into());
-                    };
-                    image.discard(at.offset, len)?;
+                    }
+                }
+                for (at, len) in ranges {
+                    match &devices[&at.device].access {
+                        Access::File(image) => image.discard(at.offset, len)?,
+                        Access::Callback(device) => device.discard(at.offset, len)?,
+                    }
                 }
                 for device in devices.values() {
-                    if let Access::File(image) = &device.access {
-                        worker.target(image).flush_device()?;
+                    match &device.access {
+                        Access::File(image) => worker.target(image).flush_device()?,
+                        Access::Callback(device) => device.sync_all()?,
                     }
                 }
                 Ok(())
@@ -261,7 +304,164 @@ impl ExclusiveDevice {
         job: impl FnOnce(&mut dyn PublicationTarget) -> T + Send + 'static,
     ) -> Result<T> {
         let pool = devices.values().next().ok_or(Error::NotFound)?.pool.clone();
-        pool.run(move |worker| Ok(job(&mut Targets { worker, devices })))
-            .await
+        pool.run_exclusive(
+            move |worker| Ok(job(&mut Targets { worker, devices })),
+            None,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_lite::future::{block_on, poll_once};
+
+    use super::*;
+
+    const AT: Physical = Physical {
+        device: DeviceId(1),
+        offset: 4096,
+    };
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn discard_checks_the_entire_plan_before_punching_a_mounted_image() {
+        block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("disk.img");
+            let mut expected = vec![7; 12288];
+            std::fs::write(&path, &expected).unwrap();
+            let mut images = ExclusiveDevice::mount_paths([&path]).await.unwrap();
+            let image = images.pop().unwrap();
+            let devices = BTreeMap::from([(AT.device, image.clone())]);
+            for (device, offset, len) in [
+                (2, 0, 4096),
+                (1, 0, 0),
+                (1, 512, 4096),
+                (1, 0, 512),
+                (1, 8192, 8192),
+                (1, u64::MAX - 4095, 4096),
+            ] {
+                let invalid = Physical {
+                    device: DeviceId(device),
+                    offset,
+                };
+                let ranges = vec![(AT, 4096), (invalid, len)];
+                assert!(matches!(
+                    ExclusiveDevice::discard_ranges(devices.clone(), ranges).await,
+                    Err(Error::Device {
+                        operation: crate::DeviceOperation::Discard,
+                        kind: io::ErrorKind::InvalidInput,
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(
+                image.read_bytes_at(0, expected.len()).await.unwrap(),
+                expected
+            );
+            ExclusiveDevice::discard_ranges(devices, vec![(AT, 4096)])
+                .await
+                .unwrap();
+            expected[4096..8192].fill(0);
+            assert_eq!(
+                image.read_bytes_at(0, expected.len()).await.unwrap(),
+                expected
+            );
+        });
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum Event {
+        Discard(u64, u64),
+        Flush,
+        Write,
+    }
+
+    struct Callback {
+        events: async_channel::Sender<Event>,
+        resume: Option<async_channel::Receiver<()>>,
+    }
+
+    #[async_trait]
+    impl ReadDevice for Callback {
+        fn len_bytes(&self) -> u64 {
+            12288
+        }
+
+        async fn read_exact_at(&self, _: u64, _: &mut [u8]) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    impl WriteDevice for Callback {
+        fn sector_bytes(&self) -> u32 {
+            512
+        }
+
+        fn write_all_at(&self, _: u64, _: &[u8]) -> io::Result<()> {
+            self.events.try_send(Event::Write).unwrap();
+            Ok(())
+        }
+
+        fn sync_all(&self) -> io::Result<()> {
+            self.events.try_send(Event::Flush).unwrap();
+            Ok(())
+        }
+
+        fn supports_discard(&self) -> bool {
+            self.resume.is_some()
+        }
+
+        fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+            self.events.try_send(Event::Discard(offset, len)).unwrap();
+            self.resume
+                .as_ref()
+                .unwrap()
+                .recv_blocking()
+                .map_err(io::Error::other)
+        }
+    }
+
+    #[test]
+    fn callback_discard_requires_opt_in_and_blocks_reuse_after_cancellation() {
+        block_on(async {
+            let (events, trace) = async_channel::unbounded();
+            let (resume, wait) = async_channel::bounded(1);
+            let device = |resume| {
+                ExclusiveDevice::callback(Callback {
+                    events: events.clone(),
+                    resume,
+                })
+                .unwrap()
+            };
+            let devices = BTreeMap::from([(AT.device, device(Some(wait)))]);
+            let ranges = vec![(AT, 8192)];
+            assert_eq!(
+                ExclusiveDevice::discard(devices.clone(), ranges.clone()).await,
+                Err(Error::Unsupported)
+            );
+            let mut mixed = devices.clone();
+            mixed.insert(DeviceId(2), device(None));
+            assert_eq!(
+                ExclusiveDevice::discard_ranges(mixed, ranges.clone()).await,
+                Err(Error::Unsupported)
+            );
+            assert!(trace.is_empty());
+
+            let mut discard = Box::pin(ExclusiveDevice::discard_ranges(devices.clone(), ranges));
+            assert!(poll_once(&mut discard).await.is_none());
+            assert_eq!(trace.recv().await.unwrap(), Event::Discard(4096, 8192));
+            drop(discard);
+            let mut reuse = Box::pin(ExclusiveDevice::publish(devices, |target| {
+                target.write(AT, &[0; 4096])
+            }));
+            assert!(poll_once(&mut reuse).await.is_none());
+            resume.send(()).await.unwrap();
+            reuse.await.unwrap().unwrap();
+            assert_eq!(trace.try_recv().unwrap(), Event::Flush);
+            assert_eq!(trace.try_recv().unwrap(), Event::Write);
+            assert!(trace.is_empty());
+        });
     }
 }

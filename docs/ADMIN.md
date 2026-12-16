@@ -175,8 +175,27 @@ even if a subsequent operation fails.
 
 **Discard can destroy deleted data and older recovery points.** Do not use
 it on a forensic copy. An interrupted operation or host error can leave a
-partially discarded image set. This is not a secure erase, a raw device
-TRIM command or continuous discard at mount time.
+partially discarded image set. Discard is not secure erase.
+
+## Device TRIM and continuous discard
+
+On a writable FUSE or WinFsp mount, use `--trim` for a single pass before
+mounting, `--discard` for newly freed space after each commit, or both.
+Neither is on by default. Images use the same sparse-file operations as
+`btrfs-admin`. Linux block devices use `BLKDISCARD`. Windows sends TRIM to
+the locked partition volume, never to the whole disk. Device support varies.
+The one-time pass fails the mount if the host rejects a request.
+
+Continuous discard waits for publication and for readers of the previous
+generation. It skips space that was already free, including unused space
+in new chunks. A snapshot or reflink keeps its data until the last reference
+is gone. Discard adds latency to commits. A failure stops further automatic
+requests and produces a warning at unmount; it does not undo a commit.
+
+In Rust, use `mount.trim().await` for a single pass. Select
+`OpenOptions::discard()` before opening a writable mount and check
+`mount.discard_error()` for the first automatic discard failure. A custom
+`WriteDevice` must opt in. FSKit does not offer this option.
 
 ## Restore and deduplicate files
 

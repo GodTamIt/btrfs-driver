@@ -454,7 +454,18 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     fi
     btrfs inspect-internal dump-tree -t chunk /dev/vda > /oldchunks
     # These profiles set +S and fuse-write appends to an append-only inode.
-    start_fuse /dev/vda --buffered
+    if [ "$profile" = fuse-write ]; then
+        discarded() { awk '{print $14}' /sys/block/vda/stat; }
+        before=$(discarded)
+        start_fuse /dev/vda --buffered --trim --discard
+        [ "$(discarded)" -gt "$before" ]
+        dd if=/dev/zero of=/mnt/trim-me bs=65536 count=1 conv=fsync
+        before=$(discarded)
+        rm /mnt/trim-me
+        [ "$(discarded)" -gt "$before" ]
+    else
+        start_fuse /dev/vda --buffered
+    fi
     if [ "$profile" = fuse-write ]; then
         lsattr -d /mnt/journal | grep -q 'C'
         if dd if=/mnt/journal of=/dev/null bs=4096 count=1; then exit 1; fi

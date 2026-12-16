@@ -42,6 +42,12 @@ struct Args {
     /// Bypass the kernel cache and publish each FUSE write before replying.
     #[arg(long, requires = "write", conflicts_with_all = ["buffered", "writeback"])]
     sync: bool,
+    /// Trim free data space once before mounting. May destroy deleted data.
+    #[arg(long, requires = "write")]
+    trim: bool,
+    /// Discard newly freed data after each commit.
+    #[arg(long, requires = "write")]
+    discard: bool,
     /// Maximum MiB of staged file data per transaction (default 8).
     #[arg(long, requires = "write", value_parser=clap::value_parser!(u64).range(1..=(usize::MAX >> 20) as u64))]
     staging_mib: Option<u64>,

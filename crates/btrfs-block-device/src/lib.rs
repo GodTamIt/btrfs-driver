@@ -18,6 +18,8 @@ mod reader;
 mod ring;
 
 pub use discard::discard_image;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use discard::{RawDiscard, open_for_update_with_discard};
 #[cfg(target_os = "linux")]
 pub use disjoint::check_disjoint;
 #[cfg(target_os = "windows")]

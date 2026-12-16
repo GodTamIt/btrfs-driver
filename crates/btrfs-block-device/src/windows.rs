@@ -21,8 +21,10 @@ use windows::Win32::{
     System::{
         IO::DeviceIoControl,
         Ioctl::{
-            FSCTL_LOCK_VOLUME, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_LENGTH_INFO,
-            IOCTL_DISK_IS_WRITABLE, IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY,
+            DEVICE_DATA_SET_RANGE, DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED,
+            DEVICE_MANAGE_DATA_SET_ATTRIBUTES, FSCTL_LOCK_VOLUME, GET_LENGTH_INFORMATION,
+            IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_IS_WRITABLE, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, IOCTL_STORAGE_QUERY_PROPERTY,
             PropertyStandardQuery, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
             STORAGE_PROPERTY_QUERY, StorageAccessAlignmentProperty, VOLUME_DISK_EXTENTS,
         },
@@ -271,6 +273,58 @@ fn volume_control(file: &File, code: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// One explicit volume-relative range. The DSM header is 28 bytes; the
+/// range starts on an eight-byte boundary with no uninitialized padding.
+#[repr(C)]
+struct Trim {
+    header: DEVICE_MANAGE_DATA_SET_ATTRIBUTES,
+    padding: u32,
+    range: DEVICE_DATA_SET_RANGE,
+}
+
+impl Trim {
+    fn new(range: std::ops::Range<i64>) -> Self {
+        // DeviceDsmAction_Trim in winioctl.h is a macro, not a bound constant.
+        const TRIM: u32 = 1;
+        Self {
+            header: DEVICE_MANAGE_DATA_SET_ATTRIBUTES {
+                Size: size_of::<DEVICE_MANAGE_DATA_SET_ATTRIBUTES>() as u32,
+                Action: TRIM,
+                Flags: DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED,
+                DataSetRangesOffset: std::mem::offset_of!(Self, range) as u32,
+                DataSetRangesLength: size_of::<DEVICE_DATA_SET_RANGE>() as u32,
+                ..Default::default()
+            },
+            padding: 0,
+            range: DEVICE_DATA_SET_RANGE {
+                StartingOffset: range.start,
+                LengthInBytes: (range.end - range.start) as u64,
+            },
+        }
+    }
+}
+
+#[allow(unsafe_code, reason = "volume TRIM requires DeviceIoControl")]
+pub(super) fn discard(file: &File, range: std::ops::Range<i64>) -> io::Result<()> {
+    let trim = Trim::new(range);
+    let mut returned = 0;
+    // SAFETY: The locked synchronous volume handle, complete DSM input and
+    // returned byte count stay live for the call. TRIM has no output buffer.
+    unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES,
+            Some((&raw const trim).cast()),
+            size_of_val(&trim) as u32,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .map_err(crate::reader::io_error)
+}
+
 /// A drive letter or volume name alone cannot establish the kind of device.
 #[allow(unsafe_code, reason = "device numbers require DeviceIoControl")]
 fn partition_disk(file: &File) -> io::Result<u32> {
@@ -453,6 +507,22 @@ mod tests {
         ] {
             assert!(update_path(Path::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn trim_targets_one_explicit_volume_range() {
+        let start = 1_i64 << 40;
+        let trim = Trim::new(start..start + 8192);
+        assert_eq!(trim.header.Size, 28);
+        assert_eq!(trim.header.Action, 1);
+        assert_eq!(trim.header.Flags, DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED);
+        assert_eq!(trim.header.ParameterBlockOffset, 0);
+        assert_eq!(trim.header.ParameterBlockLength, 0);
+        assert_eq!(trim.header.DataSetRangesOffset, 32);
+        assert_eq!(trim.header.DataSetRangesLength, 16);
+        assert_eq!(size_of_val(&trim), 48);
+        assert_eq!(trim.range.StartingOffset, start);
+        assert_eq!(trim.range.LengthInBytes, 8192);
     }
 
     #[test]

@@ -132,6 +132,7 @@ for profile in "$@"; do
             images=("$profile.img") ;;
         fuse-write|fuse-mixed|fuse-nocache|fuse-subvolume|fuse-quota|fuse-squota)
             [[ -n $fuse ]] || { printf 'Run fuse-write separately\n' >&2; exit 1; }
+            if [[ $profile == fuse-write ]]; then cache=,discard=unmap; fi
             images=("$profile.img") ;;
         send)
             [[ -n $reader && $# == 1 ]] || { printf 'Run send separately\n' >&2; exit 1; }

@@ -98,6 +98,18 @@ fn check_writable(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+#[allow(unsafe_code, reason = "Linux block discard requires BLKDISCARD")]
+pub(super) fn discard(file: &File, range: std::ops::Range<i64>) -> io::Result<()> {
+    // BLKDISCARD encodes no size but reads a byte offset and a byte count.
+    let discard = libc::_IO(0x12, 119);
+    let bytes = [range.start as u64, (range.end - range.start) as u64];
+    // SAFETY: The claimed descriptor and both u64s live through the ioctl.
+    if unsafe { libc::ioctl(file.as_raw_fd(), discard, bytes.as_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Measures the open block device, not the containing disk of a partition.
 #[allow(unsafe_code, reason = "Linux exposes block geometry through ioctl")]
 pub(super) fn geometry(file: &File) -> io::Result<Geometry> {

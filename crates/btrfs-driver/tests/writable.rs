@@ -522,6 +522,96 @@ async fn only_a_verified_interrupted_publication_can_resume() {
     assert_eq!(sector, previous);
 }
 
+struct Trimming {
+    file: File,
+    ranges: Sender<(u64, u64)>,
+}
+
+#[async_trait::async_trait]
+impl ReadDevice for Trimming {
+    fn len_bytes(&self) -> u64 {
+        self.file.metadata().unwrap().len()
+    }
+    async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.file.read_exact_at(buf, offset).map_err(|_| Error::Io)
+    }
+}
+
+impl WriteDevice for Trimming {
+    fn sector_bytes(&self) -> u32 {
+        4096
+    }
+    fn write_all_at(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.file.write_all_at(bytes, offset)
+    }
+    fn sync_all(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+    fn supports_discard(&self) -> bool {
+        true
+    }
+    fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.ranges
+            .try_send((offset, len))
+            .map_err(io::Error::other)?;
+        btrfs_block_device::discard_image(&self.file, offset, len)
+    }
+}
+
+#[tokio::test]
+async fn discard_waits_for_the_last_reference_and_does_not_resubmit_free_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let (ranges, submitted) = async_channel::unbounded();
+    let mount = btrfs_driver::OpenOptions::new()
+        .discard()
+        .open_writable_device(Trimming {
+            file: File::options().read(true).write(true).open(&path).unwrap(),
+            ranges,
+        })
+        .await
+        .unwrap();
+    let root = mount.root();
+    let file = mount.lookup(root, b"log").await.unwrap();
+    let data = [0xb5; 16384];
+    mount
+        .write(file, WritePosition::Offset(0), &data)
+        .await
+        .unwrap();
+    mount.snapshot(5, root, b"saved", true).await.unwrap();
+    mount.set_len(file, 0).await.unwrap();
+    assert!(submitted.is_empty());
+    let saved = mount.lookup(root, b"saved").await.unwrap();
+    let frozen = mount.lookup(saved, b"log").await.unwrap();
+    assert_eq!(
+        &mount.read_bytes(frozen, 0, data.len()).await.unwrap()[..],
+        &data
+    );
+    mount.delete_subvolume(root, b"saved").await.unwrap();
+    let (offset, len) = submitted.try_recv().unwrap();
+    assert_eq!(len, data.len() as u64);
+    let mut bytes = [1; 16384];
+    File::open(&path)
+        .unwrap()
+        .read_exact_at(&mut bytes, offset)
+        .unwrap();
+    assert_eq!(bytes, [0; 16384]);
+    mount.set_label("empty").await.unwrap();
+    assert!(submitted.is_empty());
+    assert_eq!(mount.discard_error(), None);
+    assert_eq!(mount.trim().await.unwrap(), mount.available_data_bytes());
+    drop(submitted);
+    mount
+        .write(file, WritePosition::Offset(0), &data)
+        .await
+        .unwrap();
+    mount.set_len(file, 0).await.unwrap();
+    assert!(mount.discard_error().is_some());
+    assert!(mount.trim().await.is_err());
+    drop(mount);
+    assert!(Volume::scrub_paths([&path]).await.unwrap().is_clean());
+}
+
 struct Callback {
     file: File,
     barriers: Arc<AtomicUsize>,

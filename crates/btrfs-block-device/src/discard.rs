@@ -1,7 +1,65 @@
 use std::{fs::File, io, ops::Range};
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use crate::Geometry;
 #[cfg(target_os = "windows")]
 use crate::{host::image_len, reader::punch};
+
+/// The discard capability of an exclusively opened block device or locked volume.
+/// It shares the original open file description, not a fresh open of its path.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub struct RawDiscard {
+    file: File,
+    geometry: Geometry,
+}
+
+/// Opens a member under the rules of [`crate::open_for_update`], retaining
+/// a discard handle only for a raw member. Regular images return `None`.
+/// Keep the file locked and the mapping stable until all operations finish.
+/// Opening the member does not establish hardware support for TRIM.
+///
+/// # Errors
+/// Returns an error if opening, locking or duplicating the handle fails.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub fn open_for_update_with_discard(
+    path: &std::path::Path,
+) -> io::Result<(File, Geometry, Option<RawDiscard>)> {
+    let (file, geometry) = crate::open_for_update(path)?;
+    if geometry.sector_bytes == 1 {
+        return Ok((file, geometry, None));
+    }
+    let transfers = file.try_clone()?;
+    Ok((transfers, geometry, Some(RawDiscard { file, geometry })))
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl RawDiscard {
+    /// Submits exactly `len` bytes starting at `offset` relative to the locked
+    /// device or partition. Both must be multiples of 4 KiB and the logical
+    /// sector size. Only submit free ranges and order reuse after completion.
+    /// Neither zero reads nor space reclamation are guaranteed. Issue any
+    /// durability barrier separately.
+    ///
+    /// # Errors
+    /// Returns an error for an empty, misaligned or out-of-bounds range or a
+    /// failed native request. A failure can leave part of the range discarded.
+    /// The request is never rounded, retried or replaced with writes.
+    pub fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+        let range = self.geometry.discard_range(offset, len)?;
+        crate::host::discard(&self.file, range)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl Geometry {
+    fn discard_range(self, offset: u64, len: u64) -> io::Result<Range<i64>> {
+        let sector = self.sector_bytes as u64;
+        if sector <= 1 || !offset.is_multiple_of(sector) || !len.is_multiple_of(sector) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        checked_range(self.len_bytes, offset, len)
+    }
+}
 
 /// Punches a hole in a private, unmounted regular image.
 ///
@@ -93,6 +151,39 @@ mod tests {
     use std::io::{Read, Seek, Write};
 
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn writable_images_never_grant_raw_discard() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("disk.img");
+        std::fs::write(&path, [7; 4096])?;
+        let (_file, geometry, raw) = open_for_update_with_discard(&path)?;
+        assert!(raw.is_none());
+        assert!(geometry.discard_range(0, 4096).is_err());
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn raw_discard_requires_exact_whole_sectors_within_the_member() -> io::Result<()> {
+        for sector in [512, 4096, 8192] {
+            let disk = Geometry::disk(32768, sector, sector)?;
+            assert_eq!(disk.discard_range(8192, 24576)?, 8192..32768);
+            assert_eq!(disk.discard_range(4096, 4096).is_ok(), sector <= 4096);
+            for (offset, len) in [
+                (0, 0),
+                (512, 8192),
+                (8192, 512),
+                (24576, 16384),
+                (u64::MAX - 8191, 8192),
+            ] {
+                let error = disk.discard_range(offset, len).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn discard_preserves_length_and_both_neighbors() -> io::Result<()> {

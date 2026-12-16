@@ -104,6 +104,7 @@ impl ReadDevice for &[u8] {
 struct FilePool {
     jobs: priority::Sender<Job>,
     buffers: Arc<Buffers>,
+    mutation: Arc<async_lock::Mutex<()>>,
 }
 
 /// Keep initialized transfer storage across requests without retaining files,
@@ -184,6 +185,7 @@ impl FilePool {
         Ok(Self {
             jobs,
             buffers: Arc::default(),
+            mutation: Arc::default(),
         })
     }
 
@@ -193,6 +195,24 @@ impl FilePool {
         f: impl FnOnce(&mut Worker) -> io::Result<T> + Send + 'static,
     ) -> Result<T> {
         self.run_with(f, None).await
+    }
+
+    /// A cancelled discard can outlive the mount's writer guard. Take the
+    /// lock before queueing so a later publication cannot race or overtake it.
+    async fn run_exclusive<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Worker) -> io::Result<T> + Send + 'static,
+        operation: Option<DeviceOperation>,
+    ) -> Result<T> {
+        let guard = self.mutation.lock_arc().await;
+        self.run_with(
+            move |worker| {
+                let _guard = guard;
+                f(worker)
+            },
+            operation,
+        )
+        .await
     }
 
     /// A closed worker channel has no OS error. Preserve the host error only
@@ -226,15 +246,6 @@ impl FilePool {
 #[cfg(not(windows))]
 struct Lease(File);
 
-#[cfg(target_os = "linux")]
-impl Lease {
-    /// Keeps the image or block-device lock through every worker's last I/O.
-    fn open_for_mount(path: &Path) -> io::Result<(Self, btrfs_block_device::Geometry)> {
-        let (file, geometry) = btrfs_block_device::open_for_update(path)?;
-        Ok((Self(file), geometry))
-    }
-}
-
 #[cfg(unix)]
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -246,6 +257,8 @@ impl Drop for Lease {
 #[derive(Clone)]
 struct Image {
     file: Arc<Lease>,
+    #[cfg(any(target_os = "linux", windows))]
+    raw_discard: Option<Arc<btrfs_block_device::RawDiscard>>,
     len: u64,
     sector: usize,
     alignment: usize,
@@ -253,7 +266,56 @@ struct Image {
 }
 
 impl Image {
+    /// Keep raw discard tied to the claim acquired for these transfers.
+    #[cfg(any(target_os = "linux", windows))]
+    fn open_for_mount(path: &Path, pool: FilePool) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let (file, geometry, raw) = btrfs_block_device::open_for_update_with_discard(path)?;
+        #[cfg(windows)]
+        let (file, geometry, raw) = if btrfs_block_device::is_raw_path(path) {
+            let (file, geometry, raw) = btrfs_block_device::open_for_update_with_discard(path)?;
+            (Lease::Volume(file), geometry, raw)
+        } else {
+            let (file, geometry) = Lease::open_for_mount(path)?;
+            (file, geometry, None)
+        };
+        Ok(Self {
+            #[cfg(target_os = "linux")]
+            file: Arc::new(Lease(file)),
+            #[cfg(windows)]
+            file: Arc::new(file),
+            raw_discard: raw.map(Arc::new),
+            len: geometry.len_bytes,
+            sector: geometry.sector_bytes,
+            alignment: geometry.alignment,
+            pool,
+        })
+    }
+
+    fn supports_discard(&self) -> bool {
+        #[cfg(any(target_os = "linux", windows))]
+        if self.sector != 1 {
+            return self.raw_discard.is_some();
+        }
+        #[cfg(windows)]
+        {
+            matches!(&*self.file, Lease::Image(_))
+        }
+        #[cfg(not(windows))]
+        {
+            cfg!(any(target_os = "linux", target_os = "macos"))
+        }
+    }
+
     fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", windows))]
+        if self.sector != 1 {
+            return self
+                .raw_discard
+                .as_ref()
+                .ok_or(io::ErrorKind::Unsupported)?
+                .discard(offset, len);
+        }
         #[cfg(windows)]
         if let Lease::Image(image) = &*self.file {
             return image.discard(offset, len);
@@ -335,6 +397,8 @@ impl Image {
             file: Arc::new(Lease(file)),
             #[cfg(windows)]
             file: Arc::new(Lease::Shared(file)),
+            #[cfg(any(target_os = "linux", windows))]
+            raw_discard: None,
             len,
             sector,
             alignment,
@@ -498,6 +562,8 @@ impl ExclusiveDevice {
             .await?;
         Ok(Self::file(Image {
             file: Arc::new(file),
+            #[cfg(any(target_os = "linux", windows))]
+            raw_discard: None,
             len,
             sector: 1,
             alignment: 1,

@@ -30,7 +30,7 @@ use windows::Win32::{
 use super::Geometry;
 
 /// Convert Win32 failures back to native codes rather than returning HRESULTs.
-fn io_error(error: windows::core::Error) -> io::Error {
+pub(super) fn io_error(error: windows::core::Error) -> io::Error {
     match WIN32_ERROR::from_error(&error) {
         Some(code) => io::Error::from_raw_os_error(code.0 as i32),
         None => error.into(),

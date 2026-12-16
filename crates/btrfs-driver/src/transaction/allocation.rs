@@ -235,22 +235,48 @@ impl Allocation {
         Ok(())
     }
 
-    /// Project only the verified reservation pool, never bitmap bits in
-    /// isolation.
-    fn discard_plan(&self, storage: &Storage) -> Result<Vec<(crate::storage::Physical, u64)>> {
+    fn data_gaps(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        self.available
+            .iter()
+            .filter(|(class, _)| class & AllocationType::DATA.bits() != 0)
+            .map(|(_, gap)| gap.clone())
+    }
+
+    /// Subtract the preceding generation's free pool before projecting the
+    /// difference onto stripes. Parity gaps in both pools cover whole rows.
+    fn discard_plan(
+        &self,
+        storage: &Storage,
+        mut old: &[Range<u64>],
+    ) -> Result<Vec<(crate::storage::Physical, u64)>> {
         let mut ranges = Vec::new();
-        for (class, gap) in &self.available {
-            if class & AllocationType::DATA.bits() == 0 {
-                continue;
-            }
-            storage.free_stripes(gap.clone(), |at, len| {
+        let mut project = |gap| {
+            storage.free_stripes(gap, |at, len| {
                 if !at.offset.is_multiple_of(4096) || !len.is_multiple_of(4096) {
                     return Err(Error::Unsupported);
                 }
                 ranges.try_reserve(1).map_err(|_| Error::Unsupported)?;
                 ranges.push((at, len));
                 Ok(())
-            })?;
+            })
+        };
+        for mut gap in self.data_gaps() {
+            while let Some(prior) = old.first() {
+                if prior.start >= gap.end {
+                    break;
+                }
+                if gap.start < prior.start {
+                    project(gap.start..prior.start)?;
+                }
+                gap.start = gap.start.max(prior.end);
+                if gap.is_empty() {
+                    break;
+                }
+                old = &old[1..];
+            }
+            if !gap.is_empty() {
+                project(gap)?;
+            }
         }
         ranges.sort_unstable();
         Ok(ranges)
@@ -258,11 +284,7 @@ impl Allocation {
 
     /// Free logical bytes in existing data chunks, counting replicas only once.
     pub(super) fn free_data(&self) -> u64 {
-        self.available
-            .iter()
-            .filter(|(kind, _)| kind & AllocationType::DATA.bits() != 0)
-            .map(|(_, gap)| gap.end - gap.start)
-            .sum()
+        self.data_gaps().map(|gap| gap.end - gap.start).sum()
     }
 
     /// Reserves a contiguous aligned range without crossing any physical
@@ -310,20 +332,39 @@ impl super::Transaction {
         let ranges = tx
             .catalog
             .allocation
-            .discard_plan(&tx.base.data.store.storage)?;
-        let mut total = 0u64;
-        for (at, len) in &ranges {
-            total = total.checked_add(*len).ok_or(Error::Unsupported)?;
-            let device = tx.devices.get(&at.device).ok_or(Error::Corrupt)?;
-            if at
-                .offset
-                .checked_add(*len)
-                .is_none_or(|end| end > crate::ReadDevice::len_bytes(device))
-            {
-                return Err(Error::Corrupt.into());
-            }
-        }
+            .discard_plan(&tx.base.data.store.storage, &[])?;
+        let total = physical_bytes(&ranges)?;
         crate::device::ExclusiveDevice::discard(tx.devices, ranges).await?;
         Ok(total)
     }
+
+    /// Free data before publication. Ignore the unused tail of any chunks
+    /// appended by this commit: it has never held a live allocation.
+    pub(crate) fn discard_baseline(&self) -> Vec<Range<u64>> {
+        let mut free: Vec<_> = self.catalog.allocation.data_gaps().collect();
+        if let Some((start, len, _)) = self.base.data.store.storage.groups().last() {
+            free.push(start.0 + len..u64::MAX);
+        }
+        free
+    }
+
+    /// Submit verified gaps while the mount excludes other writers.
+    pub(crate) async fn trim(&self, old: &[Range<u64>]) -> Result<u64> {
+        let ranges = self
+            .catalog
+            .allocation
+            .discard_plan(&self.base.data.store.storage, old)?;
+        if ranges.is_empty() {
+            return Ok(0);
+        }
+        let bytes = physical_bytes(&ranges)?;
+        crate::device::ExclusiveDevice::discard_ranges(self.devices.clone(), ranges).await?;
+        Ok(bytes)
+    }
+}
+
+fn physical_bytes(ranges: &[(crate::storage::Physical, u64)]) -> Result<u64> {
+    ranges.iter().try_fold(0u64, |sum, (_, len)| {
+        sum.checked_add(*len).ok_or(Error::Unsupported.into())
+    })
 }

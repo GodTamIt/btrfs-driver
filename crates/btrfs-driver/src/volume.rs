@@ -48,6 +48,7 @@ pub struct OpenOptions {
     capacity: u64,
     /// Upper bound on resident replacement runs in a single edit batch.
     pub(crate) staging: usize,
+    pub(crate) discard: bool,
     codecs: crate::compression::Codecs,
 }
 
@@ -61,6 +62,7 @@ impl Default for OpenOptions {
             credential: None,
             capacity: 32 << 20,
             staging: 8 << 20,
+            discard: false,
             codecs: Default::default(),
         }
     }
@@ -278,6 +280,21 @@ impl OpenOptions {
     #[must_use]
     pub fn act_as(mut self, user: Credentials) -> Self {
         self.credential = Some(user);
+        self
+    }
+
+    /// Requests continuous discard on writable mounts. After each successful
+    /// publication, submit newly free data ranges for device TRIM or image
+    /// hole punching. Wait for readers of the old generation before discard
+    /// and for discard before reusing the ranges. This can destroy deleted data.
+    ///
+    /// Discard is best effort. The first error disables it for the mount; see
+    /// [`crate::Mount::discard_error`]. For a one-time pass with explicit
+    /// error reporting, use [`crate::Mount::trim`]. Does not affect offline
+    /// transactions or read-only opens.
+    #[must_use]
+    pub fn discard(mut self) -> Self {
+        self.discard = true;
         self
     }
 

@@ -41,6 +41,9 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let mountpoint = &args.mountpoint;
     let members = std::iter::once(&args.image).chain(&args.member);
     let mut options = OpenOptions::new();
+    if args.discard {
+        options = options.discard();
+    }
     if let Some(mib) = args.staging_mib {
         options = options
             .staging_bytes((mib as usize) << 20)
@@ -79,6 +82,12 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
             .map_err(btrfs_driver::MountError::from)
     }
     .map_err(|e| format!("{}: {e}", args.image.display()))?;
+    if args.trim {
+        let bytes = runtime
+            .block_on(volume.trim())
+            .map_err(|e| format!("trim: {e}"))?;
+        eprintln!("btrfs-fuse: submitted {bytes} physical bytes for discard");
+    }
     let slots = Arc::new(Semaphore::new(MAX_TRANSFERS as usize));
     let volume = Arc::new(volume);
     let reads = Arc::new(ReadQueue::new(slots.clone()));
@@ -121,6 +130,9 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     runtime
         .block_on(writes.sync(&volume))
         .map_err(|e| format!("final sync: {e}"))?;
+    if let Some(error) = volume.discard_error() {
+        eprintln!("btrfs-fuse: continuous discard stopped: {error}");
+    }
     admitted.map_err(|e| format!("read admission: {e}"))?;
     result.map_err(|e| format!("{}: {e}", mountpoint.display()))
 }

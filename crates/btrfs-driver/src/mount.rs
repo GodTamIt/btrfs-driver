@@ -131,6 +131,7 @@ struct Writer {
     space: std::sync::Mutex<Space>,
     /// Set after accepting a buffered write, cleared only after handoff.
     pending: AtomicBool,
+    discard_error: std::sync::OnceLock<WriteError>,
     transaction: RwLock<Option<Box<Transaction>>>,
     open: Arc<OpenFiles>,
     /// Order opens against removal and replacement, not data publication.
@@ -351,6 +352,7 @@ impl Mount {
                     pending: 0,
                 }),
                 pending: AtomicBool::new(false),
+                discard_error: std::sync::OnceLock::new(),
                 open: tx.handle_history().open.clone(),
                 removal: RwLock::new(()),
                 transaction: RwLock::new(Some(Box::new(tx))),
@@ -1650,6 +1652,34 @@ impl Mount {
         Ok(())
     }
 
+    /// Discards all verified free data ranges in existing chunks. Returns
+    /// physical bytes submitted, counting replicas and parity. The host may
+    /// reclaim fewer bytes. This can destroy deleted data and recovery points.
+    /// Pending writes are synchronized first.
+    ///
+    /// # Errors
+    /// Rejects a read-only mount or unsupported device. Propagates synchronization
+    /// and discard errors. Cancellation or a host error can leave a partial
+    /// discard. Later publications cannot reuse a range still being discarded.
+    pub async fn trim(&self) -> std::result::Result<u64, WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let mut state = writer.transaction.write().await;
+        if state.as_ref().ok_or(WriteError::Indeterminate)?.is_dirty() {
+            self.publish(writer, &mut state).await?;
+        }
+        state
+            .as_ref()
+            .ok_or(WriteError::Indeterminate)?
+            .trim(&[])
+            .await
+    }
+
+    /// The first error that disabled [continuous discard](OpenOptions::discard).
+    /// A discard failure does not undo the preceding publication.
+    pub fn discard_error(&self) -> Option<WriteError> {
+        self.writer.as_ref()?.discard_error.get().copied()
+    }
+
     /// Attributes that do not change the data policy can commit together with
     /// ordinary buffered writes. A timestamp from a host-owned dirty page must
     /// settle first so it cannot overwrite an explicit metadata change.
@@ -1707,6 +1737,8 @@ impl Mount {
         // New bytes go only to free or unwritten sectors. Readers can keep
         // using the current generation during publication and verification.
         let mut tx = state.take().ok_or(WriteError::Indeterminate)?;
+        let baseline = (writer.options.discard && writer.discard_error.get().is_none())
+            .then(|| tx.discard_baseline());
         let history = std::mem::take(tx.handle_history());
         let previous = tx.mounted_view();
         let mut publication = Publication {
@@ -1748,6 +1780,11 @@ impl Mount {
         writer.pending.store(false, Ordering::Release);
         publication.installed = true;
         drop(current);
+        if let (Ok(_), Some(old), Some(tx)) = (result, baseline, state.as_ref())
+            && let Err(error) = tx.trim(&old).await
+        {
+            let _ = writer.discard_error.set(error);
+        }
         if let (Some(observer), Some((mut stats, start))) = (self.observer, handoff) {
             stats.handoff = start.elapsed();
             observer(&stats);
