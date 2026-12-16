@@ -206,11 +206,9 @@ impl Reader<'_> {
     }
 
     fn verified(&self, bytes: &[u8], sums: &[u8]) -> bool {
-        let checksum = self.store.checksum;
-        let mut sums = sums.chunks_exact(checksum.width());
-        bytes
-            .chunks_exact(self.store.sector as usize)
-            .all(|sector| sums.next().is_some_and(|sum| checksum.matches(sector, sum)))
+        self.store
+            .checksum
+            .sectors(bytes, self.store.sector as usize, sums)
     }
 
     /// Returns the verified transfer buffer if the entire request fits one

@@ -28,6 +28,21 @@ impl Checksum {
         self.digest(bytes)[..self.width()] == *expected
     }
 
+    /// Verifies whole sectors against the beginning of a packed checksum run.
+    pub(crate) fn sectors(self, bytes: &[u8], sector: usize, sums: &[u8]) -> bool {
+        let width = self.width();
+        if !bytes.len().is_multiple_of(sector) || sums.len() / width < bytes.len() / sector {
+            return false;
+        }
+        if matches!(self.0, ChecksumType::BLAKE2b) && bytes.len() > sector {
+            return blake2b_sectors(bytes, sector, sums);
+        }
+        bytes
+            .chunks_exact(sector)
+            .zip(sums.chunks_exact(width))
+            .all(|(part, sum)| self.matches(part, sum))
+    }
+
     /// Returns a zero-padded metadata checksum. Sector records use only `width` bytes.
     pub(crate) fn digest(self, bytes: &[u8]) -> [u8; CSUM_SIZE] {
         match self.0 {
@@ -44,6 +59,48 @@ impl Checksum {
             ChecksumType::SHA256 => Sha256::digest(bytes).into(),
             // Btrfs uses the 256-bit parameter block, not a truncated 512-bit digest.
             ChecksumType::BLAKE2b => Blake2b256::digest(bytes),
+        }
+    }
+}
+
+fn blake2b_sectors(bytes: &[u8], sector: usize, mut sums: &[u8]) -> bool {
+    const BATCH: usize = 32;
+    let mut inputs = [&[][..]; BATCH];
+    let mut outputs = [[0; 32]; BATCH];
+    for batch in bytes.chunks(BATCH * sector) {
+        let count = batch.len() / sector;
+        for (input, part) in inputs.iter_mut().zip(batch.chunks_exact(sector)) {
+            *input = part;
+        }
+        let (expected, tail) = sums.split_at(count * 32);
+        if Blake2b256::digest_batch(&inputs[..count], &mut outputs[..count]).is_err()
+            || outputs[..count].as_flattened() != expected
+        {
+            return false;
+        }
+        sums = tail;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blake2b_checks_every_sector_across_batch_boundaries() {
+        let checksum = Checksum(ChecksumType::BLAKE2b);
+        let data: Vec<_> = (0..68).flat_map(|i| [i; 4096]).collect();
+        let sums: Vec<_> = (0..68)
+            .flat_map(|i| Blake2b256::digest(&[i; 4096]))
+            .collect();
+        let mut run = data[4096..67 * 4096].to_vec();
+        assert!(checksum.sectors(&run, 4096, &sums[32..]));
+        assert!(!checksum.sectors(&run, 4096, &sums[32..66 * 32]));
+        for i in [0, 31, 32, 64, 65] {
+            run[i * 4096] ^= 1;
+            assert!(!checksum.sectors(&run, 4096, &sums[32..]));
+            run[i * 4096] ^= 1;
         }
     }
 }

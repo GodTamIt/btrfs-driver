@@ -406,7 +406,8 @@ up to two extents at a time.
 
 For each stored extent, `Data` reads up to two 128 KiB ranges concurrently,
 each covering whole sectors. Adjacent sectors in one checksum item can share a
-request, but each must pass its own checksum. After checking lengths and
+request, but each must pass its own checksum. BLAKE2b-256 verification batches
+up to 32 independent sectors at a time in stack buffers. After checking lengths and
 neighboring runs, the driver pins up to 64 checksum items for the current
 generation.
 
