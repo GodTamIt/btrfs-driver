@@ -92,10 +92,14 @@ BtrfsStatus btrfs_fskit_open_with_policy(void *_Nonnull context, BtrfsRead _Nonn
                                          const BtrfsOptions *_Nonnull options,
                                          const BtrfsRanges *_Nonnull ranges, BtrfsInfo *_Nonnull out);
 
-// Write exactly length bytes without retaining the buffer. Flush synchronously
-// persists all preceding writes. A failed operation must not report success.
+// Delayed writes use the same kernel buffer cache as synchronous cached
+// writes, never the direct ranges. Flush waits for the delayed writes.
+typedef enum { BTRFS_WRITE_DIRECT, BTRFS_WRITE_CACHED, BTRFS_WRITE_DELAYED } BtrfsWriteMode;
+
+// Accept exactly length bytes without retaining the buffer. A failed operation
+// must not report success. Never retry a write through a different path.
 typedef bool (*BtrfsWrite)(void *_Nonnull context, uint64_t offset,
-                           const void *_Nonnull buffer, size_t length, bool direct);
+                           const void *_Nonnull buffer, size_t length, BtrfsWriteMode mode);
 typedef bool (*BtrfsFlush)(void *_Nonnull context);
 typedef void (*BtrfsRelease)(void *_Nonnull context);
 

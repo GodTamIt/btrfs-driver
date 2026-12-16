@@ -79,6 +79,50 @@ fn check_copy(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires the signed FSKit extension, Python 3 and writable image attachment"]
+fn buffered_shared_mapping_copy_and_flush() -> Result<()> {
+    write::test_mount(|image| {
+        with_mount(image, Access::Buffered, |root| {
+            write::check_mount(root)?;
+            let result = Command::new("/usr/bin/python3")
+                .args(["-I", "-B", "-c", include_str!("mapping.py")])
+                .arg(root)
+                .arg("/bin/cp")
+                .output()?;
+            if !result.status.success() {
+                return Err(format!(
+                    "shared mapping: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                )
+                .into());
+            }
+            Ok(())
+        })?;
+        let mut expected = vec![0x55; 256 << 10];
+        expected[65534..65540].copy_from_slice(b"mapped");
+        expected[131070..131076].copy_from_slice(b"writer");
+        with_mount(image, Access::ReadOnly, |root| {
+            write::check_remount(root)?;
+            for name in ["mapped", "alias", "copy"] {
+                assert_eq!(fs::read(root.join(name))?, expected);
+            }
+            Ok(())
+        })?;
+        block_on(async {
+            let volume = Volume::open_image(image).await?;
+            for name in [b"mapped".as_slice(), b"alias", b"copy"] {
+                let id = volume.lookup(volume.root(), name).await?;
+                assert_eq!(
+                    volume.read_bytes(id, 0, expected.len() + 1).await?,
+                    expected
+                );
+            }
+            Ok(())
+        })
+    })
+}
+
 /// A single client, fresh private image, 128 KiB requests and explicit sync.
 #[test]
 #[ignore = "requires the signed FSKit extension; times a disposable mounted image"]

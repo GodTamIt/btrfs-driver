@@ -15,23 +15,76 @@ use std::{
 
 use async_channel::{Sender, bounded};
 use btrfs_driver::{
-    Credentials, Error, InodeId, Kind, Mount, OpenOptions, ReadDevice, SetAttributes, WriteDevice,
-    WriteError, WritePosition, XattrMode, priority,
+    Credentials, Error, InodeId, Kind, Mount, OpenOptions, ReadDevice, SetAttributes,
+    SuperblockLocation, WriteDevice, WriteError, WritePosition, XattrMode, priority,
 };
 use futures_lite::future::{block_on, try_zip};
 
 mod namespace;
+mod readahead;
 use namespace::Session;
+use readahead::ReadAhead;
 
 type Read = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize, bool) -> bool;
-type Write = unsafe extern "C" fn(*mut c_void, u64, *const u8, usize, bool) -> bool;
+type Write = unsafe extern "C" fn(*mut c_void, u64, *const u8, usize, WriteMode) -> bool;
 type Flush = unsafe extern "C" fn(*mut c_void) -> bool;
 type Release = unsafe extern "C" fn(*mut c_void);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
+enum WriteMode {
+    Direct,
+    Cached,
+    Delayed,
+}
+
+#[derive(PartialEq)]
+enum CacheState {
+    Clean,
+    Dirty,
+    Failed,
+}
 
 struct Writer {
     write: Write,
     flush: Flush,
     release: Release,
+    // Only -W,-B sessions retain direct reads and defer cached writes.
+    buffered: Option<ReadAhead>,
+    state: CacheState,
+}
+
+impl Writer {
+    fn new(write: Write, flush: Flush, release: Release, buffered: bool) -> Self {
+        Self {
+            write,
+            flush,
+            release,
+            buffered: buffered.then(ReadAhead::default),
+            state: CacheState::Clean,
+        }
+    }
+
+    fn barrier(&mut self, context: *mut c_void) -> bool {
+        if self.state == CacheState::Failed {
+            return false;
+        }
+        // A read-ahead overlapping an in-flight write can observe the old
+        // bytes before the barrier. Never promote that window across it.
+        if let Some(cache) = &mut self.buffered {
+            *cache = ReadAhead::default();
+        }
+        // SAFETY: The device retains the context until all callbacks finish.
+        let ok = unsafe { (self.flush)(context) };
+        if self.buffered.is_some() {
+            self.state = if ok {
+                CacheState::Clean
+            } else {
+                CacheState::Failed
+            };
+        }
+        ok
+    }
 }
 
 struct Callback {
@@ -79,6 +132,16 @@ unsafe extern "C" fn btrfs_fskit_free_ranges(ranges: *mut TransferRanges) {
 }
 
 impl Callback {
+    fn read_ahead(&self) -> Result<Option<&ReadAhead>, Error> {
+        let Some(writer) = &self.writer else {
+            return Ok(None);
+        };
+        if writer.state == CacheState::Failed {
+            return Err(Error::Io);
+        }
+        Ok(writer.buffered.as_ref())
+    }
+
     /// Length and transfer class of the prefix before the next range boundary.
     fn span(&self, offset: u64, len: usize) -> (usize, bool) {
         let index = self.data.partition_point(|range| range.end <= offset);
@@ -100,7 +163,11 @@ unsafe impl Sync for Callback {}
 
 impl Drop for Callback {
     fn drop(&mut self) {
-        if let Some(writer) = &self.writer {
+        if let Some(writer) = &mut self.writer {
+            // Even an aborted plan can leave unpublished blocks in the cache.
+            if writer.state == CacheState::Dirty {
+                writer.barrier(self.context);
+            }
             // SAFETY: This releases the transferred retain once, after the last
             // callback, including on spawn failure or cancelled publication.
             unsafe { (writer.release)(self.context) };
@@ -111,19 +178,35 @@ impl Drop for Callback {
 struct Request {
     offset: u64,
     len: usize,
-    reply: Sender<Result<Vec<u8>, Error>>,
+    reply: Sender<Result<bytes::Bytes, Error>>,
 }
 
 impl Request {
-    fn read(&self, callback: &RwLock<Callback>) -> Result<Vec<u8>, Error> {
+    fn read(&self, callback: &RwLock<Callback>, bytes: u64) -> Result<bytes::Bytes, Error> {
+        let callback = callback.read().map_err(|_| Error::Io)?;
+        if let Some(cache) = callback.read_ahead()? {
+            let limit = (bytes - self.offset).min(ReadAhead::WINDOW as u64) as usize;
+            let (span, direct) = callback.span(self.offset, limit);
+            if direct && self.len <= span {
+                return cache.read(self.offset, self.len, span, |len| {
+                    self.transfer(&callback, len)
+                });
+            }
+        }
+        self.transfer(&callback, self.len)
+    }
+
+    fn transfer(&self, callback: &Callback, len: usize) -> Result<bytes::Bytes, Error> {
         // A cancelled future can release its caller's buffer mid-callback.
         let mut output = Vec::new();
-        output.try_reserve_exact(self.len).map_err(|_| Error::Io)?;
-        output.resize(self.len, 0);
-        let callback = callback.read().map_err(|_| Error::Io)?;
+        output.try_reserve_exact(len).map_err(|_| Error::Io)?;
+        output.resize(len, 0);
         let mut offset = self.offset;
         let mut remaining = output.as_mut_slice();
         while !remaining.is_empty() {
+            if self.reply.is_closed() {
+                return Err(Error::Io);
+            }
             let (len, direct) = callback.span(offset, remaining.len());
             let (part, tail) = remaining.split_at_mut(len);
             // SAFETY: The worker owns the full buffer through every callback.
@@ -136,7 +219,7 @@ impl Request {
             offset += len as u64;
             remaining = tail;
         }
-        Ok(output)
+        Ok(output.into())
     }
 }
 
@@ -179,7 +262,7 @@ impl Device {
                 .spawn(move || {
                     while let Some((level, request)) = receiver.recv_blocking() {
                         if !request.reply.is_closed() {
-                            let result = level.run(|| request.read(&reader));
+                            let result = level.run(|| request.read(&reader, bytes));
                             let _ = request.reply.try_send(result);
                         }
                     }
@@ -190,8 +273,8 @@ impl Device {
         Ok(device)
     }
 
-    fn publish(&self, operation: impl FnOnce(&Writer, &Callback) -> bool) -> io::Result<()> {
-        let callback = self
+    fn publish(&self, operation: impl FnOnce(&mut Callback) -> bool) -> io::Result<()> {
+        let mut callback = self
             .callback
             .write()
             .map_err(|_| io::Error::other(Error::Io))?;
@@ -199,9 +282,21 @@ impl Device {
             .writer
             .as_ref()
             .ok_or(io::ErrorKind::PermissionDenied)?;
-        operation(writer, &callback)
-            .then_some(())
-            .ok_or_else(|| io::Error::other(Error::Io))
+        if writer.state == CacheState::Failed {
+            return Err(io::Error::other(Error::Io));
+        }
+        if operation(&mut callback) {
+            return Ok(());
+        }
+        // The driver stops issuing writes on the first error, so it may not
+        // reach the barrier for buffers already accepted by FSKit.
+        let context = callback.context;
+        if let Some(writer) = &mut callback.writer
+            && writer.state == CacheState::Dirty
+        {
+            writer.barrier(context);
+        }
+        Err(io::Error::other(Error::Io))
     }
 }
 
@@ -233,6 +328,14 @@ impl ReadDevice for Device {
         if len == 0 {
             return Ok(bytes::Bytes::new());
         }
+        // Only direct transfers enter this cache, under the same lock that
+        // excludes publication. A contended lookup uses the priority queue.
+        if let Ok(callback) = self.callback.try_read()
+            && let Some(cache) = callback.read_ahead()?
+            && let Some(bytes) = cache.hit(offset, len)
+        {
+            return Ok(bytes);
+        }
         // FSKit's cache uses disjoint 4 KiB blocks even when the caller
         // requests a short, unaligned slice of the resource.
         let prefix = (offset % 4096) as usize;
@@ -245,7 +348,7 @@ impl ReadDevice for Device {
         let (reply, response) = bounded(1);
         self.requests.send(Request { offset, len, reply }).await?;
         let data = response.recv().await.map_err(|_| Error::Io)??;
-        Ok(bytes::Bytes::from(data).slice(prefix..end))
+        Ok(data.slice(prefix..end))
     }
 }
 
@@ -258,29 +361,55 @@ impl WriteDevice for Device {
         if offset > self.bytes || bytes.len() as u64 > self.bytes - offset {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.publish(|writer, callback| {
+        self.publish(|callback| {
             // Never publish a prefix of an unexpected cross-range write.
             let (len, direct) = callback.span(offset, bytes.len());
             if len != bytes.len() {
                 return false;
             }
-            // SAFETY: The publication worker owns the plan through this synchronous call.
-            unsafe {
-                (writer.write)(
-                    callback.context,
-                    offset,
-                    bytes.as_ptr(),
-                    bytes.len(),
-                    direct,
-                )
+            let Some(writer) = &mut callback.writer else {
+                return false;
+            };
+            let mut mode = if direct {
+                WriteMode::Direct
+            } else {
+                WriteMode::Cached
+            };
+            if let Some(cache) = &mut writer.buffered {
+                let end = offset + len as u64;
+                let publication = SuperblockLocation::candidates(self.bytes).find(|at| {
+                    at.byte_offset() < end
+                        && offset < at.byte_offset() + SuperblockLocation::BYTE_LEN as u64
+                });
+                if let Some(at) = publication {
+                    // Never merge a root with other writes or publish it ahead
+                    // of the barrier for its dependent blocks.
+                    if direct
+                        || writer.state != CacheState::Clean
+                        || offset != at.byte_offset()
+                        || len != SuperblockLocation::BYTE_LEN
+                    {
+                        return false;
+                    }
+                } else if direct {
+                    cache.invalidate(offset..end);
+                } else {
+                    // Even a failed multi-block callback can dirty a prefix.
+                    writer.state = CacheState::Dirty;
+                    mode = WriteMode::Delayed;
+                }
             }
+            // SAFETY: The publication worker owns the plan through this synchronous call.
+            unsafe { (writer.write)(callback.context, offset, bytes.as_ptr(), len, mode) }
         })
     }
 
     fn sync_all(&self) -> io::Result<()> {
-        self.publish(|writer, callback| {
-            // SAFETY: The device keeps the context alive throughout the flush.
-            unsafe { (writer.flush)(callback.context) }
+        self.publish(|callback| {
+            callback
+                .writer
+                .as_mut()
+                .is_some_and(|writer| writer.barrier(callback.context))
         })
     }
 }
@@ -632,11 +761,7 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
         context,
         read,
         data: Arc::default(),
-        writer: Some(Writer {
-            write,
-            flush,
-            release,
-        }),
+        writer: Some(Writer::new(write, flush, release, request.buffered)),
     };
     // Validate after taking ownership so even a rejected request releases its retain.
     let options = match request.apply(OpenOptions::new(), true) {
@@ -1244,7 +1369,7 @@ mod tests {
         offset: u64,
         buffer: *const u8,
         length: usize,
-        _: bool,
+        _: WriteMode,
     ) -> bool {
         // SAFETY: The device owns the File until release and lends initialized data.
         let (file, bytes) = unsafe {
@@ -1300,20 +1425,16 @@ mod tests {
             at: u64,
             _: *const u8,
             len: usize,
-            direct: bool,
+            mode: WriteMode,
         ) -> bool {
-            direct && at == START && len == LEN
+            mode == WriteMode::Direct && at == START && len == LEN
         }
         let file = tempfile::tempfile().unwrap();
         let callback = Callback {
             context: Box::into_raw(Box::new(file)).cast(),
             read: data_read,
             data: Arc::from([START..START + LEN as u64, 262144..327680]),
-            writer: Some(Writer {
-                write: data_write,
-                flush: flush_image,
-                release: release_image,
-            }),
+            writer: Some(Writer::new(data_write, flush_image, release_image, false)),
         };
         // SAFETY: The device owns a private file and no buffer escapes a callback.
         let device = unsafe { Device::new(callback, 1 << 20, 4096) }.unwrap();
@@ -1380,11 +1501,7 @@ mod tests {
             context: Box::into_raw(Box::new(file)).cast(),
             read: read_image,
             data: Arc::default(),
-            writer: Some(Writer {
-                write: write_image,
-                flush: flush_image,
-                release: release_image,
-            }),
+            writer: Some(Writer::new(write_image, flush_image, release_image, false)),
         };
         // SAFETY: The callbacks own the private file and retain no buffers.
         let device = unsafe { Device::new(callback, 8192, 4096) }.unwrap();
@@ -1415,7 +1532,13 @@ mod tests {
             let released = unsafe { Box::from_raw(context.cast::<mpsc::Sender<()>>()) };
             let _ = released.send(());
         }
-        extern "C" fn fail_write(_: *mut c_void, _: u64, _: *const u8, _: usize, _: bool) -> bool {
+        extern "C" fn fail_write(
+            _: *mut c_void,
+            _: u64,
+            _: *const u8,
+            _: usize,
+            _: WriteMode,
+        ) -> bool {
             false
         }
         let (sender, released) = mpsc::channel::<()>();

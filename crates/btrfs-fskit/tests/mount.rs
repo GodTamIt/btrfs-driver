@@ -61,6 +61,7 @@ fn writable_requires_a_matching_virtual_device_and_mount() {
     info.insert("Whole".into(), true.into());
     info.insert("Writable".into(), true.into());
     assert!(Access::Writable.matches_disk(&info, disk, 4096));
+    assert!(Access::Buffered.matches_disk(&info, disk, 4096));
     assert!(!Access::ReadOnly.matches_disk(&info, disk, 4096));
     assert!(!Access::Writable.matches_disk(&info, disk, 8192));
     assert!(!Access::Writable.matches_disk(&info, "/dev/disk4", 4096));
@@ -78,4 +79,5 @@ fn writable_requires_a_matching_virtual_device_and_mount() {
     let ro = line.replace("local", "read-only");
     assert!(Access::ReadOnly.matches_mount(&ro, disk, point));
     assert!(!Access::Writable.matches_mount(&ro, disk, point));
+    assert!(!Access::Buffered.matches_mount(&ro, disk, point));
 }

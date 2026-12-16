@@ -150,7 +150,8 @@ barriers. To batch ordinary file writes, add `-B` (`--buffered`) alongside
 `-W`. Buffered writes can return before publication. Reads and attributes
 see staged data and length; data timestamps are finalized at publication.
 A conflicting mutation, a synchronous inode or the staging limit can force
-earlier publication.
+earlier publication. `-B` also enables [kernel buffer-cache writeback and
+bounded direct read-ahead](#caching-and-writeback).
 
 **Check the result of synchronization before unmounting.** A crash can lose
 unsynchronized writes. Space, quota and I/O errors can surface at sync or
@@ -254,6 +255,13 @@ and checks the attribute through macOS and the detached Rust reader. This is
 not a Finder test. If a run fails or is interrupted, inspect `hdiutil info`
 and `mount` before removing any retained directory. Never detach by a
 remembered device number.
+
+`buffered_shared_mapping_copy_and_flush` uses `-W,-B` on another private
+copy. It requires `/usr/bin/python3` and `/bin/cp`. It checks writes through
+a shared writable mapping and a hard link in both directions, copies the
+file while mapped, calls `msync` and `fsync`, then verifies the names and
+contents on a read-only remount and through the detached Rust reader.
+This tests visibility and persistence, not which pages the kernel cached.
 
 `mounted_throughput` in the same test binary measures a 4 MiB overwrite
 with a final sync, another with sync after each 128 KiB request, and eight
@@ -414,12 +422,50 @@ combine bytes from different stages of a write. A contiguous range can
 use the worker's allocation through verification; fragmented or compressed
 data can require assembly or decoding.
 
-Probes, superblock stripes, metadata, mixed groups and chunks added during
-the mount use `metadataRead` and synchronous `metadataWrite` on aligned
-4096-byte blocks because the buffer cache keys by offset, not length.
-Each driver barrier calls synchronous `metadataFlush()`;
-the extension neither treats a successful direct write as a flush nor has a
-separate hardware-cache flush interface.
+### Caching and writeback
+
+The extension distinguishes three FSKit interfaces:
+
+- **Block buffer cache.** Probes, superblock stripes, metadata, mixed groups
+  and chunks added during the mount use aligned 4096-byte cached transfers.
+  The buffer cache keys by offset, not length. `-W` uses synchronous
+  `metadataWrite`. With `-W,-B`, non-superblock writes on this path use
+  [`delayedMetadataWrite`](https://developer.apple.com/documentation/fskit/fsblockdeviceresource/delayedmetadatawrite(from:startingat:length:)).
+  The driver waits for [`metadataFlush()`](https://developer.apple.com/documentation/fskit/fsblockdeviceresource/metadataflush())
+  before publishing roots. Superblocks still use synchronous `metadataWrite`
+  and a separate barrier per copy. A failed write drains any accepted prefix;
+  a failed drain stops further device I/O. Neither successful direct I/O nor
+  a buffer-cache flush promises a separate hardware-cache flush.
+- **File data cache.** macOS can cache file pages at its discretion. The
+  macOS 26.4 [mount options](https://developer.apple.com/documentation/fskit/fsvolume/mountoptions)
+  don't negotiate unified file-cache policy. Apple's
+  [`DataCacheHandler`](https://developer.apple.com/documentation/fskit/fsvolume/datacachehandler)
+  and [`writeBack`](https://developer.apple.com/documentation/fskit/fsvolume/kernelcachecoherencytype/writeback)
+  coherency mode require macOS 27 and a different open/close lifecycle. This
+  extension doesn't request them. `-B` stages file writes in the driver;
+  it doesn't switch on kernel file-page writeback.
+- **Kernel-offloaded I/O.** The extension uses
+  [`ReadWriteOperations`](https://developer.apple.com/documentation/fskit/fsvolume/readwriteoperations),
+  not raw extent offload. With [`blockmapFile`](https://developer.apple.com/documentation/fskit/fsvolumekerneloffloadediooperations/blockmapfile(_:offset:length:flags:operationid:packer:replyhandler:)),
+  the kernel can retain physical mappings and reuse them later. Such reads
+  would bypass checksum verification and decompression. Such writes could
+  overwrite live or shared blocks instead of publishing new CoW extents.
+
+For direct data ranges `-B` keeps up to eight physical read windows of at
+most 128 KiB each. A read immediately following a window can fetch ahead
+within the same direct range. If the longer transfer fails, the worker
+tries only the requested bytes, still by direct I/O. Writes invalidate
+overlapping windows before submission. Barriers discard all windows. The
+cache is below file decoding and verification, so even a hit still takes
+the driver's normal checksum path. No kernel block mapping is exported.
+
+`sequential_reads_use_fewer_device_callbacks_after_sync` compares four
+512 KiB passes in 4 KiB requests with and without `-B`. Run the ignored
+callback test with `--nocapture` and `BTRFS_FSKIT_IMAGE` as above. It counts
+direct calls to a file-backed substitute, not native FSKit I/O or disk
+throughput.
+
+### Directory snapshots
 
 An initial directory cookie starts or rewinds a listing. The mount reuses
 its immutable names, types and `..` until the directory changes. A resumed
@@ -475,5 +521,5 @@ memory and private files, not FSKit or physical media. They cover overlapping
 reads, cancellation, direct and cached boundaries, large reads through EOF,
 subvolume selection, staged visibility, final-sync failures and the Apple
 attribute mappings. They do not exercise Swift's handling of
-`consumedAttributes`. Both native mount tests require a signed, registered
+`consumedAttributes`. Native mount tests require a signed, registered
 extension.

@@ -12,6 +12,8 @@ pub(super) enum Access {
     ReadOnly,
     /// Only the disposable populated copy may be attached for writing.
     Writable,
+    /// The same exclusive image, with buffered publication and cache writes.
+    Buffered,
 }
 
 impl Access {
@@ -21,7 +23,7 @@ impl Access {
             && info.get("VirtualOrPhysical").and_then(Value::as_string) == Some("Virtual")
             && info.get("Whole").and_then(Value::as_boolean) == Some(true)
             && info.get("TotalSize").and_then(Value::as_unsigned_integer) == Some(bytes)
-            && info.get("Writable").and_then(Value::as_boolean) == Some(self == Self::Writable)
+            && info.get("Writable").and_then(Value::as_boolean) == Some(self != Self::ReadOnly)
     }
 
     /// Require the exact source and destination before issuing even a denial probe.
@@ -113,7 +115,7 @@ impl<'a> Attachment<'a> {
         }
         let flag = match access {
             Access::ReadOnly => "-readonly",
-            Access::Writable => "-readwrite",
+            Access::Writable | Access::Buffered => "-readwrite",
         };
         let response = run(Command::new("/usr/bin/hdiutil")
             .args([
@@ -216,6 +218,7 @@ pub(super) fn with_mount(
     let options = match access {
         Access::ReadOnly => "rdonly,nosuid,nodev,noexec,nobrowse",
         Access::Writable => "nosuid,nodev,noexec,nobrowse,noowners,-W",
+        Access::Buffered => "nosuid,nodev,noexec,nobrowse,noowners,-W,-B",
     };
     run(Command::new("/sbin/mount")
         .args(["-t", "btrfs", "-o", options])

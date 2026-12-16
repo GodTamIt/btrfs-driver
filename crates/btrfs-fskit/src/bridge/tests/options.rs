@@ -2,7 +2,11 @@
 
 use std::{
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Instant,
 };
 
 use super::*;
@@ -44,18 +48,91 @@ fn read_only(path: &Path, options: Options, check: impl FnOnce(&Session, bool)) 
     status
 }
 
+#[derive(Default)]
+struct Transfers {
+    direct_reads: AtomicUsize,
+    direct_bytes: AtomicUsize,
+    damage_suffix: AtomicBool,
+    delayed: AtomicUsize,
+    immediate: AtomicUsize,
+}
+
 // File is first so the ordinary read and write callbacks can borrow it directly.
 #[repr(C)]
 struct Resource {
     file: File,
     barrier: Box<dyn Fn() -> bool + Send + Sync>,
     released: mpsc::Sender<()>,
+    transfers: Arc<Transfers>,
+    pending: Mutex<Vec<(u64, Vec<u8>)>>,
+}
+
+unsafe extern "C" fn read_block(
+    context: *mut c_void,
+    at: u64,
+    out: *mut u8,
+    len: usize,
+    direct: bool,
+) -> bool {
+    // SAFETY: Resource starts with the file and out covers len writable bytes.
+    if !unsafe { read_image(context, at, out, len, direct) } {
+        return false;
+    }
+    if direct {
+        // SAFETY: The test resource lives through every callback.
+        let resource = unsafe { &*context.cast::<Resource>() };
+        let stats = &resource.transfers;
+        stats.direct_reads.fetch_add(1, Ordering::Relaxed);
+        stats.direct_bytes.fetch_add(len, Ordering::Relaxed);
+        if len > 4096 && stats.damage_suffix.swap(false, Ordering::Relaxed) {
+            // SAFETY: The successful transfer initialized this byte in the worker buffer.
+            unsafe { *out.add(4096) ^= 1 };
+        }
+    }
+    true
+}
+
+unsafe extern "C" fn write_block(
+    context: *mut c_void,
+    at: u64,
+    data: *const u8,
+    len: usize,
+    mode: WriteMode,
+) -> bool {
+    // SAFETY: The publication worker retains the resource and lends the input.
+    let resource = unsafe { &*context.cast::<Resource>() };
+    let Ok(mut pending) = resource.pending.lock() else {
+        return false;
+    };
+    let root = SuperblockLocation::candidates(at + len as u64).any(|sb| sb.byte_offset() == at);
+    if root && (mode != WriteMode::Cached || !pending.is_empty()) {
+        return false;
+    }
+    if mode == WriteMode::Delayed {
+        // SAFETY: Copy the borrowed bytes before returning to the worker.
+        let bytes = unsafe { slice::from_raw_parts(data, len) };
+        pending.push((at, bytes.to_vec()));
+        resource.transfers.delayed.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if mode == WriteMode::Cached {
+        resource.transfers.immediate.fetch_add(1, Ordering::Relaxed);
+    }
+    // SAFETY: Resource starts with the owned file, and data is still live.
+    unsafe { write_image(context, at, data, len, mode) }
 }
 
 unsafe extern "C" fn flush(context: *mut c_void) -> bool {
     // SAFETY: The resource is retained until the last callback completes.
     let resource = unsafe { &*context.cast::<Resource>() };
-    (resource.barrier)() && resource.file.sync_all().is_ok()
+    let Ok(mut pending) = resource.pending.lock() else {
+        return false;
+    };
+    (resource.barrier)()
+        && pending
+            .drain(..)
+            .all(|(at, bytes)| resource.file.write_all_at(&bytes, at).is_ok())
+        && resource.file.sync_all().is_ok()
 }
 
 unsafe extern "C" fn release(context: *mut c_void) {
@@ -68,13 +145,16 @@ fn writable(
     image: &tempfile::NamedTempFile,
     options: Options,
     barrier: impl Fn() -> bool + Send + Sync + 'static,
-    edit: impl FnOnce(&Session),
+    edit: impl FnOnce(&Session, &Transfers),
 ) -> Result<Status, Status> {
     let (released, done) = mpsc::channel();
+    let transfers = Arc::<Transfers>::default();
     let resource = Box::new(Resource {
         file: image.reopen().unwrap(),
         barrier: Box::new(barrier),
         released,
+        transfers: transfers.clone(),
+        pending: Mutex::default(),
     });
     let size = resource.file.metadata().unwrap().len();
     let mut info = Info::default();
@@ -83,8 +163,8 @@ fn writable(
     let status = unsafe {
         btrfs_fskit_open_writable(
             Box::into_raw(resource).cast(),
-            read_image,
-            write_image,
+            read_block,
+            write_block,
             flush,
             release,
             size,
@@ -97,7 +177,7 @@ fn writable(
     let result = if status == Status::Ok {
         assert!(!info.pending_log);
         // SAFETY: The live session is borrowed only for this callback.
-        edit(unsafe { &*info.handle });
+        edit(unsafe { &*info.handle }, &transfers);
         // SAFETY: Close consumes the handle once even on failed publication.
         Ok(unsafe { btrfs_fskit_close(info.handle) })
     } else {
@@ -131,6 +211,99 @@ fn buffered() -> Options {
     }
 }
 
+fn buffered_device(write: Write, flush_ok: bool) -> (Device, Arc<Transfers>) {
+    let transfers = Arc::<Transfers>::default();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(128 << 10).unwrap();
+    let resource = Box::new(Resource {
+        file,
+        barrier: Box::new(move || flush_ok),
+        released: mpsc::channel().0,
+        transfers: transfers.clone(),
+        pending: Mutex::default(),
+    });
+    let callback = Callback {
+        context: Box::into_raw(resource).cast(),
+        read: read_block,
+        writer: Some(Writer::new(write, flush, release, true)),
+        data: Arc::from([0..12288, 16384..20480]),
+    };
+    // SAFETY: The private file is owned by the callbacks until release.
+    let device = unsafe { Device::new(callback, 128 << 10, 4096) }.unwrap();
+    (device, transfers)
+}
+
+#[test]
+fn speculative_reads_stop_at_cache_boundaries_and_writes_evict_overlaps() {
+    let (device, calls) = buffered_device(write_block, true);
+    let read = |at| block_on(device.read_bytes_at(at, 1)).unwrap();
+    assert_eq!(read(0)[0], 0);
+    assert_eq!(read(4096)[0], 0);
+    let old = read(8192);
+    assert_eq!(read(12288)[0], 0);
+    assert_eq!(calls.direct_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(calls.direct_bytes.load(Ordering::Relaxed), 12288);
+    device.write_all_at(8192, &[1; 4096]).unwrap();
+    assert_eq!(read(8192)[0], 1);
+    assert_eq!(calls.direct_reads.load(Ordering::Relaxed), 3);
+    device.sync_all().unwrap();
+    assert_eq!(read(8192)[0], 1);
+    assert_eq!(calls.direct_reads.load(Ordering::Relaxed), 4);
+    assert_eq!(old[0], 0);
+}
+
+#[test]
+fn delayed_writes_require_a_barrier_before_an_independent_superblock() {
+    let (device, calls) = buffered_device(write_block, true);
+    let root = SuperblockLocation::candidates(device.len_bytes())
+        .next()
+        .unwrap()
+        .byte_offset();
+    device.write_all_at(24576, &[7; 4096]).unwrap();
+    assert!(device.write_all_at(root, &[1; 4096]).is_err());
+    assert!(device.write_all_at(root - 4096, &[2; 8192]).is_err());
+    assert_eq!(calls.immediate.load(Ordering::Relaxed), 0);
+    assert_eq!(block_on(device.read_bytes_at(root, 1)).unwrap()[0], 0);
+    device.write_all_at(24576, &[9; 4096]).unwrap();
+    device.sync_all().unwrap();
+    device.write_all_at(root, &[3; 4096]).unwrap();
+    device.sync_all().unwrap();
+    assert_eq!(calls.immediate.load(Ordering::Relaxed), 1);
+    assert_eq!(block_on(device.read_bytes_at(root, 1)).unwrap()[0], 3);
+}
+
+#[test]
+fn failed_delayed_prefix_is_drained_or_the_device_stops() {
+    unsafe extern "C" fn partial(
+        context: *mut c_void,
+        at: u64,
+        data: *const u8,
+        len: usize,
+        mode: WriteMode,
+    ) -> bool {
+        if len >= 4096 {
+            // SAFETY: The first block is part of the worker's input.
+            unsafe { write_block(context, at, data, 4096, mode) };
+        }
+        false
+    }
+    for flush_ok in [true, false] {
+        let (device, calls) = buffered_device(partial, flush_ok);
+        assert!(device.write_all_at(24576, &[7; 8192]).is_err());
+        assert_eq!(calls.delayed.load(Ordering::Relaxed), 1);
+        let read = block_on(device.read_bytes_at(24576, 8192));
+        if flush_ok {
+            let bytes = read.unwrap();
+            assert_eq!(&bytes[..4096], &[7; 4096]);
+            assert_eq!(&bytes[4096..], &[0; 4096]);
+        } else {
+            assert_eq!(read, Err(Error::Io));
+            assert!(device.write_all_at(24576, &[9; 4096]).is_err());
+            assert_eq!(calls.delayed.load(Ordering::Relaxed), 1);
+        }
+    }
+}
+
 #[test]
 fn incompatible_modes_fail_before_device_io() {
     let image = tempfile::NamedTempFile::new().unwrap();
@@ -143,7 +316,7 @@ fn incompatible_modes_fail_before_device_io() {
         ..Options::default()
     };
     assert_eq!(
-        writable(&image, ignore, || false, |_| unreachable!()),
+        writable(&image, ignore, || false, |_, _| unreachable!()),
         Err(Status::InvalidOption)
     );
 }
@@ -192,7 +365,7 @@ fn selected_tree_is_used_for_reads_and_writes_and_cannot_override_a_read_only_ro
             &image,
             selected(),
             || true,
-            |session| {
+            |session, _| {
                 let mount = &session.mount;
                 assert_eq!(mount.subvolume_id(), id);
                 block_on(mount.create_file(mount.root(), b"inside", 1, 2, 0o600)).unwrap();
@@ -218,7 +391,7 @@ fn selected_tree_is_used_for_reads_and_writes_and_cannot_override_a_read_only_ro
         Status::Ok
     );
     assert_eq!(
-        writable(&image, selected(), || true, |_| unreachable!()),
+        writable(&image, selected(), || true, |_, _| unreachable!()),
         Err(Status::PermissionDenied)
     );
     assert_ne!(
@@ -247,7 +420,7 @@ fn staged_reads_and_attributes_do_not_publish_but_final_closes_do() {
             count.fetch_add(1, Ordering::Relaxed);
             true
         },
-        |session| {
+        |session, transfers| {
             let root = session.mount.root().0;
             let id = hello(session, root);
             assert_eq!(btrfs_fskit_open_item(session, id, true, true), Status::Ok);
@@ -274,6 +447,10 @@ fn staged_reads_and_attributes_do_not_publish_but_final_closes_do() {
             assert_eq!(barriers.load(Ordering::Relaxed), 1); // Open-time probe only.
             assert_eq!(btrfs_fskit_close_item(session, id, false), Status::Ok);
             assert!(barriers.load(Ordering::Relaxed) > 1);
+            assert!(transfers.delayed.load(Ordering::Relaxed) > 0);
+            let copies =
+                SuperblockLocation::candidates(image.as_file().metadata().unwrap().len()).count();
+            assert_eq!(transfers.immediate.load(Ordering::Relaxed), copies);
             write(session, id, 0, b"last");
         },
     );
@@ -296,13 +473,90 @@ fn staged_reads_and_attributes_do_not_publish_but_final_closes_do() {
 
 #[test]
 #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn a_cached_sector_must_pass_its_own_checksum() {
+    let result = writable(
+        &fixture(),
+        buffered(),
+        || true,
+        |session, transfers| {
+            let id = hello(session, session.mount.root().0);
+            write(session, id, 0, &vec![0x77; 128 << 10]);
+            assert_eq!(btrfs_fskit_sync(session), Status::Ok);
+            let read = |at| block_on(session.mount.read_bytes(InodeId(id), at, 4096));
+            assert_eq!(&read(0).unwrap()[..], &[0x77; 4096]);
+            transfers.damage_suffix.store(true, Ordering::Relaxed);
+            assert_eq!(&read(4096).unwrap()[..], &[0x77; 4096]);
+            assert!(!transfers.damage_suffix.load(Ordering::Relaxed));
+            let calls = transfers.direct_reads.load(Ordering::Relaxed);
+            assert_eq!(read(8192), Err(Error::Corrupt));
+            assert_eq!(transfers.direct_reads.load(Ordering::Relaxed), calls);
+        },
+    );
+    assert_eq!(result, Ok(Status::Ok));
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn sequential_reads_use_fewer_device_callbacks_after_sync() {
+    const BLOCK: usize = 4096;
+    let bytes: Vec<u8> = (0..(512 << 10)).map(|n| (n % 251) as u8).collect();
+    let run = |options: Options| {
+        let mut reads = 0;
+        let result = writable(
+            &fixture(),
+            options,
+            || true,
+            |session, transfers| {
+                let id = hello(session, session.mount.root().0);
+                write(session, id, 0, &bytes);
+                assert_eq!(btrfs_fskit_sync(session), Status::Ok);
+                let before = transfers.direct_reads.load(Ordering::Relaxed);
+                let start = Instant::now();
+                for _ in 0..4 {
+                    for (index, expected) in bytes.as_chunks::<BLOCK>().0.iter().enumerate() {
+                        let mut block = [0; BLOCK];
+                        let mut count = 0;
+                        // SAFETY: Both outputs are exclusive and live through this call.
+                        let status = unsafe {
+                            btrfs_fskit_read(
+                                session,
+                                id,
+                                (index * BLOCK) as u64,
+                                block.as_mut_ptr(),
+                                BLOCK,
+                                &mut count,
+                            )
+                        };
+                        assert_eq!((status, count), (Status::Ok, BLOCK));
+                        assert_eq!(&block, expected);
+                    }
+                }
+                reads = transfers.direct_reads.load(Ordering::Relaxed) - before;
+                println!(
+                    "FSKit callback replay: buffered={} bytes={} direct_reads={reads} elapsed={:?}",
+                    session.buffered,
+                    4 * bytes.len(),
+                    start.elapsed()
+                );
+            },
+        );
+        assert_eq!(result, Ok(Status::Ok));
+        reads
+    };
+    let baseline = run(Options::default());
+    let cached = run(buffered());
+    assert!(cached > 0 && cached < baseline, "{cached} vs {baseline}");
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
 fn final_sync_failure_is_reported_before_release() {
     let barriers = AtomicUsize::new(0);
     let result = writable(
         &fixture(),
         buffered(),
         move || barriers.fetch_add(1, Ordering::Relaxed) == 0,
-        |session| {
+        |session, _| {
             write(
                 session,
                 hello(session, session.mount.root().0),
@@ -329,7 +583,7 @@ fn cancelled_publication_fences_reads_and_final_sync() {
             let (resume, wait) = mpsc::channel();
             pause.try_send(resume).is_ok() && wait.recv_timeout(TIMEOUT).is_ok()
         },
-        |session| {
+        |session, _| {
             let inode = hello(session, session.mount.root().0);
             write(session, inode, 0, b"pending");
             let resume = block_on(futures_lite::future::or(

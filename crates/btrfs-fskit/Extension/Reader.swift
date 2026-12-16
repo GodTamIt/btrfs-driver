@@ -66,17 +66,22 @@ private func readDevice(_ context: UnsafeMutableRawPointer, _ offset: UInt64,
 }
 
 private func writeDevice(_ context: UnsafeMutableRawPointer, _ offset: UInt64,
-                         _ buffer: UnsafeRawPointer, _ length: Int, _ direct: Bool) -> Bool {
+                         _ buffer: UnsafeRawPointer, _ length: Int, _ mode: BtrfsWriteMode) -> Bool {
     let device = Unmanaged<Device>.fromOpaque(context).takeUnretainedValue()
     guard device.resource.isWritable else { return false }
     let bytes = UnsafeRawBufferPointer(start: buffer, count: length)
-    if direct {
+    if mode == BTRFS_WRITE_DIRECT {
         guard let start = off_t(exactly: offset) else { return false }
         return (try? device.resource.write(from: bytes, startingAt: start, length: length)) == length
     }
+    guard mode == BTRFS_WRITE_CACHED || mode == BTRFS_WRITE_DELAYED else { return false }
     return device.transfer(offset: offset, length: length) { start, range in
-        try device.resource.metadataWrite(from: UnsafeRawBufferPointer(rebasing: bytes[range]),
-                                          startingAt: start, length: range.count)
+        let block = UnsafeRawBufferPointer(rebasing: bytes[range])
+        if mode == BTRFS_WRITE_DELAYED {
+            try device.resource.delayedMetadataWrite(from: block, startingAt: start, length: range.count)
+        } else {
+            try device.resource.metadataWrite(from: block, startingAt: start, length: range.count)
+        }
     }
 }
 
