@@ -357,6 +357,13 @@ impl ReadDevice for Device {
 }
 
 impl WriteDevice for Device {
+    fn combine_limit(&self, offset: u64) -> usize {
+        // Direct and metadata requests must not share a resource transfer.
+        self.callback
+            .try_read()
+            .map_or(0, |callback| callback.span(offset, 1 << 20).0)
+    }
+
     fn sector_bytes(&self) -> u32 {
         self.sector
     }
@@ -781,10 +788,18 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
     ranges: &TransferRanges,
     out: &mut Info,
 ) -> Status {
+    // Replay scrubs file data before install. Reuse the probe's direct
+    // ranges; without a probe, keep the resource on the metadata cache so
+    // those early reads never alias a later direct transfer.
+    let data = if request.replay_log {
+        ranges.0.get_or_init(Arc::default).clone()
+    } else {
+        Arc::default()
+    };
     let callback = Callback {
         context,
         read,
-        data: Arc::default(),
+        data,
         access: Access::Writable(Writer::new(write, flush, release, request.buffered)),
     };
     // Validate after taking ownership so even a rejected request releases its retain.
@@ -812,8 +827,8 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
     }
 }
 
-/// Unary open probes only superblocks and metadata. Freeze the I/O split
-/// before exposing a session. Chunks appended later stay on the cached path.
+/// Freeze the I/O split before exposing a session. Chunks appended later
+/// stay on the cached path.
 fn install(
     volume: Mount,
     callback: &RwLock<Callback>,

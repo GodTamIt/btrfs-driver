@@ -71,11 +71,52 @@ impl Plan {
         Ok(())
     }
 
+    /// Combine only physically adjacent writes on one member. A single
+    /// aligned scratch buffer services the whole plan, including raw volumes.
+    fn write_blocks(&self, target: &mut dyn PublicationTarget) -> Result<()> {
+        const MAX: usize = 1 << 20;
+        const ALIGN: usize = 65536;
+        let mut scratch = Vec::<u8>::new();
+        let mut rest = self.blocks.as_slice();
+        while let Some((at, first)) = rest.first() {
+            let limit = target.combine_limit(*at).min(MAX);
+            let mut len = first.len();
+            let mut count = 1;
+            for (next, bytes) in &rest[1..] {
+                if len >= limit
+                    || bytes.len() > limit - len
+                    || next.device != at.device
+                    || at.offset + len as u64 != next.offset
+                {
+                    break;
+                }
+                len += bytes.len();
+                count += 1;
+            }
+            let bytes = if count == 1 {
+                first.as_ref()
+            } else {
+                if scratch.is_empty() {
+                    scratch
+                        .try_reserve_exact(MAX + ALIGN - 1)
+                        .map_err(|_| WriteError::NoSpace)?;
+                }
+                let start = scratch.as_ptr().align_offset(ALIGN);
+                scratch.resize(start, 0);
+                for (_, part) in &rest[..count] {
+                    scratch.extend_from_slice(part);
+                }
+                &scratch[start..]
+            };
+            target.write(*at, bytes).map_err(|_| WriteError::Io)?;
+            rest = &rest[count..];
+        }
+        Ok(())
+    }
+
     /// Flushes new blocks, then publishes each superblock independently.
     pub(super) fn publish(&self, target: &mut dyn PublicationTarget) -> Result<u64> {
-        for (at, bytes) in &self.blocks {
-            target.write(*at, bytes).map_err(|_| WriteError::Io)?;
-        }
+        self.write_blocks(target)?;
         // The first published root can reference blocks on any member.
         for &id in &self.members {
             target.flush(id).map_err(|_| WriteError::Io)?;
@@ -561,6 +602,14 @@ impl Catalog {
             plan.add(store, addr, AllocationType::METADATA, bytes)?;
         }
         std::mem::take(&mut plan.stripes).finish(&store.storage, parity_space, &mut plan.blocks)?;
+        plan.blocks.sort_unstable_by_key(|(at, _)| *at);
+        for pair in plan.blocks.windows(2) {
+            let (at, bytes) = &pair[0];
+            let next = pair[1].0;
+            if at.device == next.device && at.offset + bytes.len() as u64 > next.offset {
+                return Err(Error::Corrupt.into());
+            }
+        }
         let replay = sb.log_root.get() != 0;
         if replay {
             let next =

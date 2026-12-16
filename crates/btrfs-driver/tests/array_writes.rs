@@ -650,7 +650,11 @@ impl WriteDevice for Traced {
     fn sector_bytes(&self) -> u32 {
         4096
     }
+    fn combine_limit(&self, _: u64) -> usize {
+        512 << 10
+    }
     fn write_all_at(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        assert!(bytes.len() <= 512 << 10);
         self.record(Event::Write(self.number, offset))?;
         self.file.write_all_at(bytes, offset)
     }
@@ -675,6 +679,39 @@ async fn traced(paths: &[PathBuf], fail: Event, trace: &Arc<Mutex<Vec<Event>>>) 
         })
         .collect();
     Mount::open_devices(devices).await.unwrap()
+}
+
+#[tokio::test]
+async fn contiguous_mirrored_runs_share_transfers_but_not_superblock_barriers() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = format(dir.path(), "raid1", 2);
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let mount = traced(&paths, Event::Flush(0), &trace).await;
+    let file = mount
+        .create_file(mount.root(), b"data", 1, 1, 0o600)
+        .await
+        .unwrap();
+    trace.lock().unwrap().clear();
+    let bytes: Vec<_> = (0..4 << 20).map(|n| (n % 251) as u8).collect();
+    let mount = mount.on_publication(|stats| {
+        // Uncombined data alone needs 32 transfers on each member.
+        assert!(stats.writes < 64);
+        assert_eq!(stats.barriers.len(), 6);
+    });
+    mount
+        .write(file, WritePosition::Append, &bytes)
+        .await
+        .unwrap();
+    drop(mount);
+    for path in &paths {
+        let view = OpenOptions::new()
+            .degraded()
+            .open_image(path)
+            .await
+            .unwrap();
+        let file = view.lookup(view.root(), b"data").await.unwrap();
+        assert_eq!(view.read_bytes(file, 0, bytes.len()).await.unwrap(), bytes);
+    }
 }
 
 #[tokio::test]

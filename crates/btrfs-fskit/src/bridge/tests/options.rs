@@ -51,6 +51,7 @@ fn read_only(path: &Path, options: Options, check: impl FnOnce(&Session, bool)) 
 #[derive(Default)]
 struct Transfers {
     direct_reads: AtomicUsize,
+    direct_writes: AtomicUsize,
     direct_bytes: AtomicUsize,
     damage_suffix: AtomicBool,
     delayed: AtomicUsize,
@@ -117,6 +118,11 @@ unsafe extern "C" fn write_block(
     }
     if mode == WriteMode::Cached {
         resource.transfers.immediate.fetch_add(1, Ordering::Relaxed);
+    } else {
+        resource
+            .transfers
+            .direct_writes
+            .fetch_add(1, Ordering::Relaxed);
     }
     // SAFETY: Resource starts with the owned file, and data is still live.
     unsafe { write_image(context, at, data, len, mode) }
@@ -600,6 +606,11 @@ fn sequential_reads_use_fewer_device_callbacks_after_sync() {
                 let id = hello(session, session.mount.root().0);
                 write(session, id, 0, &bytes);
                 assert_eq!(btrfs_fskit_sync(session), Status::Ok);
+                let writes = transfers.direct_writes.load(Ordering::Relaxed);
+                assert!(
+                    (1..4).contains(&writes),
+                    "four encoder runs used {writes} direct transfers"
+                );
                 let before = transfers.direct_reads.load(Ordering::Relaxed);
                 let start = Instant::now();
                 for _ in 0..4 {
@@ -623,7 +634,7 @@ fn sequential_reads_use_fewer_device_callbacks_after_sync() {
                 }
                 reads = transfers.direct_reads.load(Ordering::Relaxed) - before;
                 println!(
-                    "FSKit callback replay: buffered={} bytes={} direct_reads={reads} elapsed={:?}",
+                    "FSKit callback replay: buffered={} bytes={} direct_writes={writes} direct_reads={reads} elapsed={:?}",
                     session.buffered,
                     4 * bytes.len(),
                     start.elapsed()

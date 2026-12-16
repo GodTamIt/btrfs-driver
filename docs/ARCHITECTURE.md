@@ -86,7 +86,8 @@ barrier. The caller handles alignment, short transfers and transaction order.
   Read-only raw devices attempt unbuffered overlapped reads. Requests own their
   buffers and events through completion. Exclusive images use one overlapped
   handle for the byte-range lock, concurrent reads and ordered publication.
-  Writable raw volumes use synchronous handles.
+  `--direct-image` requests noncached transfers on that handle using the
+  file's reported alignment. Writable raw volumes use synchronous handles.
 - **macOS:** files use native positional operations. FSKit callbacks and
   caller-supplied devices need no file descriptor.
 
@@ -414,6 +415,11 @@ alignment can require another allocation.
 Adjacent dirty pages and short appends can fill the final 128 KiB encoder run
 without copying earlier runs, even if the host already extended EOF. The writer
 can patch owned bytes in place only after proving full coverage of the patch.
+
+The planner sorts physical writes by member and offset and rejects overlaps.
+On devices that accept coalescing, the worker combines adjacent ranges in
+one aligned buffer, up to 1 MiB per transfer. FSKit also limits a transfer to
+one cache policy. Superblocks always travel separately.
 
 `CommitTarget` accepts positional writes and barriers. `PublicationTarget`
 routes them by the same device IDs as reads. The planner maps superblock

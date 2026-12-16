@@ -37,6 +37,10 @@ pub(super) struct Timed<'a> {
 }
 
 impl PublicationTarget for Timed<'_> {
+    fn combine_limit(&self, at: Physical) -> usize {
+        self.target.combine_limit(at)
+    }
+
     fn write(&mut self, at: Physical, bytes: &[u8]) -> io::Result<()> {
         self.target.write(at, bytes)?;
         self.stats.writes += 1;

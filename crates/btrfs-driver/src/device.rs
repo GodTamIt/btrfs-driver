@@ -292,6 +292,16 @@ impl Image {
         })
     }
 
+    /// Aligned transfers already require a copy into worker-owned memory.
+    /// Cached Windows images also pay for an event per transfer.
+    fn combine_limit(&self) -> usize {
+        if self.sector > 1 || cfg!(windows) {
+            1 << 20
+        } else {
+            0
+        }
+    }
+
     fn supports_discard(&self) -> bool {
         #[cfg(target_os = "linux")]
         if self.sector != 1 {

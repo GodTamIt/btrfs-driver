@@ -10,6 +10,12 @@ use crate::{Error, Result, members::DeviceId, storage::Physical};
 /// A single publication worker retains the entire member set, including
 /// devices not referenced by any current data or metadata chunk.
 pub(crate) trait PublicationTarget {
+    /// Maximum length for combining adjacent transfers at this position.
+    /// Zero leaves the individual writes intact.
+    fn combine_limit(&self, _at: Physical) -> usize {
+        0
+    }
+
     /// Transfers all bytes to the selected member before returning.
     fn write(&mut self, at: Physical, bytes: &[u8]) -> io::Result<()>;
     /// Makes all prior writes to this member durable.
@@ -36,6 +42,14 @@ impl Targets<'_> {
 }
 
 impl PublicationTarget for Targets<'_> {
+    fn combine_limit(&self, at: Physical) -> usize {
+        match self.devices.get(&at.device).map(|device| &device.access) {
+            Some(Access::File(image)) => image.combine_limit(),
+            Some(Access::Callback(device)) => device.combine_limit(at.offset),
+            None => 0,
+        }
+    }
+
     fn write(&mut self, at: Physical, bytes: &[u8]) -> io::Result<()> {
         self.with(at.device, |target| target.put(at.offset, bytes))
     }
@@ -58,6 +72,14 @@ pub trait WriteDevice: ReadDevice {
     /// Returns the required transfer granularity in bytes. Use a power of
     /// two no greater than 4096. Buffer addresses need not be aligned.
     fn sector_bytes(&self) -> u32;
+
+    /// Maximum size in bytes for combining adjacent writes starting at
+    /// `offset`. The default, zero, preserves individual transfers. This
+    /// hint never splits an existing request or combines a superblock with
+    /// another transfer. Return zero at a boundary that must remain separate.
+    fn combine_limit(&self, _offset: u64) -> usize {
+        0
+    }
 
     /// Writes every supplied byte at the aligned physical byte offset.
     ///
