@@ -116,7 +116,8 @@ fn copy(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn safe_save(directory: &Path) -> Result<()> {
+/// Replace a closed document with a flushed file in the same directory.
+pub(super) fn safe_save(directory: &Path) -> Result<()> {
     let document = directory.join("document");
     fs::write(&document, b"previous version")?;
     let temp = directory.join("draft.tmp");

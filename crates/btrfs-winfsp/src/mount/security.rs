@@ -385,6 +385,7 @@ mod tests {
             folded: None,
             host_cache: false,
             buffered: false,
+            writeback: None,
             creation: Default::default(),
         };
         let file = server

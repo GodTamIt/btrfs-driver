@@ -47,6 +47,8 @@ use windows::{
 #[path = "write/applications.rs"]
 mod applications;
 mod common;
+#[path = "write/writeback.rs"]
+mod writeback;
 
 const EXPECTED: &[u8] = b"ab\0\0XY!";
 

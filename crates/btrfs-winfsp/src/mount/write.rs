@@ -1,6 +1,8 @@
-use btrfs_driver::{Kind, SetAttributes, Timestamp, WriteError, WritePosition};
+use btrfs_driver::{FileFlags, Kind, SetAttributes, Timestamp, WriteError, WritePosition};
 use windows::{
-    Wdk::Storage::FileSystem::FILE_DELETE_ON_CLOSE,
+    Wdk::Storage::FileSystem::{
+        FILE_DELETE_ON_CLOSE, FILE_NO_INTERMEDIATE_BUFFERING, FILE_WRITE_THROUGH,
+    },
     Win32::{
         Foundation::{
             NTSTATUS, STATUS_ACCESS_DENIED, STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL,
@@ -53,6 +55,32 @@ impl Access {
         } else {
             Self::Append
         })
+    }
+
+    /// Direct and write-through requests must bypass both write buffers.
+    pub(super) fn direct(options: u32) -> bool {
+        options & (FILE_NO_INTERMEDIATE_BUFFERING.0 | FILE_WRITE_THROUGH.0) != 0
+    }
+
+    /// WinFsp keys cache sections by name, not by file index. Distinct hard
+    /// links could otherwise dirty conflicting copies of the same page.
+    pub(super) fn cacheable(links: u32, flags: FileFlags) -> bool {
+        links == 1 && !flags.intersects(FileFlags::APPEND | FileFlags::IMMUTABLE | FileFlags::SYNC)
+    }
+
+    /// WinFsp 2.1 sets ConstrainedIo only for paging I/O. The cache manager
+    /// can use the first file object even after the writer has closed. Never
+    /// extend EOF, reinterpret a page as an append or grant ordinary writes.
+    pub(super) fn paging_position(
+        &self,
+        offset: u64,
+        eof: bool,
+        writer: bool,
+    ) -> Result<WritePosition> {
+        if eof || (*self != Self::Write && !writer) {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
+        Ok(WritePosition::Within(offset))
     }
 
     /// Let the driver resolve EOF and clip constrained writes within its commit.
@@ -267,6 +295,30 @@ mod tests {
         );
         let read = Access::open(true, Kind::File, 0, FILE_READ_DATA.0).unwrap();
         assert!(read.position(0, true, false).is_err());
+    }
+
+    #[test]
+    fn paging_requires_a_writer_on_the_same_binding_and_never_appends() {
+        for access in [Access::ReadOnly, Access::Append] {
+            assert!(access.paging_position(7, false, false).is_err());
+            assert!(access.paging_position(7, true, true).is_err());
+            assert!(matches!(
+                access.paging_position(7, false, true).unwrap(),
+                WritePosition::Within(7)
+            ));
+        }
+        assert!(Access::ReadOnly.position(7, false, false).is_err());
+        assert!(matches!(
+            Access::Append.position(7, false, false).unwrap(),
+            Some(WritePosition::Append)
+        ));
+        assert!(Access::cacheable(1, FileFlags::empty()));
+        assert!(!Access::cacheable(2, FileFlags::empty()));
+        for flags in [FileFlags::SYNC, FileFlags::APPEND, FileFlags::IMMUTABLE] {
+            assert!(!Access::cacheable(1, flags));
+        }
+        assert!(Access::direct(FILE_NO_INTERMEDIATE_BUFFERING.0));
+        assert!(Access::direct(FILE_WRITE_THROUGH.0));
     }
 
     #[test]

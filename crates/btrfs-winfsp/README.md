@@ -61,9 +61,10 @@ and packed EA sizes. `--read-cache off` disables both layers. The driver's
 verified block cache is independent of these settings. Keep the backing
 storage unchanged even with caching off.
 
-`--write`, `--act-as` and `--identity-map` always use zero info timeouts,
-bypass the file cache and do not share adapter lookup results between
-requests. They reject `--read-cache`. Mapped opens check privileges on each
+`--write`, `--act-as` and `--identity-map` reject `--read-cache` and do not
+share adapter lookup results between requests. They use zero info timeouts
+and bypass the Windows file cache unless you opt into [writeback](#windows-writeback)
+on a writable mount. Mapped opens check privileges on each
 request and build the DACL from the ancestors of the actual path, including
 when multiple names refer to one inode.
 
@@ -97,7 +98,7 @@ it. Immutable files appear read-only. For append-only files, request
 `FILE_APPEND_DATA` without `FILE_WRITE_DATA`; the driver resolves EOF under
 the writer lock. Extensions read as zeros until written. By default the driver commits each data
 change before reporting success and updates the modification and change
-times. WinFsp bypasses the file cache on these mounts. File and volume flushes
+times. WinFsp bypasses the file cache unless you use `--writeback`. File and volume flushes
 check durability. On Enter or EOF the host drains pending requests and checks
 for commit failures before releasing the lock. After an I/O failure, inspect a
 copy read-only before retrying: a failed publication may already be visible.
@@ -173,7 +174,7 @@ again to see updated sizes and timestamps.
 
 ### Buffered writes
 
-`--write --buffered` lets ordinary file writes share a driver transaction.
+`--write --buffered` lets ordinary writes and EOF changes share a driver transaction.
 The driver reports staged lengths to WinFsp, finalizing timestamps on commit.
 Windows file caching remains disabled. Write-through and unbuffered handles
 and synchronous inodes still commit each write. Reads and file information
@@ -182,6 +183,43 @@ mutations, flushes and buffered handle cleanup drain pending changes.
 **Call `FlushFileBuffers` and check the result** before relying on stored
 data. A successful buffered write can be lost on process exit. Cleanup has
 no error result; a failed flush disables further I/O and fails unmount.
+
+### Windows writeback
+
+`--write --writeback` enables the Windows Cache Manager for ordinary files
+and implies driver buffering. It requires an unrestricted writable mount.
+Windows can acknowledge a write before the adapter receives the bytes. It
+can send an EOF extension separately from the dirty pages. A crash before
+flush can lose data or leave a zero-filled extension.
+
+**Call `FlushFileBuffers` on the file and check the result.** WinFsp flushes
+that file's cached pages before the adapter commits staged data and waits for
+the device barriers. A driver commit alone cannot flush pages still held by
+Windows. Space and I/O errors can arrive after a successful write. Cleanup
+cannot report them to the client. A failed paging write or cleanup makes
+subsequent flushes and unmount report failure.
+
+Handles to the same name share a Windows cache section. WinFsp 2.1 indexes
+sections by name, not inode, so files with multiple hard links bypass the
+Windows file cache through every name. Append-only handles, append-only and
+synchronous inodes, write-through handles and unbuffered handles also bypass
+it. Do not use writable mappings through multiple hard-link names. Close all
+handles to a cached writer's file before opening it with `CREATE_ALWAYS` or
+`TRUNCATE_EXISTING`: WinFsp can purge dirty pages before the adapter can
+reject an unsupported overwrite. The adapter returns a sharing violation for
+such an overwrite while the cached binding remains open.
+
+WinFsp requires an infinite file information timeout for data caching. Directory,
+EA and free-space information can be stale, and a hard-link alias may report
+old sizes and timestamps even after a flush. Use `--buffered` instead if you
+need fresh metadata across names.
+
+Close all regular files and unmap views before pressing Enter or closing
+standard input. The host requests a Windows volume flush through the root,
+waits for file objects to close while still serving paging requests, then
+drains the dispatcher and performs a final driver sync. A client that keeps
+a file or mapping open can delay unmount indefinitely. Check the host's exit
+status. Killing it bypasses these steps.
 
 ## Symbolic links
 
@@ -270,6 +308,11 @@ write and truncate visibility across handles, append, unbuffered I/O, flush,
 all four timestamps and multi-record binary EA edits across aliases and on a
 directory, rejection of invalid batches and restricted descriptors, creation,
 rename, replacement, delete cancellation and final cleanup.
+
+`cached_writes_flush_and_reopen` exercises `--writeback` with a reader opened
+before the writer, partial pages, EOF changes, hard-link and direct I/O
+fallbacks, append protection, safe save, explicit flush and a read-only
+reopen after shutdown.
 
 `copy_and_safe_save` requires `robocopy.exe` on `PATH`. It copies files from
 NTFS with `CopyFileW` and `robocopy /COPY:DAT`, then flushes a temporary file

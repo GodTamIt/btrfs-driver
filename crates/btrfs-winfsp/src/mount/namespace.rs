@@ -5,13 +5,14 @@ use widestring::U16CStr;
 use windows::{
     Wdk::Storage::FileSystem::{
         FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-        FILE_OPEN_BY_FILE_ID, FILE_OPEN_IF, FILE_OVERWRITE_IF,
+        FILE_OPEN_BY_FILE_ID, FILE_OPEN_IF, FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_SUPERSEDE,
     },
     Win32::{
         Foundation::{
             STATUS_ACCESS_DENIED, STATUS_DELETE_PENDING, STATUS_DIRECTORY_NOT_EMPTY,
             STATUS_FILE_DELETED, STATUS_IO_DEVICE_ERROR, STATUS_NOT_SUPPORTED,
             STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_PATH_NOT_FOUND,
+            STATUS_SHARING_VIOLATION,
         },
         Storage::FileSystem::{DELETE, FILE_ATTRIBUTE_DIRECTORY},
     },
@@ -35,31 +36,64 @@ struct Binding {
     path: String,
     pending: bool,
     on_close: bool,
+    // A dirty section can outlive its writer, but never the last file object.
+    paging_writer: bool,
 }
 
 impl State {
     /// Registers a writable mount's handle while the name is still locked.
-    pub(super) fn open(&mut self, id: InodeId, path: String) -> Result<Arc<()>> {
+    pub(super) fn open(&mut self, id: InodeId, path: String, writer: bool) -> Result<Arc<()>> {
         if let Some(binding) = self
             .names
-            .get(&id)
-            .and_then(|names| names.iter().find(|binding| binding.path == path))
+            .get_mut(&id)
+            .and_then(|names| names.iter_mut().find(|binding| binding.path == path))
         {
             if binding.pending {
                 return Err(STATUS_DELETE_PENDING.into());
             }
+            binding.paging_writer |= writer;
             return Ok(Arc::clone(&binding.token));
         }
-        Ok(self.register(id, path, false))
+        Ok(self.register(id, path, false, writer))
     }
 
-    fn register(&mut self, id: InodeId, path: String, on_close: bool) -> Arc<()> {
+    /// WinFsp purges the section *before* calling Overwrite. A failed
+    /// overwrite must not discard another handle's dirty pages.
+    pub(super) fn check_overwrite(&self, id: InodeId, options: u32) -> Result<()> {
+        if [FILE_OVERWRITE.0, FILE_OVERWRITE_IF.0, FILE_SUPERSEDE.0].contains(&(options >> 24))
+            && self
+                .names
+                .get(&id)
+                .is_some_and(|names| names.iter().any(|b| b.paging_writer))
+        {
+            return Err(STATUS_SHARING_VIOLATION.into());
+        }
+        Ok(())
+    }
+
+    /// Only a full data writer on this live name can authorize dirty pages.
+    pub(super) fn paging_writer(&self, id: InodeId, token: &Arc<()>) -> bool {
+        self.names.get(&id).is_some_and(|names| {
+            names
+                .iter()
+                .any(|b| b.paging_writer && Arc::ptr_eq(&b.token, token))
+        })
+    }
+
+    fn register(
+        &mut self,
+        id: InodeId,
+        path: String,
+        on_close: bool,
+        paging_writer: bool,
+    ) -> Arc<()> {
         let token = Arc::new(());
         self.names.entry(id).or_default().push(Binding {
             token: Arc::clone(&token),
             path,
             pending: on_close,
             on_close,
+            paging_writer,
         });
         token
     }
@@ -120,8 +154,8 @@ impl State {
         }
     }
 
-    /// Cleanup has no status result. Keep its first failure visible to flush
-    /// and unmount even if a later publication succeeds.
+    /// Cleanup cannot return a failed paging write or publication. Report
+    /// either failure even if a later publication succeeds.
     pub(super) fn check_cleanup(&self) -> Result<()> {
         if self.cleanup_failed {
             return Err(STATUS_IO_DEVICE_ERROR.into());
@@ -129,7 +163,7 @@ impl State {
         Ok(())
     }
 
-    /// Record an error that cannot be returned to the deleting caller.
+    /// Record a delayed error for subsequent flushes and unmount.
     pub(super) fn cleanup_error(&mut self) {
         self.cleanup_failed = true;
     }
@@ -328,7 +362,7 @@ impl Btrfs {
             .await
             .map_err(write_status)?;
         self.volume.check_write(id).await.map_err(write_status)?;
-        Ok(state.register(id, path, true))
+        Ok(state.register(id, path, true, false))
     }
 
     /// Create and register an empty object under one namespace lock.
@@ -341,7 +375,8 @@ impl Btrfs {
         flags: u32,
         initial: super::ea::Initial<'_>,
     ) -> Result<Handle> {
-        let buffered = self.buffer_writes(flags, &access);
+        let lease = self.file_lease(kind)?;
+        let buffered = self.buffer_writes(flags, &access, kind);
         let on_close = flags & FILE_DELETE_ON_CLOSE.0 != 0;
         let mut state = self.mutation.write().await;
         let (parent, name) = self.parent(&path).await?;
@@ -374,7 +409,8 @@ impl Btrfs {
         let depth = path.split('\\').count();
         let mut node = self.node(id, parent, depth).await?;
         node.info.ea_size = initial.packed_size;
-        let token = state.register(id, path, on_close);
+        let paging_writer = lease.is_some() && buffered && access == Access::Write;
+        let token = state.register(id, path, on_close, paging_writer);
         Ok(Handle::new(
             node,
             access,
@@ -382,6 +418,7 @@ impl Btrfs {
             None,
             Some(token),
             buffered,
+            lease,
         ))
     }
 
@@ -565,23 +602,41 @@ mod tests {
         let mut state = State::default();
         let id = InodeId(42);
         state.sizes.insert(id, 27);
-        let first = state.open(id, "a".into()).unwrap();
-        let second = state.open(id, "a".into()).unwrap();
+        let first = state.open(id, "a".into(), false).unwrap();
+        assert!(!state.paging_writer(id, &first));
+        let second = state.open(id, "a".into(), true).unwrap();
+        assert!(state.paging_writer(id, &first));
+        assert!(
+            state
+                .check_overwrite(id, FILE_OVERWRITE_IF.0 << 24)
+                .is_err()
+        );
+        assert!(state.check_overwrite(id, FILE_OPEN_IF.0 << 24).is_ok());
         assert!(Arc::ptr_eq(&first, &second));
         state.names.get_mut(&id).unwrap()[0].pending = true;
         state.close(id, first);
         assert_eq!(
-            state.open(id, "a".into()).unwrap_err().to_ntstatus(),
+            state.open(id, "a".into(), false).unwrap_err().to_ntstatus(),
             STATUS_DELETE_PENDING.0
         );
-        let alias = state.open(id, "b".into()).unwrap();
+        let alias = state.open(id, "b".into(), false).unwrap();
+        assert!(!state.paging_writer(id, &alias));
         state.removed(id, "a", false);
         assert_eq!(state.sizes[&id], 27);
-        let new = state.open(id, "a".into()).unwrap();
+        let new = state.open(id, "a".into(), false).unwrap();
+        assert!(!state.paging_writer(id, &new));
+        assert!(state.check_overwrite(id, FILE_OVERWRITE_IF.0 << 24).is_ok());
+        assert!(!state.paging_writer(id, &second));
         assert!(!Arc::ptr_eq(&new, &second));
         state.close(id, second);
-        assert!(Arc::ptr_eq(&new, &state.open(id, "a".into()).unwrap()));
-        assert!(Arc::ptr_eq(&alias, &state.open(id, "b".into()).unwrap()));
+        assert!(Arc::ptr_eq(
+            &new,
+            &state.open(id, "a".into(), false).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &alias,
+            &state.open(id, "b".into(), false).unwrap()
+        ));
         state.removed(id, "a", false);
         state.removed(id, "b", true);
         assert!(!state.sizes.contains_key(&id));

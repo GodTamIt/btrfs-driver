@@ -35,9 +35,12 @@ struct Args {
     write: bool,
     #[command(flatten)]
     creation: Creation,
-    /// Defer ordinary write publication until a flush, cleanup or read.
+    /// Defer ordinary writes and size changes until publication or flush.
     #[arg(long, requires = "write")]
     buffered: bool,
+    /// Allow Windows to cache writes in addition to driver buffering. Check flush errors.
+    #[arg(long, requires = "write")]
+    writeback: bool,
     /// Cache policy for unrestricted read-only mounts (default: full).
     #[arg(long, value_enum, conflicts_with_all = ["write", "act_as", "identity_map"])]
     read_cache: Option<ReadCache>,
@@ -149,6 +152,23 @@ mod tests {
             );
             let result = Args::try_parse_from(args.chain(["--read-cache", "full"]));
             assert_eq!(result.err().unwrap().kind(), ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn writeback_requires_an_unrestricted_writer_and_never_enables_lookup_caches() {
+        let base = ["btrfs-winfsp", "scratch.img", "X:", "--writeback"];
+        assert!(Args::try_parse_from(base).is_err());
+        let write = base.into_iter().chain(["--write"]);
+        let args = Args::try_parse_from(write.clone()).unwrap();
+        assert!(args.writeback);
+        assert_eq!(args.cache(), ReadCache::Off);
+        for conflict in [
+            ["--read-cache", "full"],
+            ["--act-as", "uid=0,gid=0"],
+            ["--identity-map", "identity.map"],
+        ] {
+            assert!(Args::try_parse_from(write.clone().chain(conflict)).is_err());
         }
     }
 
