@@ -31,12 +31,27 @@ struct Mount<'a> {
 
 impl Mount<'_> {
     fn unmount(mut self) -> ExitStatus {
-        let status = Command::new("fusermount3")
-            .arg("-u")
-            .arg(self.path)
-            .status()
-            .unwrap();
-        assert!(status.success(), "fusermount3 -u: {status}");
+        // A concurrent fork can hold a close-on-exec descriptor briefly
+        // after the last client thread exits. Still require a real unmount.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let output = Command::new("fusermount3")
+                .env("LC_ALL", "C")
+                .arg("-u")
+                .arg(self.path)
+                .output()
+                .unwrap();
+            if output.status.success() {
+                break;
+            }
+            let reason = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                Instant::now() < deadline && reason.contains("Device or resource busy"),
+                "fusermount3 -u: {}: {reason}",
+                output.status
+            );
+            thread::sleep(POLL);
+        }
         self.unmounted = true;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
