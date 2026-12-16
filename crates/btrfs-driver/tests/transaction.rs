@@ -1356,10 +1356,17 @@ async fn data_growth_publishes_the_new_mapping_and_recovers_an_interrupted_mirro
         assert_eq!(mount.available_data_bytes(), original);
         disk.read_exact_at(&mut before, mirror).unwrap();
         let data: Vec<u8> = (0..8 << 20).map(|i| (i % 251) as u8).collect();
+        let available = mount.estimated_free_bytes().await.unwrap();
         mount
-            .write(file, WritePosition::Offset(0), &data)
+            .write_buffered(file, WritePosition::Offset(0), &data)
             .await
             .unwrap();
+        assert_eq!(mount.available_data_bytes(), 0);
+        assert_eq!(
+            mount.estimated_free_bytes().await.unwrap(),
+            available - data.len() as u64
+        );
+        mount.sync().await.unwrap();
         assert!(mount.available_data_bytes() > original);
         let after_growth = mount.estimated_free_bytes().await.unwrap();
         assert!(after_growth < projected);

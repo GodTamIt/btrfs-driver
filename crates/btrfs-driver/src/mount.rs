@@ -6,7 +6,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -128,7 +128,7 @@ pub struct Mount {
 struct Writer {
     options: OpenOptions,
     devices: Vec<ExclusiveDevice>,
-    free_data: AtomicU64,
+    space: std::sync::Mutex<Space>,
     /// Set after accepting a buffered write, cleared only after handoff.
     pending: AtomicBool,
     transaction: RwLock<Option<Box<Transaction>>>,
@@ -136,6 +136,29 @@ struct Writer {
     /// Order opens against removal and replacement, not data publication.
     /// Acquire before the transaction lock or a generation lease.
     removal: RwLock<()>,
+}
+
+/// Keep both figures together. A pending charge can exceed the committed
+/// free pool and must also reduce the projected capacity of member tails.
+struct Space {
+    free: u64,
+    pending: u64,
+}
+
+impl Writer {
+    fn space(&self) -> std::sync::MutexGuard<'_, Space> {
+        self.space
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn available(&self, growth: u64) -> u64 {
+        let space = self.space();
+        space
+            .free
+            .saturating_add(growth)
+            .saturating_sub(space.pending)
+    }
 }
 
 /// Counts belong to the mount, not to a committed generation. The editor
@@ -317,13 +340,16 @@ impl Mount {
     ) -> std::result::Result<Self, WriteError> {
         let mut tx = Transaction::begin(options.clone(), devices.clone()).await?;
         // Changing the default affects future mounts, not handles on this one.
-        let options = options.subvolume(tx.base().subvolume_id());
+        let options = tx.mounted_options(options);
         Ok(Self::new(
             tx.mounted_view(),
             Some(Writer {
                 options,
                 devices,
-                free_data: AtomicU64::new(tx.free_data()),
+                space: std::sync::Mutex::new(Space {
+                    free: tx.free_data(),
+                    pending: 0,
+                }),
                 pending: AtomicBool::new(false),
                 open: tx.handle_history().open.clone(),
                 removal: RwLock::new(()),
@@ -429,9 +455,7 @@ impl Mount {
         if self.fenced.load(Ordering::Acquire) {
             return 0;
         }
-        self.writer
-            .as_ref()
-            .map_or(0, |writer| writer.free_data.load(Ordering::Acquire))
+        self.writer.as_ref().map_or(0, |writer| writer.available(0))
     }
 
     /// Estimates free data space including unused member tails. On a writable
@@ -442,14 +466,11 @@ impl Mount {
     /// See [`Volume::estimated_free_bytes`]. A fenced mount returns [`Error::Io`].
     pub async fn estimated_free_bytes(&self) -> Result<u64> {
         let view = self.published().await?;
-        if !self.is_writable() {
+        let Some(writer) = &self.writer else {
             return view.estimated_free_bytes().await;
-        }
+        };
         let growth = view.data.store.storage.data_growth()?;
-        Ok(self
-            .available_data_bytes()
-            .saturating_add(growth)
-            .min(self.total))
+        Ok(writer.available(growth).min(self.total))
     }
 
     /// Returns the selected tree's on-disk object ID.
@@ -705,9 +726,7 @@ impl Mount {
             return self.publish(writer, state).await;
         }
         let tx = state.as_ref().ok_or(WriteError::Indeterminate)?;
-        writer
-            .free_data
-            .store(tx.remaining_data(), Ordering::Release);
+        writer.space().pending = tx.data_charge();
         writer.pending.store(true, Ordering::Release);
         Ok(())
     }
@@ -1656,7 +1675,10 @@ impl Mount {
         // allocator may reclaim any block retired by this publication.
         let mut current = self.current.write().await;
         *current = next.mounted_view();
-        writer.free_data.store(next.free_data(), Ordering::Release);
+        *writer.space() = Space {
+            free: next.free_data(),
+            pending: 0,
+        };
         *state = Some(Box::new(next));
         writer.pending.store(false, Ordering::Release);
         publication.installed = true;

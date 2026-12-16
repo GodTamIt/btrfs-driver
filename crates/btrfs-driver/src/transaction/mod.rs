@@ -331,6 +331,17 @@ impl Transaction {
         self.base.clone()
     }
 
+    /// Pin the selected root and effective batch limit across both handoff
+    /// paths. Large ordinary runs plus parity and metadata can exceed the
+    /// physical stripe plan long before reaching a 64 MiB staging limit.
+    pub(crate) fn mounted_options(&mut self, mut options: OpenOptions) -> OpenOptions {
+        if self.base.data.store.storage.has_parity_data() {
+            self.staging = self.staging.min(LIMIT);
+            options.staging = self.staging;
+        }
+        options.subvolume(self.base.subvolume_id())
+    }
+
     /// Transfers handle reservations across a mounted commit. Take the history
     /// only after staging is complete and restore it before the next mutation.
     pub(crate) fn handle_history(&mut self) -> &mut HandleHistory {
@@ -342,15 +353,15 @@ impl Transaction {
         self.catalog.allocation.free_data()
     }
 
-    /// Estimate the remaining data budget without predicting compression,
+    /// Estimate the pending charge without predicting compression,
     /// reservation reuse or reclamation of overwritten allocations.
-    pub(crate) fn remaining_data(&self) -> u64 {
+    pub(crate) fn data_charge(&self) -> u64 {
         let sector = self.base.data.store.sector;
-        self.edits.values().fold(self.free_data(), |free, edit| {
-            edit.runs.values().fold(free, |left, bytes| {
-                left.saturating_sub((bytes.len() as u64).next_multiple_of(sector))
-            })
-        })
+        self.edits
+            .values()
+            .flat_map(|edit| edit.runs.values())
+            .map(|bytes| (bytes.len() as u64).next_multiple_of(sector))
+            .sum()
     }
 
     /// Whether a buffered read needs the replacement rather than the base mapping.

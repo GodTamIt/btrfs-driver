@@ -514,7 +514,9 @@ applies the caller's umask only when there is no template.
   `OpenOptions::staging_bytes` in Rust, `--staging-mib N` on FUSE or WinFsp,
   or `-T=N` with FSKit `-W` to set a budget from 1 to 64 MiB. A larger batch
   can require more memory and free space at publication. It does not increase
-  the repair, parity, attribute or snapshot budgets. The file budget covers
+  the repair, parity, attribute or snapshot budgets. With RAID5/6 data the
+  mounted batch limit is at most 8 MiB, even when configured higher. The
+  physical stripe plan can still fail for fragmented or wide arrays. The file budget covers
   data in the interval between the first and last edit to each file, including
   retained bytes of touched sectors, but excludes implicit whole-sector holes.
   A truncation need not stage data past the new EOF. Each new data run needs

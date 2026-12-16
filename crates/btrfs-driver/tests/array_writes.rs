@@ -285,6 +285,42 @@ async fn expansion_preserves_parity_on_both_sides_of_the_old_group_boundary() {
 }
 
 #[tokio::test]
+async fn a_large_buffered_parity_stream_rolls_over_before_the_physical_plan_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = format(dir.path(), "raid6", 4);
+    let mount = OpenOptions::new()
+        .staging_bytes(64 << 20)
+        .unwrap()
+        .open_writable_images(&paths)
+        .await
+        .unwrap();
+    let file = mount
+        .create_file(mount.root(), b"stream", 1, 2, 0o600)
+        .await
+        .unwrap();
+    for value in 0..40 {
+        mount
+            .write_buffered_owned(file, WritePosition::Append, vec![value; 1 << 20])
+            .await
+            .unwrap();
+    }
+    mount.sync().await.unwrap();
+    drop(mount);
+    let view = OpenOptions::new().open_paths(&paths).await.unwrap();
+    let id = view.lookup(view.root(), b"stream").await.unwrap();
+    assert_eq!(view.metadata(id).await.unwrap().size, 40 << 20);
+    for value in 0..40u8 {
+        let bytes = view
+            .read_bytes(id, u64::from(value) << 20, 1 << 20)
+            .await
+            .unwrap();
+        assert!(bytes.iter().all(|&byte| byte == value));
+    }
+    drop(view);
+    assert!(Volume::scrub_paths(&paths).await.unwrap().is_clean());
+}
+
+#[tokio::test]
 async fn a_data_only_member_cannot_silently_join_a_different_history() {
     let dir = tempfile::tempdir().unwrap();
     let paths: Vec<_> = (0..3)
