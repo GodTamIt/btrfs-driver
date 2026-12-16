@@ -386,7 +386,7 @@ impl Transaction {
         run.get(skip..)?.get(..count)
     }
 
-    /// Search the unchanged prefix, replacement and unchanged suffix in order.
+    /// Search committed and staged spans in file order.
     /// Only data edits to existing handles can be pending on a mount.
     pub(crate) async fn seek_edit(
         &self,
@@ -399,30 +399,48 @@ impl Transaction {
         if offset >= edit.size {
             return Ok(None);
         }
-        if offset < edit.range.start
-            && let Some(found) = self.base.seek(id, offset, kind).await?
-            && found < edit.range.start
-        {
-            return Ok(Some(found));
-        }
-        let mut pos = offset.max(edit.range.start);
-        for (&start, run) in &edit.runs {
-            let end = start + run.len() as u64;
-            if end <= pos {
+        // A search of a dense file can reach EOF. Reuse that answer until
+        // a replacement has consumed it rather than rescanning each suffix.
+        let mut next = None;
+        for (span, dirty) in edit.spans(offset..edit.size) {
+            if !dirty {
+                let hit = match next {
+                    Some(Some(found)) if found >= span.start => Some(found),
+                    Some(None) => None,
+                    _ => self.base.seek(id, span.start, kind).await?,
+                };
+                next = Some(hit);
+                if let Some(found) = hit
+                    && found < span.end
+                {
+                    return Ok(Some(found));
+                }
                 continue;
             }
-            if kind == crate::SeekKind::Data {
-                return Ok(Some(pos.max(start)));
+            let mut pos = span.start;
+            let first = edit
+                .runs
+                .range(..=pos)
+                .next_back()
+                .map_or(pos, |(&at, _)| at);
+            for (&start, run) in edit.runs.range(first..span.end) {
+                let end = start + run.len() as u64;
+                if end <= pos {
+                    continue;
+                }
+                if kind == crate::SeekKind::Data {
+                    return Ok(Some(pos.max(start)));
+                }
+                if pos < start {
+                    return Ok(Some(pos));
+                }
+                pos = end;
             }
-            if pos < start {
+            if kind == crate::SeekKind::Hole && pos < span.end {
                 return Ok(Some(pos));
             }
-            pos = end;
         }
-        if kind == crate::SeekKind::Hole && (pos < edit.range.end || pos == edit.size) {
-            return Ok(Some(pos));
-        }
-        self.base.seek(id, pos.max(edit.range.end), kind).await
+        Ok((kind == crate::SeekKind::Hole).then_some(edit.size))
     }
 
     /// The generation used to verify a mount's post-commit reopen.
@@ -494,7 +512,7 @@ impl Transaction {
             .await
     }
 
-    /// A mounted reader may recover the unchanged prefix or suffix. Staging
+    /// A mounted reader may recover unchanged ranges. Staging
     /// and replication must verify agreement before reusing either one.
     pub(crate) async fn read_with(
         &self,
@@ -514,31 +532,18 @@ impl Transaction {
         if len == 0 {
             return Ok(0);
         }
-        let end = offset + len as u64;
-        let left = edit.range.start.clamp(offset, end);
-        let right = edit.range.end.clamp(offset, end);
-        let before = (left - offset) as usize;
-        let after = (right - offset) as usize;
-        if before != 0
-            && self
+        for (span, dirty) in edit.spans(offset..offset + len as u64) {
+            let part = &mut out[(span.start - offset) as usize..(span.end - offset) as usize];
+            if dirty {
+                edit.read(span.start, part);
+            } else if self
                 .catalog
-                .read(&self.base.data, number, offset, &mut out[..before], mode)
+                .read(&self.base.data, number, span.start, part, mode)
                 .await?
-                != before
-        {
-            return Err(Error::Corrupt.into());
-        }
-        if left < right {
-            edit.read(left, &mut out[before..after]);
-        }
-        if after != len
-            && self
-                .catalog
-                .read(&self.base.data, number, right, &mut out[after..len], mode)
-                .await?
-                != len - after
-        {
-            return Err(Error::Corrupt.into());
+                != part.len()
+            {
+                return Err(Error::Corrupt.into());
+            }
         }
         Ok(len)
     }
@@ -622,7 +627,7 @@ impl Transaction {
         let writeback = previous.and_then(|edit| edit.writeback);
         // A timestamp-only edit owns no part of the file. Including its empty
         // range would expand a distant page write all the way back to byte zero.
-        let previous = previous.filter(|edit| edit.writeback.is_none() || !edit.range.is_empty());
+        let previous = previous.filter(|edit| edit.writeback.is_none() || !edit.ranges.is_empty());
         let shrink = matches!(change, Change::Resize) && size < meta.size;
         // A shrinking truncate also retires reservations beyond the old EOF.
         let end = if shrink {
@@ -688,7 +693,7 @@ impl Transaction {
             // sectors too, without reading across potentially enormous gaps.
             let gap = files::discarded(hole, size, sector);
             for run in &data {
-                if previous.is_some_and(|edit| edit.range.contains(&run.start)) {
+                if previous.is_some_and(|edit| edit.runs.contains_key(&run.start)) {
                     continue;
                 }
                 let mut pos = run.start.max(gap.start);
@@ -732,9 +737,10 @@ impl Transaction {
         if let Some(prior) = previous
             && input.is_some()
             && (at.end == size || at.end.is_multiple_of(sector))
-            && edit.range.start == prior.range.start
-            && edit.range.end == prior.range.end.max(at.end.next_multiple_of(sector))
-            && matches!(regions.as_slice(), [run] if run.start == edit.range.start && run.end == at.end)
+            && let ([range], [old]) = (edit.ranges.as_slice(), prior.ranges.as_slice())
+            && range.start == old.start
+            && range.end == old.end.max(at.end.next_multiple_of(sector))
+            && matches!(regions.as_slice(), [run] if run.start == range.start && run.end == at.end)
             && edit.unwritten.is_empty()
             && prior.packed_through(at.start, sector as usize)
             && let Some((_, last)) = prior.runs.last_key_value()
@@ -751,7 +757,7 @@ impl Transaction {
                 at.end
             } else {
                 at.end.next_multiple_of(sector)
-            } - edit.range.start;
+            } - range.start;
             let expected = meta.size.saturating_sub(at.start).min(bytes.len() as u64) as usize;
             if overwrites_data && expected != 0 {
                 self.catalog
@@ -797,10 +803,31 @@ impl Transaction {
             *prior = edit;
             return Ok(());
         }
+        let mut reuse = Vec::new();
+        let mut reused_items = 0;
         for range in regions {
             let len = usize::try_from(range.end - range.start).map_err(|_| WriteError::NoSpace)?;
             if len > available {
                 return Err(WriteError::NoSpace);
+            }
+            let charge = if edit.inline() {
+                len as u64
+            } else {
+                (len as u64).next_multiple_of(sector)
+            };
+            edit.allocated = edit
+                .allocated
+                .checked_add(charge)
+                .ok_or(WriteError::NoSpace)?;
+            if (range.end <= at.start || at.end <= range.start)
+                && let Some(bytes) = previous.and_then(|prior| prior.runs.get(&range.start))
+                && bytes.len() == len
+                && bytes.capacity() == len
+            {
+                reuse.push(range.start);
+                reused_items += len.div_ceil(files::RUN);
+                available -= len;
+                continue;
             }
             let expected = meta.size.saturating_sub(range.start).min(len as u64) as usize;
             let mut bytes = if range == at && input.is_some() && previous.is_none() {
@@ -848,15 +875,6 @@ impl Transaction {
                 let to = hole.end.clamp(range.start, range.end) - range.start;
                 bytes[from as usize..to as usize].fill(0);
             }
-            let charge = if edit.inline() {
-                len as u64
-            } else {
-                (len as u64).next_multiple_of(sector)
-            };
-            edit.allocated = edit
-                .allocated
-                .checked_add(charge)
-                .ok_or(WriteError::NoSpace)?;
             available = available
                 .checked_sub(bytes.capacity())
                 .ok_or(WriteError::NoSpace)?;
@@ -867,8 +885,20 @@ impl Transaction {
         }
         self.check_items(
             edit.items()
+                .saturating_add(reused_items)
                 .saturating_sub(previous.map_or(0, files::Edit::items)),
         )?;
+        // Keep the previous batch intact through every fallible read and
+        // capacity check. No await or failed edit can consume its buffers.
+        if !reuse.is_empty()
+            && let Some(prior) = self.edits.get_mut(&number)
+        {
+            edit.runs.extend(
+                prior
+                    .runs
+                    .extract_if(.., |key, _| reuse.binary_search(key).is_ok()),
+            );
+        }
         self.edits.insert(number, edit);
         Ok(())
     }
@@ -969,7 +999,8 @@ impl Transaction {
         let number = self.number(id)?;
         let mut edit = files::Edit::initial(&self.base.data.store, allocation)?.unwrap_or_default();
         // KEEP_SIZE may have left allocations well beyond the visible EOF.
-        edit.range = 0..1 << 63;
+        edit.ranges.clear();
+        edit.ranges.push(0..1 << 63);
         self.check_items(
             edit.items()
                 .saturating_sub(self.edits.get(&number).map_or(0, files::Edit::items)),

@@ -209,13 +209,15 @@ async fn split_reflinks_preserve_edges_and_never_restore_a_staged_hole() {
     assert_eq!(staged, expected);
     tx.commit().await.unwrap();
     check(&image);
-    assert_eq!(shared_allocations(&image, 2), 1);
+    // Both clean sectors between the three edits keep their references
+    // to the original allocation, as do the outer prefix and suffix.
+    assert_eq!(shared_allocations(&image, 4), 1);
     let mut tx = Transaction::open_image(&image).await.unwrap();
     let copy = tx.create_file(root, b"copy", 1, 2, 0o600).await.unwrap();
     tx.clone_file(source, copy).unwrap();
     tx.commit().await.unwrap();
     check(&image);
-    assert_eq!(shared_allocations(&image, 4), 1);
+    assert_eq!(shared_allocations(&image, 8), 1);
     let mut tx = Transaction::open_image(&image).await.unwrap();
     tx.unlink(root, b"src").unwrap();
     tx.set_len(copy, 65537).await.unwrap();

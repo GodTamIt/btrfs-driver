@@ -327,11 +327,12 @@ file item newer than its allocation.
 
 ### Staging and checksums
 
-Each edited inode has one replacement interval outside the verified cache.
-It can split uncompressed mappings at sector boundaries but expands to whole
-items for compressed streams and whole private reservations. Staged runs
-replace original bytes; intervening gaps read as zeros. Unrelated data,
-checksums and references stay in place.
+Each edited inode has a sorted set of disjoint replacement ranges. A write
+can split uncompressed mappings at sector boundaries. It expands to whole
+items for compressed streams and private reservations. Within a replacement,
+bytes not covered by a staged run read as zeros. Between replacements, reads
+and sparse seeks use the original mappings. Those bytes keep their checksums
+and allocation references.
 
 Checksums stay packed by logical address. Validation consumes each allocation's
 range from a private index sharing the same bytes. Written slices need full

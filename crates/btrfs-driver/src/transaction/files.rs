@@ -60,11 +60,14 @@ impl super::Transaction {
     }
 }
 
-/// Gaps between staged runs inside the retirement interval are zero, not
-/// references to the original data. Untouched slices stay on disk.
+/// Gaps inside a replacement window read as zeros. Between windows, keep
+/// the original mappings, even if both edits cut the same allocation.
 #[derive(Default)]
 pub(super) struct Edit {
-    pub(super) range: Range<u64>,
+    /// Sorted, disjoint, sector-aligned replacement windows.
+    pub(super) ranges: Vec<Range<u64>>,
+    /// Inode allocation charge outside the replacement windows.
+    retained: u64,
     pub(super) size: u64,
     pub(super) allocated: u64,
     pub(super) runs: BTreeMap<u64, Vec<u8>>,
@@ -114,6 +117,7 @@ impl Edit {
         Self {
             size: meta.size,
             allocated: meta.allocated,
+            retained: meta.allocated,
             ..Self::default()
         }
     }
@@ -135,11 +139,40 @@ impl Edit {
             size: 0,
             allocated: range.end,
             unwritten: vec![range.clone()],
-            range,
+            ranges: vec![range],
             runs: BTreeMap::new(),
             force_regular: true,
             ..Self::default()
         }))
+    }
+
+    /// Partition a read, seek or extent into original and replacement spans
+    /// without retaining the unaffected part of the file in memory.
+    pub(super) fn spans(&self, range: Range<u64>) -> impl Iterator<Item = (Range<u64>, bool)> {
+        let mut i = self.ranges.partition_point(|r| r.end <= range.start);
+        let mut at = range.start;
+        std::iter::from_fn(move || {
+            if at >= range.end {
+                return None;
+            }
+            let start = at;
+            let dirty = match self.ranges.get(i) {
+                Some(next) if next.start <= at => {
+                    at = next.end.min(range.end);
+                    i += 1;
+                    true
+                }
+                Some(next) => {
+                    at = next.start.min(range.end);
+                    false
+                }
+                None => {
+                    at = range.end;
+                    false
+                }
+            };
+            Some((start..at, dirty))
+        })
     }
 
     pub(super) fn items(&self) -> usize {
@@ -185,6 +218,9 @@ impl Edit {
     /// Only the tail can be short. Before adding another buffer it must
     /// reach a sector boundary so padding cannot cover the new bytes.
     pub(super) fn packed_through(&self, end: u64, sector: usize) -> bool {
+        let [range] = self.ranges.as_slice() else {
+            return false;
+        };
         let Some((&last, tail)) = self.runs.last_key_value() else {
             return false;
         };
@@ -199,7 +235,7 @@ impl Edit {
                 .values()
                 .map(|bytes| bytes.len() as u64)
                 .sum::<u64>()
-                == end - self.range.start
+                == end - range.start
     }
 
     /// Data wins over reservations. Coalesce requested space and subtract
@@ -455,7 +491,13 @@ impl Catalog {
         }
         let extent = |at| (number, KeyType::ExtentData as u8, at);
         let mut extents = Extents::for_range(offset..offset + len as u64, &data.store.codecs);
-        for (&(_, _, start), item) in files.range(extent(0)..=extent(u64::MAX)) {
+        // Catalog loading verified the complete extent order and allocation
+        // charge. Only the predecessor can cross the start of this read.
+        let first = files
+            .range(extent(0)..=extent(offset))
+            .next_back()
+            .map_or(offset, |(key, _)| key.2);
+        for (&(_, _, start), item) in files.range(extent(first)..extent(offset + len as u64)) {
             extents.push(start, meta.size, item, data.store.sector)?;
         }
         Ok((extents, len, meta.size))
@@ -698,10 +740,10 @@ impl Catalog {
         let inode = self.inode(number)?;
         let mut data = Vec::new();
         let mut unwritten = Vec::new();
+        let mut ranges = Vec::new();
         if let Some(prior) = previous {
             unwritten.extend_from_slice(&prior.unwritten);
-            range.start = range.start.min(prior.range.start);
-            range.end = range.end.max(prior.range.end);
+            ranges.extend_from_slice(&prior.ranges);
             for (&start, bytes) in &prior.runs {
                 data.push(start..start + bytes.len() as u64);
             }
@@ -715,7 +757,7 @@ impl Catalog {
             .end
             .checked_next_multiple_of(sector)
             .ok_or(WriteError::NoSpace)?;
-        let mut retained = inode.nbytes.get();
+        let mut retained = previous.map_or(inode.nbytes.get(), |prior| prior.retained);
         let key = |offset| (number, KeyType::ExtentData as u8, offset);
         let first = self
             .files
@@ -765,28 +807,35 @@ impl Catalog {
             }
             let from = start.max(range.start);
             let to = end.min(range.end);
-            retained = retained.checked_sub(to - from).ok_or(Error::Corrupt)?;
             let runs = if header.extent_type == FileExtentType::Prealloc {
                 &mut unwritten
             } else {
                 &mut data
             };
-            // A prior punch or truncate may have removed the middle of this
-            // same mapping. Never reintroduce it when widening a staged edit.
+            // An earlier window already retired its share of this mapping.
+            // Reintroducing that data would also undo punches and truncations.
+            let mut retire = |part: Range<u64>| -> Result<()> {
+                retained = retained
+                    .checked_sub(part.end - part.start)
+                    .ok_or(Error::Corrupt)?;
+                runs.push(part);
+                Ok(())
+            };
             if let Some(prior) = previous {
-                if from < prior.range.start {
-                    runs.push(from..to.min(prior.range.start));
-                }
-                if to > prior.range.end {
-                    runs.push(from.max(prior.range.end)..to);
+                for (part, dirty) in prior.spans(from..to) {
+                    if !dirty {
+                        retire(part)?;
+                    }
                 }
             } else {
-                runs.push(from..to);
+                retire(from..to)?;
             }
         }
+        ranges.push(range);
         Ok((
             Edit {
-                range,
+                ranges: regions(ranges, 1 << 63, sector, None),
+                retained,
                 size,
                 allocated: retained,
                 writeback: None,
@@ -963,7 +1012,12 @@ impl Catalog {
         time: Time,
     ) -> Result<()> {
         let inline = edit.inline();
-        let reservations = self.retire_data(number, edit.range)?;
+        let mut reservations = Reservations::default();
+        for range in edit.ranges {
+            reservations
+                .0
+                .append(&mut self.retire_data(number, range)?.0);
+        }
         let extent = |offset| (number, KeyType::ExtentData as u8, offset);
         let generation = self.generation() + 1;
         let mut inode = self.inode(number)?;

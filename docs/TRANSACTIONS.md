@@ -593,9 +593,10 @@ use a positive whole number of MiB: `--staging-mib N` on FUSE or WinFsp, or
 can exhaust RAM or leave too little space for publication. Parity, padding and
 metadata need additional space.
 
-The budget covers data between the first and last edits to each file, including
-retained bytes of touched sectors. It excludes implicit whole-sector holes.
-Truncation need not stage bytes past the new EOF. Each new data run needs
+The budget covers staged bytes, including the unchanged edges of touched
+sectors and any compressed frames that need rewriting. Two distant page
+updates do not stage the data between them. Whole-sector holes cost no data
+space. Truncation need not stage bytes past the new EOF. Each new data run needs
 contiguous space. New metadata must fit before old space becomes reusable.
 
 The writer holds records for all trees, including shared snapshots, plus

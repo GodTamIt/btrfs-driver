@@ -847,6 +847,55 @@ async fn temporary_tail_reservations_do_not_discard_late_writes_or_prior_allocat
 }
 
 #[tokio::test]
+async fn distant_pages_share_a_commit_without_restaging_the_middle_of_a_dense_file() {
+    use btrfs_driver::{OpenOptions, SeekKind, Transaction};
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"log").unwrap();
+    let mut data: Vec<_> = (0..4 << 20).map(|n| (n % 251) as u8).collect();
+    tx.write(file, 0, &data).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    tx.punch_hole(file, 2 << 20, 8192).await.unwrap();
+    data[2 << 20..(2 << 20) + 8192].fill(0);
+    tx.commit().await.unwrap();
+    let mount = OpenOptions::new()
+        .staging_bytes(1 << 20)
+        .unwrap()
+        .open_writable_images([&path])
+        .await
+        .unwrap()
+        .on_publication(|stats| assert_eq!(stats.staged_bytes, 3 * 4096));
+    for at in [(3 << 20) + 22, 31, (2 << 20) + 5] {
+        mount
+            .write_buffered(file, WritePosition::Offset(at), b"update")
+            .await
+            .unwrap();
+        data[at as usize..][..6].copy_from_slice(b"update");
+    }
+    assert_eq!(mount.read_bytes(file, 0, data.len()).await.unwrap(), data);
+    assert_eq!(
+        mount.seek(file, 0, SeekKind::Hole).await.unwrap(),
+        Some((2 << 20) + 4096)
+    );
+    assert_eq!(
+        mount
+            .seek(file, (2 << 20) + 4096, SeekKind::Data)
+            .await
+            .unwrap(),
+        Some((2 << 20) + 8192)
+    );
+    mount.sync().await.unwrap();
+    drop(mount);
+    let view = Volume::open_image(&path).await.unwrap();
+    let alias = view.lookup(view.root(), b"other").await.unwrap();
+    assert_eq!(view.read_bytes(alias, 0, data.len()).await.unwrap(), data);
+    drop(view);
+    assert!(Volume::scrub_image(&path).await.unwrap().is_clean());
+}
+
+#[tokio::test]
 async fn staging_budget_survives_both_in_memory_and_full_handoffs() {
     use btrfs_driver::OpenOptions;
     let dir = tempfile::tempdir().unwrap();

@@ -371,13 +371,15 @@ impl Catalog {
                 // A sliced overwrite can shorten the preceding mapping and
                 // insert a suffix exactly at the end of the replacement.
                 let extent = |offset| (number, KeyType::ExtentData as u8, offset);
-                let start = extent(data.range.start);
-                let first = self
-                    .files
-                    .range(extent(0)..start)
-                    .next_back()
-                    .map_or(start, |(&key, _)| key);
-                ranges.push((first, extent(data.range.end)));
+                for window in &data.ranges {
+                    let start = extent(window.start);
+                    let first = self
+                        .files
+                        .range(extent(0)..start)
+                        .next_back()
+                        .map_or(start, |(&key, _)| key);
+                    ranges.push((first, extent(window.end)));
+                }
             }
             self.replace(store, &mut plan, number, data, time)?;
         }
