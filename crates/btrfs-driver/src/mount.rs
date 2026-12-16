@@ -1382,7 +1382,7 @@ impl Mount {
         id: InodeId,
         attrs: SetAttributes,
     ) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.set_attributes(id, attrs).await)
+        self.change_attributes(async |tx| tx.set_attributes(id, attrs).await)
             .await
     }
 
@@ -1397,7 +1397,7 @@ impl Mount {
         value: Option<&[u8]>,
         mode: XattrMode,
     ) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| {
+        self.change_attributes(async |tx| {
             mode.check(tx.access_acl(id)?.is_some())?;
             tx.set_access_acl(id, value)
         })
@@ -1414,7 +1414,7 @@ impl Mount {
         value: Option<&[u8]>,
         mode: XattrMode,
     ) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| {
+        self.change_attributes(async |tx| {
             mode.check(tx.default_acl(id)?.is_some())?;
             tx.set_default_acl(id, value)
         })
@@ -1496,7 +1496,8 @@ impl Mount {
         id: InodeId,
         edits: &[crate::XattrEdit<'_>],
     ) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.edit_xattrs(id, edits)).await
+        self.change_attributes(async |tx| tx.edit_xattrs(id, edits))
+            .await
     }
 
     /// Commits a binary `user.*` value under the specified existence condition.
@@ -1512,7 +1513,7 @@ impl Mount {
         value: &[u8],
         mode: XattrMode,
     ) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| {
+        self.change_attributes(async |tx| {
             if mode != XattrMode::Set {
                 mode.check(tx.get_xattr(id, name)?.is_some())?;
             }
@@ -1530,7 +1531,8 @@ impl Mount {
         id: InodeId,
         name: &[u8],
     ) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.remove_xattr(id, name)).await
+        self.change_attributes(async |tx| tx.remove_xattr(id, name))
+            .await
     }
 
     /// Publishes any buffered writes and waits for durability of all earlier
@@ -1545,6 +1547,34 @@ impl Mount {
             if state.as_ref().ok_or(WriteError::Indeterminate)?.is_dirty() {
                 self.publish(writer, &mut state).await?;
             }
+        }
+        Ok(())
+    }
+
+    /// Attributes that do not change the data policy can commit together with
+    /// ordinary buffered writes. A timestamp from a host-owned dirty page must
+    /// settle first so it cannot overwrite an explicit metadata change.
+    async fn change_attributes(
+        &self,
+        stage: impl AsyncFn(&mut Transaction) -> std::result::Result<(), WriteError>,
+    ) -> std::result::Result<(), WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let mut state = writer.transaction.write().await;
+        let tx = state.as_ref().ok_or(WriteError::Indeterminate)?;
+        if tx.has_writeback_times() {
+            self.publish(writer, &mut state).await?;
+        }
+        let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
+        let retry = tx.is_dirty();
+        match stage(tx).await {
+            Err(WriteError::NoSpace) if retry => {
+                self.publish(writer, &mut state).await?;
+                stage(state.as_mut().ok_or(WriteError::Indeterminate)?).await?;
+            }
+            result => result?,
+        }
+        if state.as_ref().ok_or(WriteError::Indeterminate)?.is_dirty() {
+            self.publish(writer, &mut state).await?;
         }
         Ok(())
     }

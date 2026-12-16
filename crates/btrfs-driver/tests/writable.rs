@@ -662,6 +662,30 @@ async fn buffered_writes_survive_reads_alias_opens_and_space_queries_until_sync(
     mount.set_len(file, 18).await.unwrap();
     assert_eq!(flushes(), 9);
     mount
+        .write_buffered(alias, WritePosition::Offset(0), b"old")
+        .await
+        .unwrap();
+    assert_eq!(
+        mount
+            .set_xattr(file, b"user.missing", b"x", XattrMode::Replace)
+            .await,
+        Err(WriteError::Base(Error::NotFound))
+    );
+    assert_eq!(flushes(), 9);
+    mount
+        .set_xattr(file, b"user.note", b"new", XattrMode::Create)
+        .await
+        .unwrap();
+    assert_eq!(flushes(), 12);
+    assert_eq!(
+        mount
+            .get_xattr(alias, b"user.note")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"new".as_slice())
+    );
+    mount
         .set_file_flags(file, btrfs_driver::FileFlags::SYNC, None)
         .await
         .unwrap();
