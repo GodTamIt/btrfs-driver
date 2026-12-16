@@ -95,7 +95,9 @@ impl Btrfs {
         attributes: u32,
         merge: bool,
     ) -> Result<Change> {
-        if matches!(attributes, 0 | INVALID_FILE_ATTRIBUTES) || merge && attributes & MASK == 0 {
+        // WinFsp turns an omitted FileBasicInformation mask into -1 and
+        // strips NORMAL from a supplied mask, leaving zero for a plain file.
+        if attributes == INVALID_FILE_ATTRIBUTES || merge && attributes & MASK == 0 {
             return Ok(Change::Keep);
         }
         let stored = self.volume.get_xattr(id, NAME).await.map_err(status)?;
@@ -118,10 +120,13 @@ mod tests {
             Change::update(Some(b"0x22"), 1, false).unwrap(),
             Change::Store("0x21".into())
         );
-        assert_eq!(
-            Change::update(Some(b"0x7"), 0x80, false).unwrap(),
-            Change::Remove
-        );
+        for clear in [0, FILE_ATTRIBUTE_NORMAL.0] {
+            assert_eq!(
+                Change::update(Some(b"0x7"), clear, false).unwrap(),
+                Change::Remove
+            );
+        }
+        assert_eq!(Change::update(Some(b"0x7"), 0, true).unwrap(), Change::Keep);
         for bad in [
             b"0x2\0ndr".as_slice(),
             b"0x+2",

@@ -1,4 +1,10 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use btrfs_driver::{Credentials, Error, InodeId, Kind};
 use widestring::U16CStr;
@@ -26,12 +32,16 @@ use super::{
 };
 
 /// Hard links share data and EA sizes, but only handles opened through the
-/// same name follow its rename and share its delete disposition.
+/// same name follow its rename and share ordinary delete disposition.
 #[derive(Default)]
 pub(super) struct State {
     /// Packed EA sizes changed since open, shared by all names of an inode.
     pub(super) sizes: HashMap<InodeId, u32>,
     names: HashMap<InodeId, Vec<Binding>>,
+    // Retain an index chosen before the new inode existed across every
+    // subsequent listing and reopen, not just the first kernel file node.
+    indices: HashMap<InodeId, u64>,
+    last_replacement: u64,
     cleanup_failed: bool,
 }
 
@@ -39,25 +49,88 @@ struct Binding {
     token: Arc<()>,
     // A replaced file object can still receive paging I/O until Close.
     path: Option<String>,
-    pending: bool,
-    on_close: bool,
+    delete: Disposition,
     // A dirty section can outlive its writer, but never the last file object.
     paging: Paging,
     // SetFileTime can arrive before the pages from a preceding cached write.
     explicit_times: bool,
     // A surviving alias can still have WinFsp's old EOF after the other name is gone.
     lost_alias: bool,
+    phase: Phase,
+}
+
+/// The two callbacks that can replace the inode require an exclusive binding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Open,
+    // Only the creating handle, before any data or size request.
+    Placeholder,
     // A provisional Open precedes WinFsp's section purge and Overwrite.
-    overwriting: bool,
+    Overwriting,
+}
+
+/// WinFsp's DeletePending is shared by the name, but PosixDelete belongs
+/// to one file object. Cancelling on another object clears only the former.
+/// The mutation lock orders both the count and the per-handle flag.
+#[derive(Default)]
+struct Disposition {
+    on_close: bool,
+    shared: bool,
+    posix: usize,
+}
+
+impl Disposition {
+    fn set(&mut self, owner: &AtomicBool, delete: bool, posix: bool) {
+        self.shared = delete;
+        if !delete {
+            if owner.swap(false, Ordering::Relaxed) {
+                self.posix -= 1;
+            }
+        } else if posix && !owner.swap(true, Ordering::Relaxed) {
+            self.posix += 1;
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.on_close || self.shared || self.posix != 0
+    }
+
+    fn can_remove(&self, owner: &AtomicBool) -> bool {
+        self.on_close || self.shared || owner.load(Ordering::Relaxed)
+    }
 }
 
 impl State {
+    /// Returns the same host identity for directory entries and file objects.
+    pub(super) fn index(&self, id: InodeId) -> u64 {
+        self.indices.get(&id).copied().unwrap_or(id.0)
+    }
+
+    /// WinFsp captures IndexNumber on Open, before the new inode exists.
+    /// Two names of one predecessor can be superseded independently. Never
+    /// recycle a provisional index, even when the overwrite fails.
+    pub(super) fn replacement_index(&mut self) -> Result<u64> {
+        self.last_replacement = self
+            .last_replacement
+            .max(i64::MAX as u64)
+            .checked_add(1)
+            .ok_or(windows::Win32::Foundation::STATUS_DISK_FULL)?;
+        Ok(self.last_replacement)
+    }
+
+    fn reindex(&mut self, old: InodeId, new: InodeId, index: u64) {
+        // Only inodes created by replacement have overrides. They start
+        // singly linked, and WinFsp cannot create additional hard links.
+        self.indices.remove(&old);
+        self.indices.insert(new, index);
+    }
+
     /// Registers a writable mount's handle while the name is still locked.
     pub(super) fn open(&mut self, id: InodeId, path: String, paging: Paging) -> Result<Arc<()>> {
         if self
             .names
             .get(&id)
-            .is_some_and(|names| names.iter().any(|b| b.overwriting))
+            .is_some_and(|names| names.iter().any(|b| b.phase == Phase::Overwriting))
         {
             return Err(STATUS_SHARING_VIOLATION.into());
         }
@@ -66,13 +139,14 @@ impl State {
                 .iter_mut()
                 .find(|binding| binding.path.as_deref() == Some(&path))
         }) {
-            if binding.pending {
+            if binding.delete.pending() {
                 return Err(STATUS_DELETE_PENDING.into());
             }
+            binding.phase = Phase::Open;
             binding.paging = binding.paging.max(paging);
             return Ok(Arc::clone(&binding.token));
         }
-        Ok(self.register(id, path, false, paging, false))
+        Ok(self.register(id, path, false, paging, Phase::Open))
     }
 
     /// WinFsp purges the cache between Open and Overwrite. Keep competing
@@ -94,21 +168,38 @@ impl State {
         {
             return Err(STATUS_SHARING_VIOLATION.into());
         }
-        Ok(self.register(id, path, false, paging, true))
+        Ok(self.register(id, path, false, paging, Phase::Overwriting))
     }
 
     /// Only the creating (or provisional supersede) file object can be
     /// rebound. A second handle or mapping must never change identity.
-    fn exclusive(&mut self, handle: &Handle, path: &str, supersede: bool) -> Result<()> {
+    fn exclusive(&mut self, handle: &Handle, path: &str, required: Phase) -> Result<()> {
         let binding = self.binding(handle, path)?;
-        if binding.pending
-            || binding.overwriting != supersede
+        if binding.delete.pending()
+            || binding.phase != required
             || Arc::strong_count(&binding.token) != 2
             || handle.node.replacement.get().is_some()
             || self.names[&handle.node.id].len() != 1
         {
             return Err(STATUS_SHARING_VIOLATION.into());
         }
+        Ok(())
+    }
+
+    /// WinFsp extends EOF via SetFileSize before dirtying a page on an
+    /// empty file. Never permit conversion after that, even after truncation.
+    /// A data callback must not release a provisional overwrite reservation.
+    pub(super) fn data_request(&mut self, handle: &Handle) -> Result<()> {
+        let token = handle.token.as_ref().ok_or(STATUS_ACCESS_DENIED)?;
+        let binding = self
+            .names
+            .get_mut(&handle.node.id)
+            .and_then(|names| names.iter_mut().find(|b| Arc::ptr_eq(&b.token, token)))
+            .ok_or(STATUS_FILE_DELETED)?;
+        if handle.node.kind != Kind::File || binding.phase == Phase::Overwriting {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
+        binding.phase = Phase::Open;
         Ok(())
     }
 
@@ -119,7 +210,7 @@ impl State {
             .get_mut(&id)
             .and_then(|names| names.iter_mut().find(|b| Arc::ptr_eq(&b.token, token)))
         {
-            binding.overwriting = false;
+            binding.phase = Phase::Open;
         }
     }
 
@@ -130,7 +221,7 @@ impl State {
             .and_then(|names| {
                 names
                     .iter()
-                    .find(|b| !b.overwriting && Arc::ptr_eq(&b.token, token))
+                    .find(|b| b.phase != Phase::Overwriting && Arc::ptr_eq(&b.token, token))
             })
             .map_or((Paging::Denied, false), |b| (b.paging, b.explicit_times))
     }
@@ -163,18 +254,20 @@ impl State {
         path: String,
         on_close: bool,
         paging: Paging,
-        overwriting: bool,
+        phase: Phase,
     ) -> Arc<()> {
         let token = Arc::new(());
         self.names.entry(id).or_default().push(Binding {
             token: Arc::clone(&token),
             path: Some(path),
-            pending: on_close,
-            on_close,
+            delete: Disposition {
+                on_close,
+                ..Default::default()
+            },
             paging,
             explicit_times: false,
             lost_alias: false,
-            overwriting,
+            phase,
         });
         token
     }
@@ -217,7 +310,7 @@ impl State {
         if self
             .names
             .get(&id)
-            .is_some_and(|names| names.iter().any(|b| b.pending))
+            .is_some_and(|names| names.iter().any(|b| b.delete.pending()))
         {
             return Err(STATUS_DELETE_PENDING.into());
         }
@@ -247,8 +340,11 @@ impl State {
                 binding.lost_alias = true;
             }
         }
-        if last && !self.names.contains_key(&id) {
-            self.sizes.remove(&id);
+        if last {
+            self.indices.remove(&id);
+            if !self.names.contains_key(&id) {
+                self.sizes.remove(&id);
+            }
         }
     }
 
@@ -521,7 +617,7 @@ impl Btrfs {
             .await
             .map_err(write_status)?;
         self.volume.check_write(id).await.map_err(write_status)?;
-        Ok(state.register(id, path, true, paging, false))
+        Ok(state.register(id, path, true, paging, Phase::Open))
     }
 
     /// Create and register an empty object under one namespace lock.
@@ -541,10 +637,9 @@ impl Btrfs {
         } else {
             Access::open(true, kind, flags, granted)?
         };
-        // An empty EOF does not prove a cache section has no dirty pages.
-        // Uncached reparse placeholders must stay uncached until conversion.
-        let placeholder = flags & windows::Wdk::Storage::FileSystem::FILE_OPEN_REPARSE_POINT.0 != 0;
-        self.configure_cache(kind, flags, &access, !placeholder)?;
+        // FILE_OPEN_REPARSE_POINT is also used for ordinary exclusive
+        // creation (including Rust's File::create_new), not just links.
+        self.configure_cache(kind, flags, &access, true)?;
         let lease = self.file_lease(kind)?;
         let buffered = self.buffer_writes(flags, &access, kind);
         let on_close = flags & FILE_DELETE_ON_CLOSE.0 != 0;
@@ -618,7 +713,12 @@ impl Btrfs {
         if kind == Kind::File {
             self.volume.retain_file(id).await.map_err(write_status)?;
         }
-        let token = state.register(id, path, on_close, access.paging(flags), false);
+        let phase = if matches!(kind, Kind::File | Kind::Directory) && initial.allocation == 0 {
+            Phase::Placeholder
+        } else {
+            Phase::Open
+        };
+        let token = state.register(id, path, on_close, access.paging(flags), phase);
         let mut handle = Handle::new(
             node,
             access,
@@ -628,10 +728,6 @@ impl Btrfs {
             buffered,
             lease,
         );
-        handle.placeholder = placeholder
-            || self.writeback.is_none()
-            || kind == Kind::Directory
-            || handle.access == Access::ReadOnly;
         handle.user = user;
         Ok(handle)
     }
@@ -657,6 +753,7 @@ impl Btrfs {
         let bindings = state.names.remove(&old).ok_or(STATUS_FILE_DELETED)?;
         state.sizes.remove(&old);
         state.names.insert(id, bindings);
+        state.reindex(old, id, node.info.index_number);
         handle
             .node
             .replacement
@@ -680,7 +777,7 @@ impl Btrfs {
     ) -> Result<()> {
         self.check_metadata_write(handle, DELETE.0)?;
         let path = state.path(handle)?.to_owned();
-        state.exclusive(handle, &path, true)?;
+        state.exclusive(handle, &path, Phase::Overwriting)?;
         let old = handle.node.id;
         let (parent, name) = self.source(old, &path).await?;
         self.check_add(handle.user.as_ref(), &path, parent).await?;
@@ -723,13 +820,10 @@ impl Btrfs {
         use btrfs_driver::Special;
 
         use super::reparse::{self, Point};
-        if !handle.placeholder || handle.node.replacement.get().is_some() {
-            return Err(STATUS_ACCESS_DENIED.into());
-        }
         let mut state = self.mutation.write().await;
         let spelling = self.existing(path).await?;
         let path = spelling.as_ref();
-        state.exclusive(handle, path, false)?;
+        state.exclusive(handle, path, Phase::Placeholder)?;
         let old = handle.node.id;
         let (parent, name) = self.source(old, path).await?;
         self.check_add(handle.user.as_ref(), path, parent).await?;
@@ -816,6 +910,7 @@ impl Btrfs {
         let spelling = self.existing(path).await?;
         let path = spelling.as_ref();
         let binding = state.binding(handle, path)?;
+        let posix = delete && self.posix_disposition();
         if delete {
             let id = handle.node.id;
             self.check_grant(handle.user.as_ref(), path, id, DELETE.0)
@@ -833,7 +928,7 @@ impl Btrfs {
             if handle.node.kind == Kind::Directory {
                 // The core retains orphaned files, not directories. A POSIX
                 // cleanup could invalidate another directory stream early.
-                if Arc::strong_count(&binding.token) > 2 && self.posix_disposition() {
+                if Arc::strong_count(&binding.token) > 2 && posix {
                     return Err(STATUS_SHARING_VIOLATION.into());
                 }
                 self.volume
@@ -847,7 +942,7 @@ impl Btrfs {
                 self.volume.check_write(id).await.map_err(write_status)?;
             }
         }
-        binding.pending = delete || binding.on_close;
+        binding.delete.set(&handle.posix_delete, delete, posix);
         Ok(())
     }
 
@@ -862,7 +957,7 @@ impl Btrfs {
         let spelling = self.existing(path).await?;
         let path = spelling.as_ref();
         let binding = state.binding(handle, path)?;
-        if !std::mem::take(&mut binding.pending) {
+        if !binding.delete.can_remove(&handle.posix_delete) {
             return Err(STATUS_ACCESS_DENIED.into());
         }
         let id = handle.node.id;
@@ -894,7 +989,7 @@ impl Btrfs {
         let path = spelling.as_ref();
         self.check_grant(user.as_ref(), path, handle.node.id, DELETE.0)
             .await?;
-        if state.binding(handle, path)?.pending {
+        if state.binding(handle, path)?.delete.pending() {
             return Err(STATUS_DELETE_PENDING.into());
         }
         let id = handle.node.id;
@@ -924,7 +1019,7 @@ impl Btrfs {
                     .names
                     .get(&other)
                     .and_then(|names| names.iter().find(|b| b.path.as_deref() == Some(&new)))
-                    && (binding.pending || binding.overwriting)
+                    && (binding.delete.pending() || binding.phase == Phase::Overwriting)
                 {
                     return Err(STATUS_DELETE_PENDING.into());
                 }
@@ -1031,6 +1126,17 @@ mod tests {
     }
 
     #[test]
+    fn second_open_permanently_disarms_a_cached_placeholder() {
+        let id = InodeId(7);
+        let mut state = State::default();
+        let token = state.register(id, "a".into(), false, Paging::Buffered, Phase::Placeholder);
+        assert_eq!(state.paging(id, &token).0, Paging::Buffered);
+        let second = state.open(id, "a".into(), Paging::Denied).unwrap();
+        state.close(id, second);
+        assert_eq!(state.names[&id][0].phase, Phase::Open);
+    }
+
+    #[test]
     fn overwrite_excludes_new_mappings_until_success_or_close() {
         let mut state = State::default();
         let id = InodeId(7);
@@ -1086,6 +1192,56 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_only_disarms_the_calling_posix_file_object() {
+        let mut disposition = Disposition::default();
+        let owner = AtomicBool::new(false);
+        let other = AtomicBool::new(false);
+        disposition.set(&owner, true, true);
+        disposition.set(&owner, true, true);
+        disposition.set(&other, false, false);
+        assert!(disposition.pending());
+        assert!(disposition.can_remove(&owner));
+        assert!(!disposition.can_remove(&other));
+        disposition.set(&other, true, true);
+        disposition.set(&owner, false, false);
+        assert!(!disposition.can_remove(&owner));
+        assert!(disposition.can_remove(&other));
+        disposition.set(&other, false, false);
+        assert!(!disposition.pending());
+        disposition.set(&owner, true, false);
+        assert!(disposition.can_remove(&other));
+        disposition.set(&other, false, false);
+        assert!(!disposition.pending());
+    }
+
+    #[test]
+    fn replaced_indices_survive_reopen_without_aliasing_an_old_hard_link() {
+        let mut state = State::default();
+        let original = InodeId(42);
+        let new = InodeId(43);
+        let next = InodeId(44);
+        let index = state.replacement_index().unwrap();
+        assert!(index > i64::MAX as u64);
+        state.reindex(original, new, index);
+        assert_ne!(state.index(original), state.index(new));
+        let open = state.open(new, "name".into(), Paging::Denied).unwrap();
+        state.close(new, open);
+        assert_eq!(state.index(new), index);
+        let second = state.replacement_index().unwrap();
+        state.reindex(original, next, second);
+        assert_ne!(state.index(next), state.index(original));
+        assert_ne!(state.index(next), state.index(new));
+        assert_eq!(state.index(new), index);
+        state.removed(next, "name", true);
+        assert!(!state.indices.contains_key(&next));
+        let link = InodeId(45);
+        state.reindex(original, link, original.0);
+        assert_eq!(state.index(link), original.0);
+        state.last_replacement = u64::MAX;
+        assert!(state.replacement_index().is_err());
+    }
+
+    #[test]
     fn pending_names_and_late_closes_do_not_follow_aliases_or_reused_names() {
         let mut state = State::default();
         let id = InodeId(42);
@@ -1100,7 +1256,7 @@ mod tests {
                 .is_err()
         );
         assert!(Arc::ptr_eq(&first, &second));
-        state.names.get_mut(&id).unwrap()[0].pending = true;
+        state.names.get_mut(&id).unwrap()[0].delete.shared = true;
         state.close(id, first);
         assert_eq!(
             state

@@ -222,8 +222,11 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .read_only_volume(!volume.is_writable())
         .file_info_timeout(timeout)
         .dir_info_timeout(timeout)
-        .flush_and_purge_on_cleanup(volume.is_writable())
-        .supports_posix_unlink_rename(volume.is_writable())
+        // WinFsp 2.1 skips flushing delete-pending files but still purges
+        // their sections. Keep last-cleanup flushing for writeback only,
+        // never on a volume that can unlink a still-mapped file early.
+        .flush_and_purge_on_cleanup(writeback.is_some())
+        .supports_posix_unlink_rename(volume.is_writable() && writeback.is_none())
         .wsl_features(true)
         .post_disposition_only_when_necessary(false)
         // Mapped opens must reach our per-request privilege check.
@@ -350,7 +353,7 @@ impl std::ops::Deref for LiveNode {
 /// WinFsp resumes directory reads by name, independently for each open handle.
 struct Handle {
     node: LiveNode,
-    placeholder: bool,
+    posix_delete: std::sync::atomic::AtomicBool,
     user: Option<btrfs_driver::Credentials>,
     token: Option<Arc<()>>,
     access: Access,
@@ -376,7 +379,7 @@ impl Handle {
                 initial: node,
                 replacement: Default::default(),
             },
-            placeholder: false,
+            posix_delete: Default::default(),
             user: None,
             access,
             granted,
@@ -477,6 +480,7 @@ impl Btrfs {
             let metadata = self.volume.metadata(node.id).await.map_err(status)?;
             self.info(node.id, metadata).await?
         };
+        info.index_number = node.info.index_number;
         info.ea_size = state
             .sizes
             .get(&node.id)
@@ -562,6 +566,7 @@ impl Btrfs {
                     Err(e) if e.to_ntstatus() == STATUS_ACCESS_DENIED.0 => continue,
                     Err(e) => return Err(e),
                 };
+                info.index_number = state.index(entry.id);
                 info.ea_size = self.ea_size(entry.id, Some(&state)).await?;
                 listing.push((name, info));
             }
@@ -815,10 +820,8 @@ impl FileSystemContext for Btrfs {
                 self.attribute_change(handle.node.id, attributes, false)
                     .await?
             };
-            if !matches!(
-                attributes,
-                0 | windows::Win32::Storage::FileSystem::INVALID_FILE_ATTRIBUTES
-            ) && (attributes ^ current.file_attributes) & FILE_ATTRIBUTE_READONLY.0 != 0
+            if attributes != windows::Win32::Storage::FileSystem::INVALID_FILE_ATTRIBUTES
+                && (attributes ^ current.file_attributes) & FILE_ATTRIBUTE_READONLY.0 != 0
                 && dos == dos::Change::Keep
             {
                 // The read-only bit comes from the inode, not the DOS mask.
@@ -889,8 +892,8 @@ impl FileSystemContext for Btrfs {
 
     fn cleanup(&self, handle: &Handle, path: Option<&U16CStr>, flags: u32) {
         let delete = FspCleanupFlags::FspCleanupDelete.is_flagged(flags);
-        // The last cleanup can belong to a reader. WinFsp flushes the
-        // section just before this callback, not on every writer cleanup.
+        // With writeback the final non-deleting cleanup can flush a dirty
+        // section through a reader, not necessarily the original writer.
         let sync = handle.buffered || handle.lease.is_some();
         if !self.volume.is_writable() || !(delete || sync) {
             return;
@@ -996,7 +999,8 @@ impl FileSystemContext for Btrfs {
             return Err(self.denied().into());
         }
         self.runtime.block_on(async {
-            let state = self.mutation.write().await;
+            let mut state = self.mutation.write().await;
+            state.data_request(handle)?;
             let rounded = allocation_size(size)?;
             let id = handle.node.id;
             if allocation {
@@ -1095,6 +1099,13 @@ impl Btrfs {
         if granted_access & FILE_EXECUTE.0 != 0 {
             self.volume.check_search(node.id).await.map_err(status)?;
         }
+        if let Some(state) = &mut state {
+            node.info.index_number = if supersede {
+                state.replacement_index()?
+            } else {
+                state.index(node.id)
+            };
+        }
         node.info.ea_size = self.ea_size(node.id, state.as_deref()).await?;
         let lease = self.file_lease(node.kind)?;
         let buffered = self.buffer_writes(options, &access, node.kind);
@@ -1174,10 +1185,10 @@ impl AsyncFileSystemContext for Btrfs {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
         }
         let mut state = self.mutation.write().await;
-        if handle.node.kind != Kind::File {
-            return Err(STATUS_ACCESS_DENIED.into());
-        }
-        let paging = constrained_io && handle.lease.is_some();
+        state.data_request(handle)?;
+        // Memory-mapped I/O can use the original section's file object
+        // even on a volume without Windows data caching.
+        let paging = constrained_io;
         let result = async {
             let count = if paging {
                 self.write_page(handle, buffer, offset, write_to_eof, &state)
@@ -1233,8 +1244,15 @@ impl Btrfs {
         let (paging, explicit_times) = state.paging(id, token);
         let position = paging.position(offset, eof)?;
         if !explicit_times {
+            // A page can arrive after the last buffered cleanup. Only
+            // writeback mounts drain delayed file objects at unmount.
             return self
-                .write_data(id, buffer, Some(position), paging == Paging::Buffered)
+                .write_data(
+                    id,
+                    buffer,
+                    Some(position),
+                    handle.lease.is_some() && paging == Paging::Buffered,
+                )
                 .await;
         }
         // The timestamp-preserving page API can extend EOF. Clip under
@@ -1348,6 +1366,11 @@ fn allocation_size(size: u64) -> Result<u64> {
 }
 
 fn file_info(id: InodeId, metadata: Metadata) -> Result<FileInfo> {
+    // Reserve the upper half for provisional supersede IDs. Fail closed if
+    // the driver's handle space ever grows into that range.
+    if id.0 > i64::MAX as u64 {
+        return Err(STATUS_NOT_SUPPORTED.into());
+    }
     let (attributes, size) = match metadata.kind {
         Kind::Directory => (FILE_ATTRIBUTE_DIRECTORY, 0),
         Kind::File => (FILE_ATTRIBUTE_READONLY, metadata.size),
@@ -1426,6 +1449,12 @@ mod tests {
         assert_ne!(serial, volume_serial(uuid, 256));
         assert_ne!(serial, volume_serial(uuid, (1 << 32) + 5));
         assert_ne!(serial, volume_serial([2; 16], 5));
+    }
+
+    #[test]
+    fn ordinary_indices_cannot_alias_the_supersede_range() {
+        assert!(file_info(InodeId(i64::MAX as u64), FILE).is_ok());
+        assert!(file_info(InodeId(1 << 63), FILE).is_err());
     }
 
     #[test]

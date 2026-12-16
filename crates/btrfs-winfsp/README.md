@@ -205,6 +205,12 @@ and close other handles and mappings first. The new inode takes its owner,
 mode, allocation, DOS attributes and EAs from the creation policy and request.
 Explicit security changes remain unsupported.
 
+Windows file IDs are mount-local. WinFsp 2.1 captures the ID on Open or
+Create and can't replace it later. A supersede gets a fresh ID before
+Overwrite, even when another name still refers to the old inode. Reparse
+conversion keeps the exclusive placeholder's ID. Subsequent opens and
+listings use the same IDs until unmount; don't persist them across mounts.
+
 ### Times, attributes and labels
 
 Creation, access, modification and change times round down to 100 ns ticks
@@ -222,9 +228,10 @@ also sets change time.
 
 `HIDDEN`, `SYSTEM` and `READONLY` persist in the ASCII hexadecimal mask in
 `user.DOSATTRIB`. An overwrite merges flags; basic information replaces them
-and commits them together with the requested times. `NORMAL` clears all three,
-while zero leaves the flags unchanged. Other stored bits survive. Unrecognized
-formats, including binary Samba records, aren't decoded or rewritten.
+and commits them together with the requested times. `NORMAL` clears all three.
+Passing zero in Windows `FileBasicInfo` leaves the flags unchanged. Other
+stored bits survive. Unrecognized formats, including binary Samba records,
+aren't decoded or rewritten.
 The EA interface reserves this name, including alternate case spellings.
 
 `READONLY` on a file prevents new data writers, deletion and replacement.
@@ -248,12 +255,16 @@ or deleted.
 
 `DeleteFile` and `RemoveDirectory` mark a name or empty directory for
 deletion, and you can cancel the disposition. Ordinary Windows deletion waits
-for cleanup of the last handle to that name. When Windows and WinFsp support
-POSIX disposition and rename flags, a regular file can instead lose its name
-while still open. Existing handles keep the previous inode until `Close`,
-even after the name is reused. Windows still enforces sharing rules. Cleanup can't
-return errors, so the adapter logs failures and reports them on subsequent
-flushes and unmount.
+for cleanup of the last handle to that name. With `--buffered` or `--sync`,
+POSIX disposition and rename flags let a regular file lose its name while
+still open. A POSIX delete belongs to the file object that requested it;
+cancelling on another handle doesn't disarm it. Existing handles keep the
+previous inode until `Close`, even after the name is reused.
+
+Windows writeback mounts disable POSIX unlink and rename. WinFsp 2.1's
+last-handle flush and purge can discard dirty pages on deleted files.
+Windows still enforces sharing rules. Cleanup can't return errors, so the
+adapter logs failures and reports them on subsequent flushes and unmount.
 
 You can also use `FILE_FLAG_DELETE_ON_CLOSE` when creating a regular file or
 opening one without other registered handles. It requires a delete grant and
@@ -453,11 +464,11 @@ target, for example `cmd /c mklink X:\alias hello.txt`.
 Windows may require Developer Mode or the symbolic link privilege.
 
 `FSCTL_SET_REPARSE_POINT` converts an empty, singly linked placeholder on
-its creating handle with `FILE_WRITE_ATTRIBUTES`. Use `FILE_FLAG_OPEN_REPARSE_POINT`
-when creating it to bypass Windows data caching. The handle must be exclusive,
-with no pending delete, reservation or unrelated user attributes. The target
-must match the placeholder type and resolve without climbing above the mount
-root. Absolute Windows paths, junctions, retargeting and
+its creating handle with `FILE_WRITE_ATTRIBUTES`. Convert the placeholder
+before a second open, data write or size change. `FILE_FLAG_OPEN_REPARSE_POINT`
+alone doesn't disable caching. The handle must be exclusive, with no pending
+delete, reservation or unrelated user attributes. The target must match
+the placeholder type and resolve without climbing above the mount root. Absolute Windows paths, junctions, retargeting and
 `FSCTL_DELETE_REPARSE_POINT` are unsupported.
 
 ### Absolute targets

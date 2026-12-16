@@ -14,7 +14,7 @@ use tokio::runtime::Runtime;
 use windows::Win32::{
     Foundation::{ERROR_SHARING_VIOLATION, HANDLE},
     Storage::FileSystem::{
-        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING,
+        CREATE_ALWAYS, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING,
         FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
         FILE_SHARE_WRITE,
     },
@@ -273,7 +273,8 @@ fn mapped_writer(root: &Path, name: &str, flags: u32) -> Result<()> {
         .write(true)
         .custom_flags(flags)
         .open(&path)?;
-    // SAFETY: Both file handles stay open and no other code changes the file
+    let deleter = fs::File::options().access_mode(DELETE.0).open(&path)?;
+    // SAFETY: All file handles stay open and no other code changes the file
     // or its length. The mapped write lies inside the single 4096-byte view.
     #[allow(unsafe_code)]
     unsafe {
@@ -290,8 +291,12 @@ fn mapped_writer(root: &Path, name: &str, flags: u32) -> Result<()> {
             return Err(std::io::Error::last_os_error().into());
         }
         std::ptr::copy_nonoverlapping(b"mapped".as_ptr(), view.Value.cast::<u8>().add(11), 6);
+        // Writeback keeps last-cleanup flushing, so POSIX unlink must not
+        // be advertised while the section still contains dirty data.
+        let deletion = super::metadata::posix_delete(&deleter);
         let flushed = FlushViewOfFile(view.Value, bytes.len());
         UnmapViewOfFile(view)?;
+        assert!(deletion.is_err());
         flushed?;
     }
     writer.sync_all()?;

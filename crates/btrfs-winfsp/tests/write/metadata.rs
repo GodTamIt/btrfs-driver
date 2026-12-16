@@ -38,7 +38,7 @@ use windows::{
     core::HSTRING,
 };
 
-use super::{common, set_ea};
+use super::{common, disposition, file_index, set_ea};
 
 #[test]
 #[ignore = "requires WinFsp, NTFS temporary storage and BTRFS_FIXTURES"]
@@ -71,6 +71,22 @@ fn attributes_and_posix_handles_survive_name_reuse() -> Result<()> {
                 assert_eq!(path.metadata()?.file_attributes() & flags.0, 0);
                 SetFileAttributesW(&name, flags)?;
             }
+            let cleared = root.join("cleared");
+            let file = fs::File::create_new(&cleared)?;
+            let name = HSTRING::from(cleared.as_os_str());
+            // SAFETY: The terminated path lives through each synchronous call.
+            #[allow(unsafe_code)]
+            unsafe {
+                SetFileAttributesW(&name, flags)?;
+            }
+            file.set_modified(std::time::UNIX_EPOCH)?;
+            assert_eq!(file.metadata()?.file_attributes() & flags.0, flags.0);
+            // SAFETY: The same owned string still names this open file.
+            #[allow(unsafe_code)]
+            unsafe {
+                SetFileAttributesW(&name, FILE_ATTRIBUTE_NORMAL)?;
+            }
+            assert_eq!(file.metadata()?.file_attributes() & flags.0, 0);
             for replace in [false, true] {
                 reuse_name(root, replace)?;
             }
@@ -78,6 +94,8 @@ fn attributes_and_posix_handles_survive_name_reuse() -> Result<()> {
         })?;
         Runtime::new()?.block_on(async {
             let volume = Volume::open_image(image).await?;
+            let cleared = volume.lookup(volume.root(), b"cleared").await?;
+            assert_eq!(volume.get_xattr(cleared, b"user.DOSATTRIB").await?, None);
             let file = volume.lookup(volume.root(), b"flags").await?;
             assert_eq!(
                 volume.get_xattr(file, b"user.DOSATTRIB").await?,
@@ -86,6 +104,24 @@ fn attributes_and_posix_handles_survive_name_reuse() -> Result<()> {
             Result::Ok(())
         })
     })
+}
+
+pub(super) fn posix_delete(file: &fs::File) -> windows::core::Result<()> {
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: windows::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0,
+        ),
+    };
+    // SAFETY: The handle and disposition record live through the call.
+    #[allow(unsafe_code)]
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfoEx,
+            (&raw const info).cast(),
+            size_of_val(&info) as u32,
+        )
+    }
 }
 
 fn reuse_name(root: &Path, replace: bool) -> Result<()> {
@@ -126,21 +162,9 @@ fn reuse_name(root: &Path, replace: bool) -> Result<()> {
         assert_eq!(status, STATUS_SUCCESS);
     } else {
         let file = fs::File::options().access_mode(DELETE.0).open(&path)?;
-        let info = FILE_DISPOSITION_INFO_EX {
-            Flags: windows::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO_EX_FLAGS(
-                FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0,
-            ),
-        };
-        // SAFETY: The handle and disposition record live through the call.
-        #[allow(unsafe_code)]
-        unsafe {
-            SetFileInformationByHandle(
-                HANDLE(file.as_raw_handle()),
-                FileDispositionInfoEx,
-                (&raw const info).cast(),
-                size_of_val(&info) as u32,
-            )?;
-        }
+        let other = fs::File::options().access_mode(DELETE.0).open(&path)?;
+        posix_delete(&file)?;
+        disposition(&other, false)?;
         drop(file);
         assert!(!path.try_exists()?);
         fs::write(&path, b"new")?;
@@ -191,6 +215,7 @@ fn reparse_points_create_unix_inodes() -> Result<()> {
                         STATUS_SUCCESS
                     );
                 }
+                let index = file_index(&file);
                 let request = u64::from(tag).to_le_bytes();
                 let mut reply = [0u8; 64];
                 let handle = HANDLE(file.as_raw_handle());
@@ -221,6 +246,13 @@ fn reparse_points_create_unix_inodes() -> Result<()> {
                     )?;
                 }
                 assert_eq!(&reply[..length as usize], &request);
+                assert_eq!(file_index(&file), index);
+                drop(file);
+                let reopened = fs::File::options()
+                    .read(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                    .open(root.join(name))?;
+                assert_eq!(file_index(&reopened), index);
             }
             Ok(())
         })?;

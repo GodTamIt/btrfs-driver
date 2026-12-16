@@ -175,6 +175,7 @@ fn edit_and_reopen(image: &Path) -> Result<()> {
         tx.write(old, 0, b"old inode").await?;
         tx.set_xattr(old, b"user.old", b"untouched")?;
         tx.hard_link(old, root, b"other-name")?;
+        tx.hard_link(old, root, b"second-name")?;
         tx.commit().await?;
         let mount = Mount::open_path(image).await?;
         let file = mount.lookup(mount.root(), b"hello.txt").await?;
@@ -198,7 +199,12 @@ fn edit_and_reopen(image: &Path) -> Result<()> {
             Some(b"untouched".to_vec())
         );
         assert_eq!(volume.get_xattr(new, b"user.old").await?, None);
-        for name in [b"initial".as_slice(), b"existing", b"superseded"] {
+        for name in [
+            b"initial".as_slice(),
+            b"existing",
+            b"superseded",
+            b"second-name",
+        ] {
             let id = volume.lookup(volume.root(), name).await?;
             assert_eq!(
                 volume.get_xattr(id, b"user.seed").await?.as_deref(),
@@ -381,8 +387,16 @@ fn edit(root: &Path) -> Result<()> {
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
         .open(root)?;
-    for name in ["initial", "existing", "superseded"] {
+    for name in ["initial", "existing"] {
         create_reserved(&directory, name)?;
+    }
+    let first = create_reserved(&directory, "superseded")?;
+    let second = create_reserved(&directory, "second-name")?;
+    let original = file_index(&fs::File::open(root.join("other-name"))?);
+    assert_ne!(first, second);
+    for (name, index) in [("superseded", first), ("second-name", second)] {
+        assert_ne!(index, original);
+        assert_eq!(index, file_index(&fs::File::open(root.join(name))?));
     }
     assert_ne!(next_entry(&directory, true)?.0, "zero");
 
@@ -469,12 +483,16 @@ fn namespace(root: &Path) -> Result<()> {
     assert!(fs::remove_dir(&staging).is_err());
     let temp = saved.join("temp");
     fs::write(&temp, b"replacement")?;
-    let busy = fs::File::open(&old)?;
-    assert!(fs::rename(&temp, &old).is_err());
-    assert_eq!(fs::read(&old)?, b"original");
-    drop(busy);
+    let mut busy = fs::File::open(&old)?;
     fs::rename(&temp, &old)?;
     assert!(!temp.try_exists()?);
+    assert_eq!(fs::read(&old)?, b"replacement");
+    let mut original = Vec::new();
+    busy.read_to_end(&mut original)?;
+    assert_eq!(original, b"original");
+    assert_ne!(file_index(&busy), file_index(&fs::File::open(&old)?));
+    drop(busy);
+    assert_eq!(fs::read(&old)?, b"replacement");
     let moved = saved.join("moved");
     fs::rename(&staging, &moved)?;
     assert!(!staging.try_exists()?);
@@ -722,8 +740,28 @@ fn check_basic_info(writer: &fs::File, reader: &fs::File) -> Result<()> {
     Ok(())
 }
 
+/// Query the kernel file node, not a directory entry produced by the adapter.
+fn file_index(file: &fs::File) -> i64 {
+    use windows::Wdk::Storage::FileSystem::{FILE_INTERNAL_INFORMATION, FileInternalInformation};
+    let mut info = FILE_INTERNAL_INFORMATION::default();
+    // SAFETY: The synchronous handle and correctly sized output record live
+    // through the request.
+    #[allow(unsafe_code)]
+    let status = unsafe {
+        NtQueryInformationFile(
+            HANDLE(file.as_raw_handle()),
+            &mut IO_STATUS_BLOCK::default(),
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+            FileInternalInformation,
+        )
+    };
+    assert_eq!(status, STATUS_SUCCESS);
+    info.IndexNumber
+}
+
 /// Exercise the original NT create, not separate create, set-EA and resize calls.
-fn create_reserved(directory: &fs::File, name: &str) -> Result<()> {
+fn create_reserved(directory: &fs::File, name: &str) -> Result<i64> {
     use std::os::windows::io::FromRawHandle;
 
     use windows::{
@@ -745,7 +783,7 @@ fn create_reserved(directory: &fs::File, name: &str) -> Result<()> {
     };
     let disposition = match name {
         "existing" => FILE_OVERWRITE,
-        "superseded" => windows::Wdk::Storage::FileSystem::FILE_SUPERSEDE,
+        "superseded" | "second-name" => windows::Wdk::Storage::FileSystem::FILE_SUPERSEDE,
         _ => FILE_CREATE,
     };
     let mut name: Vec<_> = name.encode_utf16().collect();
@@ -826,7 +864,7 @@ fn create_reserved(directory: &fs::File, name: &str) -> Result<()> {
     assert_eq!(sizes()?, (8192, 16384));
     reserve(4096)?;
     assert_eq!(sizes()?, (4096, 4096));
-    Ok(())
+    Ok(file_index(&file))
 }
 
 fn set_ea(writer: &fs::File, bytes: &[u8]) -> NTSTATUS {

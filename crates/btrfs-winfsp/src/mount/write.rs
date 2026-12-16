@@ -133,7 +133,7 @@ pub(super) fn basic_attributes(
     modified: u64,
     changed: u64,
 ) -> Result<SetAttributes> {
-    if !matches!(attributes, 0 | INVALID_FILE_ATTRIBUTES)
+    if attributes != INVALID_FILE_ATTRIBUTES
         && attributes & !(HINTS | super::dos::MASK | current.file_attributes) != 0
     {
         return Err(STATUS_NOT_SUPPORTED.into());
@@ -152,7 +152,7 @@ pub(super) fn basic_attributes(
     // including a request to keep the previous value.
     if changed != current.change_time
         || attrs != SetAttributes::default()
-        || !matches!(attributes, 0 | INVALID_FILE_ATTRIBUTES)
+        || attributes != INVALID_FILE_ATTRIBUTES
             && (attributes ^ current.file_attributes) & super::dos::MASK != 0
     {
         attrs.changed = timestamp(changed)?;
@@ -263,6 +263,18 @@ mod tests {
             );
         }
         assert!(basic_attributes(&current, FILE_ATTRIBUTE_NORMAL.0, 0, 0, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn clearing_dos_flags_preserves_an_explicit_change_time() {
+        let current = FileInfo {
+            file_attributes: super::super::dos::MASK,
+            change_time: 123,
+            ..Default::default()
+        };
+        let attrs = |mask| basic_attributes(&current, mask, 0, 0, 0, current.change_time).unwrap();
+        assert_eq!(attrs(INVALID_FILE_ATTRIBUTES), SetAttributes::default());
+        assert_eq!(attrs(0).changed, timestamp(current.change_time).unwrap());
     }
 
     #[test]
