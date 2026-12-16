@@ -106,20 +106,40 @@ The WinFsp volume label callback accepts up to 32 UTF-16 code units and
 rejects invalid Unicode. Changes apply to the filesystem, not the mount
 point. An empty label clears the stored name.
 
-On eligible regular files and directories, `SetFileTime` can set the last
-access and last write times independently or together with 100 ns precision.
-Zero leaves a time unchanged. Both times commit together. A request that also
-sets creation time, change time or Windows file attributes fails as a whole.
-The driver updates change time itself. [User EAs](#extended-attributes) are
-writable on these same objects. Already open handles, including other names
-of a hard-linked file, see committed timestamps and EAs.
+On eligible regular files and directories, `SetFileTime` sets creation, last
+access and last write times. `SetFileInformationByHandle` with `FileBasicInfo`
+also sets change time. The requested times commit together at 100 ns precision.
+Zero omits a field. A real edit updates change time unless supplied explicitly.
+Writing back the reported values alone leaves the inode unchanged. Btrfs uses
+the Unix epoch (1970-01-01 00:00:00 UTC) for a missing creation time, so a
+request to set that exact birth time fails. Open handles, including other
+names of a hard-linked file, see committed timestamps and [user EAs](#extended-attributes).
 
-New files and directories take the parent directory's Unix UID and GID,
-with mode `0600` for files and `0700` for directories, subject to the
-parent's default ACL. Initial `user.*` EAs and a regular file's allocation
-request commit with the name. Invalid EAs, explicit security descriptors,
-and reparse data fail before creating a name. WinFsp's
-automatic security descriptor does not become a Unix ACL.
+Create, overwrite and basic information requests accept `NORMAL`, `ARCHIVE`,
+`TEMPORARY` and `NOT_CONTENT_INDEXED` as hints. They do not persist as DOS
+attributes. `TEMPORARY` does not enable caching or delete the file on close.
+A directory can report its `DIRECTORY` bit back unchanged. Requests to set
+`HIDDEN` or `SYSTEM`, change `READONLY` or apply other unsupported attributes
+fail as a whole, even with valid times.
+
+New files and directories take the parent directory's Unix UID and GID by
+default. Use `--uid` and `--gid` to override either ID independently. Set
+`--file-mode` (default `0600`) and `--dir-mode` (default `0700`) with three
+octal digits and an optional leading zero. The parent's default ACL can
+further restrict these permissions. These options require `--write` and do
+not change existing inodes or control Windows access. For example:
+
+```powershell
+.\target\debug\btrfs-winfsp.exe --write --uid 1000 --gid 100 --file-mode 0660 --dir-mode 0770 copy.img X:
+```
+
+Initial `user.*` EAs and a regular file's allocation request commit with the
+name. Invalid EAs and reparse data fail before creation. WinFsp's automatic
+security descriptor does not become a Unix ACL. The adapter accepts an empty
+inheritance request or a single auto-inherited full-access grant to Everyone
+(with or without both file and directory inheritance). It rejects explicit
+ACEs, restrictive inherited grants, protected or empty DACLs, owner or group
+assignments and audit rules.
 
 `FileAllocationInfo` can reserve a file prefix without extending EOF, release
 whole reserved sectors beyond EOF or truncate a file when the requested size
@@ -127,8 +147,8 @@ is smaller than EOF. Windows sees the larger of rounded EOF and the inode's
 allocation charge. This is not a physical extent map for sparse files.
 Reservations use the driver's [transaction limits](../../docs/TRANSACTIONS.md#eligibility-and-limits)
 and require non-parity data. Supersede, allocation requests combined with
-overwriting an existing file, and changes to Windows security, reparse points
-or DOS attributes are not supported.
+overwriting an existing file, and changes to Windows security or reparse
+points are not supported.
 
 Rename files or directories within the mount. A rename can atomically replace
 a closed regular file with another file. It cannot replace a directory or a
@@ -245,13 +265,18 @@ To check writes separately, keep the same `BTRFS_FIXTURES` and run:
 cargo test --locked -p btrfs-winfsp --test write -- --ignored --nocapture
 ```
 
-This test seeds hard links and a symlink on a copy of `populated.img` and mounts
-only that copy. It checks locking, write and truncate visibility across
-handles, append, unbuffered I/O, flush, timestamp and multi-record binary EA
-edits across aliases and on a directory, rejection of invalid batches,
-creation, rename, replacement, delete cancellation, final cleanup and a
-read-only reopen after unmount. It verifies the original fixtures again
-afterwards. It does not test a real disk or volume.
+The tests mount only private copies of `populated.img`. They check locking,
+write and truncate visibility across handles, append, unbuffered I/O, flush,
+all four timestamps and multi-record binary EA edits across aliases and on a
+directory, rejection of invalid batches and restricted descriptors, creation,
+rename, replacement, delete cancellation and final cleanup.
+
+`copy_and_safe_save` requires `robocopy.exe` on `PATH`. It copies files from
+NTFS with `CopyFileW` and `robocopy /COPY:DAT`, then flushes a temporary file
+and replaces a closed document with `MoveFileExW`. It checks data, copy
+modification times, UID, GID and permissions after a read-only reopen. The
+suite verifies the original fixtures again afterwards. It does not test a
+real disk or volume.
 
 To exercise array selection, create two new 256 MiB regular files named
 `raid1-1.img` and `raid1-2.img` on Linux. Format them together with

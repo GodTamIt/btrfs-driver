@@ -32,16 +32,19 @@ use windows::{
             PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         },
         Storage::FileSystem::{
-            CreateDirectoryW, DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_DISPOSITION_INFO,
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING,
-            FILE_FLAG_WRITE_THROUGH, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, FileDispositionInfo,
-            SetFileInformationByHandle,
+            CreateDirectoryW, DELETE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN,
+            FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH,
+            FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, FileBasicInfo, FileDispositionInfo,
+            GetFileInformationByHandleEx, SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
-    core::{HSTRING, Owned, w},
+    core::{HSTRING, Owned},
 };
 
+#[path = "write/applications.rs"]
+mod applications;
 mod common;
 
 const EXPECTED: &[u8] = b"ab\0\0XY!";
@@ -136,6 +139,20 @@ fn edit_and_reopen(image: &Path) -> Result<()> {
                 Timestamp {
                     seconds: 42,
                     nanos: 700
+                }
+            );
+            assert_eq!(
+                meta.created,
+                Some(Timestamp {
+                    seconds: 5,
+                    nanos: 100
+                })
+            );
+            assert_eq!(
+                meta.changed,
+                Timestamp {
+                    seconds: 55,
+                    nanos: 900
                 }
             );
             assert_eq!(volume.list_xattrs(id).await?, [b"user.fixture"]);
@@ -297,7 +314,10 @@ fn edit(root: &Path) -> Result<()> {
 
 fn namespace(root: &Path) -> Result<()> {
     let secured = root.join("secured");
-    reject_security(&secured)?;
+    create_security(&secured, "D:P(A;;FA;;;WD)", false)?;
+    create_security(&secured, "D:AI(D;;FW;;;WD)(A;ID;FA;;;WD)", false)?;
+    create_security(&secured, "D:AI(A;ID;FA;;;WD)", true)?;
+    fs::remove_dir(&secured)?;
     // A pending cleanup must not make unsupported creation attributes safe.
     assert!(
         fs::File::options()
@@ -331,6 +351,16 @@ fn namespace(root: &Path) -> Result<()> {
     fs::create_dir(&saved)?;
     let old = staging.join("final");
     fs::File::create_new(&old)?.write_all(b"original")?;
+    assert!(
+        fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .attributes(FILE_ATTRIBUTE_HIDDEN.0)
+            .open(&old)
+            .is_err()
+    );
+    assert_eq!(fs::read(&old)?, b"original");
     assert!(fs::remove_dir(&staging).is_err());
     let temp = saved.join("temp");
     fs::write(&temp, b"replacement")?;
@@ -385,14 +415,14 @@ fn disposition(file: &fs::File, delete: bool) -> Result<()> {
     Ok(())
 }
 
-fn reject_security(path: &Path) -> Result<()> {
+fn create_security(path: &Path, sddl: &str, allowed: bool) -> Result<()> {
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // SAFETY: Keep the self-relative descriptor allocated until CreateDirectoryW
     // returns. Owned frees it with LocalFree on every exit path.
     #[allow(unsafe_code)]
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("D:P(A;;FA;;;WD)"),
+            &HSTRING::from(sddl),
             SDDL_REVISION_1,
             &mut descriptor,
             None,
@@ -403,9 +433,14 @@ fn reject_security(path: &Path) -> Result<()> {
             lpSecurityDescriptor: descriptor.0,
             ..SECURITY_ATTRIBUTES::default()
         };
-        assert!(CreateDirectoryW(&HSTRING::from(path.as_os_str()), Some(&attributes)).is_err());
+        let result = CreateDirectoryW(&HSTRING::from(path.as_os_str()), Some(&attributes));
+        if allowed {
+            result?;
+        } else {
+            assert!(result.is_err());
+        }
     }
-    assert!(!path.try_exists()?);
+    assert_eq!(path.try_exists()?, allowed);
     Ok(())
 }
 
@@ -470,10 +505,13 @@ fn edit_metadata(path: &Path, alias: &Path) -> Result<()> {
     )?;
     assert_eq!(reader.metadata()?.modified()?, UNIX_EPOCH);
     writer.set_modified(modified)?;
-    let unsupported = fs::FileTimes::new()
+    let created = UNIX_EPOCH + Duration::new(3, 100);
+    writer.set_times(fs::FileTimes::new().set_created(created))?;
+    let invalid = fs::FileTimes::new()
         .set_created(UNIX_EPOCH)
         .set_modified(UNIX_EPOCH);
-    assert!(writer.set_times(unsupported).is_err());
+    assert!(writer.set_times(invalid).is_err());
+    assert_eq!(reader.metadata()?.created()?, created);
     assert_eq!(reader.metadata()?.accessed()?, accessed);
     assert_eq!(reader.metadata()?.modified()?, modified);
 
@@ -516,6 +554,65 @@ fn edit_metadata(path: &Path, alias: &Path) -> Result<()> {
     let mixed = b"\x10\0\0\0\0\x06\0\0user.A\0\0\0\0\0\0\0\x0c\x03\0user.Fixture\0\0\xff\x01";
     assert_eq!(set_ea(&writer, mixed), STATUS_SUCCESS);
     check_eas(&reader, &[(b"user.fixture", b"\0\xff\x01")]);
+    check_basic_info(&writer, &reader)
+}
+
+fn check_basic_info(writer: &fs::File, reader: &fs::File) -> Result<()> {
+    let get = || -> Result<FILE_BASIC_INFO> {
+        let mut info = FILE_BASIC_INFO::default();
+        // SAFETY: The live handle writes exactly one basic-information record.
+        #[allow(unsafe_code)]
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(reader.as_raw_handle()),
+                FileBasicInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )?;
+        }
+        Ok(info)
+    };
+    let set = |info: FILE_BASIC_INFO| {
+        // SAFETY: The handle and matching input record outlive this synchronous call.
+        #[allow(unsafe_code)]
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(writer.as_raw_handle()),
+                FileBasicInfo,
+                (&raw const info).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        }
+    };
+    let before = get()?;
+    assert!(
+        set(FILE_BASIC_INFO {
+            FileAttributes: FILE_ATTRIBUTE_HIDDEN.0,
+            LastWriteTime: before.LastWriteTime + 1,
+            ..before
+        })
+        .is_err()
+    );
+    assert_eq!(get()?, before);
+    let epoch = 116_444_736_000_000_000;
+    let expected = FILE_BASIC_INFO {
+        CreationTime: epoch + 50_000_001,
+        LastAccessTime: epoch - 1,
+        LastWriteTime: epoch + 420_000_007,
+        ChangeTime: epoch + 550_000_009,
+        ..before
+    };
+    set(FILE_BASIC_INFO {
+        FileAttributes: FILE_ATTRIBUTE_ARCHIVE.0,
+        ..expected
+    })?;
+    assert_eq!(get()?, expected);
+    set(expected)?;
+    set(FILE_BASIC_INFO {
+        FileAttributes: FILE_ATTRIBUTE_ARCHIVE.0,
+        ..FILE_BASIC_INFO::default()
+    })?;
+    assert_eq!(get()?, expected);
     Ok(())
 }
 
@@ -535,7 +632,6 @@ fn create_reserved(directory: &fs::File) -> Result<()> {
             Storage::FileSystem::{
                 FILE_ALLOCATION_INFO, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
                 FILE_SHARE_READ, FILE_STANDARD_INFO, FileAllocationInfo, FileStandardInfo,
-                GetFileInformationByHandleEx,
             },
         },
         core::PWSTR,

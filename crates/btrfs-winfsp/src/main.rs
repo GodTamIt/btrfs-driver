@@ -33,6 +33,8 @@ struct Args {
     /// Modify the selected root on exclusive member images or one lockable volume.
     #[arg(long, conflicts_with_all = ["act_as", "identity_map"])]
     write: bool,
+    #[command(flatten)]
+    creation: Creation,
     /// Defer ordinary write publication until a flush, cleanup or read.
     #[arg(long, requires = "write")]
     buffered: bool,
@@ -54,6 +56,38 @@ struct Args {
     /// Map Windows user SIDs to explicit Unix credentials from a file.
     #[arg(long)]
     identity_map: Option<std::path::PathBuf>,
+}
+
+/// Linux metadata for new inodes, independent of Windows access rights.
+#[cfg(target_os = "windows")]
+#[derive(clap::Args, Default)]
+struct Creation {
+    /// Unix owner of new files and directories (default: parent's UID).
+    #[arg(long, requires = "write", value_parser = clap::value_parser!(u32).range(..u32::MAX as i64))]
+    uid: Option<u32>,
+    /// Unix group of new files and directories (default: parent's GID).
+    #[arg(long, requires = "write", value_parser = clap::value_parser!(u32).range(..u32::MAX as i64))]
+    gid: Option<u32>,
+    /// Octal permissions for new regular files before ACL inheritance (default: 0600).
+    #[arg(long, requires = "write", value_parser = Self::mode)]
+    file_mode: Option<u32>,
+    /// Octal permissions for new directories before ACL inheritance (default: 0700).
+    #[arg(long, requires = "write", value_parser = Self::mode)]
+    dir_mode: Option<u32>,
+}
+
+#[cfg(target_os = "windows")]
+impl Creation {
+    fn mode(text: &str) -> Result<u32, &'static str> {
+        const INVALID: &str = "expected octal permissions from 0000 to 0777";
+        if !(3..=4).contains(&text.len()) || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(INVALID);
+        }
+        u32::from_str_radix(text, 8)
+            .ok()
+            .filter(|&mode| mode <= 0o777)
+            .ok_or(INVALID)
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -115,6 +149,39 @@ mod tests {
             );
             let result = Args::try_parse_from(args.chain(["--read-cache", "full"]));
             assert_eq!(result.err().unwrap().kind(), ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn creation_policy_requires_write_and_only_accepts_linux_ids_and_permissions() {
+        let base = ["btrfs-winfsp", "scratch.img", "X:"];
+        let write = base.into_iter().chain(["--write"]);
+        let options = [
+            "--uid",
+            "0",
+            "--gid",
+            "42",
+            "--file-mode",
+            "0750",
+            "--dir-mode",
+            "770",
+        ];
+        let args = Args::try_parse_from(write.clone().chain(options)).unwrap();
+        assert_eq!(args.creation.uid, Some(0));
+        assert_eq!(args.creation.gid, Some(42));
+        assert_eq!(args.creation.file_mode, Some(0o750));
+        assert_eq!(args.creation.dir_mode, Some(0o770));
+        for &pair in options.as_chunks::<2>().0 {
+            assert!(Args::try_parse_from(base.into_iter().chain(pair)).is_err());
+        }
+        for pair in [
+            ["--uid", "4294967295"],
+            ["--gid", "4294967295"],
+            ["--file-mode", "4755"],
+            ["--dir-mode", "0788"],
+            ["--file-mode", "+55"],
+        ] {
+            assert!(Args::try_parse_from(write.clone().chain(pair)).is_err());
         }
     }
 

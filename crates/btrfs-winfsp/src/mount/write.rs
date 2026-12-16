@@ -7,10 +7,14 @@ use windows::{
             STATUS_INVALID_PARAMETER, STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED,
             STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_QUOTA_EXCEEDED,
         },
-        Storage::FileSystem::{DELETE, FILE_APPEND_DATA, FILE_WRITE_DATA, INVALID_FILE_ATTRIBUTES},
+        Storage::FileSystem::{
+            DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_TEMPORARY,
+            FILE_WRITE_DATA, INVALID_FILE_ATTRIBUTES,
+        },
     },
 };
-use winfsp::Result;
+use winfsp::{Result, filesystem::FileInfo};
 
 use super::status;
 
@@ -71,23 +75,44 @@ impl Access {
     }
 }
 
-/// WinFsp uses zero for omitted times and INVALID_FILE_ATTRIBUTES for an
-/// omitted attribute mask. Reject the whole request if any field is unsupported.
+/// Nonpersistent DOS hints. TEMPORARY neither arms deletion nor relaxes durability.
+pub(super) const HINTS: u32 = FILE_ATTRIBUTE_ARCHIVE.0
+    | FILE_ATTRIBUTE_NORMAL.0
+    | FILE_ATTRIBUTE_TEMPORARY.0
+    | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0;
+
+/// Compare against the current Windows view under the mutation lock. Echoing
+/// that view must not round off Unix nanoseconds or publish a new change time.
 pub(super) fn basic_attributes(
+    current: &FileInfo,
     attributes: u32,
     created: u64,
     accessed: u64,
     modified: u64,
     changed: u64,
 ) -> Result<SetAttributes> {
-    if attributes != INVALID_FILE_ATTRIBUTES || created != 0 || changed != 0 {
+    if !matches!(attributes, 0 | INVALID_FILE_ATTRIBUTES)
+        && (attributes & !(HINTS | current.file_attributes) != 0
+            || (attributes ^ current.file_attributes) & FILE_ATTRIBUTE_READONLY.0 != 0)
+    {
         return Err(STATUS_NOT_SUPPORTED.into());
     }
-    Ok(SetAttributes {
-        accessed: timestamp(accessed)?,
-        modified: timestamp(modified)?,
+    let mut attrs = SetAttributes {
+        created: timestamp(created)?.filter(|_| created != current.creation_time),
+        accessed: timestamp(accessed)?.filter(|_| accessed != current.last_access_time),
+        modified: timestamp(modified)?.filter(|_| modified != current.last_write_time),
         ..SetAttributes::default()
-    })
+    };
+    // Btrfs uses a zero otime to represent a missing birth time.
+    if attrs.created == Some(Timestamp::default()) {
+        return Err(STATUS_INVALID_PARAMETER.into());
+    }
+    // A real edit advances ctime unless the caller explicitly supplies it,
+    // including a request to keep the previous value.
+    if changed != current.change_time || attrs != SetAttributes::default() {
+        attrs.changed = timestamp(changed)?;
+    }
+    Ok(attrs)
 }
 
 fn timestamp(ticks: u64) -> Result<Option<Timestamp>> {
@@ -120,14 +145,26 @@ pub(super) fn write_status(error: WriteError) -> NTSTATUS {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, FILE_READ_DATA};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_GENERIC_WRITE, FILE_READ_DATA,
+    };
 
     use super::*;
 
     #[test]
     fn sets_only_requested_times_and_preserves_pre_epoch_fractions() {
         let epoch = 116_444_736_000_000_000;
-        let attrs = basic_attributes(INVALID_FILE_ATTRIBUTES, 0, epoch - 1, epoch + 1, 0).unwrap();
+        let attrs = basic_attributes(
+            &FileInfo::default(),
+            INVALID_FILE_ATTRIBUTES,
+            epoch - 2,
+            epoch - 1,
+            epoch + 1,
+            epoch,
+        )
+        .unwrap();
+        assert_eq!(attrs.created.unwrap().nanos, 999_999_800);
+        assert_eq!(attrs.changed, Some(Timestamp::default()));
         assert_eq!(
             attrs.accessed.unwrap(),
             Timestamp {
@@ -152,13 +189,52 @@ mod tests {
     }
 
     #[test]
-    fn refuses_unsupported_fields_even_alongside_valid_times() {
-        let omit = INVALID_FILE_ATTRIBUTES;
-        for (mask, created, changed) in [(0x1, 0, 0), (omit, 1, 0), (omit, 0, 1)] {
-            assert!(basic_attributes(mask, created, 1, 2, changed).is_err());
+    fn basic_info_echo_and_advisory_attributes_are_no_ops() {
+        let mut current = FileInfo {
+            file_attributes: FILE_ATTRIBUTE_NORMAL.0,
+            creation_time: 1,
+            last_access_time: 2,
+            last_write_time: 3,
+            change_time: 4,
+            ..FileInfo::default()
+        };
+        for mask in [0, INVALID_FILE_ATTRIBUTES, FILE_ATTRIBUTE_NORMAL.0, HINTS] {
+            assert_eq!(
+                basic_attributes(&current, mask, 1, 2, 3, 4).unwrap(),
+                SetAttributes::default()
+            );
         }
-        assert!(basic_attributes(omit, 0, 1, u64::MAX, 0).is_err());
-        assert!(basic_attributes(omit, 0, 1 << 63, 1, 0).is_err());
+        let attrs = basic_attributes(&current, FILE_ATTRIBUTE_ARCHIVE.0, 1, 0, 5, 4).unwrap();
+        assert_eq!(attrs.created, None);
+        assert_eq!(attrs.accessed, None);
+        assert_eq!(attrs.modified, timestamp(5).unwrap());
+        assert_eq!(attrs.changed, timestamp(4).unwrap());
+        for mask in [FILE_ATTRIBUTE_DIRECTORY.0, FILE_ATTRIBUTE_READONLY.0] {
+            current.file_attributes = mask;
+            assert_eq!(
+                basic_attributes(&current, mask, 0, 0, 0, 0).unwrap(),
+                SetAttributes::default()
+            );
+        }
+        assert!(basic_attributes(&current, FILE_ATTRIBUTE_NORMAL.0, 0, 0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn refuses_unsupported_fields_even_alongside_valid_times() {
+        let current = FileInfo::default();
+        for mask in [
+            FILE_ATTRIBUTE_READONLY,
+            FILE_ATTRIBUTE_HIDDEN,
+            FILE_ATTRIBUTE_DIRECTORY,
+        ] {
+            assert!(basic_attributes(&current, mask.0 | HINTS, 1, 2, 3, 4).is_err());
+        }
+        let epoch = 116_444_736_000_000_000;
+        for (created, changed) in [(epoch, 0), (u64::MAX, 0), (1, 1 << 63)] {
+            assert!(basic_attributes(&current, 0, created, 1, 2, changed).is_err());
+        }
+        assert!(basic_attributes(&current, 0, 0, 1, u64::MAX, 0).is_err());
+        assert!(basic_attributes(&current, 0, 0, 1 << 63, 1, 0).is_err());
     }
 
     #[test]

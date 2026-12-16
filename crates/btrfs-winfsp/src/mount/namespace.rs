@@ -13,12 +13,10 @@ use windows::{
             STATUS_FILE_DELETED, STATUS_IO_DEVICE_ERROR, STATUS_NOT_SUPPORTED,
             STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_PATH_NOT_FOUND,
         },
-        Storage::FileSystem::{
-            DELETE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-        },
+        Storage::FileSystem::{DELETE, FILE_ATTRIBUTE_DIRECTORY},
     },
 };
-use winfsp::{Result, constants::FspTransactKind, filesystem::FileSystemContext};
+use winfsp::Result;
 
 use super::{Access, Btrfs, Descriptor, Handle, Node, status, visible, write_status};
 
@@ -175,7 +173,7 @@ pub(super) fn create_kind(
     reparse: bool,
 ) -> Result<Kind> {
     let directory = options & FILE_DIRECTORY_FILE.0 != 0;
-    let allowed = (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL).0
+    let allowed = super::write::HINTS
         | if directory {
             FILE_ATTRIBUTE_DIRECTORY.0
         } else {
@@ -201,29 +199,6 @@ impl Btrfs {
     /// Decode a lookup request using the mount's host component limit.
     pub(super) fn lookup_name(&self, path: &U16CStr) -> Result<String> {
         component_path(path, self.folded.is_some())
-    }
-
-    /// WinFsp calls CreatePrivateObjectSecurity even for ordinary creates.
-    /// Only the original request distinguishes a caller-supplied descriptor.
-    pub(super) fn check_create_security(&self) -> Result<()> {
-        // SAFETY: Create runs on the dispatcher thread. Check the tag before
-        // reading the union and retain no reference to the operation context.
-        #[allow(unsafe_code)]
-        let plain = unsafe {
-            self.with_operation_request(|request| {
-                if request.Kind != FspTransactKind::FspFsctlTransactCreateKind as u32 {
-                    return false;
-                }
-                let create = &request.Req.Create;
-                create.SecurityDescriptor.Offset == 0
-                    && create.SecurityDescriptor.Size == 0
-                    && create.NamedStream == 0
-            })
-        };
-        if plain != Some(true) {
-            return Err(STATUS_NOT_SUPPORTED.into());
-        }
-        Ok(())
     }
 
     /// Do not let a move or removal redirect the configured absolute-link root.
@@ -356,8 +331,7 @@ impl Btrfs {
         Ok(state.register(id, path, true))
     }
 
-    /// Create and register an empty object under one namespace lock. Windows
-    /// credentials are not Unix IDs; use the parent's owner and group.
+    /// Create and register an empty object under one namespace lock.
     pub(super) async fn create_node(
         &self,
         path: String,
@@ -382,12 +356,12 @@ impl Btrfs {
         let owner = self.volume.metadata(parent).await.map_err(status)?;
         let edits = initial.edits();
         let options = btrfs_driver::CreateOptions {
-            uid: owner.uid,
-            gid: owner.gid,
+            uid: self.creation.uid.unwrap_or(owner.uid),
+            gid: self.creation.gid.unwrap_or(owner.gid),
             mode: if kind == Kind::Directory {
-                0o700
+                self.creation.dir_mode.unwrap_or(0o700)
             } else {
-                0o600
+                self.creation.file_mode.unwrap_or(0o600)
             },
             allocation_size: initial.allocation,
             xattrs: &edits,
@@ -528,7 +502,10 @@ impl Btrfs {
 #[cfg(test)]
 mod tests {
     use widestring::U16CString;
-    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_TEMPORARY,
+    };
 
     use super::*;
 
@@ -568,8 +545,11 @@ mod tests {
             create_kind(directory, FILE_ATTRIBUTE_DIRECTORY.0, 0, false).unwrap(),
             Kind::Directory
         );
+        let hints = (FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED).0;
+        assert_eq!(create_kind(create, hints, 0, false).unwrap(), Kind::File);
         for (options, attributes, size, extra) in [
             (0, 0, 0, false),
+            (create, hints | FILE_ATTRIBUTE_HIDDEN.0, 0, false),
             (create, FILE_ATTRIBUTE_READONLY.0, 0, false),
             (create, FILE_ATTRIBUTE_DIRECTORY.0, 0, false),
             (directory | FILE_NON_DIRECTORY_FILE.0, 0, 0, false),

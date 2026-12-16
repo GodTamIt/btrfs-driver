@@ -4,18 +4,23 @@ use btrfs_driver::{Credentials, InodeId, Mount, Permissions, Volume};
 use windows::{
     Wdk::Storage::FileSystem::FILE_OPEN_FOR_BACKUP_INTENT,
     Win32::{
-        Foundation::{HLOCAL, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL},
+        Foundation::{HLOCAL, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_NOT_SUPPORTED},
         Security::{
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
                 SDDL_REVISION_1,
             },
-            LookupAccountSidW, PSECURITY_DESCRIPTOR, PSID, SID_NAME_USE, SidTypeUser,
+            LookupAccountSidW, PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERIT_REQ,
+            SE_DACL_AUTO_INHERITED, SE_SELF_RELATIVE, SID_NAME_USE, SidTypeUser,
         },
     },
     core::{HSTRING, Owned, PWSTR},
 };
-use winfsp::{Result, constants::FspTransactKind, filesystem::FileSystemContext};
+use winfsp::{
+    Result,
+    constants::{FSP_FSCTL_TRANSACT_REQ_SIZEMAX, FspTransactKind},
+    filesystem::FileSystemContext,
+};
 
 use super::{Btrfs, status};
 
@@ -24,6 +29,42 @@ use super::{Btrfs, status};
 const EMPTY: &str = "O:S-1-0-0G:S-1-0-0D:P";
 
 impl Btrfs {
+    /// WinFsp calls CreatePrivateObjectSecurity even for ordinary creates.
+    /// Inspect the original request, not the resulting token-dependent DACL.
+    pub(super) fn check_create_security(&self) -> Result<()> {
+        // SAFETY: Create runs synchronously on the dispatcher thread. The tag
+        // selects the union arm. WinFsp places the descriptor in the trailing
+        // buffer after the aligned header and includes both in Size.
+        #[allow(unsafe_code)]
+        let allowed = unsafe {
+            self.with_operation_request(|request| {
+                if request.Kind != FspTransactKind::FspFsctlTransactCreateKind as u32 {
+                    return false;
+                }
+                let create = &request.Req.Create;
+                if create.NamedStream != 0 {
+                    return false;
+                }
+                let descriptor = &create.SecurityDescriptor;
+                let size = usize::from(descriptor.Size);
+                if size == 0 {
+                    return descriptor.Offset == 0;
+                }
+                let offset = size_of_val(request) + usize::from(descriptor.Offset);
+                let total = usize::from(request.Size);
+                if total > FSP_FSCTL_TRANSACT_REQ_SIZEMAX || offset + size > total {
+                    return false;
+                }
+                let start = std::ptr::from_ref(request).cast::<u8>().add(offset);
+                inherited(std::slice::from_raw_parts(start, size))
+            })
+        };
+        if allowed != Some(true) {
+            return Err(STATUS_NOT_SUPPORTED.into());
+        }
+        Ok(())
+    }
+
     /// The DACL is shared by callers. Reject privileged backup opens on the
     /// request itself, not by changing the descriptor returned for this path.
     pub(super) fn check_mapped_open(&self, options: u32) -> Result<()> {
@@ -48,6 +89,22 @@ impl Btrfs {
         }
         Ok(())
     }
+}
+
+/// Accept only an empty inheritance request or the exact inherited grant
+/// of full access to Everyone. An inherited ACE can itself restrict access;
+/// neither its flag nor an unprotected DACL is sufficient on its own.
+fn inherited(bytes: &[u8]) -> bool {
+    if let [1, 0, lo, hi, offsets @ ..] = bytes
+        && offsets == [0; 16]
+    {
+        let control = u16::from_le_bytes([*lo, *hi]);
+        return control & !(SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED).0
+            == SE_SELF_RELATIVE.0;
+    }
+    ["D:AI(A;ID;FA;;;WD)", "D:AI(A;OICIID;FA;;;WD)"]
+        .iter()
+        .any(|sddl| Descriptor::from_sddl(sddl).is_ok_and(|descriptor| descriptor.0 == bytes))
 }
 
 // CreateFileW also requires FILE_FLAG_BACKUP_SEMANTICS to open a directory.
@@ -236,13 +293,49 @@ impl Descriptor {
 #[cfg(test)]
 mod tests {
     use windows::Win32::{
-        Security::{SE_DACL_PRESENT, SE_DACL_PROTECTED, SE_SELF_RELATIVE},
+        Security::{SE_DACL_PRESENT, SE_DACL_PROTECTED},
         Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ},
     };
 
     use super::*;
 
     const SID: &str = "S-1-5-21-42-12-37-1001";
+
+    #[test]
+    fn creation_never_discards_an_explicit_or_restrictive_acl() {
+        let mut empty = [0; 20];
+        empty[0] = 1;
+        empty[2..4].copy_from_slice(
+            &(SE_SELF_RELATIVE | SE_DACL_AUTO_INHERIT_REQ)
+                .0
+                .to_le_bytes(),
+        );
+        assert!(inherited(&empty));
+        assert!(!inherited(&empty[..19]));
+        empty[4] = 20;
+        assert!(!inherited(&empty));
+        for sddl in ["D:AI(A;ID;FA;;;WD)", "D:AI(A;OICIID;FA;;;WD)"] {
+            let descriptor = Descriptor::from_sddl(sddl).unwrap();
+            assert!(inherited(&descriptor.0));
+            assert!(!inherited(&descriptor.0[..descriptor.0.len() - 1]));
+        }
+        for sddl in [
+            "D:",
+            "D:P(A;;FA;;;WD)",
+            "D:AI(A;;FA;;;WD)",
+            "D:AI(A;ID;FR;;;WD)",
+            "D:AI(A;ID;FA;;;SY)",
+            "D:AI(D;;FW;;;WD)(A;ID;FA;;;WD)",
+            "D:AI(D;ID;FW;;;WD)",
+            "O:SYD:AI(A;ID;FA;;;WD)",
+            "D:AI(A;ID;FA;;;WD)S:(AU;SA;FR;;;WD)",
+        ] {
+            assert!(
+                !inherited(&Descriptor::from_sddl(sddl).unwrap().0),
+                "{sddl}"
+            );
+        }
+    }
 
     #[test]
     fn backup_intent_requires_an_unprivileged_request_on_mapped_mounts() {
@@ -292,6 +385,7 @@ mod tests {
             folded: None,
             host_cache: false,
             buffered: false,
+            creation: Default::default(),
         };
         let file = server
             .volume

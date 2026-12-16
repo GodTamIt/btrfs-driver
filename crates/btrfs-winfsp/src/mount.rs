@@ -17,9 +17,9 @@ use windows::Win32::{
         STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_REPARSE_POINT_NOT_RESOLVED,
     },
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_READ_DATA,
-        FILE_READ_EA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_READ_DATA, FILE_READ_EA,
+        FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA,
     },
     System::SystemServices::IO_REPARSE_TAG_SYMLINK,
 };
@@ -184,6 +184,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         folded: args.ignore_case.then(case::Directories::default),
         host_cache,
         buffered: args.buffered,
+        creation: args.creation,
     };
     let mut host = FileSystemHost::<Btrfs>::new_async(params, context)?;
     host.mount(point)
@@ -221,6 +222,7 @@ struct Btrfs {
     folded: Option<case::Directories>,
     host_cache: bool,
     buffered: bool,
+    creation: super::Creation,
 }
 
 /// Links are relative to this directory entry, not to the first path that
@@ -660,9 +662,15 @@ impl FileSystemContext for Btrfs {
         info: &mut FileInfo,
     ) -> Result<()> {
         self.check_metadata_write(handle, FILE_WRITE_ATTRIBUTES.0)?;
-        let attrs = basic_attributes(attributes, created, accessed, modified, changed)?;
         self.runtime.block_on(async {
             let state = self.mutation.write().await;
+            let current = self.current_info(handle, &state).await?;
+            let attrs =
+                basic_attributes(&current, attributes, created, accessed, modified, changed)?;
+            if attrs == btrfs_driver::SetAttributes::default() {
+                *info = current;
+                return Ok(());
+            }
             self.volume
                 .set_attributes(handle.node.id, attrs)
                 .await
@@ -754,7 +762,7 @@ impl FileSystemContext for Btrfs {
         // A supersede, reservation or EA change must not truncate the file first.
         if replace_attributes
             || allocation_size != 0
-            || attributes & !(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL).0 != 0
+            || attributes & !write::HINTS != 0
             || extra.is_some_and(|ea| !ea.is_empty())
         {
             return Err(self.denied().into());
