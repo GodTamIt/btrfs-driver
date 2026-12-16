@@ -17,6 +17,7 @@ mod scrub;
 mod shared;
 mod space;
 mod subvolumes;
+mod timing;
 mod trees;
 
 use std::{
@@ -35,6 +36,7 @@ pub use self::{
     directory::CreateOptions,
     receive::ReceiveError,
     scrub::ScrubReport,
+    timing::PublicationStats,
 };
 use crate::{
     Error, InodeId, Kind, OpenOptions, Volume,
@@ -870,14 +872,50 @@ impl Transaction {
     /// its flush fails, returns [`WriteError::Indeterminate`]. Reopen the image
     /// after this error or a cancelled commit; do not assume rollback.
     pub async fn commit(self) -> Result<u64> {
-        if !self.is_dirty() {
-            return Ok(self.catalog.generation());
-        }
-        let plan = self.catalog.plan(&self.base.data.store, self.edits)?;
-        drop(self.base);
-        ExclusiveDevice::publish(self.devices, move |target| plan.publish(target))
+        self.commit_measured(false)
             .await
-            .map_err(|_| WriteError::Indeterminate)?
+            .map(|(generation, _)| generation)
+    }
+
+    /// Return device timings to the mount only after all barriers succeed.
+    pub(crate) async fn commit_measured(
+        self,
+        measure: bool,
+    ) -> Result<(u64, Option<PublicationStats>)> {
+        use std::time::Instant;
+        if !self.is_dirty() {
+            return Ok((self.catalog.generation(), None));
+        }
+        let staged = measure.then(|| {
+            self.edits
+                .values()
+                .flat_map(|edit| edit.runs.values())
+                .map(|run| run.len() as u64)
+                .sum()
+        });
+        let start = staged.map(|_| Instant::now());
+        let plan = self.catalog.plan(&self.base.data.store, self.edits)?;
+        let planning = start.map(|time| time.elapsed());
+        drop(self.base);
+        ExclusiveDevice::publish(self.devices, move |target| {
+            let Some((staged_bytes, planning)) = staged.zip(planning) else {
+                return plan.publish(target).map(|generation| (generation, None));
+            };
+            let mut stats = PublicationStats {
+                staged_bytes,
+                planning,
+                ..Default::default()
+            };
+            let start = Instant::now();
+            stats.generation = plan.publish(&mut timing::Timed {
+                target,
+                stats: &mut stats,
+            })?;
+            stats.publication = start.elapsed();
+            Ok((stats.generation, Some(stats)))
+        })
+        .await
+        .map_err(|_| WriteError::Indeterminate)?
     }
 }
 

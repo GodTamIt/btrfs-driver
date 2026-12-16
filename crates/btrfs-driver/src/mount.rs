@@ -113,6 +113,7 @@ impl XattrMode {
 pub struct Mount {
     current: RwLock<Arc<Volume>>,
     writer: Option<Writer>,
+    observer: Option<fn(&crate::PublicationStats)>,
     fenced: AtomicBool,
     root: InodeId,
     label: String,
@@ -220,6 +221,7 @@ impl Mount {
             uuid: volume.uuid(),
             subvolume: volume.subvolume_id(),
             writer,
+            observer: None,
             fenced: AtomicBool::new(false),
             current: RwLock::new(volume),
         }
@@ -325,6 +327,15 @@ impl Mount {
                 transaction: Mutex::new(Some(Box::new(tx))),
             }),
         ))
+    }
+
+    /// Reports successful publications after installing each new generation.
+    /// The observer runs under the writer lock. It must not reenter the mount,
+    /// block on another operation or panic. Disabled by default.
+    #[must_use]
+    pub fn on_publication(mut self, observer: fn(&crate::PublicationStats)) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Whether this mount was opened for mutations.
@@ -1455,7 +1466,11 @@ impl Mount {
             fenced: &self.fenced,
             installed: false,
         };
-        let result = tx.commit().await;
+        let (result, stats) = match tx.commit_measured(self.observer.is_some()).await {
+            Ok((generation, stats)) => (Ok(generation), stats),
+            Err(error) => (Err(error), None),
+        };
+        let handoff = stats.map(|stats| (stats, std::time::Instant::now()));
         if let Err(error) = result
             && (error == WriteError::Indeterminate || writer.pending.load(Ordering::Relaxed))
         {
@@ -1481,6 +1496,11 @@ impl Mount {
         *state = Some(Box::new(next));
         writer.pending.store(false, Ordering::Release);
         publication.installed = true;
+        drop(current);
+        if let (Some(observer), Some((mut stats, start))) = (self.observer, handoff) {
+            stats.handoff = start.elapsed();
+            observer(&stats);
+        }
         result.map(drop)
     }
 }

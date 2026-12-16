@@ -10,7 +10,7 @@ From Developer PowerShell at the workspace root:
 $env:BTRFS_FIXTURES = (Resolve-Path target/fixtures).Path
 cargo build --locked --release -p btrfs-winfsp --bin btrfs-winfsp --example winfsp-bench
 if ($LASTEXITCODE) { throw 'Build failed' }
-& target/release/examples/winfsp-bench.exe target/release/btrfs-winfsp.exe --trials 4 | Tee-Object bench.log
+& target/release/examples/winfsp-bench.exe target/release/btrfs-winfsp.exe --trials 4 2>&1 | Tee-Object bench.log
 if ($LASTEXITCODE) { throw 'Benchmark failed' }
 ```
 
@@ -24,7 +24,10 @@ Windows and WinFsp versions, hardware and storage with local results.
 The client verifies both fixture hashes and contents before and after the run.
 It seeds a private 256 MiB copy of `populated.img` with deterministic data and
 64 files with two user EAs each. Every arm starts a new server, NTFS directory
-mount and byte-for-byte copy of that seed. One trial runs these arms:
+mount and byte-for-byte copy of that seed. The client calls `sync_all` on
+both the initial copy before seeding and each arm's copy before mounting, so
+the first timed flush does not have to write out the copy. One trial runs
+these arms:
 
 | Mode | Adapter path and EA size caches | WinFsp file and directory info timeouts | Regular file cache |
 | --- | --- | --- | --- |
@@ -41,17 +44,45 @@ pairs and median rates or paired ratios. Both writable arms run after the
 read-only arms, reversing their order on even trials. Compare `--write`
 with `--write --buffered` at the same application flush points.
 
+Use a multiple of four trials to balance both orders. The two writable arms
+in a pair use the same target order. Trials 1 and 2 run `overwrite-batch`
+first; trials 3 and 4 run `overwrite-sync` first. This cycle repeats, so each
+target runs first with each writable arm order. `arm_order` counts from 1 to
+5 within the trial. The `target_order` on overwrite `BENCH` rows counts from
+1 to 2 within the arm.
+
 Each arm checks every read pass, handle length and directory listing, then
 queries the Windows EA size of one listed file. The read-only arms check
-write denial and compare the entire image with the seed
-after unmount. The writable arm compares the original and replacement bytes
-through a separate handle opened before the first write. After clean unmount
+write denial and compare the entire image with the seed after unmount.
+Each writable arm compares the original and replacement bytes through a
+separate handle opened before the first write. After clean unmount
 the Rust reader opens the image and verifies both overwritten files and the
 read file. These checks do not simulate power loss. If the client retains a
 scratch directory on failure, confirm the server has exited and the mount has
 detached before deleting it.
 
+## Server timings
+
+The client sets `BTRFS_TRACE_PUBLICATION=1` on each writable server, not on
+the offline seed preparation. It drains server stderr during the run and
+adds `trial`, `mode` and `arm_order` to each `BTRFS_TIMING` line in `bench.log`
+after server exit. A writable arm without timing lines fails verification.
+
+Group timing lines by trial and mode. The server emits one line per
+successful publication. `staged_bytes` excludes holes and reservations;
+`writes` and `written_bytes` include metadata, replicas and superblocks.
+`planning_us`, `publication_us` and `handoff_us` measure encoding and
+placement, device I/O and generation installation respectively. The
+comma-separated `barriers_us` are included in `publication_us`, in order.
+These records
+cover the whole server lifetime, including work outside timed operations.
+Their position relative to `BENCH` rows does not identify the operation
+that triggered a publication.
+
 ## Hosted measurements
+
+The runs below used unsynced image copies and always timed `overwrite-batch`
+first. They do not isolate the cost of the first image flush.
 
 [Four verified trials](https://github.com/GodTamIt/btrfs-driver/actions/runs/49668836916)
 at `0e3b656` used `windows-2025` image `20261207.335.1`, WinFsp 2.1.25156

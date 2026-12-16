@@ -51,6 +51,29 @@ use super::ReadCache;
 
 const SECTOR_SIZE: u16 = 4096;
 
+/// Keep diagnostics out of the measured device and handoff intervals.
+fn report(stats: &btrfs_driver::PublicationStats) {
+    use std::io::Write;
+    let barriers = stats
+        .barriers
+        .iter()
+        .map(|time| time.as_micros().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "BTRFS_TIMING generation={} staged_bytes={} writes={} written_bytes={} planning_us={} publication_us={} barriers_us={} handoff_us={}",
+        stats.generation,
+        stats.staged_bytes,
+        stats.writes,
+        stats.written_bytes,
+        stats.planning.as_micros(),
+        stats.publication.as_micros(),
+        barriers,
+        stats.handoff.as_micros()
+    );
+}
+
 /// Mounts the selected or default subvolume and waits for a line of input or EOF.
 ///
 /// Dropping the host drains pending requests before the final sync. The runtime
@@ -99,6 +122,13 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
             .map_err(Into::into)
     }
     .map_err(|e| format!("{}: {e}", args.image.display()))?;
+    let volume = if std::env::var_os("BTRFS_TRACE_PUBLICATION").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        volume.on_publication(report)
+    } else {
+        volume
+    };
     let volume = Arc::new(volume);
     if let Some(path) = &args.symlink_root {
         if !path.starts_with('/') {

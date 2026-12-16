@@ -8,9 +8,10 @@ use std::{
 use btrfs_conformance::Result;
 use btrfs_driver::{Transaction, Volume};
 
+use super::trial::{TARGETS, Trial};
+
 const MIB: usize = 1024 * 1024;
 const BLOCK: usize = 128 * 1024;
-const TARGETS: [&str; 2] = ["overwrite-batch", "overwrite-sync"];
 
 /// Stored name/value pairs for the directory workload.
 pub(super) const ATTRIBUTES: [(&[u8], &[u8]); 2] =
@@ -84,17 +85,14 @@ pub(super) async fn verify(image: &Path) -> Result<()> {
     Ok(())
 }
 
-/// One adapter process and one client, never shared across modes or trials.
-#[derive(Clone, Copy)]
-pub(super) struct Trial {
-    /// One-based pair number.
-    pub(super) number: u8,
-    /// Read-cache setting or `writable`.
-    pub(super) mode: &'static str,
-}
-
 impl Trial {
-    fn report(self, operation: &str, count: usize, bytes: usize, elapsed: Duration) {
+    fn report(
+        self,
+        operation: impl std::fmt::Display,
+        count: usize,
+        bytes: usize,
+        elapsed: Duration,
+    ) {
         let seconds = elapsed.as_secs_f64();
         let rate = if bytes == 0 {
             format!("ops/s={:.2}", count as f64 / seconds)
@@ -105,8 +103,7 @@ impl Trial {
             )
         };
         println!(
-            "BENCH trial={} mode={} operation={operation} count={count} bytes={bytes} seconds={seconds:.6} {rate}",
-            self.number, self.mode
+            "BENCH {self} operation={operation} count={count} bytes={bytes} seconds={seconds:.6} {rate}"
         );
     }
 
@@ -169,7 +166,7 @@ impl Trial {
             }
         }
         self.report("enumerate", 32, 0, elapsed);
-        if matches!(self.mode, "writable" | "buffered") {
+        if self.writable() {
             self.overwrite(root, &expected[..4 * MIB])?;
         } else {
             let Err(error) = File::options().write(true).open(&path) else {
@@ -187,7 +184,7 @@ impl Trial {
 
     fn overwrite(self, root: &Path, original: &[u8]) -> Result<()> {
         let replacement = payload(original.len(), 2);
-        for name in TARGETS {
+        for (index, name) in self.targets().into_iter().enumerate() {
             let path = root.join(name);
             let mut reader = File::open(&path)?;
             let mut observed = Vec::new();
@@ -206,11 +203,12 @@ impl Trial {
             if name == "overwrite-batch" {
                 file.sync_all()?;
             }
+            let elapsed = start.elapsed();
             self.report(
-                name,
+                format_args!("{name} target_order={}", index + 1),
                 replacement.len() / BLOCK,
                 replacement.len(),
-                start.elapsed(),
+                elapsed,
             );
             reader.rewind()?;
             observed.clear();

@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "windows")]
 mod native;
+#[cfg(any(target_os = "windows", test))]
+mod trial;
 #[cfg(target_os = "windows")]
 mod workload;
 

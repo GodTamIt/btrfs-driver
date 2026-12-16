@@ -21,14 +21,14 @@ use windows::{
     },
 };
 
-use super::workload::{self, Trial};
+use super::{trial::Trial, workload};
 
 #[derive(Parser)]
 #[command(about = "Benchmark WinFsp on private NTFS copies of BTRFS_FIXTURES/populated.img")]
 struct Args {
     /// Path to the release btrfs-winfsp.exe from this build.
     server: PathBuf,
-    /// Number of paired trials. Each includes a fresh writable image.
+    /// Number of paired trials. Use a multiple of four to balance both orders.
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=20))]
     trials: u8,
 }
@@ -43,28 +43,23 @@ pub(super) fn run() -> Result<()> {
     copy(&fixtures.join("populated.img"), &seed)?;
     let runtime = Runtime::new()?;
     runtime.block_on(workload::prepare(&seed))?;
-    let mut modes = ["off", "lookups", "full"];
-    let mut writes = ["writable", "buffered"];
     for number in 1..=args.trials {
-        for mode in modes.into_iter().chain(writes) {
-            let trial = Trial { number, mode };
+        for trial in Trial::arms(number) {
             let image = temp.path().join("trial.img");
             copy(&seed, &image)?;
-            let point = temp.path().join(format!("mount-{number}-{mode}"));
+            let point = temp.path().join(format!("mount-{number}-{}", trial.mode));
             if let Err(error) = trial.mount(&args.server, &image, &point) {
                 // Never recurse into a directory that may still be attached.
                 return Err(format!("{error}; retained {}", temp.keep().display()).into());
             }
-            if writes.contains(&mode) {
+            if trial.writable() {
                 runtime.block_on(workload::verify(&image))?;
             } else {
                 unchanged(&seed, &image)?;
             }
             fs::remove_file(image)?;
-            println!("VERIFIED trial={number} mode={mode}");
+            println!("VERIFIED {trial}");
         }
-        modes.reverse();
-        writes.reverse();
     }
     check_images(&fixtures)?;
     println!("VERIFIED winfsp-bench trials={}", args.trials);
@@ -73,14 +68,16 @@ pub(super) fn run() -> Result<()> {
 
 fn copy(source: &Path, target: &Path) -> Result<()> {
     const CAPACITY: u64 = 256 << 20;
-    if !source.symlink_metadata()?.is_file()
-        || io::copy(
-            &mut File::open(source)?.take(CAPACITY + 1),
-            &mut File::create_new(target)?,
-        )? != CAPACITY
-    {
-        return Err("expected a regular 256 MiB image".into());
+    if !source.symlink_metadata()?.is_file() {
+        return Err("expected a regular image".into());
     }
+    let mut source = File::open(source)?.take(CAPACITY + 1);
+    let mut target = File::create_new(target)?;
+    if io::copy(&mut source, &mut target)? != CAPACITY {
+        return Err("expected a 256 MiB image".into());
+    }
+    // The first timed flush must not pay for dirty pages from the image copy.
+    target.sync_all()?;
     Ok(())
 }
 
@@ -139,8 +136,8 @@ impl Trial {
     /// Bound startup, blocked client I/O and shutdown from outside the mount.
     fn mount(self, server: &Path, image: &Path, point: &Path) -> Result<()> {
         let mut command = Command::new(server);
-        if matches!(self.mode, "writable" | "buffered") {
-            command.arg("--write");
+        if self.writable() {
+            command.arg("--write").env("BTRFS_TRACE_PUBLICATION", "1");
             if self.mode == "buffered" {
                 command.arg("--buffered");
             }
@@ -151,7 +148,11 @@ impl Trial {
             .arg(image)
             .arg(point)
             .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()?;
+        // Drain during the run so a full pipe cannot block publication. Format after exit.
+        let stderr = child.stderr.take().expect("piped server stderr");
+        let log = thread::spawn(move || io::read_to_string(stderr));
         let root = point.to_owned();
         let client = thread::spawn(move || {
             let start = Instant::now();
@@ -165,22 +166,38 @@ impl Trial {
             check_ea_size(&root.join("empty/entry-00"))
         });
         let deadline = Instant::now() + Duration::from_secs(180);
-        loop {
+        let status = loop {
             if client.is_finished() {
                 drop(child.stdin.take());
             }
             if let Some(status) = child.try_wait()? {
-                if !status.success() || child.stdin.is_some() || attached(point)? {
-                    return Err(format!("unexpected WinFsp shutdown: {status}").into());
-                }
-                return client.join().map_err(|_| "benchmark client panicked")?;
+                break Ok(status);
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("WinFsp request or unmount timed out".into());
+                break Err("WinFsp request or unmount timed out");
             }
             thread::sleep(Duration::from_millis(50));
+        };
+        let log = log.join().map_err(|_| "server log reader panicked")??;
+        let mut traced = false;
+        for line in log.lines() {
+            if let Some(timing) = self.timing(line) {
+                println!("{timing}");
+                traced = true;
+            } else {
+                eprintln!("{line}");
+            }
         }
+        let status = status?;
+        if !status.success() || child.stdin.is_some() || attached(point)? {
+            return Err(format!("unexpected WinFsp shutdown: {status}").into());
+        }
+        client.join().map_err(|_| "benchmark client panicked")??;
+        if self.writable() && !traced {
+            return Err(format!("no server timings for {self}").into());
+        }
+        Ok(())
     }
 }

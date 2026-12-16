@@ -54,7 +54,8 @@ pub use quota::{Qgroup, QgroupId, Quotas};
 pub use send::SendError;
 pub use superblock::SuperblockLocation;
 pub use transaction::{
-    CreateOptions, ReceiveError, ScrubReport, SetAttributes, Transaction, WriteError, XattrEdit,
+    CreateOptions, PublicationStats, ReceiveError, ScrubReport, SetAttributes, Transaction,
+    WriteError, XattrEdit,
 };
 pub use volume::{OpenOptions, SeekKind, Volume};
 
