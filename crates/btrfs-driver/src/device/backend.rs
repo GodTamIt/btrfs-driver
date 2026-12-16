@@ -56,17 +56,19 @@ impl Positional for System {
         file: &File,
         bytes: &mut [u8],
         offset: u64,
-        _: Priority,
+        priority: Priority,
     ) -> io::Result<usize> {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::FileExt::read_at(file, bytes, offset)
-        }
-        #[cfg(windows)]
-        match file {
-            File::Shared(reader) => reader.read_at(bytes, offset),
-            File::Lease(file) => std::os::windows::fs::FileExt::seek_read(file, bytes, offset),
-        }
+        priority.run(|| {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::FileExt::read_at(file, bytes, offset)
+            }
+            #[cfg(windows)]
+            match file {
+                File::Shared(reader) => reader.read_at(bytes, offset),
+                File::Lease(file) => std::os::windows::fs::FileExt::seek_read(file, bytes, offset),
+            }
+        })
     }
 
     fn write_at(
@@ -143,7 +145,14 @@ impl Worker {
     /// Uses the job's effective priority for every submission in the job.
     pub(super) fn run(&mut self, priority: Priority, job: Job) {
         self.priority = priority;
-        priority.run(|| job(self));
+        // Ring reads carry their own ioprio. Apply a thread hint only if a
+        // read actually takes the system fallback. Opens and publications
+        // can also call host code, so scope their priority to the whole job.
+        if matches!(job.operation, Some(crate::DeviceOperation::Read(_))) {
+            (job.run)(self);
+        } else {
+            priority.run(|| (job.run)(self));
+        }
     }
 
     /// Borrows the same handle for the entire job, including every barrier.

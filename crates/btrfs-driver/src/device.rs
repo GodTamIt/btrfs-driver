@@ -22,7 +22,10 @@ use self::backend::File::Lease;
 use self::backend::Worker;
 use crate::{DeviceOperation, Error, OpenOptions, Result, Volume, priority};
 
-type Job = Box<dyn FnOnce(&mut Worker) + Send>;
+struct Job {
+    operation: Option<DeviceOperation>,
+    run: Box<dyn FnOnce(&mut Worker) + Send>,
+}
 
 /// A stable, read-only view of one physical device, starting at byte zero.
 ///
@@ -187,7 +190,7 @@ impl FilePool {
         &self,
         f: impl FnOnce(&mut Worker) -> io::Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.run_with(f, |_| Error::Io).await
+        self.run_with(f, None).await
     }
 
     /// A closed worker channel has no OS error. Preserve the host error only
@@ -195,17 +198,24 @@ impl FilePool {
     async fn run_with<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Worker) -> io::Result<T> + Send + 'static,
-        failure: impl FnOnce(io::Error) -> Error,
+        operation: Option<DeviceOperation>,
     ) -> Result<T> {
         let (reply, result) = bounded(1);
         self.jobs
-            .send(Box::new(move |worker| {
-                if !reply.is_closed() {
-                    let _ = reply.try_send(f(worker));
-                }
-            }))
+            .send(Job {
+                operation,
+                run: Box::new(move |worker| {
+                    if !reply.is_closed() {
+                        let _ = reply.try_send(f(worker));
+                    }
+                }),
+            })
             .await?;
-        result.recv().await.map_err(|_| Error::Io)?.map_err(failure)
+        result
+            .recv()
+            .await
+            .map_err(|_| Error::Io)?
+            .map_err(|error| operation.map_or(Error::Io, |op| Error::device(op, error)))
     }
 }
 
@@ -355,7 +365,7 @@ impl ReadDevice for Image {
                         io.read(at, bytes)
                     })
                 },
-                |error| Error::device(DeviceOperation::Read(offset), error),
+                Some(DeviceOperation::Read(offset)),
             )
             .await
     }
@@ -416,7 +426,7 @@ impl ExclusiveDevice {
                     file.try_lock().map_err(io::Error::from)?;
                     Ok((file, metadata.len()))
                 },
-                |error| Error::device(DeviceOperation::Open(index), error),
+                Some(DeviceOperation::Open(index)),
             )
             .await?;
         Ok(Self::file(Image {
@@ -473,11 +483,8 @@ impl Volume {
             let shared = pool.clone();
             let op = DeviceOperation::Open(images.len());
             images.push(
-                pool.run_with(
-                    move |_| Image::open(&path, shared),
-                    |err| Error::device(op, err),
-                )
-                .await?,
+                pool.run_with(move |_| Image::open(&path, shared), Some(op))
+                    .await?,
             );
         }
         crate::ScrubReport::scan(&images).await
@@ -561,10 +568,7 @@ impl OpenOptions {
             let shared = pool.clone();
             let op = DeviceOperation::Open(devices.len());
             let image = pool
-                .run_with(
-                    move |_| Image::open(&path, shared),
-                    |err| Error::device(op, err),
-                )
+                .run_with(move |_| Image::open(&path, shared), Some(op))
                 .await?;
             devices.push(Box::new(image));
         }
