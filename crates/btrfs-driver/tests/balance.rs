@@ -1,0 +1,124 @@
+//! Offline data evacuation and interrupted chunk removal on disposable images.
+#![cfg(target_os = "linux")]
+
+use std::{fs::File, os::unix::fs::FileExt, path::Path, process::Command};
+
+use btrfs_diskformat::{SuperBlock, constants::SUPERBLOCK_ADDRS};
+use btrfs_driver::{OpenOptions, Transaction, Volume, WriteError};
+use zerocopy::TryFromBytes;
+
+fn header(disk: &File, index: usize) -> [u8; 4096] {
+    let mut bytes = [0; 4096];
+    disk.read_exact_at(&mut bytes, SUPERBLOCK_ADDRS[index])
+        .unwrap();
+    bytes
+}
+
+fn allocated(disk: &File) -> u64 {
+    SuperBlock::try_read_from_bytes(&header(disk, 0))
+        .unwrap()
+        .dev_item
+        .bytes_used
+        .get()
+}
+
+fn check(path: &Path) {
+    let out = Command::new("btrfs")
+        .args(["check", "--readonly", "--check-data-csum"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[tokio::test]
+async fn evacuate_shared_data_then_recover_a_stale_device_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.img");
+    let disk = File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&image)
+        .unwrap();
+    disk.set_len(512 << 20).unwrap();
+    assert!(
+        Command::new("mkfs.btrfs")
+            .args(["-q", "-m", "dup", "-d", "single"])
+            .arg(&image)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut tx = OpenOptions::new()
+        .staging_bytes(16 << 20)
+        .unwrap()
+        .open_transaction(&image)
+        .await
+        .unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"payload", 1, 1, 0o600).await.unwrap();
+    let mut data: Vec<_> = (0..10 << 20).map(|n| (n % 251) as u8).collect();
+    data[8 << 20..][..8].copy_from_slice(b"relocate");
+    tx.write(file, 0, &data).await.unwrap();
+    tx.commit().await.unwrap();
+    let full = header(&disk, 0);
+    assert_eq!(Transaction::balance_images([&image], 0).await.unwrap(), 0);
+    assert_eq!(
+        Transaction::balance_images([&image], 100).await,
+        Err(WriteError::NoSpace)
+    );
+    assert_eq!(header(&disk, 0), full);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(root, b"payload").unwrap();
+    tx.punch_hole(file, 4 << 20, 4 << 20).await.unwrap();
+    data[4 << 20..8 << 20].fill(0);
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let snapshot = tx.snapshot(5, root, b"saved", true).unwrap();
+    tx.commit().await.unwrap();
+    let before = allocated(&disk);
+    let stale = header(&disk, 1);
+    assert_eq!(
+        OpenOptions::new()
+            .staging_bytes(1 << 20)
+            .unwrap()
+            .balance_images([&image], 25)
+            .await,
+        Err(WriteError::NoSpace)
+    );
+    assert_eq!(header(&disk, 1), stale);
+    let mut prefix = [0; 8];
+    let old_at = (0..disk.metadata().unwrap().len())
+        .step_by(4096)
+        .find(|&at| {
+            disk.read_exact_at(&mut prefix, at).unwrap();
+            &prefix == b"relocate"
+        })
+        .unwrap();
+    let released = Transaction::balance_images([&image], 25).await.unwrap();
+    assert_eq!(released, 32 << 20);
+    assert_eq!(before - allocated(&disk), released);
+    check(&image);
+    disk.write_all_at(&stale, SUPERBLOCK_ADDRS[1]).unwrap();
+    assert!(Transaction::open_image(&image).await.is_err());
+    // The new filesystem is self-consistent even with the predecessor's
+    // data damaged. It no longer proves that the move preserved the bytes.
+    disk.write_all_at(b"X", old_at).unwrap();
+    assert!(Transaction::repair_images([&image]).await.is_err());
+    assert_eq!(header(&disk, 1), stale);
+    disk.write_all_at(&prefix, old_at).unwrap();
+    Transaction::repair_images([&image]).await.unwrap();
+    for tree in [5, snapshot] {
+        let view = OpenOptions::new()
+            .subvolume(tree)
+            .open_image(&image)
+            .await
+            .unwrap();
+        let file = view.lookup(view.root(), b"payload").await.unwrap();
+        assert_eq!(view.read_bytes(file, 0, data.len()).await.unwrap(), data);
+    }
+    assert_eq!(Transaction::balance_images([&image], 100).await.unwrap(), 0);
+    assert!(Volume::scrub_paths([&image]).await.unwrap().is_clean());
+    check(&image);
+}

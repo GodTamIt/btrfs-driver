@@ -14,7 +14,7 @@ use btrfs_diskformat::{
         LAST_FREE_OBJECTID, ROOT_TREE_OBJECTID, UUID_TREE_OBJECTID,
     },
 };
-pub(crate) use global::GlobalRoots;
+pub(crate) use global::{ChunkChange, GlobalRoots};
 use moka::future::Cache;
 use zerocopy::{FromBytes, TryFromBytes};
 
@@ -566,11 +566,11 @@ impl Store {
 
     /// Builds an isolated publication map from prospective chunk records.
     /// The live reader keeps its original mappings and allocation counters.
-    pub(crate) fn expanded<'a>(
+    pub(crate) fn remapped<'a>(
         &self,
         sb: &SuperBlock,
         usage: &BTreeMap<DeviceId, u64>,
-        template: Logical,
+        change: ChunkChange,
         records: impl Iterator<Item = (Key, &'a [u8])>,
     ) -> Result<Self> {
         self.writable_identity()?;
@@ -596,7 +596,7 @@ impl Store {
             global: self
                 .global
                 .as_ref()
-                .map(|global| global.expanded(&storage, template))
+                .map(|global| global.remapped(&storage, change))
                 .transpose()?,
             storage,
             codecs: self.codecs.clone(),

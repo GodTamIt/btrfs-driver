@@ -26,7 +26,9 @@ pub(super) struct Index {
     pub(super) chunks: Records,
     pub(super) devices: Records,
     pub(super) blocks: Vec<Order>,
-    pub(super) expanded: Option<Box<Store>>,
+    pub(super) replacement: Option<Box<Store>>,
+    /// Whole checksummed allocations moving out of a retiring data group.
+    pub(super) relocation: Option<Vec<(Logical, bytes::Bytes)>>,
 }
 
 impl Index {
@@ -40,7 +42,11 @@ impl Index {
     ) -> Result<(Logical, u64)> {
         // Every new placement starts at the updated member tails. No reader
         // can see this intermediate map and any failure discards the plan.
-        let previous = self.expanded.take();
+        if self.relocation.is_some() {
+            // Do not reuse any of the retiring stripes before publication.
+            return Err(WriteError::NoSpace);
+        }
+        let previous = self.replacement.take();
         let store = previous.as_deref().unwrap_or(store);
         let placement = store
             .storage
@@ -110,28 +116,41 @@ impl Index {
             item.bytes_used = used.into();
             usage.insert(id, used);
         }
-        let next = store.expanded(
+        let next = store.remapped(
             sb,
             &usage,
-            template,
+            crate::tree::ChunkChange::Append(template),
             self.chunks
                 .iter()
                 .map(|(&order, bytes)| (key(order), bytes.as_slice())),
         )?;
         verify_devices(&next, &self.devices)?;
-        self.expanded = Some(Box::new(next));
+        self.replacement = Some(Box::new(next));
         Ok((Logical(start), len))
     }
 
     /// The newest mapping identifies the group class, not the permitted
     /// placement. Recompute all addresses and usage from the old generation.
-    pub(super) fn verify_append(
+    pub(super) fn verify_change(
         &mut self,
         store: &Store,
         sb: &SuperBlock,
         new: &Index,
-    ) -> Result<()> {
+    ) -> Result<Option<(Logical, u64)>> {
         use std::ops::Bound::{Excluded, Unbounded};
+        if new.chunks.len() < self.chunks.len() {
+            let start = self
+                .chunks
+                .keys()
+                .find(|key| !new.chunks.contains_key(key))
+                .ok_or(Error::Corrupt)?
+                .2;
+            let len = self.release_group(store, sb, Logical(start))?;
+            if self.chunks != new.chunks || self.devices != new.devices {
+                return Err(Error::Corrupt.into());
+            }
+            return Ok(Some((Logical(start), len)));
+        }
         let (&last, _) = self.chunks.last_key_value().ok_or(Error::Corrupt)?;
         let mut metadata = false;
         for (&(owner, kind, offset), bytes) in new.chunks.range((Excluded(last), Unbounded)) {
@@ -154,10 +173,10 @@ impl Index {
                 return Err(Error::Corrupt.into());
             }
         }
-        if self.expanded.is_none() || self.chunks != new.chunks || self.devices != new.devices {
+        if self.replacement.is_none() || self.chunks != new.chunks || self.devices != new.devices {
             return Err(Error::Corrupt.into());
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn grow(
@@ -169,7 +188,7 @@ impl Index {
     ) -> Result<()> {
         let sb = SuperBlock::try_read_from_bytes(primary).map_err(|_| Error::Corrupt)?;
         let (start, len) = self.append(store, &sb, class)?;
-        let next = self.expanded.as_deref().ok_or(Error::Corrupt)?;
+        let next = self.replacement.as_deref().ok_or(Error::Corrupt)?;
         // Preserve the reservation cursors of earlier writes in this plan.
         let free = Records::from([((start.0, KeyType::FreeSpaceExtent as u8, len), Vec::new())]);
         allocation.initialize(&next.storage, &free)
@@ -180,7 +199,7 @@ impl Catalog {
     /// The committed store is still in use by concurrent readers. Only the
     /// publication plan can address the prospective stripes.
     pub(super) fn placement<'a>(&'a self, original: &'a Store) -> &'a Store {
-        self.physical.expanded.as_deref().unwrap_or(original)
+        self.physical.replacement.as_deref().unwrap_or(original)
     }
 }
 

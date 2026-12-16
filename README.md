@@ -45,10 +45,10 @@ operations into device queues and shared metadata reads. Linux uses
 positional I/O fallback. See [asynchronous I/O](docs/ARCHITECTURE.md#asynchronous-io)
 for concurrency, buffer ownership, and cancellation.
 
-Use [btrfs-admin](docs/ADMIN.md) on Linux, Windows or macOS to manage
-subvolumes and snapshots, restore a file by reflink, deduplicate files,
-discard verified free space or finish a verified interrupted superblock
-publication on unmounted image copies. No native mount runtime is required.
+Use [btrfs-admin](docs/ADMIN.md) on Linux, Windows or macOS to inspect,
+scrub, balance or repair unmounted image copies. It can also manage
+snapshots, restore a file by reflink and deduplicate files. No mount runtime
+is required.
 
 ## Native mounts
 
@@ -139,9 +139,9 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
 | Quotas                         | 🟡     | [Enable and enforce full or simple quotas](docs/TRANSACTIONS.md#quota-groups). Manage parent groups and limits. No repair of inconsistent counters. |
 | Replication                    | 🟡     | [Full and incremental v1/v2 streams](docs/REPLICATION.md), including v2 encoded writes, preallocation and selected inode flags. Bounded receive; no encryption.                                                                                      |
-| Maintenance                    | 🟡     | [Metadata and allocation checks, scrub and offline repair](docs/ADMIN.md), labels and [bounded defrag](docs/TRANSACTIONS.md#file-defragmentation). No balance, relocation or resize. |
+| Maintenance                    | 🟡     | [Checks, scrub, offline repair](docs/ADMIN.md), [data balance](docs/ADMIN.md#balance-data-groups), labels and [file defrag](docs/TRANSACTIONS.md#file-defragmentation). No metadata balance, profile conversion or resize. |
 | Discard and TRIM               | 🟡     | [Sparse images, device TRIM and continuous discard](docs/ADMIN.md#device-trim-and-continuous-discard) on FUSE and WinFsp. Offline image discard on all hosts. No FSKit resource discard. |
-| Extent tree v2                 | 🟡     | [Reads, edits, chunk growth and recovery](docs/BRINGUP.md#extent-tree-v2) across global roots. Verified with experimental tools, not a native kernel mount. |
+| Extent tree v2                 | 🟡     | [Reads, edits, chunk growth, data balance and recovery](docs/BRINGUP.md#extent-tree-v2) across global roots. Verified with experimental tools, not a native kernel mount. |
 | Zoned storage                  | 🟡     | [Read-only emulated zoned images](docs/BRINGUP.md#emulated-zoned-images) with fixed superblocks and 256 MiB zones. No native sequential allocation or zone reset. |
 | Additional storage formats     | 🟡     | Mixed data/metadata groups with equal node and sector sizes. No seed/sprout or RAID stripe tree.                         |
 

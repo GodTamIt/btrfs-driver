@@ -29,6 +29,14 @@ impl GlobalRoots for SuperBlock {
     }
 }
 
+/// A change to the logical groups in an unpublished chunk map.
+pub(crate) enum ChunkChange {
+    /// Append a group with the selector of the stripe template.
+    Append(Logical),
+    /// Drop one group without changing any surviving selector.
+    Release(Logical, u64),
+}
+
 /// Adjacent groups can share a checksum item only with the same selector.
 #[derive(Clone)]
 struct Region {
@@ -147,15 +155,43 @@ impl Global {
         })
     }
 
-    /// Inherit the stripe template's selector. Recovery can reproduce this
-    /// choice from the predecessor without trusting the new group item.
-    pub(super) fn expanded(
+    /// Derive the new routing from the predecessor, not from unverified
+    /// block group items supplied by interrupted-publication recovery.
+    pub(super) fn remapped(
         &self,
         storage: &crate::storage::Storage,
-        template: Logical,
+        change: ChunkChange,
     ) -> Result<Box<Self>> {
-        let selector = self.region(template)?.1.selector;
         let mut next = Box::new(self.clone());
+        let template = match change {
+            ChunkChange::Append(template) => template,
+            ChunkChange::Release(start, len) => {
+                let (&first, region) = self.region(start)?;
+                let end = start.0.checked_add(len).ok_or(Error::Corrupt)?;
+                if end > region.end {
+                    return Err(Error::Corrupt);
+                }
+                next.regions.remove(&first);
+                if first != start {
+                    next.regions.insert(
+                        first,
+                        Region {
+                            end: start.0,
+                            ..*region
+                        },
+                    );
+                }
+                if end < region.end {
+                    next.regions.insert(Logical(end), region.clone());
+                }
+                // An idle sibling must keep its original root descriptor.
+                if !next.regions.values().any(|r| r.selector == region.selector) {
+                    return Err(Error::Unsupported);
+                }
+                return Ok(next);
+            }
+        };
+        let selector = self.region(template)?.1.selector;
         let (start, len, _) = storage.groups().last().ok_or(Error::Corrupt)?;
         let mut last = next.regions.last_entry().ok_or(Error::Corrupt)?;
         if last.get().end > start.0 {

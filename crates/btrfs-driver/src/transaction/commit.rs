@@ -276,6 +276,12 @@ impl Catalog {
             written,
             ..Plan::default()
         };
+        if let Some(relocation) = self.physical.relocation.as_mut() {
+            let destination = self.physical.replacement.as_deref().ok_or(Error::Corrupt)?;
+            for (addr, data) in relocation.drain(..) {
+                plan.add(destination, addr, AllocationType::DATA, data)?;
+            }
+        }
         let time = now()?;
         self.subvolumes.validate(&self.roots, &self.names)?;
         for branch in std::mem::take(&mut self.subvolumes.removed) {
@@ -402,7 +408,7 @@ impl Catalog {
         let space =
             self.roots
                 .contains_key(&(FREE_SPACE_TREE_OBJECTID, KeyType::RootItem as u8, 0));
-        let placement = self.physical.expanded.as_deref().unwrap_or(store);
+        let placement = self.physical.replacement.as_deref().unwrap_or(store);
         for (slot, records) in partition(placement, CSUM_TREE_OBJECTID, sums)? {
             let old = self
                 .original
@@ -437,7 +443,7 @@ impl Catalog {
             );
             Ok(())
         };
-        let layout = if self.physical.expanded.is_some() {
+        let layout = if self.physical.replacement.is_some() {
             None
         } else {
             prepare_roots(&mut trees)?;
@@ -461,7 +467,7 @@ impl Catalog {
             for key in std::mem::take(&mut self.physical.blocks) {
                 self.allocation.extents.remove(&key).ok_or(Error::Corrupt)?;
             }
-            let mut grow = self.physical.expanded.is_none();
+            let mut grow = self.physical.replacement.is_none();
             loop {
                 // A data append can itself require a larger metadata index.
                 // Re-solve from the original reservation cursors on every retry.
@@ -485,7 +491,7 @@ impl Catalog {
                 if let Some(layout) = Layout::solve(
                     &self.allocation,
                     &self.metadata_format,
-                    self.physical.expanded.as_deref().ok_or(Error::Corrupt)?,
+                    self.physical.replacement.as_deref().ok_or(Error::Corrupt)?,
                     generation,
                     &mut trees,
                     &self.original,
@@ -496,7 +502,7 @@ impl Catalog {
                 grow = true;
             }
         };
-        let store = self.physical.expanded.as_deref().unwrap_or(store);
+        let store = self.physical.replacement.as_deref().unwrap_or(store);
         let parity_space = &self.allocation.parity_space;
         let planned_roots = trees
             .remove(&Slot::primary(ROOT_TREE_OBJECTID))
@@ -773,15 +779,15 @@ impl History {
     }
 
     /// A prefix can straddle member primaries as well as secondary mirrors.
-    /// Recover a missing counter from the chunk tree only for a growth
+    /// Recover a missing counter from the chunk tree only for a mapping
     /// transition, and never override an observed counter for that generation.
     async fn reconcile(
         &self,
         members: crate::members::Members,
         sb: &SuperBlock,
-        grew: bool,
+        remapped: bool,
     ) -> Result<crate::members::Members> {
-        let members = if grew {
+        let members = if remapped {
             Store::recovery_members(members, sb).await?
         } else {
             members
@@ -863,11 +869,11 @@ impl super::Transaction {
             .map(SuperBlock::try_read_from_bytes)
             .transpose()
             .map_err(|_| Error::Corrupt)?;
-        let grew = old
+        let remapped = old
             .as_ref()
             .is_some_and(|old| old.chunk_root != sb.chunk_root);
         let members = Members::from_items(&sb, records)?;
-        let members = Box::pin(history.reconcile(members, &sb, grew)).await?;
+        let members = Box::pin(history.reconcile(members, &sb, remapped)).await?;
         let volume = OpenOptions::new()
             .assemble(members, sb, ReadMode::RequireAgreement, None)
             .await?;
@@ -877,7 +883,7 @@ impl super::Transaction {
             return Ok(generation);
         };
         let mut predicted = previous.clone();
-        if grew {
+        if remapped {
             super::growth::publish(
                 &mut predicted,
                 Logical(sb.chunk_root.get()),
@@ -910,7 +916,7 @@ impl super::Transaction {
             })
             .collect::<Result<Vec<_>>>()?;
         let old_members = Members::from_items(&old, old_records)?;
-        let old_members = Box::pin(history.reconcile(old_members, &old, grew)).await?;
+        let old_members = Box::pin(history.reconcile(old_members, &old, remapped)).await?;
         let old_volume = Box::pin(OpenOptions::new().assemble(
             old_members,
             old,
@@ -918,11 +924,6 @@ impl super::Transaction {
             None,
         ))
         .await?;
-        for (start, _, _) in old_volume.data.store.storage.groups() {
-            if old_volume.data.store.group_owner(start)? != store.group_owner(start)? {
-                return Err(Error::Corrupt.into());
-            }
-        }
         let mut prior = Box::pin(Catalog::load(
             previous,
             &old,
@@ -931,15 +932,25 @@ impl super::Transaction {
         ))
         .await?;
         super::global::verify_transition(store, &prior.roots, &catalog.roots)?;
-        if grew {
+        let predicted = if remapped {
+            if let Some((start, len)) =
+                prior
+                    .physical
+                    .verify_change(&old_volume.data.store, &old, &catalog.physical)?
+            {
+                Box::pin(prior.verify_relocation(&old_volume, start, len, &mut catalog)).await?;
+            }
             prior
                 .physical
-                .verify_append(&old_volume.data.store, &old, &catalog.physical)?;
-            let expanded = prior.physical.expanded.as_ref().ok_or(Error::Corrupt)?;
-            for (start, _, _) in store.storage.groups() {
-                if expanded.group_owner(start)? != store.group_owner(start)? {
-                    return Err(Error::Corrupt.into());
-                }
+                .replacement
+                .as_deref()
+                .ok_or(Error::Corrupt)?
+        } else {
+            &old_volume.data.store
+        };
+        for (start, _, _) in store.storage.groups() {
+            if predicted.group_owner(start)? != store.group_owner(start)? {
+                return Err(Error::Corrupt.into());
             }
         }
         drop(prior);

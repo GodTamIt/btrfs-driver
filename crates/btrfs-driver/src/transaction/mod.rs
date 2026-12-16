@@ -2,6 +2,7 @@
 
 mod allocation;
 mod attributes;
+mod balance;
 mod checksums;
 mod commit;
 mod directory;

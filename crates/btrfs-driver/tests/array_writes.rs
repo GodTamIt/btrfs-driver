@@ -140,6 +140,57 @@ async fn recovery_requires_the_public_uuid_even_when_metadata_identity_matches()
 }
 
 #[tokio::test]
+async fn reclaiming_an_empty_mirror_group_preserves_each_degraded_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = format(dir.path(), "raid1", 2);
+    let mut tx = Transaction::open_images(&paths).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"kept", 1, 1, 0o600).await.unwrap();
+    tx.write(file, 0, &[0x91; 65536]).await.unwrap();
+    let fill = tx.create_file(root, b"fill", 1, 1, 0o600).await.unwrap();
+    tx.preallocate(fill, 0, 80 << 20, false).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_images(&paths).await.unwrap();
+    tx.unlink(root, b"fill").unwrap();
+    tx.commit().await.unwrap();
+    let before = mirrors(&paths);
+    assert!(
+        Transaction::balance_images(paths.iter().rev(), 0)
+            .await
+            .unwrap()
+            > 0
+    );
+    // Stop after the first member's primary. The second member has only
+    // the old chunk counters, so repair must derive the new ones independently.
+    let after = mirrors(&paths);
+    for (index, path) in paths.iter().enumerate() {
+        let disk = File::options().read(true).write(true).open(path).unwrap();
+        for (copy, at) in SuperblockLocation::candidates(disk.metadata().unwrap().len()).enumerate()
+        {
+            if index != 0 || copy != 0 {
+                disk.write_all_at(&before[2 * index + copy], at.byte_offset())
+                    .unwrap();
+            }
+        }
+    }
+    Transaction::repair_images(&paths).await.unwrap();
+    assert_eq!(mirrors(&paths), after);
+    for path in &paths {
+        let view = OpenOptions::new()
+            .degraded()
+            .open_image(path)
+            .await
+            .unwrap();
+        let file = view.lookup(view.root(), b"kept").await.unwrap();
+        assert_eq!(
+            &view.read_bytes(file, 0, 65536).await.unwrap()[..],
+            &[0x91; 65536]
+        );
+    }
+    assert!(Volume::scrub_paths(&paths).await.unwrap().is_clean());
+}
+
+#[tokio::test]
 async fn mounted_labels_follow_publication_and_preserve_the_opening_view() {
     let dir = tempfile::tempdir().unwrap();
     let paths = format(dir.path(), "raid1", 2);

@@ -287,6 +287,13 @@ impl Allocation {
         self.data_gaps().map(|gap| gap.end - gap.start).sum()
     }
 
+    /// No placement in this transaction may use a retiring group's stripes.
+    pub(super) fn exclude_group(&mut self, group: Range<u64>) {
+        self.available
+            .retain(|(_, gap)| !group.contains(&gap.start));
+        self.parity_space.retain(|gap| !group.contains(&gap.start));
+    }
+
     /// A pending log owns blocks that the committed allocation trees still
     /// report as free. Remove them from the reservation pool before planning
     /// so an interrupted replay leaves the original log readable.

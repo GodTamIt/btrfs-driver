@@ -239,6 +239,21 @@ async fn writes_split_checksums_and_recompute_each_active_sibling() {
 }
 
 #[tokio::test]
+#[ignore = "requires experimental mkfs.btrfs and btrfs check"]
+async fn balancing_moves_data_and_checksums_to_the_destination_selector() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = format(dir.path(), 2);
+    routing::split(&image, None);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(tx.base().root(), b"payload").unwrap();
+    tx.punch_hole(file, 0, 4 << 20).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(Transaction::balance_images([&image], 40).await.unwrap() > 0);
+    check_payload(&image, 2).await;
+    check(&image);
+}
+
+#[tokio::test]
 #[ignore = "requires experimental mkfs.btrfs with --num-global-roots"]
 async fn global_root_offsets_are_not_snapshot_generations() {
     let dir = tempfile::tempdir().unwrap();

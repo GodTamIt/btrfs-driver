@@ -101,6 +101,14 @@ error identifies a position in the row's first logical data lane. Neither is a
 physical offset. A clean report goes to standard output. **Any reported damage,
 even if recoverable, sends the report to standard error and exits nonzero.**
 
+## Replay a pending log
+
+Use `btrfs-admin --write replay -- copy.img` for a [supported single-device
+log](TRANSACTIONS.md#tree-log-replay). Add `--root ID` before `--write` if
+the log belongs to another subvolume. A clean image needs no changes. If
+the log is unsupported, use Linux on a separate copy. Do not clear the
+pointer by hand: the log can hold the only copy of fsynced changes.
+
 ## Data and parity repair
 
 Make another private copy of **every** image. Inspect the scrub report before
@@ -155,6 +163,35 @@ Creation and snapshot commands print the new tree ID. Each successful subvolume
 change reports the resulting generation. Check `list` again before deletion:
 IDs can be reused. A snapshot shares storage with its source and is not an
 independent backup. See [subvolumes and snapshots](TRANSACTIONS.md#subvolumes-and-snapshots).
+
+## Balance data groups
+
+Use `--write balance PCT` to free one data block group without changing the
+profile. The argument is an inclusive percentage from 0 to 100:
+
+```sh
+target/debug/btrfs-admin --write balance 0 -- copy.img
+target/debug/btrfs-admin --write balance 10 -- copy-a.img copy-b.img
+```
+
+Zero selects only empty groups. The driver picks the least occupied eligible
+group and reports its logical capacity in bytes, or zero if none qualifies.
+Repeat for another group. The last data group stays in place. Balance releases
+device extents, not host disk space. The chunk allocator can reuse space at
+member tails but does not fill gaps between chunks.
+
+Live data must fit elsewhere in existing groups. The driver verifies and moves
+each stored allocation once, including compressed bytes and slices shared by
+snapshots. It updates the references, checksums and physical maps in one commit.
+A failure to place all data and metadata leaves the original maps intact.
+After an interrupted publication, mirror repair must reproduce the relocation
+from the original data and free space.
+
+The command stages up to 8 MiB of stored data. For larger groups set
+`OpenOptions::staging_bytes` and call `balance_images` in Rust. Mixed groups,
+different data profiles, quotas, unchecksummed data, incomplete checksum runs
+and retiring a selector's last group are unsupported. Balance does not move
+metadata or system groups, convert profiles or resize members.
 
 ## Discard free image space
 

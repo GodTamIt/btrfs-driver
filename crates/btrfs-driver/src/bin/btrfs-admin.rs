@@ -17,6 +17,7 @@ Commands:
   scrub                  Verify live metadata, checksummed data copies and parity
   --write discard        Deallocate free data ranges in sparse host images
   --write replay         Replay a supported fsync log on one image
+  --write balance PCT    Evacuate one data group at or below PCT percent usage
   --write repair-data    Repair verified data and parity sectors (8 MiB limit)
   --write repair-mirrors Finish verified interrupted superblock publication
   list                   List direct subvolume names and IDs read-only
@@ -51,6 +52,7 @@ enum Command<'a> {
     RepairData,
     RepairMirrors,
     Replay,
+    Balance(u8),
     Discard,
     Edit(Operation<'a>),
 }
@@ -455,6 +457,7 @@ fn run(args: &[OsString]) -> Result<String> {
         ["--write", "repair-data"] => Command::RepairData,
         ["--write", "discard"] => Command::Discard,
         ["--write", "replay"] if paths.len() == 1 => Command::Replay,
+        ["--write", "balance", usage] => Command::Balance(usage.parse()?),
         ["--write", "repair-mirrors"] => Command::RepairMirrors,
         args => Command::Edit(Operation::parse(args)?),
     };
@@ -496,6 +499,10 @@ fn run(args: &[OsString]) -> Result<String> {
             let tx = execute(async || top.replay_log().open_transaction(&paths[0]).await)?;
             tx.abort();
             Ok("no outstanding tree log\n".to_owned())
+        }
+        Command::Balance(usage) => {
+            let bytes = execute(async || Transaction::balance_images(paths, usage).await)?;
+            Ok(format!("logical data group bytes released {bytes}\n"))
         }
         Command::Discard => {
             let bytes = execute(async || Transaction::discard_images(paths).await)?;

@@ -151,9 +151,9 @@ impl Catalog {
             if copy.generation.get().checked_add(1) == Some(sb.generation.get())
                 && sb.chunk_root_generation == sb.generation
                 && copy.chunk_root != sb.chunk_root
-                && member.bytes_used < sb.dev_item.bytes_used
+                && member.bytes_used != sb.dev_item.bytes_used
             {
-                // Recovery reconstructs and compares the exact growth plan.
+                // Recovery reconstructs the exact append or removal.
                 member.bytes_used = sb.dev_item.bytes_used;
             }
             if copy.bytenr.get() != location.byte_offset()
@@ -398,7 +398,8 @@ impl Catalog {
             chunks,
             devices,
             blocks: physical_blocks,
-            expanded: None,
+            replacement: None,
+            relocation: None,
         };
         if trees.contains_key(&BLOCK_GROUP_TREE_OBJECTID)
             || trees.contains_key(&FREE_SPACE_TREE_OBJECTID)
