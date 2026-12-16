@@ -32,11 +32,12 @@ use windows::{
             PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
         },
         Storage::FileSystem::{
-            CreateDirectoryW, DELETE, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN,
-            FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH,
-            FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, FileBasicInfo, FileDispositionInfo,
-            GetFileInformationByHandleEx, SetFileInformationByHandle,
+            CREATE_ALWAYS, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_ARCHIVE,
+            FILE_ATTRIBUTE_HIDDEN, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING,
+            FILE_FLAG_WRITE_THROUGH, FILE_SHARE_MODE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+            FILE_WRITE_EA, FileBasicInfo, FileDispositionInfo, GetFileInformationByHandleEx,
+            SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -351,15 +352,24 @@ fn namespace(root: &Path) -> Result<()> {
     fs::create_dir(&saved)?;
     let old = staging.join("final");
     fs::File::create_new(&old)?.write_all(b"original")?;
-    assert!(
-        fs::File::options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .attributes(FILE_ATTRIBUTE_HIDDEN.0)
-            .open(&old)
-            .is_err()
-    );
+    // std simulates create + truncate with OPEN_ALWAYS followed by a size
+    // change. Only CREATE_ALWAYS submits the attributes with the overwrite.
+    // SAFETY: The UTF-16 path lives through the call and any unexpected
+    // successful handle is owned by the result.
+    #[allow(unsafe_code)]
+    let overwrite = unsafe {
+        CreateFileW(
+            &HSTRING::from(old.as_os_str()),
+            FILE_WRITE_DATA.0,
+            FILE_SHARE_MODE(0),
+            None,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_HIDDEN,
+            None,
+        )
+        .map(|handle| Owned::new(handle))
+    };
+    assert!(overwrite.is_err());
     assert_eq!(fs::read(&old)?, b"original");
     assert!(fs::remove_dir(&staging).is_err());
     let temp = saved.join("temp");
