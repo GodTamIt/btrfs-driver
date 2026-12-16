@@ -11,6 +11,8 @@ fi
 qemu=$(command -v qemu-system-x86_64) || { printf 'Missing QEMU; see docs/ARRAY_FIXTURES.md\n' >&2; exit 1; }
 busybox=$(command -v busybox) || { printf 'Missing BusyBox; see docs/ARRAY_FIXTURES.md\n' >&2; exit 1; }
 export LC_ALL=C
+# Resolve the toolchain before switching to the host module utilities.
+strip_debug=$(command -v strip || true)
 drivers=(virtio_pci virtio_blk btrfs)
 if [[ -n ${BTRFS_GUEST_LINUX:-} ]]; then
     kernel=$BTRFS_GUEST_LINUX/bzImage
@@ -90,6 +92,12 @@ fi
 if [[ -n $reader ]]; then
     install -m755 "$reader" "$root/bin/btrfs-conformance"
     tools+=(btrfs-conformance)
+fi
+if [[ -n $reader && -n $fuse ]]; then
+    # Two debug builds can exhaust the guest's initramfs while unpacking
+    # and truncate later kernel modules. Strip only the private copies.
+    [[ -n $strip_debug ]] || { printf 'Missing strip; run in nix develop path:./nix\n' >&2; exit 1; }
+    "$strip_debug" --strip-debug "$root/bin/btrfs-conformance" "$root/bin/btrfs-fuse"
 fi
 for cmd in "${tools[@]}"; do
     ldd "$root/bin/$cmd" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^\//) print $i}'
