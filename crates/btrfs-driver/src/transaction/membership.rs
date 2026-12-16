@@ -19,9 +19,11 @@ impl ExclusiveDevice {
             return Err(WriteError::InvalidInput);
         }
         for offset in (0..size).step_by(1 << 20) {
-            let bytes = self
-                .read_bytes_at(offset, (size - offset).min(1 << 20) as usize)
-                .await?;
+            let len = (size - offset).min(1 << 20) as usize;
+            let bytes = self.read_bytes_at(offset, len).await?;
+            if bytes.len() != len {
+                return Err(WriteError::Io);
+            }
             if bytes.iter().any(|&byte| byte != 0) {
                 return Err(WriteError::Exists);
             }

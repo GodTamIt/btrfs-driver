@@ -133,6 +133,9 @@ struct Writer {
     pending: AtomicBool,
     discard_error: std::sync::OnceLock<WriteError>,
     transaction: RwLock<Option<Box<Transaction>>>,
+    // The old published volume pins every lease except an incoming member.
+    // Keep that lease too if publication is interrupted before handoff.
+    joining: std::sync::Mutex<Option<ExclusiveDevice>>,
     open: Arc<OpenFiles>,
     /// Order opens against removal and replacement, not data publication.
     /// Acquire before the transaction lock or a generation lease.
@@ -358,6 +361,7 @@ impl Mount {
                 open: tx.handle_history().open.clone(),
                 removal: RwLock::new(()),
                 transaction: RwLock::new(Some(Box::new(tx))),
+                joining: Default::default(),
             }),
         ))
     }
@@ -1903,6 +1907,14 @@ impl Mount {
         let history = std::mem::take(tx.handle_history());
         let previous = tx.mounted_view();
         let mut leases = tx.leases();
+        let adding = leases.len() > previous.device_count();
+        let joining = || writer.joining.lock().unwrap_or_else(|e| e.into_inner());
+        if adding {
+            *joining() = leases
+                .iter()
+                .find(|(id, _)| !previous.data.store.storage.members.attached(**id))
+                .map(|(_, device)| device.clone());
+        }
         let mut publication = Publication {
             fenced: &self.fenced,
             installed: false,
@@ -1941,6 +1953,9 @@ impl Mount {
         *state = Some(Box::new(next));
         writer.pending.store(false, Ordering::Release);
         publication.installed = true;
+        if adding {
+            joining().take();
+        }
         drop(current);
         if let (Ok(_), Some(old), Some(tx)) = (result, baseline, state.as_ref())
             && let Err(error) = tx.trim(&old).await
