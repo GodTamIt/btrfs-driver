@@ -41,7 +41,7 @@ impl Link {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Directory {
     pub(super) parent: u64,
     pub(super) entries: BTreeMap<Vec<u8>, Link>,
@@ -270,6 +270,54 @@ impl Names {
             return Err(Error::Corrupt.into());
         }
         Ok(names)
+    }
+
+    /// A snapshot has no open descriptions from the source. Nested roots
+    /// become stubs without changing either directory index or inode charge.
+    pub(super) fn fork(&self, owner: u64) -> Result<Self> {
+        let mut copy = Self {
+            owner,
+            extrefs: self.extrefs,
+            directories: self.directories.clone(),
+            handles: BTreeMap::new(),
+            history: super::HandleHistory::default(),
+            count: self.count,
+            buckets: self.buckets.clone(),
+            removed: BTreeSet::new(),
+            orphans: BTreeSet::new(),
+        };
+        for &number in self.handles.values() {
+            if self.removed.contains(&number) || self.orphans.contains(&number) {
+                continue;
+            }
+            if copy.handles.insert(copy.id(number), number).is_some() {
+                return Err(WriteError::Unsupported);
+            }
+            copy.history.last = copy.history.last.max(number);
+        }
+        for link in copy
+            .directories
+            .values_mut()
+            .flat_map(|d| d.entries.values_mut())
+        {
+            if link.root_offset.is_some() {
+                link.stub = true;
+            }
+        }
+        Ok(copy)
+    }
+
+    /// Serialized snapshot charge without packing a second copy of the indexes.
+    pub(super) fn fork_bytes(&self) -> usize {
+        let indices = self
+            .directories
+            .values()
+            .flat_map(|dir| dir.entries.keys())
+            .map(|name| size_of::<DirItem>() + name.len())
+            .sum::<usize>();
+        indices
+            + self.buckets.values().sum::<usize>()
+            + (self.count + self.buckets.len()) * size_of::<btrfs_diskformat::Item>()
     }
 
     /// Pack the name indexes alongside the staged inode and extent records.

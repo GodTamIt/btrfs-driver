@@ -20,10 +20,13 @@ use crate::{
     tree::{Child, Inventory, Order, OriginalLeaf, Store, Tree, TreeBlock},
 };
 
+/// Budget for one index or the aggregate filesystem trees in a generation.
+pub(super) const TREE_BYTES: usize = 64 << 20;
+
 /// The same packed-byte budget bounds each walk, all filesystem trees
 /// together and their planned replacements, regardless of node size.
 pub(super) fn block_limit(node: usize) -> usize {
-    (64 << 20) / node
+    TREE_BYTES / node
 }
 
 /// Small items can consume more memory in the editor's indexes than on disk.

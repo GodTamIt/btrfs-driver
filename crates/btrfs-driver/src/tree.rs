@@ -25,6 +25,9 @@ use crate::{
     storage::{ChunkMap, Logical, ReadMode, Storage},
 };
 
+/// Bound live source ancestry, not unrelated subvolumes or sibling snapshots.
+pub(crate) const MAX_ANCESTORS: usize = 256;
+
 /// The comparison order of a Btrfs key, independent of its byte encoding.
 pub(crate) type Order = (u64, u8, u64);
 
@@ -1020,7 +1023,7 @@ impl Tree {
                 {
                     return Err(Error::Corrupt);
                 }
-                if ancestors.len() >= 256 {
+                if ancestors.len() >= MAX_ANCESTORS {
                     return Err(Error::Unsupported);
                 }
                 let fork = current.otransid.get();

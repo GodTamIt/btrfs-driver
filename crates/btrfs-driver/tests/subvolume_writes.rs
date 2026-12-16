@@ -130,6 +130,72 @@ async fn frozen_roots_supply_whole_files_ranges_and_dedup_without_inode_aliasing
 }
 
 #[tokio::test]
+async fn snapshot_depth_does_not_limit_sibling_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let source = tx.create_subvolume(root, b"source", 1, 2, 0o700).unwrap();
+    for n in 0..300 {
+        tx.snapshot(source, root, format!("backup-{n}").as_bytes(), true)
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(tx.base().subvolumes().await.unwrap().len(), 302);
+    let mut last = source;
+    for n in 0..256 {
+        last = tx
+            .snapshot(last, root, format!("chain-{n}").as_bytes(), true)
+            .unwrap();
+    }
+    assert_eq!(
+        tx.snapshot(last, root, b"too-deep", true),
+        Err(WriteError::NoSpace)
+    );
+    assert!(tx.lookup(root, b"too-deep").is_err());
+    tx.abort();
+}
+
+#[tokio::test]
+async fn a_fork_omits_retired_inodes_but_keeps_surviving_links_and_binary_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let keep = tx
+        .create_file(root, b"original", 1, 2, 0o600)
+        .await
+        .unwrap();
+    tx.write(keep, 0, &[0x49; 8192]).await.unwrap();
+    tx.hard_link(keep, root, b"alias-\xff").unwrap();
+    let remove = tx.create_file(root, b"gone", 1, 2, 0o600).await.unwrap();
+    tx.write(remove, 0, &[0x51; 4096]).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.unlink(root, b"gone").unwrap();
+    tx.unlink(root, b"original").unwrap();
+    let snapshot = tx.snapshot(5, root, b"saved", true).unwrap();
+    tx.unlink(root, b"alias-\xff").unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let view = OpenOptions::new()
+        .subvolume(snapshot)
+        .open_image(&image)
+        .await
+        .unwrap();
+    let entries = view.entries(root).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, b"alias-\xff");
+    assert_eq!(view.metadata(entries[0].id).await.unwrap().nlink, 1);
+    assert_eq!(
+        &view.read_bytes(entries[0].id, 0, 8192).await.unwrap()[..],
+        &[0x49; 8192]
+    );
+}
+
+#[tokio::test]
 async fn editing_one_branch_preserves_unrelated_root_index_leaves() {
     let dir = tempfile::tempdir().unwrap();
     let image = fresh(dir.path());

@@ -95,7 +95,8 @@ to take the first reference as part of creation. An unlinked file reports
 zero links. Final release
 retires its inode and data references. If the process exits first, the
 next writable open does not issue a handle for the orphan. The next mutation
-in that tree reclaims it. A snapshot cannot capture a pending orphan.
+in that tree reclaims it. A snapshot omits the orphan without interrupting
+open handles in the source.
 
 Pair `Mount::retain_directory` with `release_directory` to block removal and
 replacement while a directory is open. Moving the directory remains possible.
@@ -195,9 +196,13 @@ another tree's flag, never that of the selected tree or the top level.
 Snapshots copy metadata, including inline data, and add direct references
 to written extents and unwritten reservations. A later overwrite leaves
 the original bytes and holes available to other roots. Nested roots become
-empty stubs. Commit pending file data and removals before snapshotting the
-selected tree. New trees have a separate 8 MiB staging
-budget for serialized items and require fewer than 256 existing roots.
+empty stubs. A snapshot uses the staged namespace, excluding removed and
+open-unlinked inodes. Commit pending data writes to linked files first.
+`Mount::snapshot` publishes the driver's pending batch before taking the
+snapshot. New trees share a 64 MiB staging budget for serialized items. The
+aggregate packed filesystem-tree limit still applies to the final generation.
+The 256-ancestor limit applies to the live source chain, not the number of
+sibling snapshots.
 
 When Linux snapshots share internal nodes or leaves, the first mutation
 repacks the affected trees into private metadata blocks. Before writing,

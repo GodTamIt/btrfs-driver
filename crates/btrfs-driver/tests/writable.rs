@@ -302,6 +302,13 @@ async fn last_close_reaps_an_orphan_without_retargeting_a_recreated_name() {
         [0x54; 2]
     );
     assert_eq!(mount.metadata(new).await.unwrap().size, 0);
+    mount.snapshot(5, root, b"archive", true).await.unwrap();
+    let saved = mount.lookup(root, b"archive").await.unwrap();
+    let entries = mount.entries(saved).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, b"log");
+    assert_eq!(mount.metadata(entries[0].id).await.unwrap().size, 0);
+    assert_eq!(mount.read_bytes(file, 0, 2).await.unwrap()[..], [0x54; 2]);
     mount.release_file(file).await.unwrap();
     assert_eq!(mount.metadata(file).await, Err(Error::NotFound));
     assert_eq!(mount.available_data_bytes(), free);

@@ -53,6 +53,24 @@ impl Subvolumes {
             .map_err(|_| Error::Corrupt.into())
     }
 
+    /// A sibling does not add to the ancestry walk. Count only the source
+    /// and its live ancestors, stopping at a deleted source as the reader does.
+    fn check_fork(&self, roots: &Records, mut item: RootItem) -> Result<()> {
+        let mut depth = 1;
+        while item.parent_uuid != [0; 16] {
+            let Some(id) = self.uuids.get(&uuid_key(item.parent_uuid)) else {
+                break;
+            };
+            if depth >= crate::tree::MAX_ANCESTORS {
+                return Err(WriteError::NoSpace);
+            }
+            let id = u64::from_le_bytes(id.as_slice().try_into().map_err(|_| Error::Corrupt)?);
+            item = self.item(roots, id)?;
+            depth += 1;
+        }
+        Ok(())
+    }
+
     /// Check the forward and backward reference for every reachable root,
     /// including those outside the selected tree. A snapshot stub has neither.
     pub(super) fn validate(&self, roots: &Records, selected: &Names) -> Result<()> {
@@ -218,8 +236,9 @@ impl Transaction {
     /// ```
     ///
     /// # Errors
-    /// Rejects pending data edits or removals on the source,
-    /// unsupported backreferences and exhausted snapshot metadata space.
+    /// Rejects pending data edits to linked files in the source, unsupported
+    /// references and exhausted metadata or ancestry budgets. Removed and
+    /// open-unlinked files are not part of the snapshot.
     pub fn snapshot(
         &mut self,
         source: u64,
@@ -268,27 +287,42 @@ impl Transaction {
 
     /// Prepare all data reference changes privately so the last failing
     /// reference cannot leak earlier increments into a later commit.
-    fn snapshot_records(&self, source: u64, new: u64) -> Result<(Records, Records)> {
+    fn snapshot_records(&self, source: u64, new: u64) -> Result<(Branch, Records, usize)> {
         let catalog = &self.catalog;
-        let (mut files, names) = if source == catalog.names.owner {
-            if !self.edits.is_empty() || !catalog.names.removed.is_empty() {
+        let (records, names) = if source == catalog.names.owner {
+            if self
+                .edits
+                .keys()
+                .any(|id| !catalog.names.orphans.contains(id))
+            {
                 return Err(WriteError::Unsupported);
             }
-            (catalog.files.clone(), &catalog.names)
+            (&catalog.files, &catalog.names)
         } else {
             let branch = catalog
                 .subvolumes
                 .others
                 .get(&source)
                 .ok_or(Error::NotFound)?;
-            (branch.files.clone(), &branch.names)
+            (&branch.files, &branch.names)
         };
-        if !names.orphans.is_empty() {
-            return Err(WriteError::Unsupported);
+        let visible = || {
+            records.iter().filter(|((inode, _, _), _)| {
+                !names.removed.contains(inode) && !names.orphans.contains(inode)
+            })
+        };
+        let staged = catalog.subvolumes.staged_bytes
+            + names.fork_bytes()
+            + visible()
+                .map(|(_, bytes)| bytes.len() + size_of::<Item>())
+                .sum::<usize>();
+        if staged > super::trees::TREE_BYTES {
+            return Err(WriteError::NoSpace);
         }
-        names.encode(&mut files)?;
         let mut changes = Allocation::default();
-        for (&(inode, kind, offset), bytes) in &files {
+        let mut files = Records::new();
+        for (&key @ (inode, kind, offset), bytes) in visible() {
+            files.insert(key, bytes.clone());
             if kind != KeyType::ExtentData as u8 {
                 continue;
             }
@@ -307,7 +341,12 @@ impl Transaction {
                 )?;
             }
         }
-        Ok((files, changes.extents))
+        let branch = Branch {
+            names: names.fork(new)?,
+            files,
+            blocks: Vec::new(),
+        };
+        Ok((branch, changes.extents, staged))
     }
 
     fn add_root(&mut self, parent: InodeId, name: &[u8], origin: Origin) -> Result<u64> {
@@ -347,43 +386,47 @@ impl Transaction {
             return Err(WriteError::Exists);
         }
         let mut source_update = None;
-        let (mut files, refs, offset, location) = match origin {
-            Origin::Empty { uid, gid, mode } => (
-                self.empty_root(parent, uid, gid, mode, time)?,
-                Records::new(),
-                0,
-                0,
-            ),
+        let (branch, refs, staged, offset, location) = match origin {
+            Origin::Empty { uid, gid, mode } => {
+                let mut files = self.empty_root(parent, uid, gid, mode, time)?;
+                let staged = catalog.subvolumes.staged_bytes
+                    + files
+                        .values()
+                        .map(|bytes| bytes.len() + size_of::<Item>())
+                        .sum::<usize>();
+                if staged > super::trees::TREE_BYTES {
+                    return Err(WriteError::NoSpace);
+                }
+                let names = Names::load(
+                    id,
+                    &mut files,
+                    generation,
+                    &catalog.roots,
+                    catalog.names.extrefs,
+                )?;
+                (
+                    Branch {
+                        files,
+                        names,
+                        blocks: Vec::new(),
+                    },
+                    Records::new(),
+                    staged,
+                    0,
+                    0,
+                )
+            }
             Origin::Snapshot { source, read_only } => {
                 let mut original = catalog.subvolumes.item(&catalog.roots, source)?;
-                let (files, refs) = self.snapshot_records(source, id)?;
+                catalog.subvolumes.check_fork(&catalog.roots, original)?;
+                let (branch, refs, staged) = self.snapshot_records(source, id)?;
                 item.flags = u64::from(read_only).into();
                 item.parent_uuid = original.uuid;
                 item.last_snapshot = generation.into();
                 original.last_snapshot = generation.into();
                 source_update = Some((catalog.subvolumes.keys[&source], original));
-                (files, refs, generation, u64::MAX)
+                (branch, refs, staged, generation, u64::MAX)
             }
-        };
-        let staged = catalog.subvolumes.staged_bytes
-            + files
-                .values()
-                .map(|bytes| bytes.len() + size_of::<Item>())
-                .sum::<usize>();
-        if staged > super::LIMIT || catalog.subvolumes.keys.len() >= 256 {
-            return Err(WriteError::NoSpace);
-        }
-        let names = Names::load(
-            id,
-            &mut files,
-            generation,
-            &catalog.roots,
-            catalog.names.extrefs,
-        )?;
-        let branch = Branch {
-            files,
-            names,
-            blocks: Vec::new(),
         };
         let key = (id, KeyType::RootItem as u8, offset);
         let catalog = &mut self.catalog;

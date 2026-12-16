@@ -181,7 +181,10 @@ item. If a source has been deleted, a shared child needs an allocation
 record with the right generation and level, plus an inline or keyed reference
 to the snapshot or parent block. The proof accepts both skinny metadata and
 ordinary tree-block extent items. Unverifiable sharing fails the read. The
-reader accepts at most 256 live ancestors.
+reader accepts at most 256 live ancestors. Independent siblings do not
+consume that depth. New snapshots copy the verified name graph directly,
+rekey handles for the new tree and convert nested roots to stubs. Only
+linked inodes contribute file records or new allocation references.
 
 Snapshotting a directory does not recursively snapshot its nested subvolumes.
 A copied subvolume entry without either root reference exposes an empty
