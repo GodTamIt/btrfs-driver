@@ -152,7 +152,7 @@ impl Allocation {
                         (cursor, KeyType::FreeSpaceExtent as u8, address - cursor),
                         Vec::new(),
                     );
-                    gaps += 1;
+                    gaps = gaps.checked_add(1).ok_or(WriteError::NoSpace)?;
                 }
                 cursor = address + size;
                 used += size;
@@ -163,7 +163,7 @@ impl Allocation {
                     (cursor, KeyType::FreeSpaceExtent as u8, end - cursor),
                     Vec::new(),
                 );
-                gaps += 1;
+                gaps = gaps.checked_add(1).ok_or(WriteError::NoSpace)?;
             }
             let group = BlockGroupItem {
                 used: used.into(),
@@ -236,7 +236,7 @@ impl Allocation {
     }
 
     /// Project only the verified reservation pool, never bitmap bits in
-    /// isolation. Keep this bounded even for highly fragmented striped data.
+    /// isolation.
     fn discard_plan(&self, storage: &Storage) -> Result<Vec<(crate::storage::Physical, u64)>> {
         let mut ranges = Vec::new();
         for (class, gap) in &self.available {
@@ -245,9 +245,6 @@ impl Allocation {
             }
             storage.free_stripes(gap.clone(), |at, len| {
                 if !at.offset.is_multiple_of(4096) || !len.is_multiple_of(4096) {
-                    return Err(Error::Unsupported);
-                }
-                if ranges.len() >= super::trees::MAX_ITEMS {
                     return Err(Error::Unsupported);
                 }
                 ranges.try_reserve(1).map_err(|_| Error::Unsupported)?;

@@ -492,7 +492,7 @@ struct Options {
     ignore_log: bool,
     buffered: bool,
     degraded: bool,
-    staging_mib: u8,
+    staging_mib: u64,
 }
 
 impl Options {
@@ -501,11 +501,11 @@ impl Options {
             return Err(Status::InvalidOption);
         }
         if self.staging_mib != 0 {
-            if !writable {
+            if !writable || self.staging_mib > (usize::MAX >> 20) as u64 {
                 return Err(Status::InvalidOption);
             }
             options = options
-                .staging_bytes(usize::from(self.staging_mib) << 20)
+                .staging_bytes((self.staging_mib as usize) << 20)
                 .map_err(Status::from)?;
         }
         if self.subvolume != 0 {

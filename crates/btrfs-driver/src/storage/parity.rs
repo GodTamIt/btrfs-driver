@@ -1,10 +1,7 @@
 //! Full-stripe writes. No parity update may touch an occupied row of the
 //! previous generation, even when the requested sectors themselves are free.
 
-use std::{
-    collections::{BTreeMap, btree_map::Entry},
-    ops::Range,
-};
+use std::{collections::BTreeMap, ops::Range};
 
 use btrfs_diskformat::AllocationType;
 use bytes::Bytes;
@@ -154,12 +151,10 @@ impl Mapping {
 #[derive(Default)]
 pub(crate) struct StripeWrites {
     rows: BTreeMap<Logical, BTreeMap<usize, Bytes>>,
-    physical_bytes: u64,
 }
 
 impl StripeWrites {
-    /// Splits an allocation at stripe units. Charge the entire physical row
-    /// on first use, including the parity and unused lanes.
+    /// Splits an allocation at stripe units and groups slices by logical row.
     pub(crate) fn add(
         &mut self,
         storage: &Storage,
@@ -177,16 +172,7 @@ impl StripeWrites {
         while pos < len {
             let at = addr.0 + pos;
             let within = (at - start.0) % width;
-            let row = match self.rows.entry(Logical(at - within)) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    self.physical_bytes += map.stripes.len() as u64 * map.layout.unit;
-                    if self.physical_bytes > 64 << 20 {
-                        return Err(Error::Unsupported);
-                    }
-                    entry.insert(BTreeMap::new())
-                }
-            };
+            let row = self.rows.entry(Logical(at - within)).or_default();
             let count = (len - pos).min(map.layout.unit - within % map.layout.unit);
             let part = bytes.slice(pos as usize..(pos + count) as usize);
             if row.insert(within as usize, part).is_some() {

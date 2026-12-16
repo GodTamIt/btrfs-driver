@@ -317,7 +317,7 @@ fn incompatible_modes_fail_before_device_io() {
             ..Options::default()
         },
         Options {
-            staging_mib: 65,
+            staging_mib: 1 << 44,
             ..Options::default()
         },
     ] {

@@ -9,7 +9,7 @@ use btrfs_diskformat::{
 };
 use zerocopy::{FromBytes, TryFromBytes};
 
-use super::{MAX_DIRECT, REFERENCE, Records, Result, WriteError, hash, reference};
+use super::{REFERENCE, Records, Result, WriteError, hash, reference};
 use crate::Error;
 
 const DIRECT: u8 = KeyType::ExtentDataRef as u8;
@@ -27,9 +27,6 @@ pub(in crate::transaction) fn normalize(disk: &mut Records) -> Result<()> {
         })
         .collect();
     for group in keyed.chunk_by(|a, b| a.0.0 == b.0.0) {
-        if group.len() > MAX_DIRECT {
-            return Err(WriteError::Unsupported);
-        }
         let addr = group[0].0.0;
         let mut items = disk.range_mut(
             (addr, KeyType::ExtentItem as u8, 0)..=(addr, KeyType::MetadataItem as u8, u64::MAX),
@@ -101,9 +98,6 @@ pub(in crate::transaction) fn normalize(disk: &mut Records) -> Result<()> {
 pub(in crate::transaction) fn encode(records: &mut Records, node: usize) -> Result<()> {
     let mut keyed = Records::new();
     let limit = node / 16;
-    let available = super::super::trees::MAX_ITEMS
-        .checked_sub(records.len())
-        .ok_or(WriteError::NoSpace)?;
     for (&(addr, kind, _), bytes) in records.iter_mut() {
         if kind != KeyType::ExtentItem as u8 || bytes.len() <= limit {
             continue;
@@ -119,9 +113,6 @@ pub(in crate::transaction) fn encode(records: &mut Records, node: usize) -> Resu
             let key = (addr, DIRECT, hash(&reference(entry)?));
             if keyed.insert(key, entry[1..].to_vec()).is_some() {
                 return Err(Error::Corrupt.into());
-            }
-            if keyed.len() > available {
-                return Err(WriteError::NoSpace);
             }
         }
         bytes.truncate(prefix + keep * REFERENCE);

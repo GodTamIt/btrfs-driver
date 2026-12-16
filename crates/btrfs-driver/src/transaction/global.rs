@@ -9,10 +9,7 @@ use btrfs_diskformat::{
 };
 use zerocopy::FromBytes;
 
-use super::{
-    Result, WriteError,
-    trees::{MAX_ITEMS, Records},
-};
+use super::{Result, trees::Records};
 use crate::{
     Error,
     storage::Logical,
@@ -50,9 +47,6 @@ impl Slot {
     /// An exact, disjoint union is required. Never let a record in a wrong
     /// sibling satisfy an allocation or checksum proof in the right one.
     pub(super) fn merge(self, store: &Store, all: &mut Records, records: Records) -> Result<()> {
-        if all.len() + records.len() > MAX_ITEMS {
-            return Err(WriteError::Unsupported);
-        }
         let width = store.checksum.width();
         for (key, bytes) in &records {
             let (selector, end) = store.index_range(address(self.owner, *key))?;
@@ -125,9 +119,6 @@ pub(super) fn partition(
     owner: u64,
     records: Records,
 ) -> Result<BTreeMap<Slot, Records>> {
-    if records.len() > MAX_ITEMS {
-        return Err(WriteError::NoSpace);
-    }
     if let &[selector] = store.active_indexes() {
         return Ok(BTreeMap::from([(Slot { owner, selector }, records)]));
     }
@@ -137,7 +128,6 @@ pub(super) fn partition(
         .map(|&selector| (Slot { owner, selector }, Records::new()))
         .collect();
     let width = store.checksum.width();
-    let mut count = records.len();
     for (mut key, mut bytes) in records {
         loop {
             let (selector, end) = store.index_range(address(owner, key))?;
@@ -147,10 +137,6 @@ pub(super) fn partition(
             if owner == CSUM_TREE_OBJECTID
                 && (bytes.len() / width) as u64 > (end - key.2) / store.sector
             {
-                if count == MAX_ITEMS {
-                    return Err(WriteError::NoSpace);
-                }
-                count += 1;
                 let len = ((end - key.2) / store.sector) as usize * width;
                 let tail = bytes.split_off(len);
                 group.insert(key, bytes);

@@ -27,8 +27,6 @@ pub(super) struct Index {
     pub(super) devices: Records,
     pub(super) blocks: Vec<Order>,
     pub(super) expanded: Option<Box<Store>>,
-    /// Bound repeated placement failures and the corresponding recovery proof.
-    pub(super) appended: u8,
 }
 
 impl Index {
@@ -40,9 +38,6 @@ impl Index {
         sb: &SuperBlock,
         class: AllocationType,
     ) -> Result<(Logical, u64)> {
-        if self.appended >= 8 {
-            return Err(WriteError::NoSpace);
-        }
         // Every new placement starts at the updated member tails. No reader
         // can see this intermediate map and any failure discards the plan.
         let previous = self.expanded.take();
@@ -125,7 +120,6 @@ impl Index {
         )?;
         verify_devices(&next, &self.devices)?;
         self.expanded = Some(Box::new(next));
-        self.appended += 1;
         Ok((Logical(start), len))
     }
 
@@ -160,7 +154,7 @@ impl Index {
                 return Err(Error::Corrupt.into());
             }
         }
-        if self.appended == 0 || self.chunks != new.chunks || self.devices != new.devices {
+        if self.expanded.is_none() || self.chunks != new.chunks || self.devices != new.devices {
             return Err(Error::Corrupt.into());
         }
         Ok(())

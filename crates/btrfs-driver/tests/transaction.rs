@@ -1500,6 +1500,49 @@ async fn combined_overwrite_is_atomic_through_aliases_and_replaces_hidden_reserv
 }
 
 #[tokio::test]
+#[ignore = "builds a filesystem tree with more than 64 MiB of attributes"]
+async fn a_large_tree_survives_reopen_snapshot_and_private_edits() {
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("large.img");
+    File::create_new(&image).unwrap().set_len(2 << 30).unwrap();
+    run(Command::new("mkfs.btrfs")
+        .args(["-q", "-m", "single", "-n", "16384"])
+        .arg(&image));
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"file", 1, 2, 0o600).await.unwrap();
+    let value = vec![0x73; 12 << 10];
+    for i in 0..5600 {
+        tx.set_xattr(file, format!("user.sample-{i}").as_bytes(), &value)
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let frozen = tx.snapshot(5, root, b"before", true).unwrap();
+    let file = tx.lookup(root, b"file").unwrap();
+    tx.set_xattr(file, b"user.sample-4000", b"new").unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(
+        tx.get_xattr(tx.lookup(root, b"file").unwrap(), b"user.sample-4000")
+            .unwrap(),
+        Some(b"new".to_vec())
+    );
+    tx.abort();
+    let view = btrfs_driver::OpenOptions::new()
+        .subvolume(frozen)
+        .open_image(&image)
+        .await
+        .unwrap();
+    let file = view.lookup(view.root(), b"file").await.unwrap();
+    assert_eq!(
+        view.get_xattr(file, b"user.sample-4000").await.unwrap(),
+        Some(value)
+    );
+}
+
+#[tokio::test]
 async fn abort_and_failed_planning_leave_the_image_identical() {
     let (_dir, image) = fixture(&["-O", "no-holes"]);
     let hash = || {

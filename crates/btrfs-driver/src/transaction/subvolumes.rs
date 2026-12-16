@@ -316,7 +316,7 @@ impl Transaction {
             + visible()
                 .map(|(_, bytes)| bytes.len() + size_of::<Item>())
                 .sum::<usize>();
-        if staged > super::trees::TREE_BYTES {
+        if staged as u64 > self.base.total_bytes() {
             return Err(WriteError::NoSpace);
         }
         let mut changes = Allocation::default();
@@ -394,7 +394,7 @@ impl Transaction {
                         .values()
                         .map(|bytes| bytes.len() + size_of::<Item>())
                         .sum::<usize>();
-                if staged > super::trees::TREE_BYTES {
+                if staged as u64 > self.base.total_bytes() {
                     return Err(WriteError::NoSpace);
                 }
                 let names = Names::load(

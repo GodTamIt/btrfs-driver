@@ -5,7 +5,7 @@ struct MountRequest {
 
     private(set) var policy: String?
     private(set) var subvolume: UInt64?
-    private(set) var stagingMiB: UInt8?
+    private(set) var stagingMiB: UInt64?
     private(set) var writable = false
     private var deferWrites: Bool?
     var buffered: Bool { writable && deferWrites != false }
@@ -32,7 +32,7 @@ struct MountRequest {
 
         func setBudget(_ value: Substring) throws {
             guard value.utf8.allSatisfy({ (48...57).contains($0) }),
-                  let mib = UInt8(value), (1...64).contains(mib),
+                  let mib = UInt64(value), mib > 0, mib <= UInt64.max >> 20,
                   request.stagingMiB == nil || request.stagingMiB == mib else { throw Failure.invalid }
             request.stagingMiB = mib
         }

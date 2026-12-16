@@ -39,7 +39,7 @@ impl Catalog {
 
     /// Only the separators and physical paths change here. The planner already
     /// owns the updated inode, checksum, allocation and free-space indexes.
-    async fn refresh_paths(&mut self, volume: &Volume) -> Result<()> {
+    async fn refresh_paths(&mut self, volume: &Volume, sb: &SuperBlock) -> Result<()> {
         let store = &volume.data.store;
         let (roots, generation) = store.root_tree();
         if generation != self.generation || volume.subvolume_id() != self.names.owner {
@@ -56,12 +56,7 @@ impl Catalog {
                 tree
             };
             *leaves = tree
-                .inventory(
-                    store,
-                    block_limit(store.node_size as usize),
-                    true,
-                    |_, _| Ok(()),
-                )
+                .inventory(store, block_limit(sb), true, |_, _| Ok(()))
                 .await?
                 .leaves;
         }
@@ -95,7 +90,7 @@ impl Handoff {
         let store = old.successor(&sb, self.written)?;
         let staging = options.staging;
         let mut base = options.resolve(store, &sb).await?;
-        catalog.refresh_paths(&base).await?;
+        catalog.refresh_paths(&base, &sb).await?;
         if catalog.dirty {
             catalog.register(&base).await?;
             catalog.dirty = false;

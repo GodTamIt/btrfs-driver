@@ -42,9 +42,9 @@ struct Args {
     /// Bypass the kernel cache and publish each FUSE write before replying.
     #[arg(long, requires = "write", conflicts_with_all = ["buffered", "writeback"])]
     sync: bool,
-    /// Maximum MiB of staged file data per transaction (1–64, default 8).
-    #[arg(long, requires = "write", value_parser=clap::value_parser!(u8).range(1..=64))]
-    staging_mib: Option<u8>,
+    /// Maximum MiB of staged file data per transaction (default 8).
+    #[arg(long, requires = "write", value_parser=clap::value_parser!(u64).range(1..=(usize::MAX >> 20) as u64))]
+    staging_mib: Option<u64>,
     /// Require Linux page-cache writeback. Check fsync for delayed errors.
     #[arg(long, requires = "write")]
     writeback: bool,

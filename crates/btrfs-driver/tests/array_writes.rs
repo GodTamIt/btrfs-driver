@@ -355,11 +355,11 @@ async fn expansion_preserves_parity_on_both_sides_of_the_old_group_boundary() {
 }
 
 #[tokio::test]
-async fn a_large_buffered_parity_stream_rolls_over_before_the_physical_plan_limit() {
+async fn a_large_buffered_parity_stream_fits_in_one_publication() {
     let dir = tempfile::tempdir().unwrap();
     let paths = format(dir.path(), "raid6", 4);
     let mount = OpenOptions::new()
-        .staging_bytes(64 << 20)
+        .staging_bytes(96 << 20)
         .unwrap()
         .open_writable_images(&paths)
         .await
@@ -368,6 +368,10 @@ async fn a_large_buffered_parity_stream_rolls_over_before_the_physical_plan_limi
         .create_file(mount.root(), b"stream", 1, 2, 0o600)
         .await
         .unwrap();
+    let mount = mount.on_publication(|stats| {
+        assert_eq!(stats.staged_bytes, 40 << 20);
+        assert!(stats.written_bytes > 64 << 20);
+    });
     for value in 0..40 {
         mount
             .write_buffered_owned(file, WritePosition::Append, vec![value; 1 << 20])

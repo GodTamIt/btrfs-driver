@@ -167,8 +167,7 @@ publishes a new generation.
 
 Only free sectors in existing data and mixed groups are eligible. The plan
 excludes superblock stripes, includes all mirrors and limits RAID5/6 discard
-to whole free rows. A plan with more than 1,048,576 physical ranges fails
-before submission. The reported byte count includes replicas, parity and
+to whole free rows. The reported byte count includes replicas, parity and
 ranges that may already be sparse. It is not a measurement of host space
 released. The backing filesystem must support hole punching (Linux or
 macOS) or sparse file zeroing (Windows). Windows can mark the file sparse

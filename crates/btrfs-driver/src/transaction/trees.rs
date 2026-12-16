@@ -20,17 +20,11 @@ use crate::{
     tree::{Child, Inventory, Order, OriginalLeaf, Store, Tree, TreeBlock},
 };
 
-/// Budget for one index or the aggregate filesystem trees in a generation.
-pub(super) const TREE_BYTES: usize = 64 << 20;
-
-/// The same packed-byte budget bounds each walk, all filesystem trees
-/// together and their planned replacements, regardless of node size.
-pub(super) fn block_limit(node: usize) -> usize {
-    TREE_BYTES / node
+/// No tree can occupy more than the entire committed allocation. Do not
+/// charge shared snapshot blocks a second time against a combined limit.
+pub(super) fn block_limit(sb: &SuperBlock) -> usize {
+    usize::try_from(sb.bytes_used.get() / u64::from(sb.nodesize.get())).unwrap_or(usize::MAX)
 }
-
-/// Small items can consume more memory in the editor's indexes than on disk.
-pub(super) const MAX_ITEMS: usize = 1 << 20;
 
 /// Owned items in the same order as their on-disk keys.
 pub(super) type Records = BTreeMap<Order, Vec<u8>>;
@@ -186,7 +180,7 @@ impl Catalog {
         // btrfstune -x to split an extent leaf after it records bytes_used,
         // leaving that tree one node larger than its recorded size.
         let skinny = sb.incompat_flags.get() & IncompatFlags::SKINNY_METADATA.bits() != 0;
-        let (roots, inventory) = items(&root, store, skinny).await?;
+        let (roots, inventory) = items(&root, store, sb, skinny).await?;
         let mut original = BTreeMap::from([(ROOT_TREE_OBJECTID, inventory.leaves)]);
         if sb.root_dir_objectid.get() != ROOT_TREE_DIR_OBJECTID
             || sb.incompat_flags.get() & IncompatFlags::DEFAULT_SUBVOL.bits() == 0
@@ -205,7 +199,7 @@ impl Catalog {
             )?;
             retired.push(block.extent_key());
         }
-        let (chunks, inventory) = items(&Tree::chunks(sb), store, false).await?;
+        let (chunks, inventory) = items(&Tree::chunks(sb), store, sb, false).await?;
         let mut physical_blocks = Vec::new();
         for block in inventory.blocks {
             live.metadata(
@@ -220,8 +214,6 @@ impl Catalog {
         let mut filesystems = BTreeMap::new();
         let mut keys = BTreeMap::new();
         let mut pinned = BTreeMap::<u64, Vec<Order>>::new();
-        let mut fs_blocks = 0usize;
-        let mut index_blocks = BTreeMap::<u64, usize>::new();
         let mut uses = super::shared::Blocks::default();
         for &(owner, kind, offset) in roots.keys() {
             if kind != KeyType::RootItem as u8 {
@@ -296,16 +288,9 @@ impl Catalog {
                 return Err(LayoutError::RootRemoval(owner).into());
             }
             let retain = mutable && (!sharded || offset == 0);
-            let (records, Inventory { blocks, leaves }) = items(&tree, store, retain).await?;
-            if sharded {
-                let total = index_blocks.entry(owner).or_default();
-                *total += blocks.len();
-                if *total > block_limit(node as usize) {
-                    return Err(WriteError::Unsupported);
-                }
-                if !active && (!records.is_empty() || blocks.len() != 1) {
-                    return Err(Error::Corrupt.into());
-                }
+            let (records, Inventory { blocks, leaves }) = items(&tree, store, sb, retain).await?;
+            if !active && (!records.is_empty() || blocks.len() != 1) {
+                return Err(Error::Corrupt.into());
             }
             let occupied = node * blocks.len() as u64;
             // A Linux extent-tree leaf split can leave its own root charge
@@ -324,11 +309,6 @@ impl Catalog {
             }
             if filesystem(owner) {
                 uses.record(owner, &blocks)?;
-                fs_blocks += blocks.len();
-                let limit = block_limit(node as usize);
-                if fs_blocks > limit {
-                    return Err(LayoutError::FilesystemBlocks(limit).into());
-                }
             }
             for block in blocks {
                 let key = block.extent_key();
@@ -388,7 +368,6 @@ impl Catalog {
             devices,
             blocks: physical_blocks,
             expanded: None,
-            appended: 0,
         };
         if trees.contains_key(&BLOCK_GROUP_TREE_OBJECTID)
             || trees.contains_key(&FREE_SPACE_TREE_OBJECTID)
@@ -513,7 +492,7 @@ impl Catalog {
             names,
             dirty: false,
             attribute_keys: BTreeSet::new(),
-            attr_limit: attr_bytes + super::LIMIT,
+            attr_limit: usize::try_from(sb.total_bytes.get()).unwrap_or(usize::MAX),
             attr_bytes,
             checksums,
             parity_metadata,
@@ -569,26 +548,20 @@ pub(super) fn verify_devices(store: &Store, records: &Records) -> Result<()> {
     Ok(())
 }
 
-async fn items(tree: &Tree, store: &Store, retain: bool) -> Result<(Records, Inventory)> {
+async fn items(
+    tree: &Tree,
+    store: &Store,
+    sb: &SuperBlock,
+    retain: bool,
+) -> Result<(Records, Inventory)> {
     let mut items = Records::new();
     let inventory = tree
-        .inventory(
-            store,
-            block_limit(store.node_size as usize),
-            retain,
-            |key, bytes| {
-                if items.len() >= MAX_ITEMS {
-                    return Err(Error::Layout(LayoutError::TreeItems {
-                        tree: tree.owner(),
-                        limit: MAX_ITEMS,
-                    }));
-                }
-                if items.insert(key, bytes.to_vec()).is_some() {
-                    return Err(Error::Corrupt);
-                }
-                Ok(())
-            },
-        )
+        .inventory(store, block_limit(sb), retain, |key, bytes| {
+            if items.insert(key, bytes.to_vec()).is_some() {
+                return Err(Error::Corrupt);
+            }
+            Ok(())
+        })
         .await?;
     Ok((items, inventory))
 }
@@ -656,22 +629,16 @@ impl TreeImage {
         }
         let mut leaves = Vec::with_capacity(original.len());
         let mut dirty = Records::new();
-        let mut count = 0;
         for (index, leaf) in original.iter().enumerate() {
             if let Some(replacement) = changed.remove(&index)
                 && !leaf.matches(replacement.iter())
             {
-                count += replacement.len();
                 dirty.extend(replacement);
             } else {
-                count += leaf.items()?.len();
                 if !dirty.is_empty() {
                     leaves.extend(Self::pack(std::mem::take(&mut dirty), node)?);
                 }
                 leaves.push(Leaf::Retained(leaf.child.clone()));
-            }
-            if count > MAX_ITEMS {
-                return Err(WriteError::NoSpace);
             }
         }
         if !dirty.is_empty() {
@@ -689,9 +656,6 @@ impl TreeImage {
         original: &[OriginalLeaf],
     ) -> Result<Vec<Leaf>> {
         use std::ops::Bound::{Excluded, Included, Unbounded};
-        if records.len() > MAX_ITEMS {
-            return Err(WriteError::NoSpace);
-        }
         let mut leaves = Vec::new();
         let mut pending = Unbounded;
         for (i, leaf) in original.iter().enumerate() {
@@ -732,9 +696,6 @@ impl TreeImage {
 
     /// Packs sorted leaf items from the end of each block.
     pub(super) fn pack(records: Records, node: usize) -> Result<Vec<Leaf>> {
-        if records.len() > MAX_ITEMS {
-            return Err(WriteError::NoSpace);
-        }
         Self::pack_items(records.iter(), node)
     }
 
@@ -782,10 +743,8 @@ impl TreeImage {
         let fanout = (node - size_of::<Header>()) / size_of::<KeyPointer>();
         let mut levels = Vec::new();
         let mut count = leaves.max(1);
-        let mut total = 0;
         loop {
-            total += count;
-            if total > block_limit(node) || levels.len() == 8 || fanout < 2 {
+            if levels.len() == 8 || fanout < 2 {
                 return Err(WriteError::NoSpace);
             }
             levels.push(count);

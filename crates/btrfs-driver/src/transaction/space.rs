@@ -6,10 +6,7 @@ use std::ops::Range;
 use btrfs_diskformat::{FreeSpaceInfo, Item, KeyType};
 use zerocopy::FromBytes;
 
-use super::{
-    Result, WriteError,
-    trees::{MAX_ITEMS, Records},
-};
+use super::{Result, WriteError, trees::Records};
 use crate::Error;
 
 /// The bitmap item payload covers at most 2,048 sectors, low bit first.
@@ -58,9 +55,6 @@ pub(super) fn encode(mut free: Records, sector: u64, disk: Option<&Records>) -> 
             let span = (end - at).min(WINDOW * sector);
             let key = (at, KeyType::FreeSpaceBitmap as u8, span);
             let size = (span / sector).div_ceil(8) as usize;
-            if free.len() >= MAX_ITEMS {
-                return Err(WriteError::NoSpace);
-            }
             if disk.is_some_and(|records| records.get(&key).map(Vec::len) != Some(size)) {
                 return Err(Error::Corrupt.into());
             }

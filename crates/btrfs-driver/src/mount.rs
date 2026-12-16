@@ -340,7 +340,7 @@ impl Mount {
     ) -> std::result::Result<Self, WriteError> {
         let mut tx = Transaction::begin(options.clone(), devices.clone()).await?;
         // Changing the default affects future mounts, not handles on this one.
-        let options = tx.mounted_options(options);
+        let options = options.subvolume(tx.base().subvolume_id());
         Ok(Self::new(
             tx.mounted_view(),
             Some(Writer {

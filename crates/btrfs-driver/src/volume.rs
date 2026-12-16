@@ -283,12 +283,12 @@ impl OpenOptions {
 
     /// Sets the file data staging budget in bytes for transactions and writable
     /// mounts. Defaults to 8 MiB. Larger batches retain more data until sync and
-    /// may need more free space for placement. Mounts with RAID5/6 data cap
-    /// the effective budget at 8 MiB to leave room for parity and metadata. Sparse gaps do not count.
+    /// may need more free space for placement. Sparse gaps do not count.
+    /// Parity, padding and metadata require additional memory.
     /// Read caches, metadata edits and repair have independent budgets.
     ///
     /// # Errors
-    /// Returns [`crate::WriteError::InvalidInput`] outside 1 through 64 MiB.
+    /// Returns [`crate::WriteError::InvalidInput`] for budgets below 1 MiB.
     ///
     /// # Examples
     ///
@@ -299,7 +299,7 @@ impl OpenOptions {
     /// # Ok::<(),WriteError>(())
     /// ```
     pub fn staging_bytes(mut self, bytes: usize) -> std::result::Result<Self, crate::WriteError> {
-        if !((1 << 20)..=(64 << 20)).contains(&bytes) {
+        if bytes < 1 << 20 {
             return Err(crate::WriteError::InvalidInput);
         }
         self.staging = bytes;

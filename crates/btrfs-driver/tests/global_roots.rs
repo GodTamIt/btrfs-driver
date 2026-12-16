@@ -96,8 +96,10 @@ async fn edit(image: &Path, count: usize, grow: bool) {
         .read_exact_at(&mut old, mirror)
         .unwrap();
     if grow {
+        // Force more than eight appends on the split-selector fixture.
+        let size = if count == 2 { 320 } else { 42 };
         mount
-            .preallocate(copy, 16 << 20, 42 << 20, true)
+            .preallocate(copy, 16 << 20, size << 20, true)
             .await
             .unwrap();
     } else {

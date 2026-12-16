@@ -199,8 +199,8 @@ the original bytes and holes available to other roots. Nested roots become
 empty stubs. A snapshot uses the staged namespace, excluding removed and
 open-unlinked inodes. Commit pending data writes to linked files first.
 `Mount::snapshot` publishes the driver's pending batch before taking the
-snapshot. New trees share a 64 MiB staging budget for serialized items. The
-aggregate packed filesystem-tree limit still applies to the final generation.
+snapshot. The staged name and file records for each new tree consume memory
+until commit, even when all file data is shared.
 The 256-ancestor limit applies to the live source chain, not the number of
 sibling snapshots.
 
@@ -373,9 +373,7 @@ can belong to a nested root, including a read-only snapshot. An offline
 transaction can also use `tx.clone_file_from(tree_id, b"docs/file", destination)`
 to restore a file from a sibling tree. The path starts at that root and
 cannot follow links, cross subvolumes or contain dot components. Both files
-must use checksummed COW data. Data extents may be sliced and have up to
-4,096 distinct direct
-references across trees, subject to the aggregate tree limits. Multiple
+must use checksummed COW data. Data extents may be sliced and referenced from multiple trees. Multiple
 slices of one mapping contribute to a shared reference count. References
 that exceed the inline budget use separate extent-tree items. Their keys
 must match the hash of the root, inode and mapping offset. Collisions are
@@ -487,8 +485,8 @@ directories. Use `edit_xattrs` for an atomic list of distinct names and binary
 values. `XattrEdit::value` uses `None` for a required removal and `Some(&[])`
 for an empty value. A missing deletion rejects the whole list. `get_xattr` distinguishes empty values from absent names.
 Colliding hashes share a packed item. Each item, including all the names in
-a collision or hard-link bucket, must fit one leaf. Attribute payload growth
-is bounded to 8 MiB per transaction, separately from staged file data.
+a collision or hard-link bucket, must fit one leaf. Attributes consume
+metadata space, not the file data staging budget.
 
 ## Unix metadata
 
@@ -519,8 +517,7 @@ The [extent tree v2](BRINGUP.md#extent-tree-v2) editor verifies the
 placement of each extent, checksum and free-space item before combining
 the indexes. It preserves unused sibling roots and reserves blocks for
 each active sibling independently. The planner splits packed checksum runs
-at selector boundaries. The aggregate per-index block and item limits apply
-across all siblings. A new group inherits its selector and stripe order
+at selector boundaries. A new group inherits its selector and stripe order
 from the last group of the same class. Recovery repeats that choice against
 the previous generation. Device extent records point into the chunk tree. Backup slots leave the legacy extent and checksum
 pointers empty. Mounted publication rebuilds routing before the next edit.
@@ -548,15 +545,11 @@ pointers empty. Mounted publication rebuilds routing before the next edit.
 - The editor walks all levels of each tree and builds balanced pointer
   levels above changed and retained leaves. Unchanged groups of children
   keep their internal node, address and generation. A split or merge can
-  change sibling groups beyond the edited path. Each tree must fit 64 MiB of
-  packed blocks, including internal nodes. This allows 16,384 blocks at 4 KiB
-  per node, 4,096 at 16 KiB and 1,024 at 64 KiB. Allocation and free-space
-  indexes must fit after including their own reservations. A layout that
-  cannot stabilize fails before writing. All filesystem trees together must
-  also fit 64 MiB of blocks. The editor admits at most 1,048,576 items per
-  editable tree. In-memory indexes and planning copies are additional costs. Checksum capacity depends
-  on digest width and run packing, not a separate sector count. The same
-  limits apply to the new generation.
+  change sibling groups beyond the edited path. Each tree must fit within
+  the eight levels allowed on disk. The writer holds the records of all trees
+  in memory, including shared snapshot records, plus copies for planning.
+  The allocation and free-space indexes must account for their own blocks.
+  If the planner cannot find a consistent layout, it fails before writing.
 - A level-one extent tree can report one node less than the verified walk
   after a same-generation leaf split. The editor accepts this discrepancy
   only for the current extent root with a current-generation leaf. All
@@ -564,11 +557,10 @@ pointers empty. Mounted publication rebuilds routing before the next edit.
   with the walk. The next commit records the exact replacement tree size.
 - Stage up to 8 MiB of replacement data per transaction by default. Set
   `OpenOptions::staging_bytes` in Rust, `--staging-mib N` on FUSE or WinFsp,
-  or `-T=N` with FSKit `-W` to set a budget from 1 to 64 MiB. A larger batch
-  can require more memory and free space at publication. It does not increase
-  the repair, parity, attribute or snapshot budgets. With RAID5/6 data the
-  mounted batch limit is at most 8 MiB, even when configured higher. The
-  physical stripe plan can still fail for fragmented or wide arrays. The file budget covers
+  or `-T=N` with FSKit `-W` to choose a budget of at least 1 MiB. The
+  driver allocates memory as needed. Large batches can exhaust RAM or
+  leave too little free space for publication. Parity, padding and metadata
+  need additional space. The file budget covers
   data in the interval between the first and last edit to each file, including
   retained bytes of touched sectors, but excludes implicit whole-sector holes.
   A truncation need not stage data past the new EOF. Each new data run needs
@@ -589,7 +581,7 @@ pointers empty. Mounted publication rebuilds routing before the next edit.
 ## Chunk growth
 
 When a data or metadata reservation cannot fit in an existing group, the
-writer can append up to eight new chunks in the same transaction. This requires a
+writer can append chunks in the same transaction. This requires a
 uniform profile for the requested allocation class. Mixed groups can grow
 for either class. The new chunk uses the stripe order, width and redundancy
 of the highest-addressed group of that class. Each stripe
@@ -622,9 +614,7 @@ or P/Q before writing. It never updates the parity of a live row in place,
 including for a first write to an unwritten reservation.
 
 Free space trapped in partially occupied rows is unavailable. A commit can
-therefore run out of space before all logical sectors are allocated. The
-current plan allows at most 64 MiB of physical parity-group writes, including
-padding and redundancy. This is separate from the staging limit. Failed
+therefore run out of space before all logical sectors are allocated. Failed
 publication is not an automatic parity repair or rebuild.
 
 ## Publication and failures

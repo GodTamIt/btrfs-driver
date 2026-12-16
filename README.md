@@ -78,15 +78,10 @@ do not establish that an operating system mounted the filesystem.
 
 ✅ Supported within the stated scope · 🟡 Partial · ⬜ Not implemented
 
-**Writable size limits:** [local generation handoff](docs/ARCHITECTURE.md#offline-transactions)
-can avoid reassembly, but writable open still visits all editable trees.
-Each tree must fit 64 MiB of packed blocks and 1,048,576 items. All filesystem
-trees together must fit 64 MiB of blocks. In-memory indexes use additional RAM.
-File data staging defaults to 8 MiB per transaction and is configurable from
-1 to 64 MiB. RAID5/6 data mounts cap batches at 8 MiB. Neither is a file size limit.
-See [eligibility](docs/TRANSACTIONS.md#eligibility-and-limits), [Linux results](docs/PERFORMANCE.md)
-and [Windows results](docs/WINDOWS_PERFORMANCE.md). Read-only opens do not
-require the whole filesystem to fit these limits.
+Writable open builds an in-memory index of all editable trees, including
+snapshots. Large filesystems need enough RAM for the index and a commit plan.
+The [file data budget](docs/TRANSACTIONS.md#eligibility-and-limits) defaults
+to 8 MiB per transaction. It controls batching, not file size.
 
 ### Device profiles and recovery
 

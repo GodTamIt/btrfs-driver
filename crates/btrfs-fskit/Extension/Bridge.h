@@ -36,7 +36,7 @@ typedef struct {
 typedef struct {
     uint64_t subvolume;
     bool ignore_log, buffered, degraded;
-    uint8_t staging_mib; // Zero selects the default.
+    uint64_t staging_mib; // Zero selects the default.
 } BtrfsOptions;
 
 typedef enum { BTRFS_FILE, BTRFS_DIRECTORY, BTRFS_SYMLINK } BtrfsKind;

@@ -22,7 +22,6 @@ use super::{
 use crate::{Error, InodeId, storage::Logical};
 
 const REFERENCE: usize = 1 + size_of::<ExtentDataRef>();
-const MAX_DIRECT: usize = 4096;
 
 /// Multiple file items cut from the same mapping share one backreference.
 /// A clone can move a later slice to byte zero; the base is modulo 2^64.
@@ -81,11 +80,13 @@ fn locate(bytes: &[u8], file: FileId, offset: u64) -> Result<(usize, Option<Exte
 
 fn references(bytes: &[u8], count: u64) -> Result<&[[u8; REFERENCE]]> {
     let (refs, tail) = bytes.as_chunks::<REFERENCE>();
-    if refs.is_empty() || !tail.is_empty() || refs.len() > MAX_DIRECT {
+    if refs.is_empty() || !tail.is_empty() {
         return Err(Error::Corrupt.into());
     }
     let total = refs.iter().try_fold(0_u64, |total, bytes| -> Result<u64> {
-        Ok(total + u64::from(reference(bytes)?.count.get()))
+        total
+            .checked_add(u64::from(reference(bytes)?.count.get()))
+            .ok_or(Error::Corrupt.into())
     })?;
     if total != count {
         return Err(Error::Corrupt.into());
@@ -151,9 +152,9 @@ impl Allocation {
                 .into();
             existing[index + 1..index + REFERENCE].copy_from_slice(entry.as_bytes());
         } else {
-            if refs.len() >= MAX_DIRECT * REFERENCE {
-                return Err(WriteError::Unsupported);
-            }
+            existing
+                .try_reserve(REFERENCE)
+                .map_err(|_| WriteError::NoSpace)?;
             let entry = ExtentDataRef {
                 root: file.tree.into(),
                 objectid: file.inode.into(),

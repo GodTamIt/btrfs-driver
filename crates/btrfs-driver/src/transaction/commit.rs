@@ -9,7 +9,7 @@ use zerocopy::{FromBytes, FromZeros, TryFromBytes};
 use super::{
     Result, WriteError,
     allocation::Allocation,
-    global::{Slot, global, partition},
+    global::{Slot, partition},
     now,
     trees::{Catalog, Leaf, Records, TreeImage},
 };
@@ -155,7 +155,6 @@ impl Layout {
             }
             let mut allocation = base.clone();
             let mut reservations = BTreeMap::new();
-            let mut index_blocks = BTreeMap::<u64, usize>::new();
             for (&slot, leaves) in trees.iter() {
                 let owner = slot.owner;
                 let class = if owner == CHUNK_TREE_OBJECTID {
@@ -164,15 +163,6 @@ impl Layout {
                     AllocationType::METADATA.bits()
                 };
                 let levels = TreeImage::levels(leaves.len(), node)?;
-                if global(owner) {
-                    let inactive =
-                        store.global_root_count().unwrap_or(1) - store.active_indexes().len();
-                    let blocks = index_blocks.entry(owner).or_insert(inactive);
-                    *blocks += levels.iter().sum::<usize>();
-                    if *blocks > super::trees::block_limit(node) {
-                        return Err(WriteError::NoSpace);
-                    }
-                }
                 let parents = TreeImage::parents(leaves, &levels);
                 let mut addresses = Vec::with_capacity(levels.iter().sum());
                 for (level, &count) in levels.iter().enumerate() {
@@ -226,7 +216,10 @@ impl Layout {
             } else {
                 None
             };
-            if index_blocks.contains_key(&FREE_SPACE_TREE_OBJECTID) {
+            if trees
+                .keys()
+                .any(|slot| slot.owner == FREE_SPACE_TREE_OBJECTID)
+            {
                 let space = super::space::encode(free, store.sector, None)?;
                 for (slot, records) in partition(store, FREE_SPACE_TREE_OBJECTID, space)? {
                     trees.insert(slot, pack(slot, records)?);
@@ -373,9 +366,7 @@ impl Catalog {
                 TreeImage::pack(std::mem::take(&mut self.subvolumes.uuids), node)?,
             );
         }
-        let mut fs_blocks = 0;
         for (owner, mut branch) in std::mem::take(&mut self.subvolumes.others) {
-            fs_blocks += branch.blocks.len();
             if branch.blocks.is_empty() {
                 branch.names.encode(&mut branch.files)?;
                 if !self.no_holes {
@@ -509,14 +500,6 @@ impl Catalog {
         };
         let store = self.physical.expanded.as_deref().unwrap_or(store);
         let parity_space = &self.allocation.parity_space;
-        for (slot, blocks) in &reservations {
-            if super::subvolumes::filesystem(slot.owner) {
-                fs_blocks += blocks.len();
-            }
-        }
-        if fs_blocks > super::trees::block_limit(node) {
-            return Err(WriteError::NoSpace);
-        }
         let planned_roots = trees
             .remove(&Slot::primary(ROOT_TREE_OBJECTID))
             .ok_or(Error::Corrupt)?;
@@ -604,10 +587,6 @@ impl Catalog {
             self.allocation = pool;
             self.primary = plan.superblocks.first().ok_or(Error::Corrupt)?.1.clone();
             self.generation = generation;
-            self.attr_limit = self
-                .attr_bytes
-                .checked_add(super::LIMIT)
-                .ok_or(WriteError::NoSpace)?;
             plan.next = Some(Box::new(self));
         }
         Ok(plan)

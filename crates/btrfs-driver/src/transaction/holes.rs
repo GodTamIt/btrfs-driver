@@ -6,10 +6,7 @@ use btrfs_diskformat::{
 };
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
-use super::{
-    Result, WriteError,
-    trees::{MAX_ITEMS, Records},
-};
+use super::{Result, trees::Records};
 use crate::Error;
 
 fn gaps(
@@ -71,9 +68,6 @@ pub(super) fn verify(files: &Records, sector: u64) -> Result<()> {
 pub(super) fn complete(files: &mut Records, sector: u64, generation: u64) -> Result<()> {
     let mut missing = Records::new();
     gaps(files, sector, |number, offset, len| {
-        if files.len() + missing.len() >= MAX_ITEMS {
-            return Err(WriteError::NoSpace);
-        }
         let hole = FileExtentItem {
             generation: generation.into(),
             ram_bytes: len.into(),

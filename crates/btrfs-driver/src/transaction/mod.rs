@@ -149,8 +149,8 @@ pub(crate) struct HandleHistory {
 ///
 /// Use a clean, unmounted filesystem. The selected root must be writable. Other
 /// subvolumes are validated but not selected for edits. The writer requires
-/// a valid free space tree or a disabled space cache. Each commit may add
-/// up to eight data, metadata or mixed chunks, preserving profile and stripe order.
+/// a valid free space tree or a disabled space cache. New data, metadata and
+/// mixed chunks preserve the existing profile and stripe order.
 /// Parity allocations require complete free rows.
 /// Staged contents default to an 8 MiB [budget](OpenOptions::staging_bytes). Space and tree capacity
 /// are checked again at commit. No device writes occur during staging.
@@ -332,17 +332,6 @@ impl Transaction {
         self.base.clone()
     }
 
-    /// Pin the selected root and effective batch limit across both handoff
-    /// paths. Large ordinary runs plus parity and metadata can exceed the
-    /// physical stripe plan long before reaching a 64 MiB staging limit.
-    pub(crate) fn mounted_options(&mut self, mut options: OpenOptions) -> OpenOptions {
-        if self.base.data.store.storage.has_parity_data() {
-            self.staging = self.staging.min(LIMIT);
-            options.staging = self.staging;
-        }
-        options.subvolume(self.base.subvolume_id())
-    }
-
     /// Transfers handle reservations across a mounted commit. Take the history
     /// only after staging is complete and restore it before the next mutation.
     pub(crate) fn handle_history(&mut self) -> &mut HandleHistory {
@@ -456,16 +445,21 @@ impl Transaction {
         self.catalog.names.number(id)
     }
 
-    /// Reserve replacement extents in addition to the
-    /// live name indexes. Actual leaf packing is still checked at commit.
+    /// Reject impossible requests (including huge unwritten ranges) before
+    /// expanding them into individual extent records. Even an empty item
+    /// consumes a slot. Final placement also accounts for payloads and paths.
     fn check_items(&self, additional: usize) -> Result<()> {
-        if self.catalog.files.len()
-            + self.catalog.names.items()
-            + self.edits.values().map(files::Edit::items).sum::<usize>()
-            + additional
-            > trees::MAX_ITEMS
+        let slots = self.base.total_bytes() / size_of::<btrfs_diskformat::Item>() as u64;
+        let mut remaining = usize::try_from(slots).unwrap_or(usize::MAX);
+        for count in [
+            additional,
+            self.catalog.files.len(),
+            self.catalog.names.items(),
+        ]
+        .into_iter()
+        .chain(self.edits.values().map(files::Edit::items))
         {
-            return Err(WriteError::NoSpace);
+            remaining = remaining.checked_sub(count).ok_or(WriteError::NoSpace)?;
         }
         Ok(())
     }
