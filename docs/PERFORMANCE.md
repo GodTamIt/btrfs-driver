@@ -106,6 +106,26 @@ writes to the driver batch. Its batch write rate ranged from 154.66 to
 280.54 MiB/s, overlapping the paired kernel range of 205.44–275.74 MiB/s.
 These short trials do not establish an advantage over kernel Btrfs.
 
+## Directory walk
+
+A release-mode Rust API comparison uses the same 512 MiB SINGLE image with
+4 KiB nodes and sectors for both binaries. The directory contains 12,000
+small files, 60 additional hard links and 480 `user.note` attributes. Each
+pass lists all 12,060 names and then requests metadata and user attributes
+for every entry. A counting `ReadDevice` uses local positional reads. Six
+paired runs alternate binary order. The times below are medians in ms with
+the default 32 MiB tree cache, one first pass and four repeats per run.
+
+| Pass | `0e053d7` listing | Batched listing | `0e053d7` total | Batched total |
+| --- | ---: | ---: | ---: | ---: |
+| First | 36.26 | 20.28 | 56.62 | 23.98 |
+| Repeat | 17.59 | 8.23 | 39.00 | 11.17 |
+
+Each first pass makes 1,459 device reads, repeat passes none. With tree
+caching disabled, the listing alone drops from 72,562 to 1,465 reads. The
+subsequent per-entry queries still make 72,360 reads in that configuration.
+This isolates the shared driver path, not Explorer or Finder latency.
+
 ## Example results
 
 Median MiB/s over five verified trials per build with guest

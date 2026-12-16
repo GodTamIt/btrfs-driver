@@ -384,6 +384,60 @@ pub(crate) enum Attributes<'a> {
     Named(&'a [u8]),
 }
 
+/// Decoded headers share the store's lifetime, never an inherited handle's.
+/// Only a complete walk through the last possible xattr key proves absence.
+#[derive(Clone, Copy)]
+struct Header {
+    metadata: Metadata,
+    unchecked: bool,
+    no_attributes: bool,
+}
+
+impl Header {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let item = InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+        Ok(Self {
+            metadata: Metadata::from_item(item)?,
+            unchecked: item.flags.get() & InodeFlags::NO_DATA_SUM.bits() != 0,
+            no_attributes: false,
+        })
+    }
+}
+
+/// A bounded per-generation index for follow-up stat and attribute requests.
+pub(crate) struct Inodes {
+    limit: usize,
+    values: RwLock<HashMap<(u64, u64), Header>>,
+}
+
+impl Inodes {
+    /// Reserve at most one header per 2 KiB of tree cache, allocated lazily.
+    pub(crate) fn new(capacity: u64) -> Self {
+        Self {
+            limit: (capacity / 2048).min(16384) as usize,
+            values: RwLock::default(),
+        }
+    }
+
+    fn get(&self, tree: u64, number: u64) -> Option<Header> {
+        if self.limit == 0 {
+            return None;
+        }
+        self.values.read().ok()?.get(&(tree, number)).copied()
+    }
+
+    fn remember(&self, tree: u64, number: u64, header: Header) {
+        if self.limit != 0
+            && let Ok(mut values) = self.values.write()
+        {
+            if values.len() == self.limit && !values.contains_key(&(tree, number)) {
+                values.clear();
+            }
+            values.insert((tree, number), header);
+        }
+    }
+}
+
 /// A resolved inode and the directory through which it is reachable.
 pub(crate) struct Object {
     root: Arc<Root>,
@@ -458,16 +512,22 @@ impl Object {
                 changed: Timestamp::default(),
             });
         }
-        let bytes = self
-            .tree()
-            .get(store, (self.number, KeyType::InodeItem as u8, 0))
-            .await?
-            .ok_or(Error::Corrupt)?;
-        let item = InodeItem::read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
-        if data && item.flags.get() & InodeFlags::NO_DATA_SUM.bits() != 0 {
+        let header = if let Some(header) = store.inodes.get(self.root.id, self.number) {
+            header
+        } else {
+            let bytes = self
+                .tree()
+                .get(store, (self.number, KeyType::InodeItem as u8, 0))
+                .await?
+                .ok_or(Error::Corrupt)?;
+            let header = Header::decode(&bytes)?;
+            store.inodes.remember(self.root.id, self.number, header);
+            header
+        };
+        if data && header.unchecked {
             return Err(Error::Unsupported);
         }
-        let metadata = Metadata::from_item(item)?;
+        let metadata = header.metadata;
         if metadata.kind != self.kind || (metadata.nlink == 0) != self.orphan {
             return Err(Error::Corrupt);
         }
@@ -480,7 +540,12 @@ impl Object {
         store: &Store,
         query: Attributes<'_>,
     ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
-        if self.stub {
+        if self.stub
+            || store
+                .inodes
+                .get(self.root.id, self.number)
+                .is_some_and(|header| header.no_attributes)
+        {
             return Ok(BTreeMap::new());
         }
         let key = |offset| (self.number, KeyType::XattrItem as u8, offset);
@@ -512,81 +577,68 @@ impl Object {
         Ok(result)
     }
 
-    /// Find a single name or verify all aliases of a child in one pass.
-    /// The callback returns true when ordinary references suffice.
-    async fn references(
+    /// Validate a packed ordinary or extended reference bucket, including
+    /// hash collisions belonging to other parents.
+    fn references(
         &self,
-        store: &Store,
-        child: u64,
-        name: Option<&[u8]>,
-        mut visit: impl FnMut(&[u8], u64) -> Result<bool>,
+        extended: Option<u64>,
+        mut rest: &[u8],
+        mut visit: impl FnMut(&[u8], u64) -> Result<()>,
     ) -> Result<()> {
-        if let Some(bytes) = self
-            .tree()
-            .get(store, (child, KeyType::InodeRef as u8, self.number))
-            .await?
-        {
-            let mut rest = &*bytes;
+        if let Some(hash) = extended {
+            while !rest.is_empty() {
+                let (r, tail) = InodeExtRef::read_from_prefix(rest).map_err(|_| Error::Corrupt)?;
+                let (candidate, tail) = tail
+                    .split_at_checked(r.name_len.get().into())
+                    .ok_or(Error::Corrupt)?;
+                if extref_hash(r.parent_objectid.get(), candidate) != hash {
+                    return Err(Error::Corrupt);
+                }
+                if r.parent_objectid.get() == self.number {
+                    visit(candidate, r.index.get())?;
+                }
+                rest = tail;
+            }
+        } else {
             while !rest.is_empty() {
                 let (r, tail) = InodeRef::read_from_prefix(rest).map_err(|_| Error::Corrupt)?;
                 let (candidate, tail) = tail
                     .split_at_checked(r.name_len.get().into())
                     .ok_or(Error::Corrupt)?;
-                if visit(candidate, r.index.get())? {
-                    return Ok(());
-                }
+                visit(candidate, r.index.get())?;
                 rest = tail;
             }
         }
-        let key = |offset| (child, KeyType::InodeExtRef as u8, offset);
-        self.tree()
-            .range(
-                store,
-                match name {
-                    Some(name) => {
-                        let exact = key(extref_hash(self.number, name));
-                        exact..=exact
-                    }
-                    None => key(0)..=key(u64::MAX),
-                },
-                |record, mut bytes| {
-                    while !bytes.is_empty() {
-                        let (r, tail) =
-                            InodeExtRef::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
-                        let (candidate, tail) = tail
-                            .split_at_checked(r.name_len.get().into())
-                            .ok_or(Error::Corrupt)?;
-                        if extref_hash(r.parent_objectid.get(), candidate) != record.offset.get() {
-                            return Err(Error::Corrupt);
-                        }
-                        if r.parent_objectid.get() == self.number {
-                            visit(candidate, r.index.get())?;
-                        }
-                        bytes = tail;
-                    }
-                    Ok(())
-                },
-            )
-            .await
+        Ok(())
     }
 
     async fn index(&self, store: &Store, child: u64, name: &[u8]) -> Result<u64> {
         let mut index = None;
-        self.references(store, child, Some(name), |candidate, at| {
-            if candidate == name && index.replace(at).is_some() {
-                return Err(Error::Corrupt);
+        for extended in [None, Some(extref_hash(self.number, name))] {
+            let key = match extended {
+                None => (child, KeyType::InodeRef as u8, self.number),
+                Some(hash) => (child, KeyType::InodeExtRef as u8, hash),
+            };
+            if let Some(bytes) = self.tree().get(store, key).await? {
+                self.references(extended, &bytes, |candidate, at| {
+                    if candidate == name && index.replace(at).is_some() {
+                        return Err(Error::Corrupt);
+                    }
+                    Ok(())
+                })?;
+                if let Some(index) = index {
+                    return Ok(index);
+                }
             }
-            Ok(index.is_some())
-        })
-        .await?;
-        index.ok_or(Error::Corrupt)
+        }
+        Err(Error::Corrupt)
     }
 }
 
 type Handles = Arc<RwLock<HashMap<InodeId, Arc<Object>>>>;
 
-/// Mount-local handles. Only identities and directory parents survive eviction
-/// of a tree block. The handle lock is never held across an I/O operation.
+/// Mount-local identities and directory parents. The handle lock is never
+/// held across an I/O operation.
 pub(crate) struct Namespace {
     roots: Tree,
     handles: Handles,
@@ -751,17 +803,33 @@ impl Namespace {
         owner: u64,
         links: impl Iterator<Item = (u64, u64, Kind)>,
     ) -> Result<()> {
-        let mut handles = self.handles.write().map_err(|_| Error::Io)?;
-        let root = handles.get(&anchor).ok_or(Error::Corrupt)?.root.clone();
+        let root = self.object(anchor)?.root.clone();
         if root.id != owner || root.directory != FIRST_FREE_OBJECTID {
             return Err(Error::Unsupported);
         }
+        self.register_links(
+            &root,
+            links.map(|(parent, number, kind)| {
+                let parent = if parent == root.directory {
+                    anchor
+                } else {
+                    InodeId::child(owner, parent, false)
+                };
+                (parent, number, kind)
+            }),
+        )
+    }
+
+    fn register_links(
+        &self,
+        root: &Arc<Root>,
+        links: impl Iterator<Item = (InodeId, u64, Kind)>,
+    ) -> Result<()> {
+        let mut handles = self.handles.write().map_err(|_| Error::Io)?;
         for (parent, number, kind) in links {
-            let parent = if parent == root.directory {
-                anchor
-            } else {
-                InodeId::child(owner, parent, false)
-            };
+            if number == root.directory && root.id == self.selected {
+                return Err(Error::Corrupt);
+            }
             let id = InodeId::child(root.id, number, false);
             let previous = handles.entry(id).or_insert_with(|| {
                 Arc::new(Object {
@@ -775,10 +843,13 @@ impl Namespace {
                     lookups: AtomicU64::new(0),
                 })
             });
-            if previous.root.id != root.id || previous.number != number {
+            if previous.root.id != root.id || previous.number != number || previous.stub {
                 return Err(Error::Unsupported);
             }
-            if previous.kind != kind || kind == Kind::Directory && previous.parent != parent {
+            if previous.orphan
+                || previous.kind != kind
+                || kind == Kind::Directory && previous.parent != parent
+            {
                 return Err(Error::Corrupt);
             }
         }
@@ -1021,10 +1092,12 @@ impl Namespace {
                 } else if key.key_type == KeyType::DirIndex as u8 {
                     let record = Record::take(&mut bytes)?;
                     let target = record.target()?;
-                    if !bytes.is_empty() || pending.remove(record.name) != Some(target) {
+                    let (name, expected) =
+                        pending.remove_entry(record.name).ok_or(Error::Corrupt)?;
+                    if !bytes.is_empty() || expected != target {
                         return Err(Error::Corrupt);
                     }
-                    entries.insert(record.name.to_vec(), (target, key.offset.get()));
+                    entries.insert(name, (target, key.offset.get()));
                 }
                 Ok(())
             })
@@ -1067,61 +1140,80 @@ impl Namespace {
     pub(crate) async fn entries(&self, store: &Store, parent: InodeId) -> Result<Vec<Entry>> {
         let dir = self.directory(parent)?;
         let entries = Self::indexed(store, &dir).await?;
-        // Group hard links so an extended-reference range is traversed once
-        // per inode, not once per name. Never copy a backreference payload.
-        let mut links = BTreeMap::<u64, HashMap<&[u8], u64>>::new();
-        for (name, (target, index)) in &entries {
-            if !target.subvolume {
-                links.entry(target.number).or_default().insert(name, *index);
-            }
-        }
-        let verify = async |(number, mut names): (u64, HashMap<&[u8], u64>)| {
-            dir.references(store, number, None, |name, index| {
-                if names.remove(name) != Some(index) {
-                    return Err(Error::Corrupt);
+        let ordinary = || entries.iter().filter(|(_, (target, _))| !target.subvolume);
+        let mut pending: HashMap<_, _> = ordinary()
+            .map(|(name, &edge)| (name.as_slice(), edge))
+            .collect();
+        let mut numbers: Vec<_> = pending.values().map(|(target, _)| target.number).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        let mut current: Option<(u64, Header)> = None;
+        let types = KeyType::InodeItem as u8..=KeyType::XattrItem as u8;
+        dir.tree()
+            .object_ranges(store, &numbers, types, |key, bytes| {
+                let number = key.objectid.get();
+                let offset = key.offset.get();
+                if key.key_type == KeyType::InodeItem as u8 && offset == 0 {
+                    if let Some((previous, header)) = current.take() {
+                        store.inodes.remember(dir.root.id, previous, header);
+                    }
+                    let mut header = Header::decode(bytes)?;
+                    if header.metadata.nlink == 0 {
+                        return Err(Error::Corrupt);
+                    }
+                    header.no_attributes = true;
+                    current = Some((number, header));
+                    return Ok(());
                 }
-                Ok(names.is_empty())
+                let (_, header) = current
+                    .as_mut()
+                    .filter(|(id, _)| *id == number)
+                    .ok_or(Error::Corrupt)?;
+                let extended = match KeyType::try_from(key.key_type) {
+                    Ok(KeyType::InodeRef) if offset == dir.number => None,
+                    Ok(KeyType::InodeExtRef) => Some(offset),
+                    Ok(KeyType::XattrItem) => {
+                        header.no_attributes = false;
+                        return Ok(());
+                    }
+                    _ => return Ok(()),
+                };
+                dir.references(extended, bytes, |name, index| {
+                    let target = Target {
+                        number,
+                        kind: header.metadata.kind,
+                        subvolume: false,
+                    };
+                    if pending.remove(name) != Some((target, index)) {
+                        return Err(Error::Corrupt);
+                    }
+                    Ok(())
+                })
             })
             .await?;
-            if !names.is_empty() {
-                return Err(Error::Corrupt);
-            }
-            Ok(())
-        };
-        // Pair nearby inode numbers so their backreferences can share a
-        // pending leaf read. Do not register children before link checks.
-        let mut links = links.into_iter();
-        while let Some(first) = links.next() {
-            if let Some(second) = links.next() {
-                futures_lite::future::try_zip(verify(first), verify(second)).await?;
-            } else {
-                verify(first).await?;
-            }
+        if !pending.is_empty() {
+            return Err(Error::Corrupt);
         }
-        drop(links);
-        let child = async |(name, (target, index)): (Vec<u8>, (Target, u64))| {
-            let expected = if target.subvolume {
-                self.root_index(store, &dir, target, &name).await?
-            } else {
-                Some(index)
-            };
-            if expected.is_some_and(|expected| expected != index) {
-                return Err(Error::Corrupt);
-            }
-            let id = self
-                .child(store, &dir, parent, target, expected.is_none())
-                .await?;
-            Ok(Entry { id, name })
-        };
+        if let Some((number, header)) = current {
+            store.inodes.remember(dir.root.id, number, header);
+        }
+        self.register_links(
+            &dir.root,
+            ordinary().map(|(_, (target, _))| (parent, target.number, target.kind)),
+        )?;
         let mut result = Vec::with_capacity(entries.len());
-        let mut entries = entries.into_iter();
-        while let Some(first) = entries.next() {
-            if let Some(second) = entries.next() {
-                let (a, b) = futures_lite::future::try_zip(child(first), child(second)).await?;
-                result.extend([a, b]);
+        for (name, (target, index)) in entries {
+            let id = if target.subvolume {
+                let expected = self.root_index(store, &dir, target, &name).await?;
+                if expected.is_some_and(|actual| actual != index) {
+                    return Err(Error::Corrupt);
+                }
+                self.child(store, &dir, parent, target, expected.is_none())
+                    .await?
             } else {
-                result.push(child(first).await?);
-            }
+                InodeId::child(dir.root.id, target.number, false)
+            };
+            result.push(Entry { id, name });
         }
         Ok(result)
     }

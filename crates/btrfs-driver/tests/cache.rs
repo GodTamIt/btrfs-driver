@@ -104,6 +104,37 @@ async fn listing_reclamation_respects_counted_aliases_and_reloads_the_same_ident
 }
 
 #[tokio::test]
+async fn listing_batches_inode_paths_and_skips_unrelated_subtrees_without_a_cache() {
+    let dir = tempdir().unwrap();
+    let seed = dir.path().join("seed");
+    let other = seed.join("other");
+    fs::create_dir_all(&other).unwrap();
+    for i in 0..1600 {
+        let file = other.join(i.to_string());
+        fs::write(&file, i.to_string()).unwrap();
+        if i == 0 || i == 1599 {
+            fs::hard_link(&file, seed.join(i.to_string())).unwrap();
+        }
+    }
+    let path = image(dir.path(), &seed);
+    let (volume, trace) = traced(&path, 0).await;
+    let root = volume.root();
+    trace.calls.store(0, Relaxed);
+    let entries = volume.entries(root).await.unwrap();
+    let sparse = trace.calls.swap(0, Relaxed);
+    assert!(sparse < 32, "walked unrelated branches: {sparse} reads");
+    assert_eq!(entries.len(), 3);
+    let children = volume.entries(entries[2].id).await.unwrap();
+    let dense = trace.calls.load(Relaxed);
+    assert_eq!(children.len(), 1600);
+    assert!(dense < 500, "revisited inode paths: {dense} reads");
+    for entry in &entries[..2] {
+        assert!(children.contains(entry));
+        assert_eq!(volume.metadata(entry.id).await.unwrap().nlink, 2);
+    }
+}
+
+#[tokio::test]
 async fn local_inode_edits_handoff_the_verified_layout_without_device_reads() {
     use btrfs_driver::{Mount, WritePosition};
     let dir = tempdir().unwrap();
@@ -113,7 +144,9 @@ async fn local_inode_edits_handoff_the_verified_layout_without_device_reads() {
     let mount = Mount::open_device(Device(file, trace.clone()))
         .await
         .unwrap();
-    let id = mount.lookup(mount.root(), b"400").await.unwrap();
+    let entries = mount.entries(mount.root()).await.unwrap();
+    let id = entries.iter().find(|e| e.name == b"400").unwrap().id;
+    assert!(mount.user_xattrs(id).await.unwrap().is_empty());
     let initial = trace.calls.swap(0, Relaxed);
     for value in 1..=4 {
         mount

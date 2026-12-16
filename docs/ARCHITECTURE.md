@@ -152,9 +152,14 @@ is its containing directory. The parent of the selected root is itself.
 Lookup checks the name hash bucket against the inode or root reference and
 directory index. It performs neither case folding nor Unicode normalization.
 Repeated crossings of a nested root can reuse its resolved ancestry within
-one generation, but every crossing still checks both root references. Listings
-check groups of hard links in inode order and overlap two independent lookups
-at a time. Handle reads share a lock; no guard spans a device operation.
+one generation, but every crossing still checks both root references. Listings visit inode headers and link records for the sorted child IDs in
+one tree walk. Pointer bounds exclude intervening branches. Ordinary and
+extended references must account for every alias and its exact index before
+registration. A generation-local cache retains up to one decoded header per
+2 KiB of configured tree cache, at most 16,384 entries. A complete scan of
+an inode's attribute key range can also prove that it has no attributes.
+These facts never bypass access checks or the `NODATASUM` read restriction.
+Handle reads share a lock; no guard spans a device operation.
 
 `Volume::metadata` takes an `InodeId` from the same volume. All hard links to
 a file refer to the same inode. The inode number alone does not identify a

@@ -324,6 +324,8 @@ pub(crate) struct Store {
     /// Size of each complete leaf or internal node, in bytes.
     pub(crate) node_size: u32,
     cache: Option<Blocks>,
+    /// Inode headers verified in this generation, independent of leaf eviction.
+    pub(crate) inodes: crate::namespace::Inodes,
     proofs: OnceLock<Proofs>,
     previous: Option<Blocks>,
     written: Written,
@@ -354,6 +356,7 @@ impl Store {
             previous: None,
             written: Written::default(),
             loads: crate::priority::Loads::new(),
+            inodes: crate::namespace::Inodes::new(capacity),
             cache: (capacity > 0).then(|| {
                 Cache::builder()
                     .max_capacity(capacity)
@@ -496,6 +499,7 @@ impl Store {
             metadata_uuid: uuid,
             roots: Tree::roots(sb),
             node_size: node,
+            inodes: crate::namespace::Inodes::new(capacity),
             cache: Some(
                 Cache::builder()
                     .max_capacity(capacity)
@@ -583,6 +587,7 @@ impl Store {
             roots: self.roots.clone(),
             node_size: self.node_size,
             cache: None,
+            inodes: crate::namespace::Inodes::new(0),
             proofs: OnceLock::new(),
             previous: None,
             written: Written::default(),
@@ -1133,6 +1138,34 @@ impl Tree {
         }
     }
 
+    /// Visits the indicated key types for sorted, distinct object IDs. Skip
+    /// branches between objects, including unrelated directories and file data.
+    /// A leaf shared by many neighboring objects is read only once.
+    pub(crate) async fn object_ranges(
+        &self,
+        store: &Store,
+        objects: &[u64],
+        types: RangeInclusive<u8>,
+        mut visit: impl FnMut(Key, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        debug_assert!(objects.is_sorted());
+        let (Some(&first), Some(&last)) = (objects.first(), objects.last()) else {
+            return Ok(());
+        };
+        let start = (first, *types.start(), 0);
+        let end = (last, *types.end(), u64::MAX);
+        Self::visit(
+            store,
+            self.0.clone(),
+            start,
+            end,
+            Some(objects),
+            &mut |key, bytes| visit(key, bytes).map(|()| true),
+        )
+        .await
+        .map(drop)
+    }
+
     /// Visits matching items in strictly increasing order. The payload is
     /// borrowed only for the callback. At most one path is pinned at a time.
     pub(crate) async fn range(
@@ -1161,6 +1194,7 @@ impl Tree {
             self.0.clone(),
             *keys.start(),
             *keys.end(),
+            None,
             &mut visit,
         )
         .await
@@ -1172,6 +1206,7 @@ impl Tree {
         expected: Expected,
         start: Order,
         end: Order,
+        objects: Option<&[u64]>,
         visit: &mut impl FnMut(Key, &[u8]) -> Result<bool>,
     ) -> Result<bool> {
         let block = store.block(expected.clone()).await?;
@@ -1183,7 +1218,20 @@ impl Tree {
                 let limit = pointers.partition_point(|p| order(p.key) <= end);
                 for index in first..limit {
                     let child = expected.child(pointers, index);
-                    if !Box::pin(Self::visit(store, child, start, end, visit)).await? {
+                    let selected = if let Some(ids) = objects {
+                        let lower = order(pointers[index].key);
+                        let begin = ids.partition_point(|&id| (id, end.1, u64::MAX) < lower);
+                        let finish = child.upper.map_or(ids.len(), |upper| {
+                            ids.partition_point(|&id| (id, start.1, 0) < upper)
+                        });
+                        if begin == finish {
+                            continue;
+                        }
+                        Some(&ids[begin..finish])
+                    } else {
+                        None
+                    };
+                    if !Box::pin(Self::visit(store, child, start, end, selected, visit)).await? {
                         return Ok(false);
                     }
                 }
@@ -1191,7 +1239,16 @@ impl Tree {
             Block::Leaf { items, body, .. } => {
                 let limit = items.partition_point(|i| order(i.key) <= end);
                 let first = items.partition_point(|i| order(i.key) < start);
+                let mut selected = objects;
                 for item in &items[first..limit] {
+                    if let Some(ids) = selected {
+                        let (id, ty, _) = order(item.key);
+                        let ids = &ids[ids.partition_point(|&number| number < id)..];
+                        selected = Some(ids);
+                        if ids.first() != Some(&id) || !(start.1..=end.1).contains(&ty) {
+                            continue;
+                        }
+                    }
                     if !visit(item.key, &body[payload_range(item)])? {
                         return Ok(false);
                     }
