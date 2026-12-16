@@ -140,15 +140,26 @@ impl State {
 /// A literal, mount-relative path. No stream syntax, dot components or Win32
 /// aliases may enter the namespace, including in a rename destination.
 pub(super) fn literal(path: &U16CStr) -> Result<String> {
+    component_path(path, false)
+}
+
+fn component_path(path: &U16CStr, folded: bool) -> Result<String> {
     let units = path
         .as_slice()
         .strip_prefix(&[u16::from(b'\\')])
         .ok_or(STATUS_OBJECT_NAME_INVALID)?;
     let path = String::from_utf16(units).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
     if !path.is_empty()
-        && !path
-            .split('\\')
-            .all(|name| name.len() <= 255 && visible(name))
+        && !path.split('\\').all(|name| {
+            // Windows alternate case can use more UTF-8 bytes than the
+            // stored component. Only exact lookups use the disk limit.
+            let len = if folded {
+                name.encode_utf16().count()
+            } else {
+                name.len()
+            };
+            len <= 255 && visible(name)
+        })
     {
         return Err(STATUS_OBJECT_NAME_INVALID.into());
     }
@@ -187,6 +198,11 @@ pub(super) fn create_kind(
 }
 
 impl Btrfs {
+    /// Decode a lookup request using the mount's host component limit.
+    pub(super) fn lookup_name(&self, path: &U16CStr) -> Result<String> {
+        component_path(path, self.folded.is_some())
+    }
+
     /// WinFsp calls CreatePrivateObjectSecurity even for ordinary creates.
     /// Only the original request distinguishes a caller-supplied descriptor.
     pub(super) fn check_create_security(&self) -> Result<()> {
@@ -533,6 +549,11 @@ mod tests {
             assert!(path(bad).is_err(), "{bad:?}");
         }
         assert!(path(&format!(r"\{}", "é".repeat(128))).is_err());
+        let alternate = U16CString::from_str(format!(r"\{}ⱥ", "a".repeat(253))).unwrap();
+        assert!(literal(&alternate).is_err());
+        assert!(component_path(&alternate, true).is_ok());
+        let long = U16CString::from_str(format!(r"\{}", "a".repeat(256))).unwrap();
+        assert!(component_path(&long, true).is_err());
     }
 
     #[test]

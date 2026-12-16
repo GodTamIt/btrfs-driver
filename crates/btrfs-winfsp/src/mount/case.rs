@@ -4,7 +4,9 @@ use std::{cmp::Ordering, sync::Arc};
 
 use btrfs_driver::{Entry, InodeId};
 use windows::Win32::{
-    Foundation::{STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND},
+    Foundation::{
+        STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    },
     Globalization::{CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal},
 };
 use winfsp::Result;
@@ -36,7 +38,8 @@ impl Index {
             .iter()
             .filter_map(|entry| {
                 let name = str::from_utf8(&entry.name).ok()?;
-                visible(name).then(|| (name.encode_utf16().collect::<Vec<_>>(), entry.id))
+                (name.len() <= 255 && visible(name))
+                    .then(|| (name.encode_utf16().collect::<Vec<_>>(), entry.id))
             })
             .collect();
         names.sort_unstable_by(|a, b| compare(&a.0, &b.0));
@@ -89,9 +92,16 @@ impl Btrfs {
         let mut canonical = Vec::new();
         let mut id = self.volume.root();
         let mut parent = id;
-        for name in path.split('\\') {
+        let mut components = path.split('\\').peekable();
+        while let Some(name) = components.next() {
             let index = self.case_index(dirs, id).await?;
-            let (child, stored) = index.find(name)?.ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+            let (child, stored) = index.find(name)?.ok_or_else(|| {
+                if components.peek().is_some() {
+                    STATUS_OBJECT_PATH_NOT_FOUND
+                } else {
+                    STATUS_OBJECT_NAME_NOT_FOUND
+                }
+            })?;
             canonical.push(u16::from(b'\\'));
             canonical.extend_from_slice(stored);
             parent = id;

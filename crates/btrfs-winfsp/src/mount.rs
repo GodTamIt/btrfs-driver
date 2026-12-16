@@ -382,7 +382,8 @@ impl FileSystemContext for Btrfs {
     ) -> Result<FileSecurity> {
         let resolved = {
             let _guard = self.mutation.blocking_read();
-            self.runtime.block_on(self.resolve_open(&literal(path)?))
+            self.runtime
+                .block_on(self.resolve_open(&self.lookup_name(path)?))
         };
         let (node, acl) = match resolved {
             Err(e) if e.to_ntstatus() == STATUS_NOT_A_DIRECTORY.0 => {
@@ -424,7 +425,7 @@ impl FileSystemContext for Btrfs {
         if self.mappings.is_some() {
             self.check_mapped_open(options)?;
         }
-        let name = literal(path)?;
+        let name = self.lookup_name(path)?;
         let mut state = self
             .volume
             .is_writable()
@@ -527,7 +528,9 @@ impl FileSystemContext for Btrfs {
         buffer: &mut [u8],
     ) -> Result<u64> {
         let _guard = self.mutation.blocking_read();
-        let node = self.runtime.block_on(self.resolve(&literal(path)?))?;
+        let node = self
+            .runtime
+            .block_on(self.resolve(&self.lookup_name(path)?))?;
         Link::write(node.link.as_ref(), !is_directory, buffer)
     }
 
@@ -581,13 +584,12 @@ impl FileSystemContext for Btrfs {
     }
 
     fn get_volume_info(&self, info: &mut VolumeInfo) -> Result<()> {
-        info.total_size = self.volume.total_bytes();
+        // Pinning publishes pending allocations before sampling free space
+        // and prevents a label change between the two fields.
+        let view = self.runtime.block_on(self.volume.pin()).map_err(status)?;
+        info.total_size = view.total_bytes();
         info.free_size = self.volume.available_data_bytes();
-        let label = self
-            .runtime
-            .block_on(self.volume.current_label())
-            .map_err(status)?;
-        info.set_volume_label(label);
+        info.set_volume_label(view.label());
         Ok(())
     }
 
