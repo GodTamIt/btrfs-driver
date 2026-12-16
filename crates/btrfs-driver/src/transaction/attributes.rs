@@ -152,6 +152,24 @@ impl Catalog {
 }
 
 impl Transaction {
+    /// Keep kernel writeback times with the data, including when the kernel
+    /// reports the dirty inode before submitting the first page.
+    pub(crate) fn writeback_times(
+        &mut self,
+        id: InodeId,
+        modified: Timestamp,
+        changed: Timestamp,
+    ) -> Result<()> {
+        let meta = self.writable_file(id)?;
+        let times = (disk_time(modified)?, disk_time(changed)?);
+        let number = self.number(id)?;
+        self.edits
+            .entry(number)
+            .or_insert_with(|| super::files::Edit::timestamps(meta))
+            .writeback = Some(times);
+        Ok(())
+    }
+
     /// Stages ownership, mode, length and timestamps together. A mode change
     /// updates the access ACL's owner, group class and other permissions while
     /// preserving named entries. No change is staged on error or cancellation.

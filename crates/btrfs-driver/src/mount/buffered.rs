@@ -14,6 +14,28 @@ fn read_error(error: WriteError) -> Error {
 }
 
 impl Mount {
+    /// Records kernel-owned modification and change times for a regular file.
+    /// The host may deliver dirty pages before or after this update. The last
+    /// timestamps supplied in the batch take precedence over publication time.
+    /// Call [`Self::sync`] to publish them, even when no dirty pages follow.
+    ///
+    /// # Errors
+    /// Rejects invalid timestamps, protected files and non-writable mounts.
+    /// See [`Self::write_buffered`] for delayed errors.
+    pub async fn set_writeback_times(
+        &self,
+        id: InodeId,
+        modified: crate::Timestamp,
+        changed: crate::Timestamp,
+    ) -> std::result::Result<(), WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let mut state = writer.transaction.write().await;
+        let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
+        let sync = tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
+        tx.writeback_times(id, modified, changed)?;
+        self.accept(writer, &mut state, sync).await
+    }
+
     /// A data batch cannot add, move or retire an inode. A missing edit (including
     /// a handle in a nested tree) can still use the immutable reader's caches.
     async fn pending_file(

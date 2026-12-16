@@ -22,6 +22,7 @@ use crate::{
 
 /// Gaps between staged runs inside the retirement interval are zero, not
 /// references to the original data. Untouched slices stay on disk.
+#[derive(Default)]
 pub(super) struct Edit {
     pub(super) range: Range<u64>,
     pub(super) size: u64,
@@ -34,6 +35,8 @@ pub(super) struct Edit {
     pub(super) modified: Option<Time>,
     /// A host restored ctime with or after the latest data edit.
     pub(super) preserve_ctime: bool,
+    /// Host-owned mtime and ctime can arrive before the dirty pages they describe.
+    pub(super) writeback: Option<(Time, Time)>,
 }
 
 /// Only complete, retired unwritten allocations enter this map. They read
@@ -66,6 +69,15 @@ impl Reservations {
 pub(super) const RUN: usize = 128 << 10;
 
 impl Edit {
+    /// Retain the old data and charges until the host writes back a page.
+    pub(super) fn timestamps(meta: Metadata) -> Self {
+        Self {
+            size: meta.size,
+            allocated: meta.allocated,
+            ..Self::default()
+        }
+    }
+
     /// A new inode has no extents to read or retire. Prepare KEEP_SIZE
     /// before the caller makes its first directory entry visible.
     pub(super) fn initial(store: &Store, size: u64) -> Result<Option<Self>> {
@@ -86,8 +98,7 @@ impl Edit {
             range,
             runs: BTreeMap::new(),
             force_regular: true,
-            modified: None,
-            preserve_ctime: false,
+            ..Self::default()
         }))
     }
 
@@ -704,6 +715,7 @@ impl Catalog {
                 range,
                 size,
                 allocated: retained,
+                writeback: None,
                 modified: None,
                 preserve_ctime: false,
                 force_regular: retained != 0 || previous.is_some_and(|prior| prior.force_regular),
@@ -888,6 +900,10 @@ impl Catalog {
         }
         if let Some(mtime) = edit.modified {
             inode.mtime = mtime;
+        }
+        if let Some((modified, changed)) = edit.writeback {
+            inode.mtime = modified;
+            inode.ctime = changed;
         }
         inode.size = edit.size.into();
         inode.nbytes = edit.allocated.into();

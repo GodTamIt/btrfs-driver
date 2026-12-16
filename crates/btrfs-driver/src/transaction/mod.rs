@@ -573,6 +573,10 @@ impl Transaction {
             return Err(WriteError::NoSpace);
         }
         let previous = self.edits.get(&number);
+        let writeback = previous.and_then(|edit| edit.writeback);
+        // A timestamp-only edit owns no part of the file. Including its empty
+        // range would expand a distant page write all the way back to byte zero.
+        let previous = previous.filter(|edit| edit.writeback.is_none() || !edit.range.is_empty());
         let shrink = matches!(change, Change::Resize) && size < meta.size;
         // A shrinking truncate also retires reservations beyond the old EOF.
         let end = if shrink {
@@ -599,6 +603,7 @@ impl Transaction {
         let (mut edit, mut data) =
             self.catalog
                 .replacement(number, start..end, size, sector, previous)?;
+        edit.writeback = writeback;
         if let Change::Preallocate { zero, .. } = change {
             // A receive can repeat KEEP_SIZE on a snapshot's inherited
             // reservations. Do not privatize these already reserved sectors.

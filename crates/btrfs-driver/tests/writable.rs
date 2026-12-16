@@ -684,6 +684,13 @@ async fn page_writeback_into_a_staged_extension_preserves_the_sparse_tail() {
     let mount = Mount::open_path(&path).await.unwrap();
     let file = mount.lookup(mount.root(), b"log").await.unwrap();
     let size = 2 << 20;
+    let stamp = |seconds| btrfs_driver::Timestamp { seconds, nanos: 23 };
+    mount
+        .set_writeback_times(file, stamp(1), stamp(2))
+        .await
+        .unwrap();
+    assert_eq!(mount.metadata(file).await.unwrap().modified, stamp(1));
+    assert_eq!(&mount.read_bytes(file, 0, 8).await.unwrap()[..], b"old");
     mount.set_len_buffered(file, size).await.unwrap();
     let mut expected = vec![0; size as usize];
     for (index, page) in expected
@@ -701,6 +708,11 @@ async fn page_writeback_into_a_staged_extension_preserves_the_sparse_tail() {
             .unwrap();
     }
     let tail = 99 * 4096;
+    assert_eq!(mount.metadata(file).await.unwrap().changed, stamp(2));
+    mount
+        .set_writeback_times(file, stamp(3), stamp(4))
+        .await
+        .unwrap();
     let meta = mount.metadata(file).await.unwrap();
     assert_eq!((meta.size, meta.allocated), (size, tail));
     assert_eq!(
@@ -714,7 +726,9 @@ async fn page_writeback_into_a_staged_extension_preserves_the_sparse_tail() {
     drop(mount);
     let volume = Volume::open_image(&path).await.unwrap();
     let alias = volume.lookup(volume.root(), b"other").await.unwrap();
-    assert_eq!(volume.metadata(alias).await.unwrap().allocated, tail);
+    let meta = volume.metadata(alias).await.unwrap();
+    assert_eq!(meta.allocated, tail);
+    assert_eq!((meta.modified, meta.changed), (stamp(3), stamp(4)));
     assert_eq!(
         volume.read_bytes(alias, 0, expected.len()).await.unwrap()[..],
         expected

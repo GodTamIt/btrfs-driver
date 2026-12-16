@@ -270,6 +270,10 @@ impl Transaction {
         if let Some(edit) = self.edits.get(&number) {
             meta.size = edit.size;
             meta.allocated = edit.allocated;
+            if let Some((modified, changed)) = edit.writeback {
+                meta.modified = modified.try_into()?;
+                meta.changed = changed.try_into()?;
+            }
         }
         Ok(meta)
     }
