@@ -173,9 +173,9 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         stats.blockSize = 4096
         stats.ioSize = 65536
         stats.totalBytes = totalBytes
-        if let (free, writable) = try? withReader({ ($0.availableBytes, $0.writable) }) {
+        if let (free, writable) = try? withAccess({ ($0.availableBytes, $1) }) {
             stats.freeBytes = free
-            stats.availableBytes = writable && !requiredOptions.contains(.readOnly) ? free : 0
+            stats.availableBytes = writable ? free : 0
         }
         return stats
     }
@@ -247,14 +247,20 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
     // Admission and teardown share the lifecycle lock, but completion never
     // needs it. Leave the group before replying: a reply can trigger unmount.
     private func withReader<T>(writing: Bool = false, _ body: (Reader) throws -> T) throws -> T {
-        let mount = try lifecycle.withLock { () -> Reader in
+        try withAccess { reader, writable in
+            if writing && !writable { throw POSIXError(.EROFS) }
+            return try body(reader)
+        }
+    }
+
+    private func withAccess<T>(_ body: (Reader, Bool) throws -> T) throws -> T {
+        let (mount, writable) = try lifecycle.withLock { () -> (Reader, Bool) in
             guard let reader else { throw POSIXError(.ENODEV) }
-            if writing && (!reader.writable || requiredOptions.contains(.readOnly)) { throw POSIXError(.EROFS) }
             requests.enter()
-            return reader
+            return (reader, reader.writable && !requiredOptions.contains(.readOnly))
         }
         defer { requests.leave() }
-        return try body(mount)
+        return try body(mount, writable)
     }
 
     // unmount has no error parameter. Report a failed barrier at the next
