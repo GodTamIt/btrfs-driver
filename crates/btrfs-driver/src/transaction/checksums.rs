@@ -13,6 +13,8 @@ use crate::{Error, checksum::Checksum, storage::Logical};
 #[derive(Clone)]
 pub(super) struct Checksums {
     runs: BTreeMap<Logical, Bytes>,
+    /// Distinct NODATASUM allocations skipped by a scan of this generation.
+    pub(super) unchecked_allocations: u64,
     algorithm: Checksum,
     sector: u64,
 }
@@ -22,6 +24,7 @@ impl Checksums {
     pub(super) fn load(records: Records, algorithm: Checksum, sector: u64) -> Result<Self> {
         let mut sums = Self {
             runs: BTreeMap::new(),
+            unchecked_allocations: 0,
             algorithm,
             sector,
         };

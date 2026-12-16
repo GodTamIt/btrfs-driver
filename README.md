@@ -108,7 +108,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | ------------------------------ | :----: | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | Superblocks and members        | ✅      | Verify a common generation and both filesystem and metadata UUIDs. No automatic device discovery.                                             |
 | B-trees and cache              | ✅      | Exact, predecessor and range lookup. Verify ownership, key bounds, generation and checksums. Coalesce cache misses.                         |
-| Checksums                      | ✅      | CRC32C, xxHash64, SHA-256 and BLAKE2b-256 for data, metadata and superblocks. No unchecked data reads.                                      |
+| Checksums                      | ✅      | CRC32C, xxHash64, SHA-256 and BLAKE2b-256 for data, metadata and superblocks. Preserve opaque uncompressed `NODATASUM` files on single-device edits. No unchecked data reads.                                      |
 | Files and directories          | ✅      | Raw byte names, lookup, `.` and `..`, enumeration, stable inode handles, partial reads and EOF.                                             |
 | Inodes and timestamps          | ✅      | Edit access and modification times through all adapters; owner and mode via FUSE, FSKit and Rust. Host precision varies.                                    |
 | Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |

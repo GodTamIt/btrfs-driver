@@ -92,6 +92,13 @@ limits can prevent a write even with enough free data bytes.
 
 Use `Transaction::open_image` on an unmounted, regular file or
 `Transaction::open_images` with every member image once, in any order.
+On a single device, an uncompressed `NODATASUM` file need not prevent
+edits elsewhere. The driver accounts for its mappings and verifies that the
+entire allocation has no checksums and no checksummed owners. It does not
+read its contents, edit the inode or clone its data into another file.
+Writable array assembly and interrupted-publication recovery still require
+all external data allocations to have a verifiable checksum policy.
+
 Array opens verify all live checksummed sectors, mirrored copies and parity
 positions covering checksummed data or metadata. A
 mounted writer does this once per lease set, not after each commit.

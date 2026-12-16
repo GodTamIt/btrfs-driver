@@ -209,6 +209,13 @@ fn scrub_report(report: ScrubReport) -> Result<String> {
         report.parity_mismatches,
         report.parity_unreadable,
     );
+    if report.unchecked_allocations != 0 {
+        write!(
+            output,
+            "\nunchecked NODATASUM allocations {}",
+            report.unchecked_allocations
+        )?;
+    }
     if report.is_clean() {
         output.push('\n');
         return Ok(output);

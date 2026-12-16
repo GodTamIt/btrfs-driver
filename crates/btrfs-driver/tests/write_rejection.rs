@@ -415,6 +415,36 @@ async fn an_orphan_marker_is_not_authority_to_reap_a_linked_inode() {
 }
 
 #[tokio::test]
+async fn nodatasum_cannot_hide_checksums_or_share_with_a_checked_file() {
+    for shared in [false, true] {
+        let image = Image::new().await;
+        let mut tx = Transaction::open_image(image.file.path()).await.unwrap();
+        let root = tx.base().root();
+        let source = tx.create_file(root, b"data", 41, 1, 0o600).await.unwrap();
+        tx.write(source, 0, &[0x75; 8192]).await.unwrap();
+        tx.commit().await.unwrap();
+        if shared {
+            let mut tx = Transaction::open_image(image.file.path()).await.unwrap();
+            let clone = tx.create_file(root, b"alias", 42, 1, 0o600).await.unwrap();
+            tx.clone_file(source, clone).unwrap();
+            tx.commit().await.unwrap();
+        }
+        image
+            .reject(&image.tree_leaves(FS_TREE_OBJECTID), |leaf| {
+                let (_, bytes) = item(leaf, |key, bytes| {
+                    key.key_type == KeyType::InodeItem as u8
+                        && InodeItem::read_from_bytes(bytes).unwrap().uid.get()
+                            == if shared { 42 } else { 41 }
+                });
+                let inode = InodeItem::mut_from_bytes(bytes).unwrap();
+                inode.flags =
+                    (inode.flags.get() | btrfs_diskformat::InodeFlags::NO_DATA_SUM.bits()).into();
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
 async fn writable_eof_must_cover_all_but_final_sector_padding() {
     for size in [4096, 1_u64 << 63] {
         let image = Image::new().await;

@@ -351,7 +351,12 @@ impl Catalog {
         offset: u64,
         count: usize,
     ) -> Result<(Extents, usize, u64)> {
-        let meta = Metadata::decode(files.get(&inode_key(number)).ok_or(Error::Corrupt)?)?;
+        let bytes = files.get(&inode_key(number)).ok_or(Error::Corrupt)?;
+        let inode = InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+        if inode.flags.get() & btrfs_diskformat::InodeFlags::NO_DATA_SUM.bits() != 0 {
+            return Err(WriteError::Unsupported);
+        }
+        let meta = Metadata::decode(bytes)?;
         if meta.kind != Kind::File {
             return Err(WriteError::Unsupported);
         }
@@ -379,7 +384,7 @@ impl Catalog {
         no_holes: bool,
         generation: u64,
     ) -> Result<Checksums> {
-        let sectors = Checksums::load(sums, store.checksum, store.sector)?;
+        let mut sectors = Checksums::load(sums, store.checksum, store.sector)?;
         let mut remaining = sectors.clone();
         let mut allocations = BTreeMap::new();
         for (&tree, files) in filesystems {
@@ -387,6 +392,7 @@ impl Catalog {
                 super::holes::verify(files, store.sector)?;
             }
             let mut current = None;
+            let mut unsummed = false;
             let mut extents = Extents::for_range(0..0, &store.codecs);
             for (&(number, kind, offset), bytes) in files {
                 if number == ORPHAN_OBJECTID
@@ -406,8 +412,10 @@ impl Catalog {
                         }
                         let inode =
                             InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
-                        if inode.flags.get() & btrfs_diskformat::InodeFlags::NO_DATA_SUM.bits() != 0
-                        {
+                        unsummed = inode.flags.get()
+                            & btrfs_diskformat::InodeFlags::NO_DATA_SUM.bits()
+                            != 0;
+                        if unsummed && inode.mode.get() & 0o170000 != 0o100000 {
                             return Err(WriteError::Unsupported);
                         }
                         // An empty mkfs root can charge one node to the directory
@@ -477,7 +485,15 @@ impl Catalog {
                             tree,
                             inode: number,
                         };
-                        if item.compression == CompressionType::None {
+                        if unsummed {
+                            // Keep these allocations opaque. They cannot contribute
+                            // to a verified parity equation or a checked remap.
+                            if item.compression != CompressionType::None
+                                || store.storage.parity_row(addr)?.is_some()
+                            {
+                                return Err(WriteError::Unsupported);
+                            }
+                        } else if item.compression == CompressionType::None {
                             sectors.check_mapping(
                                 Logical(address + item.offset.get()),
                                 item.num_bytes.get(),
@@ -486,7 +502,7 @@ impl Catalog {
                         }
                         // A first write can update a file item's generation
                         // without changing the allocation's creation time.
-                        let layout = (len, item.ram_bytes.get(), item.compression);
+                        let layout = (len, item.ram_bytes.get(), item.compression, unsummed);
                         let created = if let Some(&(prior, created)) = allocations.get(&addr) {
                             if prior != layout {
                                 return Err(Error::Corrupt.into());
@@ -499,7 +515,10 @@ impl Catalog {
                                 ExtentItem::read_from_prefix(disk.get(&key).ok_or(Error::Corrupt)?)
                                     .map_err(|_| Error::Corrupt)?;
                             let created = extent.generation.get();
-                            if item.compression != CompressionType::None {
+                            if unsummed {
+                                sectors.check_mapping(addr, len, false)?;
+                                sectors.unchecked_allocations += 1;
+                            } else if item.compression != CompressionType::None {
                                 sectors.check_mapping(addr, len, true)?;
                             }
                             allocations.insert(addr, (layout, created));

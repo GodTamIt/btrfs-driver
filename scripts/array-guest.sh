@@ -394,6 +394,10 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
         fallocate -o 1048576 -l 8192 /busy/hidden
     fi
     if [ "$profile" = fuse-write ]; then
+        touch /busy/journal
+        chattr +C /busy/journal
+        dd if=/dev/urandom of=/journal bs=131072 count=1
+        dd if=/journal of=/busy/journal bs=131072 conv=fsync
         mkdir /busy/additions
         printf 'locked' > /busy/immutable
         printf 'start' > /busy/append
@@ -433,6 +437,9 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     btrfs inspect-internal dump-tree -t chunk /dev/vda > /oldchunks
     start_fuse /dev/vda
     if [ "$profile" = fuse-write ]; then
+        lsattr -d /mnt/journal | grep -q 'C'
+        if dd if=/mnt/journal of=/dev/null bs=4096 count=1; then exit 1; fi
+        if (printf 'forbidden' >> /mnt/journal); then exit 1; fi
         btrfs filesystem label /mnt 'mounted-label'
         [ "$(btrfs filesystem label /mnt)" = mounted-label ]
         if (printf 'forbidden' > /mnt/append); then exit 1; fi
@@ -568,6 +575,8 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
         [ "$(cat /mnt/immutable)" = locked ]
         [ "$(cat /mnt/append)" = startend ]
         [ "$(cat /mnt/additions/file)" = added ]
+        cmp /journal /mnt/journal
+        lsattr -d /mnt/journal | grep -q 'C'
         lsattr -d /mnt/immutable | grep -q '^[-]*i'
         lsattr -d /mnt/append | grep -q '^[-]*a'
     fi

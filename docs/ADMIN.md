@@ -72,7 +72,10 @@ reports the generation, logical data sectors and physical copies examined, read
 and checksum errors, uncorrectable sectors and verified parity reconstructions.
 It checks stored bytes including compression padding, not decoded contents.
 Shared data counts once. Inline data is covered by metadata checks; holes and
-unwritten sectors have no data checksums.
+unwritten sectors have no data checksums. `unchecked NODATASUM allocations`
+counts distinct external allocations omitted from content verification,
+including reservations in those files. A clean report does not establish the
+contents of those allocations.
 
 RAID5/6 parity counts cover positions protecting live metadata or checksummed
 data. Each P or Q equation counts separately. A mismatch does not identify a

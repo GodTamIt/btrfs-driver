@@ -23,6 +23,9 @@ pub struct ScrubReport {
     pub generation: u64,
     /// Number of logical data sectors examined.
     pub data_sectors: u64,
+    /// Distinct external allocations skipped because their owners use NODATASUM.
+    /// Includes any unwritten reservations in those files.
+    pub unchecked_allocations: u64,
     /// Physical data sectors examined, including each direct replica.
     pub physical_sectors: u64,
     /// Physical data sectors that could not be read even individually.
@@ -47,7 +50,7 @@ pub struct ScrubReport {
 }
 
 impl ScrubReport {
-    /// Whether all data copies and parity checks passed. A recoverable
+    /// Whether all checksummed data copies and parity checks passed. A recoverable
     /// error still makes this false.
     pub fn is_clean(&self) -> bool {
         self.first_error.is_none() && self.first_parity_error.is_none()
@@ -83,6 +86,11 @@ impl ScrubReport {
         base: &crate::Volume,
         catalog: &mut super::Catalog,
     ) -> super::Result<()> {
+        // A data-only member from a fork cannot be authenticated if any of
+        // its allocations has no checksum. Recovery needs the same proof.
+        if catalog.checksums.unchecked_allocations != 0 {
+            return Err(WriteError::Unsupported);
+        }
         let report = Self::scan_live(base, catalog, |_, _| Ok(())).await?;
         if report.read_errors != 0 || report.parity_unreadable != 0 {
             return Err(Error::Io.into());
@@ -102,6 +110,7 @@ impl ScrubReport {
         let store = &base.data.store;
         let mut report = Self {
             generation: catalog.generation(),
+            unchecked_allocations: catalog.checksums.unchecked_allocations,
             ..Self::default()
         };
         let mut rows = std::mem::take(&mut catalog.parity_metadata);
