@@ -265,7 +265,7 @@ impl Pending {
             self.flush(tx).await?;
         }
         if let Some((_, _, bytes)) = &mut self.run {
-            if bytes.len() + data.len() > super::LIMIT {
+            if bytes.len() + data.len() > tx.staging {
                 return Err(TooLarge);
             }
             bytes.extend_from_slice(&data);

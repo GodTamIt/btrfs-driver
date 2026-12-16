@@ -24,6 +24,45 @@ fn image(dir: &Path, name: &str) -> PathBuf {
 }
 
 #[tokio::test]
+async fn large_import_can_retry_with_a_larger_staging_budget_without_a_partial_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = image(dir.path(), "source.img");
+    let target = image(dir.path(), "target.img");
+    let options = OpenOptions::new().staging_bytes(12 << 20).unwrap();
+    let mut tx = options.clone().open_transaction(&source).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"large", 1, 2, 0o600).await.unwrap();
+    let bytes = vec![0xd5; 9 << 20];
+    tx.write(file, 0, &bytes).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&source).await.unwrap();
+    let tree = tx.snapshot(5, root, b"frozen", true).unwrap();
+    tx.commit().await.unwrap();
+    let frozen = OpenOptions::new()
+        .subvolume(tree)
+        .open_image(&source)
+        .await
+        .unwrap();
+    let mut stream = Vec::new();
+    frozen.send(b"copy", &mut stream).await.unwrap();
+    let tx = Transaction::open_image(&target).await.unwrap();
+    assert!(matches!(
+        tx.receive(root, &mut stream.as_slice()).await,
+        Err(ReceiveError::TooLarge)
+    ));
+    let tx = options.open_transaction(&target).await.unwrap();
+    assert!(tx.entries(root).unwrap().is_empty());
+    let copied = tx.receive(root, &mut stream.as_slice()).await.unwrap();
+    let volume = OpenOptions::new()
+        .subvolume(copied)
+        .open_image(&target)
+        .await
+        .unwrap();
+    let file = volume.lookup(volume.root(), b"large").await.unwrap();
+    assert!(volume.read_bytes(file, 0, bytes.len() + 1).await.unwrap()[..] == bytes);
+}
+
+#[tokio::test]
 async fn full_stream_preserves_raw_paths_aliases_and_sparse_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let path = image(dir.path(), "disk.img");

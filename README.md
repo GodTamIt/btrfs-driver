@@ -79,7 +79,8 @@ do not establish that an operating system mounted the filesystem.
 can avoid reassembly, but writable open still visits all editable trees.
 Each tree must fit 64 MiB of packed blocks and 1,048,576 items. All filesystem
 trees together must fit 64 MiB of blocks. In-memory indexes use additional RAM.
-The data staging budget is 8 MiB per transaction, not a file size limit.
+File data staging defaults to 8 MiB per transaction and is configurable from
+1 to 64 MiB. It is not a file size limit.
 See [eligibility](docs/TRANSACTIONS.md#eligibility-and-limits), [Linux results](docs/PERFORMANCE.md)
 and [Windows results](docs/WINDOWS_PERFORMANCE.md). Read-only opens do not
 require the whole filesystem to fit these limits.
@@ -130,7 +131,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Subvolumes                     | 🟡     | Select by ID on all adapters. Move roots via Rust or FUSE. [Create, delete and change defaults or read-only flags](docs/TRANSACTIONS.md#subvolumes-and-snapshots) via Rust.                          |
 | Snapshots                      | 🟡     | Create snapshots and edit branches with shared internal nodes and leaves, including deleted-source snapshots. Writes privatize affected trees.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Grow and shrink multilevel trees. Support legacy and skinny metadata. Retain unchanged leaves and complete internal branches.                                         |
-| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. Buffered by default, with optional kernel file writeback on Linux and Windows. 8 MiB staging budget.                            |
+| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. Buffered by default, with optional kernel file writeback on Linux and Windows. Configurable staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move, exchange or replace names, link, unlink and remove empty directories. No cross-root moves.                    |
 | Space management               | 🟡     | Handle free-space extents, bitmaps and disabled caches. [Grow data, metadata and mixed groups](docs/TRANSACTIONS.md#chunk-growth) on single devices and arrays.                       |
 | Reflinks and deduplication     | 🟡     | Clone data and reservations via Rust or FUSE `copy_file_range`. Deduplicate via Rust. Inline and keyed references. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |
@@ -140,7 +141,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
 | Quotas                         | 🟡     | [Enable and enforce full or simple quotas](docs/TRANSACTIONS.md#quota-groups). Manage parent groups and limits. No repair of inconsistent counters. |
 | Replication                    | 🟡     | [Full and incremental v1/v2 streams](docs/REPLICATION.md), including v2 encoded writes, preallocation and selected inode flags. Bounded receive; no encryption.                                                                                      |
-| Maintenance                    | 🟡     | [Reachable metadata checks, scrub and offline repair](docs/ADMIN.md), labels and [bounded defrag](docs/TRANSACTIONS.md#file-defragmentation). No balance, relocation or resize. |
+| Maintenance                    | 🟡     | [Metadata and allocation checks, scrub and offline repair](docs/ADMIN.md), labels and [bounded defrag](docs/TRANSACTIONS.md#file-defragmentation). No balance, relocation or resize. |
 | Additional storage formats     | 🟡     | Mixed data/metadata groups with equal node and sector sizes. No zoned allocation, seed/sprout, extent tree v2, RAID stripe tree or discard.                         |
 
 [Linux performance measurements](docs/PERFORMANCE.md) compare first and

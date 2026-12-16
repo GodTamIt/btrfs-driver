@@ -93,6 +93,7 @@ impl Handoff {
             return Err(Error::Corrupt.into());
         }
         let store = old.successor(&sb, self.written)?;
+        let staging = options.staging;
         let mut base = options.resolve(store, &sb).await?;
         catalog.refresh_paths(&base).await?;
         base.namespace.inherit_handles(&previous.namespace)?;
@@ -103,6 +104,7 @@ impl Handoff {
             base: Arc::new(base),
             catalog: *catalog,
             receiving: false,
+            staging,
             edits: BTreeMap::new(),
         })
     }

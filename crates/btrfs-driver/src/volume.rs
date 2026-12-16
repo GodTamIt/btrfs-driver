@@ -47,6 +47,8 @@ pub struct OpenOptions {
     degraded: bool,
     credential: Option<Credentials>,
     capacity: u64,
+    /// Upper bound on resident replacement runs in a single edit batch.
+    pub(crate) staging: usize,
     codecs: crate::compression::Codecs,
 }
 
@@ -58,6 +60,7 @@ impl Default for OpenOptions {
             degraded: false,
             credential: None,
             capacity: 32 << 20,
+            staging: 8 << 20,
             codecs: Default::default(),
         }
     }
@@ -246,6 +249,30 @@ impl OpenOptions {
     pub fn act_as(mut self, user: Credentials) -> Self {
         self.credential = Some(user);
         self
+    }
+
+    /// Sets the file data staging budget in bytes for transactions and writable
+    /// mounts. Defaults to 8 MiB. Larger batches retain more data until sync and
+    /// may need more free space for placement. Sparse gaps do not count.
+    /// Read caches, metadata edits and repair have independent budgets.
+    ///
+    /// # Errors
+    /// Returns [`crate::WriteError::InvalidInput`] outside 1 through 64 MiB.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use btrfs_driver::{OpenOptions,WriteError};
+    /// let options = OpenOptions::new().staging_bytes(16 << 20)?;
+    /// assert_eq!(options.staging_bytes(0).unwrap_err(), WriteError::InvalidInput);
+    /// # Ok::<(),WriteError>(())
+    /// ```
+    pub fn staging_bytes(mut self, bytes: usize) -> std::result::Result<Self, crate::WriteError> {
+        if !((1 << 20)..=(64 << 20)).contains(&bytes) {
+            return Err(crate::WriteError::InvalidInput);
+        }
+        self.staging = bytes;
+        Ok(self)
     }
 
     /// Sets the target cache capacity in bytes of tree blocks. Zero disables

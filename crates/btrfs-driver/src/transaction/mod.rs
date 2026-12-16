@@ -150,7 +150,7 @@ pub(crate) struct HandleHistory {
 /// a valid free space tree or a disabled space cache. Each commit may add
 /// up to eight data, metadata or mixed chunks, preserving profile and stripe order.
 /// Parity allocations require complete free rows.
-/// Staged contents are limited to 8 MiB in total. Space and tree capacity
+/// Staged contents default to an 8 MiB [budget](OpenOptions::staging_bytes). Space and tree capacity
 /// are checked again at commit. No device writes occur during staging.
 ///
 /// This is a privileged offline editor, not an access-controlled mount. Keep
@@ -177,6 +177,7 @@ pub struct Transaction {
     /// Receive restores source ACL records explicitly, independent of the
     /// destination's child creation policy. Only a consuming receive sets this.
     receiving: bool,
+    staging: usize,
     edits: BTreeMap<u64, files::Edit>,
 }
 
@@ -245,6 +246,7 @@ impl Transaction {
         images: Vec<ExclusiveDevice>,
         previous: Option<(&Volume, HandleHistory, crate::tree::Written)>,
     ) -> Result<Self> {
+        let staging = options.staging;
         let (previous, history) = previous
             .map(|(view, history, written)| ((view, written), history))
             .unzip();
@@ -277,6 +279,7 @@ impl Transaction {
             base: std::sync::Arc::new(base),
             catalog,
             receiving: false,
+            staging,
             edits: BTreeMap::new(),
         })
     }
@@ -691,7 +694,7 @@ impl Transaction {
             .flat_map(|(_, edit)| edit.runs.values())
             .map(Vec::capacity)
             .sum();
-        let mut available = LIMIT.saturating_sub(other);
+        let mut available = self.staging.saturating_sub(other);
         let regions = files::regions(data, size, sector, clear.clone());
         edit.reserve(
             &regions,
@@ -997,7 +1000,10 @@ impl Transaction {
         if self.edits.contains_key(&number) {
             return Err(WriteError::Unsupported);
         }
-        let Some(span) = self.catalog.fragmented(number, meta.size, range)? else {
+        let Some(span) =
+            self.catalog
+                .fragmented(number, meta.size, range, self.staging.min(LIMIT) as u64)?
+        else {
             return Ok(None);
         };
         self.stage(id, span.clone(), Change::Defragment).await?;

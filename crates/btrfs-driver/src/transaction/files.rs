@@ -577,6 +577,7 @@ impl Catalog {
         number: u64,
         size: u64,
         range: Range<u64>,
+        budget: u64,
     ) -> Result<Option<Range<u64>>> {
         let key = |offset| (number, KeyType::ExtentData as u8, offset);
         let mut run = 0..0;
@@ -598,7 +599,7 @@ impl Catalog {
             if end > range.end {
                 break;
             }
-            if run.end != start || end - run.start > super::LIMIT as u64 {
+            if run.end != start || end - run.start > budget {
                 if smaller(&run, count) {
                     return Ok(Some(run));
                 }

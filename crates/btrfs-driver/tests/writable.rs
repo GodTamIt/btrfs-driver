@@ -678,6 +678,48 @@ async fn buffered_writes_survive_reads_alias_opens_and_space_queries_until_sync(
 }
 
 #[tokio::test]
+async fn staging_budget_survives_both_in_memory_and_full_handoffs() {
+    use btrfs_driver::OpenOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let options = OpenOptions::new().staging_bytes(1 << 20).unwrap();
+    let mount = options.open_writable_images([&path]).await.unwrap();
+    let root = mount.root();
+    let log = mount.lookup(root, b"log").await.unwrap();
+    let write =
+        |count| mount.write_buffered_owned(log, WritePosition::Offset(0), vec![0x47; count]);
+    write(1 << 20).await.unwrap();
+    mount.sync().await.unwrap();
+    assert_eq!(write((1 << 20) + 1).await, Err(WriteError::NoSpace));
+    mount
+        .rename(root, b"log", root, b"renamed", false)
+        .await
+        .unwrap();
+    assert_eq!(write((1 << 20) + 1).await, Err(WriteError::NoSpace));
+    drop(mount);
+    let mut tx = OpenOptions::new()
+        .staging_bytes(16 << 20)
+        .unwrap()
+        .open_transaction(&path)
+        .await
+        .unwrap();
+    let log = tx.lookup(root, b"renamed").unwrap();
+    tx.write(log, 0, &vec![0x51; 12 << 20]).await.unwrap();
+    tx.commit().await.unwrap();
+    let volume = Volume::open_image(&path).await.unwrap();
+    let id = volume.lookup(root, b"other").await.unwrap();
+    assert_eq!(volume.metadata(id).await.unwrap().size, 12 << 20);
+    assert!(
+        volume
+            .read_bytes(id, 0, 12 << 20)
+            .await
+            .unwrap()
+            .iter()
+            .all(|&b| b == 0x51)
+    );
+}
+
+#[tokio::test]
 async fn a_late_page_preserves_kernel_times_and_later_metadata_changes() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());

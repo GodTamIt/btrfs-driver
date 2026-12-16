@@ -503,7 +503,11 @@ applies the caller's umask only when there is no template.
   editable tree. In-memory indexes and planning copies are additional costs. Checksum capacity depends
   on digest width and run packing, not a separate sector count. The same
   limits apply to the new generation.
-- Stage at most 8 MiB of replacement bytes per transaction. The budget covers
+- Stage up to 8 MiB of replacement data per transaction by default. Set
+  `OpenOptions::staging_bytes` in Rust, `--staging-mib N` on FUSE or WinFsp,
+  or `-T=N` with FSKit `-W` to set a budget from 1 to 64 MiB. A larger batch
+  can require more memory and free space at publication. It does not increase
+  the repair, parity, attribute or snapshot budgets. The file budget covers
   data in the interval between the first and last edit to each file, including
   retained bytes of touched sectors, but excludes implicit whole-sector holes.
   A truncation need not stage data past the new EOF. Each new data run needs

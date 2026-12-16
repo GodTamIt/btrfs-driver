@@ -110,7 +110,9 @@ rules](TRANSACTIONS.md#publication-and-failures) apply.
 
 - Maximum input: 64 MiB of commands, 262,144 commands and the editor's
   [transaction limits](TRANSACTIONS.md#eligibility-and-limits), including
-  8 MiB of staged file contents. Sparse holes do not count as data.
+  file staging budget (8 MiB by default). Use `OpenOptions::staging_bytes`
+  before opening the receiving transaction to allow up to 64 MiB. Sparse
+  holes do not count as data.
 - Only one received root per source UUID is supported. A writable snapshot
   of the received tree can be edited without removing the original's
   read-only flag. Re-sending the received root preserves the source identity.
