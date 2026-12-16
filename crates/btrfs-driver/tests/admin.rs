@@ -246,7 +246,7 @@ mod images {
     }
 
     #[tokio::test]
-    async fn damaged_nested_metadata_stops_the_walk_and_cannot_be_repaired_as_data() {
+    async fn damaged_nested_metadata_is_named_and_cannot_be_repaired_as_data() {
         let dir = tempfile::tempdir().unwrap();
         let paths = format(dir.path(), 2, "raid1");
         let mut tx = Transaction::open_images(&paths).await.unwrap();
@@ -272,7 +272,12 @@ mod images {
         for (file, offset) in &copies {
             file.write_all_at(&[0xff], *offset).unwrap();
         }
-        admin(&["check"], &paths, false);
+        let report = admin(&["check"], &paths, false);
+        assert!(
+            report.contains("child verification failures: 1"),
+            "{report}"
+        );
+        assert!(report.contains("b\"child\""), "{report}");
         admin(&["check", "--allocation"], &paths, false);
         admin(&["scrub"], &paths, false);
         admin(&["--write", "repair-data"], &paths, false);

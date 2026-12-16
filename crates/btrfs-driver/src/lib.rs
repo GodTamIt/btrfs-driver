@@ -51,7 +51,9 @@ pub use compression::{Codec, Compression, CompressionProperty, Decoded};
 pub use device::{ReadDevice, WriteDevice};
 pub use layout::LayoutError;
 pub use mount::{Mount, MountError, ReadView, WritePosition, XattrMode};
-pub use namespace::{DeviceNumber, Entry, FileFlags, InodeId, Kind, Metadata, Special, Timestamp};
+pub use namespace::{
+    DeviceNumber, DirectoryReport, Entry, FileFlags, InodeId, Kind, Metadata, Special, Timestamp,
+};
 pub use quota::{Qgroup, QgroupId, Quotas};
 pub use send::SendError;
 pub use superblock::SuperblockLocation;

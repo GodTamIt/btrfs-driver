@@ -154,6 +154,8 @@ async fn list(volume: &Volume) -> Result<String> {
 async fn check(volume: &Volume) -> Result<String> {
     let mut pending = vec![volume.root()];
     let mut seen = HashSet::new();
+    let mut failures = 0usize;
+    let mut details = String::new();
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
             continue;
@@ -161,9 +163,27 @@ async fn check(volume: &Volume) -> Result<String> {
         let metadata = volume.metadata(id).await?;
         volume.list_xattrs(id).await?;
         match metadata.kind {
-            Kind::Directory => {
-                pending.extend(volume.entries(id).await?.into_iter().map(|entry| entry.id));
-            }
+            Kind::Directory => match volume.entries(id).await {
+                Ok(entries) => pending.extend(entries.into_iter().map(|entry| entry.id)),
+                Err(error) => {
+                    let report = volume.inspect_directory(id).await?;
+                    if report.errors.is_empty() {
+                        return Err(error.into());
+                    }
+                    for (name, reason) in report.errors {
+                        if failures < 16 {
+                            write!(
+                                details,
+                                "\ndirectory {}: b\"{}\": {reason}",
+                                id.0,
+                                name.escape_ascii()
+                            )?;
+                        }
+                        failures += 1;
+                    }
+                    pending.extend(report.entries.into_iter().map(|entry| entry.id));
+                }
+            },
             Kind::File => {
                 // The first seek checks the extent map without reading external data.
                 volume.seek(id, 0, SeekKind::Data).await?;
@@ -173,6 +193,13 @@ async fn check(volume: &Volume) -> Result<String> {
             }
             Kind::Special(_) => {}
         }
+    }
+    if failures != 0 {
+        return Err(format!(
+            "inodes visited: {}, child verification failures: {failures}{details}",
+            seen.len()
+        )
+        .into());
     }
     let recovered = volume.recovered_reads();
     if recovered != 0 {

@@ -66,6 +66,13 @@ superblock and leave other replicas untried. The walk does not check unreachable
 trees, reconcile allocation or free-space indexes, or verify external file data.
 A successful `check` does not imply a clean `scrub`.
 
+When both parent indexes agree but a child fails verification, the walk can
+continue through verified siblings. It reports the failure count, up to
+16 raw names and their errors, and exits unsuccessfully. A damaged parent
+index stops the walk. Rust callers can inspect `Volume::inspect_directory`
+for separate entries and errors. Ordinary `Volume::entries` remains strict;
+a damaged listing must not be mistaken for a complete backup.
+
 `check --allocation` uses `Volume::check_metadata_paths` for the editor's
 complete metadata walk. It checks agreement across metadata replicas and
 superblocks, accounts for every filesystem tree, cross-checks device and

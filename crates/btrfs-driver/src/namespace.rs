@@ -219,6 +219,18 @@ pub struct Entry {
     pub name: Vec<u8>,
 }
 
+/// Verified entries and individual failures from [`crate::Volume::inspect_directory`].
+/// An empty `entries` list does not establish an empty directory unless
+/// `errors` is also empty.
+#[must_use = "check errors before treating this directory listing as complete"]
+#[derive(Debug, Default)]
+pub struct DirectoryReport {
+    /// Children that passed both index and reference checks, sorted by raw name.
+    pub entries: Vec<Entry>,
+    /// Names present in both directory indexes whose target could not be verified.
+    pub errors: BTreeMap<Vec<u8>, Error>,
+}
+
 /// The directory hash uses an initial reflected register of `!1` and no
 /// final complement, regardless of the volume's data checksum algorithm.
 pub(crate) fn name_hash(name: &[u8]) -> u64 {
@@ -980,11 +992,11 @@ impl Namespace {
         self.child(store, &dir, parent, target, false).await
     }
 
-    /// Compares both on-disk directory views and sorts names by their raw bytes.
-    pub(crate) async fn entries(&self, store: &Store, parent: InodeId) -> Result<Vec<Entry>> {
-        let dir = self.directory(parent)?;
+    /// Never attribute a parent index failure to one child. Even a diagnostic
+    /// walk must establish the complete name set before issuing handles.
+    async fn indexed(store: &Store, dir: &Object) -> Result<BTreeMap<Vec<u8>, (Target, u64)>> {
         if dir.stub {
-            return Ok(Vec::new());
+            return Ok(BTreeMap::new());
         }
         let mut pending = HashMap::new();
         let mut entries = BTreeMap::new();
@@ -1020,6 +1032,41 @@ impl Namespace {
         if !pending.is_empty() {
             return Err(Error::Corrupt);
         }
+        Ok(entries)
+    }
+
+    /// Resolve one edge at a time so a failed child cannot suppress a sibling.
+    pub(crate) async fn inspect(&self, store: &Store, parent: InodeId) -> Result<DirectoryReport> {
+        let dir = self.directory(parent)?;
+        let mut report = DirectoryReport::default();
+        for (name, (target, index)) in Self::indexed(store, &dir).await? {
+            let result = async {
+                let expected = if target.subvolume {
+                    self.root_index(store, &dir, target, &name).await?
+                } else {
+                    Some(dir.index(store, target.number, &name).await?)
+                };
+                if expected.is_some_and(|actual| actual != index) {
+                    return Err(Error::Corrupt);
+                }
+                self.child(store, &dir, parent, target, expected.is_none())
+                    .await
+            }
+            .await;
+            match result {
+                Ok(id) => report.entries.push(Entry { id, name }),
+                Err(error) => {
+                    report.errors.insert(name, error);
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Compares both on-disk directory views and sorts names by their raw bytes.
+    pub(crate) async fn entries(&self, store: &Store, parent: InodeId) -> Result<Vec<Entry>> {
+        let dir = self.directory(parent)?;
+        let entries = Self::indexed(store, &dir).await?;
         // Group hard links so an extended-reference range is traversed once
         // per inode, not once per name. Never copy a backreference payload.
         let mut links = BTreeMap::<u64, HashMap<&[u8], u64>>::new();

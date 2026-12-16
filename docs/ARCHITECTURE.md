@@ -56,7 +56,7 @@ spawned futures need their own scope.
 
 FUSE samples the requesting Linux thread when available. WinFsp captures the
 callback thread's priority before handing work to Tokio. FSKit supplies the
-calling thread's QoS to the serial device worker. Callback priority need not
+calling thread's QoS to its device workers. Callback priority need not
 match the originating process. A custom `ReadDevice` can use `priority::channel`
 to preserve the scheduling hint across a worker handoff.
 
@@ -145,7 +145,9 @@ directory listings, and in-flight I/O also consume memory.
 ## Directory operations
 
 `Volume::entries` returns owned entries sorted by filename bytes, excluding
-`.` and `..`. `Volume::lookup` accepts both names. The parent of a nested root
+`.` and `..`. `Volume::inspect_directory` can also report individual failed
+children and return the other verified handles. Both require the parent name
+and index records to agree in full. `Volume::lookup` accepts both names. The parent of a nested root
 is its containing directory. The parent of the selected root is itself.
 Lookup checks the name hash bucket against the inode or root reference and
 directory index. It performs neither case folding nor Unicode normalization.

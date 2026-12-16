@@ -529,6 +529,52 @@ fn change_leaf(block: &mut [u8], kind: KeyType, change: impl Fn(&mut [u8])) {
 }
 
 #[tokio::test]
+async fn diagnostic_listing_separates_bad_inodes_from_bad_directory_indexes() {
+    let dir = tempdir().unwrap();
+    let seed = dir.path().join("files");
+    fs::create_dir(&seed).unwrap();
+    fs::write(seed.join("bad"), b"invalid").unwrap();
+    fs::write(seed.join("good"), b"verified").unwrap();
+    let image = dir.path().join("dir.img");
+    format(&image, &[], Some(&seed));
+    let device = Fault(File::open(&image).unwrap(), |_, block| {
+        change_leaf(block, KeyType::InodeItem, |bytes| {
+            let inode = InodeItem::mut_from_bytes(bytes).unwrap();
+            if inode.size.get() == 7 {
+                inode.nlink = 0.into();
+            }
+        });
+    });
+    let volume = Volume::open(device).await.unwrap();
+    assert!(matches!(
+        volume.entries(volume.root()).await,
+        Err(Error::Corrupt)
+    ));
+    let report = volume.inspect_directory(volume.root()).await.unwrap();
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors.get(b"bad".as_slice()), Some(&Error::Corrupt));
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].name, b"good");
+    assert_eq!(
+        &volume
+            .read_bytes(report.entries[0].id, 0, 16)
+            .await
+            .unwrap()[..],
+        b"verified"
+    );
+    let device = Fault(File::open(image).unwrap(), |_, block| {
+        change_leaf(block, KeyType::DirIndex, |bytes| {
+            *bytes.last_mut().unwrap() ^= 1;
+        });
+    });
+    let volume = Volume::open(device).await.unwrap();
+    assert!(matches!(
+        volume.inspect_directory(volume.root()).await,
+        Err(Error::Corrupt)
+    ));
+}
+
+#[tokio::test]
 async fn metadata_does_not_require_a_readable_stream() {
     use btrfs_driver::Special;
     let dir = tempdir().unwrap();

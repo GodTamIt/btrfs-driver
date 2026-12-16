@@ -626,6 +626,20 @@ impl Volume {
         self.namespace.entries(&self.data.store, parent).await
     }
 
+    /// Lists verified siblings even if some target inodes or references fail.
+    /// Check [`crate::DirectoryReport::errors`] before trusting the result as
+    /// complete. Use [`Self::entries`] for ordinary traversal: it can verify
+    /// multiple hard links in one pass and stops on the first error.
+    ///
+    /// # Errors
+    /// Fails on access denial, a non-directory or an invalid parent index.
+    /// Child failures are returned in the report without a handle.
+    pub async fn inspect_directory(&self, parent: InodeId) -> Result<crate::DirectoryReport> {
+        self.check_read(parent).await?;
+        self.check_search(parent).await?;
+        self.namespace.inspect(&self.data.store, parent).await
+    }
+
     /// Looks up one component without case folding, normalization, or symlink
     /// resolution. `..` at the selected mount root refers to the root itself.
     ///
