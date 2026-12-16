@@ -38,7 +38,7 @@ use self::trees::Catalog;
 pub use self::{
     attributes::{SetAttributes, XattrEdit},
     directory::CreateOptions,
-    receive::ReceiveError,
+    receive::{ReceiveError, ReceiveLimits},
     scrub::{MetadataReport, ScrubReport},
     timing::PublicationStats,
 };
@@ -134,7 +134,6 @@ pub(crate) struct Published {
 }
 
 type Result<T> = std::result::Result<T, WriteError>;
-const LIMIT: usize = 8 * 1024 * 1024;
 const INLINE: usize = 2048;
 
 /// Mount-local object number high-water mark and retired handle hashes.

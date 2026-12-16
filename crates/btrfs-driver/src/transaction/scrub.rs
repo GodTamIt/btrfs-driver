@@ -344,9 +344,23 @@ impl Transaction {
     pub async fn repair_data_images(
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> super::Result<u64> {
+        Self::repair_data_images_with_budget(paths, 8 << 20).await
+    }
+
+    /// Like [`Self::repair_data_images`], with an explicit byte budget for
+    /// physical replacement sectors. A zero budget permits a clean scan but
+    /// rejects any repair.
+    ///
+    /// # Errors
+    /// Returns [`WriteError::NoSpace`] before submission if the corrections
+    /// exceed `bytes`. All other errors follow [`Self::repair_data_images`].
+    pub async fn repair_data_images_with_budget(
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+        bytes: usize,
+    ) -> super::Result<u64> {
         let devices = ExclusiveDevice::open_images(paths).await?;
         let mut repairs = BTreeMap::new();
-        let mut remaining = super::LIMIT;
+        let mut remaining = bytes;
         let (report, ids) = ScrubReport::scan_with(&devices, |at, data| {
             remaining = remaining
                 .checked_sub(data.len())

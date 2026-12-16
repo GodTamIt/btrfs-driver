@@ -734,8 +734,10 @@ reconstruction that passes the data checksum. P/Q can be regenerated only if
 no data lane needs reconstruction.
 
 The driver scrubs a read-only preview of all corrections. An unreadable sector,
-conflicting valid copies, no verified data, more than 8 MiB of repairs or any
-remaining error prevents all writes. Success flushes every device, scrubs again
+conflicting valid copies, no verified data, an exhausted repair budget or any
+remaining error prevents all writes. The default budget is 8 MiB. Use
+`Transaction::repair_data_images_with_budget` to set a different maximum
+in physical bytes. Success flushes every device, scrubs again
 and returns the number of physical sectors replaced without changing generation.
 Repair is not atomic. Interruption can leave partial changes. Never retry on
 the assumption that nothing changed. Reads and writable opens never repair data.

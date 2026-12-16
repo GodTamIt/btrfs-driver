@@ -179,11 +179,30 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// Aggregate input limits for [`Transaction::receive_with_limits`].
+/// Command framing and transaction staging have separate bounds.
+#[derive(Clone, Copy, Debug)]
+pub struct ReceiveLimits {
+    /// Total command headers and bodies in bytes, excluding the stream descriptor.
+    pub bytes: u64,
+    /// Total commands, including the opening subvolume or snapshot and final END.
+    pub commands: u64,
+}
+
+impl Default for ReceiveLimits {
+    fn default() -> Self {
+        Self {
+            bytes: 64 << 20,
+            commands: 1 << 18,
+        }
+    }
+}
+
 struct Reader<'a, R: ?Sized> {
     input: &'a mut R,
     buffer: Vec<u8>,
     v2: bool,
-    budget: usize,
+    budget: u64,
 }
 
 impl<R: AsyncRead + Unpin + ?Sized> Reader<'_, R> {
@@ -194,7 +213,7 @@ impl<R: AsyncRead + Unpin + ?Sized> Reader<'_, R> {
         let body = self.buffer.get_mut(..len).ok_or(TooLarge)?;
         self.budget = self
             .budget
-            .checked_sub(len + wire::HEADER)
+            .checked_sub((len + wire::HEADER) as u64)
             .ok_or(TooLarge)?;
         self.input.read_exact(body).await?;
         let crc = u32::from_le_bytes(header[6..].try_into().map_err(|_| InvalidStream)?);
@@ -306,10 +325,30 @@ impl Transaction {
     /// }
     /// ```
     pub async fn receive<R: AsyncRead + Unpin + ?Sized>(
-        mut self,
+        self,
         parent: InodeId,
         input: &mut R,
     ) -> Result<u64> {
+        self.receive_with_limits(parent, input, ReceiveLimits::default())
+            .await
+    }
+
+    /// Like [`Self::receive`], with explicit wire byte and command budgets.
+    /// Set [`crate::OpenOptions::staging_bytes`] separately for file data,
+    /// attribute growth and individual clone lengths.
+    ///
+    /// # Errors
+    /// Returns [`ReceiveError::TooLarge`] before publishing any part of an
+    /// over-budget stream. See [`Self::receive`] for other errors.
+    pub async fn receive_with_limits<R: AsyncRead + Unpin + ?Sized>(
+        mut self,
+        parent: InodeId,
+        input: &mut R,
+        limits: ReceiveLimits,
+    ) -> Result<u64> {
+        if limits.commands < 2 {
+            return Err(TooLarge);
+        }
         if self.is_dirty() || !self.catalog.names.removed.is_empty() {
             return Err(WriteError::InvalidInput.into());
         }
@@ -324,7 +363,7 @@ impl Transaction {
             input,
             v2,
             buffer: vec![0; capacity - wire::HEADER],
-            budget: 64 << 20,
+            budget: limits.bytes,
         };
         let (cmd, mut fields) = reader.read().await?;
         let source = match cmd {
@@ -365,8 +404,7 @@ impl Transaction {
         };
         self.select_incoming(id)?;
         let mut pending = Pending::default();
-        // Bound command processing independently of the editor's leaf budget.
-        for index in 1..(1_usize << 18) {
+        for index in 1..limits.commands {
             if index % 64 == 0 {
                 futures_lite::future::yield_now().await;
             }
@@ -435,7 +473,9 @@ impl Transaction {
         catalog.subvolumes.others.insert(old, branch);
         catalog.original.insert(id, Vec::new());
         catalog.attr_bytes = super::Catalog::verify_attributes(&catalog.files)?;
-        catalog.attr_limit = catalog.attr_bytes + super::LIMIT;
+        catalog.attr_limit = catalog
+            .attr_limit
+            .min(catalog.attr_bytes.saturating_add(self.staging));
         let generation = catalog.generation() + 1;
         let parent = catalog
             .roots
@@ -725,7 +765,7 @@ impl Transaction {
                 let from = fields.number(A::CloneOffset)?;
                 let to = fields.number(A::Offset)?;
                 let len = fields.number(A::CloneLength)?;
-                if len == 0 || len > super::LIMIT as u64 {
+                if len == 0 || len > self.staging as u64 {
                     return Err(Unsupported);
                 }
                 if identity == sources.incoming {

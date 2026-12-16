@@ -60,8 +60,8 @@ pub use send::SendError;
 pub use subvolumes::Subvolume;
 pub use superblock::SuperblockLocation;
 pub use transaction::{
-    CreateOptions, MetadataReport, PublicationStats, ReceiveError, ScrubReport, SetAttributes,
-    Transaction, WriteError, XattrEdit,
+    CreateOptions, MetadataReport, PublicationStats, ReceiveError, ReceiveLimits, ScrubReport,
+    SetAttributes, Transaction, WriteError, XattrEdit,
 };
 pub use volume::{OpenOptions, SeekKind, Volume};
 

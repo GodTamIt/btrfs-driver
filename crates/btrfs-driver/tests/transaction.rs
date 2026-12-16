@@ -1104,7 +1104,18 @@ async fn scrub_counts_bad_replicas_without_repair_or_double_counting_reflinks() 
     assert_eq!(sector[0], 8);
     disk.write_all_at(&[7], second).unwrap();
     drop(disk);
-    assert_eq!(Transaction::repair_data(&image).await, Ok(2));
+    assert_eq!(
+        Transaction::repair_data_images_with_budget([&image], 8191).await,
+        Err(WriteError::NoSpace)
+    );
+    assert_eq!(
+        Volume::scrub_image(&image).await.unwrap().checksum_errors,
+        2
+    );
+    assert_eq!(
+        Transaction::repair_data_images_with_budget([&image], 8192).await,
+        Ok(2)
+    );
     assert_eq!(Volume::scrub_image(&image).await.unwrap(), clean);
     assert_eq!(Transaction::repair_data(&image).await, Ok(0));
     check(&image);

@@ -259,6 +259,50 @@ fn start() -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn receive_charges_the_end_command_before_publication() {
+    use btrfs_driver::ReceiveLimits;
+    let dir = tempfile::tempdir().unwrap();
+    let path = image(dir.path(), "target.img");
+    let mut stream = start();
+    command(
+        &mut stream,
+        3,
+        &[(15, b"child"), (3, &257u64.to_le_bytes())],
+    );
+    command(&mut stream, 21, &[]);
+    let bytes = (stream.len() - 17) as u64;
+    for limits in [
+        ReceiveLimits { commands: 2, bytes },
+        ReceiveLimits {
+            commands: 3,
+            bytes: bytes - 1,
+        },
+    ] {
+        let tx = Transaction::open_image(&path).await.unwrap();
+        let root = tx.base().root();
+        assert!(tx.entries(root).unwrap().is_empty());
+        assert!(matches!(
+            tx.receive_with_limits(root, &mut stream.as_slice(), limits)
+                .await,
+            Err(ReceiveError::TooLarge)
+        ));
+    }
+    let tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let limits = ReceiveLimits { commands: 3, bytes };
+    let id = tx
+        .receive_with_limits(root, &mut stream.as_slice(), limits)
+        .await
+        .unwrap();
+    let view = OpenOptions::new()
+        .subvolume(id)
+        .open_image(path)
+        .await
+        .unwrap();
+    assert!(view.lookup(view.root(), b"child").await.is_ok());
+}
+
+#[tokio::test]
 async fn v2_replicates_changes_to_reservations_beyond_an_empty_files_eof() {
     let dir = tempfile::tempdir().unwrap();
     let source = image(dir.path(), "source.img");

@@ -103,10 +103,13 @@ rules](TRANSACTIONS.md#publication-and-failures) apply.
 
 ### Limits and identity
 
-- The receiver accepts at most 262,144 commands totaling up to 64 MiB. The
-  [transaction limits](TRANSACTIONS.md#eligibility-and-limits) also apply.
-  To change the file staging budget (default 8 MiB), set `OpenOptions::staging_bytes`
-  before opening the transaction. Sparse holes do not count as data.
+- `Transaction::receive` accepts up to 262,144 commands totaling 64 MiB.
+  To choose different bounds, pass `ReceiveLimits { bytes, commands }` to
+  `receive_with_limits`. Count command headers and bodies through `END`,
+  excluding the 17-byte stream descriptor.
+- Set `OpenOptions::staging_bytes` before opening the transaction to control
+  the [file staging budget](TRANSACTIONS.md#memory-and-space) (default 8 MiB).
+  Sparse holes do not count. Attribute growth has a separate budget of the same size.
 - Keep only one received root per source UUID. To edit it, take a writable
   snapshot and leave the original read-only. Sending the received root again
   preserves its source identity.
@@ -115,8 +118,8 @@ rules](TRANSACTIONS.md#publication-and-failures) apply.
   parent, even after removal of the parent path from the branch. The driver
   verifies parent bytes before publication. Eligible aligned parent ranges
   share extents and checksums. Same-stream clones, inline data, unaligned
-  ranges and targets with staged edits use byte copies. Each clone is limited
-  to 8 MiB. Other external sources are unsupported.
+  ranges and targets with staged edits use byte copies. Each clone must fit
+  the configured staging budget. Other external sources are unsupported.
 - Set-ID modes, security attributes and sender quotas are unsupported.
   Destination quotas apply. Set compression only on regular files or
   directories, using `none` or a codec enabled on the receiving filesystem.
