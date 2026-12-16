@@ -23,25 +23,28 @@ private extension BtrfsTimestamp {
 
 private extension BtrfsSetAttributes {
     init(_ request: FSItem.SetAttributesRequest, creating type: FSItem.ItemType? = nil) throws {
-        if request.isValid(.type) && request.type != type { throw POSIXError(.ENOTSUP) }
-        let unsupported: [FSItem.Attribute] = [
-            .flags, .linkCount, .fileID, .parentID, .allocSize, .changeTime, .birthTime,
-            .backupTime, .addedTime, .supportsLimitedXAttrs, .inhibitKernelOffloadedIO,
+        if request.isValid(.type) && request.type != type { throw POSIXError(.EINVAL) }
+        let readOnly: [FSItem.Attribute] = [
+            .linkCount, .fileID, .parentID, .allocSize, .supportsLimitedXAttrs, .inhibitKernelOffloadedIO,
         ]
-        guard !unsupported.contains(where: request.isValid) else { throw POSIXError(.ENOTSUP) }
+        guard !readOnly.contains(where: request.isValid) else { throw POSIXError(.EINVAL) }
         self.init()
         has_mode = request.isValid(.mode)
         has_uid = request.isValid(.uid)
         has_gid = request.isValid(.gid)
-        has_size = request.isValid(.size)
-        has_accessed = request.isValid(.accessTime)
-        has_modified = request.isValid(.modifyTime)
+        has_size = request.isValid(.size) && (type == nil || type == .file)
+        has_accessed = type == nil && request.isValid(.accessTime)
+        has_modified = type == nil && request.isValid(.modifyTime)
         if has_mode { mode = request.mode }
         if has_uid { uid = request.uid }
         if has_gid { gid = request.gid }
         if has_size { size = request.size }
         if has_accessed { accessed = try BtrfsTimestamp(request.accessTime) }
         if has_modified { modified = try BtrfsTimestamp(request.modifyTime) }
+    }
+
+    var isEmpty: Bool {
+        !has_mode && !has_uid && !has_gid && !has_size && !has_accessed && !has_modified
     }
 
     // The driver commits the requested values exactly. Avoid a fallible read after publication.
@@ -453,9 +456,16 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
         do {
             let attrs = try withReader(writing: true) { reader in
-                let changes = try BtrfsSetAttributes(newAttributes)
+                var changes = try BtrfsSetAttributes(newAttributes)
                 return try item.attributeLock.withLock {
-                    try reader.setAttributes(item.inode, changes: changes)
+                    if changes.has_size || changes.has_mode {
+                        let kind = try reader.metadata(item.inode).kind
+                        if kind != BTRFS_FILE { changes.has_size = false }
+                        if kind == BTRFS_SYMLINK { changes.has_mode = false }
+                    }
+                    if !changes.isEmpty {
+                        try reader.setAttributes(item.inode, changes: changes)
+                    }
                     return changes.result(for: newAttributes)
                 }
             }

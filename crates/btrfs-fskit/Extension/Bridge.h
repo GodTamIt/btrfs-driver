@@ -65,10 +65,10 @@ typedef struct {
     BtrfsKind kind;
 } BtrfsEntry;
 
-// Fill exactly length bytes synchronously; never retain the buffer. I/O calls
-// are serial per device, but may use different threads. Read-only opens borrow
-// the context and function until close returns or open fails. Use direct I/O
-// only when direct is true, never as a fallback for a cached transfer.
+// Fill exactly length bytes synchronously; never retain the buffer. Reads may
+// overlap on different worker threads. Writes and flushes exclude all other I/O.
+// Read-only opens borrow the context and function through close or failed open.
+// Use direct I/O only when direct is true, never as a fallback for cached I/O.
 typedef bool (*BtrfsRead)(void *_Nonnull context, uint64_t offset,
                           void *_Nonnull buffer, size_t length, bool direct);
 

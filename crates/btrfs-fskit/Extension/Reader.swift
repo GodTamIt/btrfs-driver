@@ -11,9 +11,35 @@ final class TransferRanges {
 private final class Device {
     let resource: FSBlockDeviceResource
     let released = DispatchGroup()
+    private let submission = NSLock()
 
     init(_ resource: FSBlockDeviceResource) {
         self.resource = resource
+    }
+
+    func read(into bytes: UnsafeMutableRawBufferPointer, at offset: UInt64, direct: Bool) -> Bool {
+        // Serialize calls into the resource, not the wait for a direct read.
+        // Rust keeps this buffer live until we return, even on cancellation.
+        if direct {
+            guard let start = off_t(exactly: offset) else { return false }
+            let length = bytes.count
+            let done = DispatchSemaphore(value: 0)
+            var complete = false
+            submission.withLock {
+                resource.read(into: bytes, startingAt: start, length: length) { count, error in
+                    complete = error == nil && count == length
+                    done.signal()
+                }
+            }
+            done.wait()
+            return complete
+        }
+        return submission.withLock {
+            transfer(offset: offset, length: bytes.count) { start, range in
+                try resource.metadataRead(into: UnsafeMutableRawBufferPointer(rebasing: bytes[range]),
+                                          startingAt: start, length: range.count)
+            }
+        }
     }
 
     // The kernel buffer cache keys by offset, not length. Use the same disjoint
@@ -36,14 +62,7 @@ private func readDevice(_ context: UnsafeMutableRawPointer, _ offset: UInt64,
                         _ buffer: UnsafeMutableRawPointer, _ length: Int, _ direct: Bool) -> Bool {
     let device = Unmanaged<Device>.fromOpaque(context).takeUnretainedValue()
     let bytes = UnsafeMutableRawBufferPointer(start: buffer, count: length)
-    if direct {
-        guard let start = off_t(exactly: offset) else { return false }
-        return (try? device.resource.read(into: bytes, startingAt: start, length: length)) == length
-    }
-    return device.transfer(offset: offset, length: length) { start, range in
-        try device.resource.metadataRead(into: UnsafeMutableRawBufferPointer(rebasing: bytes[range]),
-                                         startingAt: start, length: range.count)
-    }
+    return device.read(into: bytes, at: offset, direct: direct)
 }
 
 private func writeDevice(_ context: UnsafeMutableRawPointer, _ offset: UInt64,

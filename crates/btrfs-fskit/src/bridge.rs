@@ -6,9 +6,10 @@
 use std::{
     ffi::{CStr, c_char, c_void},
     io,
+    mem::MaybeUninit,
     ops::Range,
     ptr, slice,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock, RwLock},
     thread,
 };
 
@@ -17,7 +18,7 @@ use btrfs_driver::{
     Credentials, Error, InodeId, Kind, Mount, OpenOptions, ReadDevice, SetAttributes, WriteDevice,
     WriteError, WritePosition, XattrMode, priority,
 };
-use futures_lite::future::block_on;
+use futures_lite::future::{block_on, try_zip};
 
 mod namespace;
 use namespace::Session;
@@ -78,27 +79,24 @@ unsafe extern "C" fn btrfs_fskit_free_ranges(ranges: *mut TransferRanges) {
 }
 
 impl Callback {
-    /// Never retry direct I/O through the metadata cache or vice versa.
-    /// A valid block transfer stays within a single class.
-    fn direct(&self, offset: u64, len: usize) -> Result<bool, Error> {
+    /// Length and transfer class of the prefix before the next range boundary.
+    fn span(&self, offset: u64, len: usize) -> (usize, bool) {
         let index = self.data.partition_point(|range| range.end <= offset);
         let Some(range) = self.data.get(index) else {
-            return Ok(false);
+            return (len, false);
         };
-        let end = offset.checked_add(len as u64).ok_or(Error::Io)?;
-        if end <= range.start {
-            return Ok(false);
-        }
-        if offset < range.start || end > range.end {
-            return Err(Error::Corrupt);
-        }
-        Ok(true)
+        let direct = offset >= range.start;
+        let end = if direct { range.end } else { range.start };
+        ((end - offset).min(len as u64) as usize, direct)
     }
 }
 
-// SAFETY: Swift permits serial calls from different threads. Read-only opens
-// borrow the context through close; writable opens transfer a retain.
+// SAFETY: Read-only opens borrow the context through close; writable opens
+// transfer a retain. Both permit callbacks on worker threads.
 unsafe impl Send for Callback {}
+// SAFETY: Bridge.h permits concurrent reads. Installation, writes and flushes
+// take the exclusive lock, and release runs only after the last callback.
+unsafe impl Sync for Callback {}
 
 impl Drop for Callback {
     fn drop(&mut self) {
@@ -117,35 +115,39 @@ struct Request {
 }
 
 impl Request {
-    fn read(&self, callback: &Mutex<Callback>) -> Result<Vec<u8>, Error> {
+    fn read(&self, callback: &RwLock<Callback>) -> Result<Vec<u8>, Error> {
         // A cancelled future can release its caller's buffer mid-callback.
         let mut output = Vec::new();
         output.try_reserve_exact(self.len).map_err(|_| Error::Io)?;
         output.resize(self.len, 0);
-        let callback = callback.lock().map_err(|_| Error::Io)?;
-        let direct = callback.direct(self.offset, self.len)?;
-        // SAFETY: The callback borrows exactly len writable bytes until return.
-        let ok = unsafe {
-            (callback.read)(
-                callback.context,
-                self.offset,
-                output.as_mut_ptr(),
-                self.len,
-                direct,
-            )
-        };
-        ok.then_some(output).ok_or(Error::Io)
+        let callback = callback.read().map_err(|_| Error::Io)?;
+        let mut offset = self.offset;
+        let mut remaining = output.as_mut_slice();
+        while !remaining.is_empty() {
+            let (len, direct) = callback.span(offset, remaining.len());
+            let (part, tail) = remaining.split_at_mut(len);
+            // SAFETY: The worker owns the full buffer through every callback.
+            let ok = unsafe {
+                (callback.read)(callback.context, offset, part.as_mut_ptr(), len, direct)
+            };
+            if !ok {
+                return Err(Error::Io);
+            }
+            offset += len as u64;
+            remaining = tail;
+        }
+        Ok(output)
     }
 }
 
-/// The read worker and the driver's blocking publication worker take turns
-/// using the same Swift resource. Neither lends a buffer to the other.
+/// Two independent windows or mirror copies can be in flight together.
+/// Publication takes exclusive access for each write and barrier.
 struct Device {
     bytes: u64,
     sector: u32,
-    callback: Arc<Mutex<Callback>>,
+    callback: Arc<RwLock<Callback>>,
     requests: priority::Sender<Request>,
-    worker: Option<thread::JoinHandle<()>>,
+    workers: Vec<thread::JoinHandle<()>>,
 }
 
 impl Device {
@@ -159,32 +161,39 @@ impl Device {
             return Err(Error::Unsupported);
         }
         let bytes = bytes - bytes % 4096;
-        let callback = Arc::new(Mutex::new(callback));
-        let reader = callback.clone();
         let (requests, receiver) = priority::channel::<Request>(12);
-        let worker = thread::Builder::new()
-            .spawn(move || {
-                while let Some((level, request)) = receiver.recv_blocking() {
-                    if !request.reply.is_closed() {
-                        let result = level.run(|| request.read(&reader));
-                        let _ = request.reply.try_send(result);
-                    }
-                }
-            })
-            .map_err(|_| Error::Io)?;
-        Ok(Self {
+        // Drop must join even a partially started pool before returning a
+        // borrowed context to Swift on open failure.
+        let mut device = Self {
             bytes,
             sector,
-            callback,
+            callback: Arc::new(RwLock::new(callback)),
             requests,
-            worker: Some(worker),
-        })
+            workers: Vec::new(),
+        };
+        for _ in 0..2 {
+            let reader = device.callback.clone();
+            let receiver = receiver.clone();
+            let worker = thread::Builder::new()
+                .name("btrfs-fskit".into())
+                .spawn(move || {
+                    while let Some((level, request)) = receiver.recv_blocking() {
+                        if !request.reply.is_closed() {
+                            let result = level.run(|| request.read(&reader));
+                            let _ = request.reply.try_send(result);
+                        }
+                    }
+                })
+                .map_err(|_| Error::Io)?;
+            device.workers.push(worker);
+        }
+        Ok(device)
     }
 
     fn publish(&self, operation: impl FnOnce(&Writer, &Callback) -> bool) -> io::Result<()> {
         let callback = self
             .callback
-            .lock()
+            .write()
             .map_err(|_| io::Error::other(Error::Io))?;
         let writer = callback
             .writer
@@ -199,7 +208,7 @@ impl Device {
 impl Drop for Device {
     fn drop(&mut self) {
         self.requests.close();
-        if let Some(worker) = self.worker.take() {
+        for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
     }
@@ -250,9 +259,11 @@ impl WriteDevice for Device {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.publish(|writer, callback| {
-            let Ok(direct) = callback.direct(offset, bytes.len()) else {
+            // Never publish a prefix of an unexpected cross-range write.
+            let (len, direct) = callback.span(offset, bytes.len());
+            if len != bytes.len() {
                 return false;
-            };
+            }
             // SAFETY: The publication worker owns the plan through this synchronous call.
             unsafe {
                 (writer.write)(
@@ -480,8 +491,8 @@ impl From<Vec<u8>> for Bytes {
 /// # Safety
 ///
 /// `context` and `read` must remain valid until close returns or this call
-/// fails. The callback must support calls on a worker thread and must not
-/// retain buffer pointers.
+/// fails. The callback must support simultaneous calls from worker threads
+/// and must not retain buffer pointers.
 // SAFETY: This is the sole definition of the namespaced Bridge.h open symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_open(
@@ -608,7 +619,7 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
 /// before exposing a session. Chunks appended later stay on the cached path.
 fn install(
     volume: Mount,
-    callback: &Mutex<Callback>,
+    callback: &RwLock<Callback>,
     ranges: &TransferRanges,
     out: &mut Info,
 ) -> Status {
@@ -617,7 +628,7 @@ fn install(
             Ok(data) => data,
             Err(error) => return error.into(),
         };
-    let Ok(mut device) = callback.lock() else {
+    let Ok(mut device) = callback.write() else {
         return Status::Io;
     };
     device.data = data;
@@ -713,6 +724,18 @@ const APPLE_ATTRS: &[(&[u8], &[u8])] = &[
     (b"com.apple.ResourceFork", b"user.com.apple.ResourceFork"),
     (b"com.apple.quarantine", b"user.com.apple.quarantine"),
     (
+        b"com.apple.lastuseddate#PS",
+        b"user.com.apple.lastuseddate#PS",
+    ),
+    (
+        b"com.apple.metadata:kMDItemDownloadedDate",
+        b"user.com.apple.metadata:kMDItemDownloadedDate",
+    ),
+    (
+        b"com.apple.metadata:kMDItemFinderComment",
+        b"user.com.apple.metadata:kMDItemFinderComment",
+    ),
+    (
         b"com.apple.metadata:kMDItemWhereFroms",
         b"user.com.apple.metadata:kMDItemWhereFroms",
     ),
@@ -792,6 +815,43 @@ unsafe extern "C" fn btrfs_fskit_free_bytes(bytes: Bytes) {
     drop(unsafe { Box::from_raw(data) });
 }
 
+/// Copy verified windows into FSKit's buffer without assembling another
+/// request-sized allocation. Pin once so a publication cannot split a read.
+async fn read_file(
+    mount: &Mount,
+    id: InodeId,
+    offset: u64,
+    output: &mut [MaybeUninit<u8>],
+) -> Result<usize, Error> {
+    const WINDOW: usize = 128 << 10;
+    let view = mount.pin().await?;
+    let mut filled = 0;
+    loop {
+        let at = offset.saturating_add(filled as u64);
+        let remaining = output.len() - filled;
+        if remaining <= WINDOW {
+            let bytes = view.read_bytes(id, at, remaining).await?;
+            output[filled..][..bytes.len()].write_copy_of_slice(&bytes);
+            return Ok(filled + bytes.len());
+        }
+        // Align the second window even when the file offset is unaligned.
+        let first = WINDOW - (at % WINDOW as u64) as usize;
+        let second = (remaining - first).min(WINDOW);
+        let (left, right) = try_zip(
+            view.read_bytes(id, at, first),
+            view.read_bytes(id, at.saturating_add(first as u64), second),
+        )
+        .await?;
+        for (bytes, requested) in [(left, first), (right, second)] {
+            output[filled..][..bytes.len()].write_copy_of_slice(&bytes);
+            filled += bytes.len();
+            if bytes.len() < requested || filled == output.len() {
+                return Ok(filled);
+            }
+        }
+    }
+}
+
 // SAFETY: This is the sole definition of the namespaced Bridge.h read symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_read(
@@ -802,12 +862,12 @@ unsafe extern "C" fn btrfs_fskit_read(
     length: usize,
     out: &mut usize,
 ) -> Status {
-    match block_on(volume.mount.read_bytes(InodeId(inode), offset, length)) {
-        Ok(bytes) => {
-            // SAFETY: Swift lends an exclusive, possibly uninitialized buffer
-            // of length bytes. The owned result is disjoint and clipped to it.
-            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len()) };
-            *out = bytes.len();
+    // SAFETY: Swift lends exclusive, possibly uninitialized storage through
+    // this synchronous call. Only the reported prefix is initialized on success.
+    let output = unsafe { slice::from_raw_parts_mut(buffer.cast(), length) };
+    match block_on(read_file(&volume.mount, InodeId(inode), offset, output)) {
+        Ok(count) => {
+            *out = count;
             Status::Ok
         }
         Err(error) => error.into(),
@@ -999,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_read_releases_the_buffer_before_the_callback_returns() {
+    fn a_second_read_completes_while_a_cancelled_callback_still_owns_its_buffer() {
         type Started = mpsc::Sender<mpsc::Sender<()>>;
         const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1032,10 +1092,10 @@ mod tests {
                 Callback {
                     context,
                     read: paused_read,
-                    data: Arc::default(),
+                    data: Arc::from([0..4096, 4096..8192]),
                     writer: None,
                 },
-                4096,
+                8192,
                 0,
             )
         }
@@ -1046,6 +1106,10 @@ mod tests {
         let resume = wait.recv_timeout(TIMEOUT).unwrap();
         drop(read);
         buf[0] = 2;
+        let mut other = device.read_bytes_at(4096, 1);
+        assert!(block_on(poll_once(&mut other)).is_none());
+        wait.recv_timeout(TIMEOUT).unwrap().send(()).unwrap();
+        assert_eq!(&block_on(other).unwrap()[..], &[1]);
         resume.send(()).unwrap();
         drop(device);
         assert_eq!(buf, [2]);
@@ -1196,12 +1260,56 @@ mod tests {
         assert!(data.iter().all(|&b| b == 1));
         device.write_all_at(START, &data).unwrap();
         assert_eq!(block_on(device.read_bytes_at(START - 1, 1)).unwrap()[0], 0);
-        assert_eq!(
-            block_on(device.read_bytes_at(START - 1, 2)),
-            Err(Error::Corrupt)
-        );
+        // A rejected direct suffix must not be retried through the cache.
+        assert_eq!(block_on(device.read_bytes_at(START - 1, 2)), Err(Error::Io));
         assert!(device.write_all_at(START + 4096, &data).is_err());
         assert_eq!(block_on(device.read_bytes_at(START, 4096)), Err(Error::Io));
+    }
+
+    #[test]
+    fn unaligned_read_spans_adjacent_data_ranges_and_cached_gaps() {
+        type Trace = mpsc::Sender<(u64, usize, bool, usize)>;
+        unsafe extern "C" fn record(
+            context: *mut c_void,
+            at: u64,
+            buffer: *mut u8,
+            len: usize,
+            direct: bool,
+        ) -> bool {
+            // SAFETY: The sender outlives the device. The worker lends len bytes.
+            unsafe {
+                buffer.write_bytes((at / 4096) as u8, len);
+                (&*context.cast::<Trace>())
+                    .send((at, len, direct, buffer.addr()))
+                    .is_ok()
+            }
+        }
+        let (trace, calls) = mpsc::channel();
+        let callback = Callback {
+            context: ptr::from_ref::<Trace>(&trace).cast_mut().cast(),
+            read: record,
+            data: Arc::from([4096..8192, 8192..16384, 20480..24576]),
+            writer: None,
+        };
+        // SAFETY: The sender stays live until both read workers have stopped.
+        let device = unsafe { Device::new(callback, 28672, 0) }.unwrap();
+        let bytes = block_on(device.read_bytes_at(4095, 20482)).unwrap();
+        drop(device);
+        let base = bytes.as_ptr().addr() - 4095;
+        let mut expected = Vec::new();
+        for (at, len, direct) in [
+            (0, 4096, false),
+            (4096, 4096, true),
+            (8192, 8192, true),
+            (16384, 4096, false),
+            (20480, 4096, true),
+            (24576, 4096, false),
+        ] {
+            assert_eq!(calls.try_recv(), Ok((at, len, direct, base + at as usize)));
+            expected.extend(std::iter::repeat_n((at / 4096) as u8, len));
+        }
+        assert!(calls.try_recv().is_err());
+        assert_eq!(&bytes[..], &expected[4095..24577]);
     }
 
     #[test]
@@ -1342,6 +1450,8 @@ mod tests {
             b"system.posix_acl_access".as_slice(),
             b"security.capability",
             b"com.apple.macl",
+            b"com.apple.provenance",
+            b"com.apple.decmpfs",
             b"user.com.apple.quarantine",
         ] {
             assert_eq!(
@@ -1356,12 +1466,46 @@ mod tests {
     }
 
     #[test]
+    fn apple_attributes_have_one_reversible_spelling() {
+        for &(native, stored) in APPLE_ATTRS {
+            assert_eq!(stored.strip_prefix(b"user."), Some(native));
+            assert_eq!(stored_attr(native), Some(stored));
+            assert_eq!(native_attr(stored), native);
+            assert_eq!(stored_attr(stored), None);
+        }
+        for name in [
+            b"com.apple.macl".as_slice(),
+            b"com.apple.provenance",
+            b"com.apple.decmpfs",
+            b"com.apple.metadata:unknown",
+        ] {
+            assert_eq!(stored_attr(name), None);
+            let user = [b"user.".as_slice(), name].concat();
+            assert_eq!(native_attr(&user), user);
+            assert_eq!(stored_attr(&user), Some(user.as_slice()));
+        }
+    }
+
+    #[test]
     #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
     fn finder_attributes_are_binary_and_have_no_second_spelling() {
         fn verify(volume: &Session, root: u64) {
             let id = hello(volume, root);
             check_xattr(volume, id, b"com.apple.FinderInfo", &[0xab; 32]);
             check_xattr(volume, id, b"com.apple.ResourceFork", b"resource\0\xff");
+            check_xattr(volume, id, b"com.apple.lastuseddate#PS", &[0; 16]);
+            check_xattr(
+                volume,
+                id,
+                b"com.apple.metadata:kMDItemDownloadedDate",
+                b"\xff\0",
+            );
+            check_xattr(
+                volume,
+                id,
+                b"com.apple.metadata:kMDItemFinderComment",
+                b"comment",
+            );
             check_xattr(
                 volume,
                 id,
@@ -1372,7 +1516,9 @@ mod tests {
             assert_eq!(btrfs_fskit_list_xattrs(volume, id, &mut names), Status::Ok);
             check_bytes(
                 names,
-                b"com.apple.FinderInfo\0com.apple.ResourceFork\0com.apple.quarantine\0",
+                b"com.apple.FinderInfo\0com.apple.ResourceFork\0com.apple.lastuseddate#PS\0\
+                  com.apple.metadata:kMDItemDownloadedDate\0com.apple.metadata:kMDItemFinderComment\0\
+                  com.apple.quarantine\0",
             );
             let alias = b"user.com.apple.quarantine";
             let mut out = Bytes::default();
@@ -1401,6 +1547,15 @@ mod tests {
                     Status::Ok
                 );
                 assert_eq!(set(b"com.apple.quarantine", b"replace"), Status::Exists);
+                assert_eq!(set(b"com.apple.lastuseddate#PS", &[0; 16]), Status::Ok);
+                assert_eq!(
+                    set(b"com.apple.metadata:kMDItemDownloadedDate", b"\xff\0"),
+                    Status::Ok
+                );
+                assert_eq!(
+                    set(b"com.apple.metadata:kMDItemFinderComment", b"comment"),
+                    Status::Ok
+                );
                 verify(volume, root);
             },
             verify,
@@ -1502,6 +1657,57 @@ mod tests {
         // SAFETY: No call or borrow remains in progress.
         unsafe { btrfs_fskit_close(info.handle) };
         check_image(path.into_os_string(), c"permissive", reopened);
+    }
+
+    #[test]
+    #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+    fn large_reads_clip_at_eof_without_touching_the_rest_of_the_buffer() {
+        fn payload() -> Vec<u8> {
+            (0..(512 << 10) + 37).map(|i| (i % 251) as u8).collect()
+        }
+        fn verify(volume: &Session, root: u64) {
+            let inode = hello(volume, root);
+            let data = payload();
+            for (offset, length) in [
+                (0, data.len()),
+                (4095, 256 << 10),
+                ((128 << 10) - 1, data.len()),
+                (data.len() - 3, 256 << 10),
+                (data.len(), 256 << 10),
+            ] {
+                let mut output = vec![0xff; length];
+                let mut count = usize::MAX;
+                // SAFETY: Both outputs are exclusive and live through the call.
+                let status = unsafe {
+                    btrfs_fskit_read(
+                        volume,
+                        inode,
+                        offset as u64,
+                        output.as_mut_ptr(),
+                        length,
+                        &mut count,
+                    )
+                };
+                assert_eq!(status, Status::Ok);
+                assert_eq!(count, length.min(data.len() - offset));
+                assert_eq!(&output[..count], &data[offset..offset + count]);
+                assert!(output[count..].iter().all(|&b| b == 0xff));
+            }
+        }
+        edit_image(
+            |volume, root| {
+                let inode = hello(volume, root);
+                let data = payload();
+                let mut count = 0;
+                // SAFETY: The input remains live and separate from the count.
+                let status = unsafe {
+                    btrfs_fskit_write(volume, inode, 0, data.as_ptr(), data.len(), &mut count)
+                };
+                assert_eq!((status, count), (Status::Ok, data.len()));
+                verify(volume, root);
+            },
+            verify,
+        );
     }
 
     #[test]

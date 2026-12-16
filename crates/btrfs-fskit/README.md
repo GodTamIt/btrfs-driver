@@ -88,9 +88,12 @@ Overwrite, extend or truncate existing regular files. A single
 can change mode (permission and sticky bits), UID, GID, access time,
 modification time and file size together. An explicit modification time wins
 over a simultaneous resize. A mode change also updates the permission classes
-of an existing Linux access ACL. Symlink mode changes, set-ID bits, flags,
-birth and change time requests and other unsupported fields fail the entire
-request before publication.
+of an existing Linux access ACL. The extension reports only applied fields in
+[`consumedAttributes`](https://developer.apple.com/documentation/fskit/fsitem/setattributesrequest/consumedattributes).
+It skips flags, birth, change, backup and added times, symlink modes and
+sizes on directories and symlinks. For example, setting modification and
+birth times together changes only the modification time. Invalid values
+such as set-ID bits on regular files still fail before publication.
 
 Files and directories support binary `user.*` attributes and selected
 [macOS attribute names](#macos-attribute-names). Create empty
@@ -99,8 +102,8 @@ bits. The extension uses FSKit's supplied mode without applying another umask.
 The shared writer applies the parent's Linux default ACL, which can further
 restrict the mode. New directories inherit that template too. Symbolic links
 require a UID and GID, use mode `0777` and store the raw target without
-resolution. A conflicting mode, missing owner, initial timestamps, nonzero
-file size or other unsupported creation attributes reject the request. The
+resolution. A conflicting mode, missing owner or nonzero initial file size
+rejects the request. Initial timestamps and flags are left unconsumed. The
 extension never substitutes its own credentials.
 
 Create hard links to regular files. Unlink individual names, remove empty
@@ -109,8 +112,12 @@ replace a compatible item only if it matches FSKit's earlier lookup. Open
 directories still return `EBUSY` on removal or replacement. An unlinked or
 replaced regular file remains accessible until FSKit
 [closes it with no retained modes](https://developer.apple.com/documentation/fskit/fsvolume/opencloseoperations/closeitem(_:modes:replyhandler:)).
-This includes access retained for memory mappings. Exchange and other flagged
-renames are unsupported.
+This includes access retained for memory mappings. FSKit rejects `RENAME_SWAP`
+and `RENAME_EXCL` before calling the macOS 26.4
+[plain rename callback](https://developer.apple.com/documentation/fskit/fsvolume/operations/renameitem(_:indirectory:named:to:indirectory:overitem:replyhandler:)).
+[Flagged renames](https://developer.apple.com/documentation/fskit/fsvolume/handler/supportedrenameflags)
+require the macOS 27.3 `FSVolume.Handler` interface, which the extension does
+not implement.
 
 Each successful change has passed the driver's publication barriers.
 Synchronization waits for outstanding publication and reports an uncertain
@@ -336,23 +343,29 @@ this check does not exercise fractional timestamps or a present birth time.
 [Apple's FSKit sample](https://developer.apple.com/documentation/fskit/building-a-passthrough-file-system)
 describes the extension lifecycle and packaging. The C interface is synchronous:
 the calling thread waits for Rust to complete each driver operation.
-A read worker owns the buffers for its bounded priority queue. The driver's
-publication worker passes writes and flushes directly to Swift. The two
-workers serialize callbacks per device. Neither holds a caller's buffer after
-cancellation. The original C opens borrow a read-only context
-through close or failed open. The writable open takes a retained context and
-releases it after the final callback, even on failure. Shutdown stops admission
-and waits for outstanding requests and callback ownership to drain.
+Two read workers share a bounded priority queue and own their transfer
+buffers through completion, including after cancellation. Swift serializes
+calls into the resource but allows two direct reads to be in flight. The
+publication worker takes exclusive access for each write and flush.
+Read-only opens borrow a context through close or failed open. The writable
+open takes a retained context and releases it after the final callback, even
+on failure. Shutdown stops admission and waits for outstanding requests and
+callback ownership to drain.
 
 [FSKit](https://developer.apple.com/documentation/fskit/fsblockdeviceresource)
 requires disjoint direct and cached ranges. The bridge freezes this partition
 at first open and reuses it across remounts of the same resource. Dedicated
-data chunks present at first open use synchronous `read` and `write` for the
-whole device request. A short transfer fails without a cached retry. The
-driver still checks sector checksums and decodes compressed extents. Probes,
-superblock stripes, metadata, mixed groups and chunks added during the mount
-use `metadataRead` and synchronous `metadataWrite` on aligned 4096-byte
-blocks because the buffer cache keys by offset, not length.
+data chunks present at first open use direct `read` and `write`. A device
+read crossing range boundaries fills successive slices of one allocation,
+using the assigned transfer class for each slice. A short transfer fails
+without a cached retry. File reads pin one generation and copy verified
+windows of up to 128 KiB into FSKit's output buffer. A contiguous range can
+use the worker's allocation through verification; fragmented or compressed
+data can require assembly or decoding.
+
+Probes, superblock stripes, metadata, mixed groups and chunks added during
+the mount use `metadataRead` and synchronous `metadataWrite` on aligned
+4096-byte blocks because the buffer cache keys by offset, not length.
 Each driver barrier calls synchronous `metadataFlush()`;
 the extension neither treats a successful direct write as a flush nor has a
 separate hardware-cache flush interface.
@@ -382,11 +395,17 @@ on macOS and with it on disk. The backing spelling is not a second macOS alias:
 - `com.apple.FinderInfo` (exactly 32 bytes)
 - `com.apple.ResourceFork` (only values that fit one attribute item)
 - `com.apple.quarantine`
+- `com.apple.lastuseddate#PS`
+- `com.apple.metadata:kMDItemDownloadedDate`
+- `com.apple.metadata:kMDItemFinderComment`
 - `com.apple.metadata:kMDItemWhereFroms`
 - `com.apple.metadata:_kMDItemUserTags`
 
-All other user names retain their prefix. The extension does not synthesize
-quarantine state, interpret tags or store large forks in sidecar files.
+All other user names retain their prefix. The extension does not expose
+`com.apple.macl`, `com.apple.provenance` or `com.apple.decmpfs` as native
+attributes, synthesize quarantine state, interpret tags or store large forks
+in sidecar files.
+
 Writable mounts honor FSKit's
 [set policy](https://developer.apple.com/documentation/fskit/fsvolume/setxattrpolicy)
 under the writer lock. An unconditional set creates or replaces. Create-only
@@ -399,5 +418,8 @@ extension reports birth time only if recorded. It does not report physical
 allocation. Writable mounts report free logical data bytes in existing chunks.
 
 Cargo builds the bridge and its tests only on macOS. The callback tests use
-files, not FSKit or physical media, and do not require signing. Both native
-mount tests require a signed, registered extension.
+memory and private files, not FSKit or physical media. They cover overlapping
+reads, cancellation, direct and cached boundaries, large reads through EOF
+and the Apple attribute mappings. They do not exercise Swift's handling of
+`consumedAttributes`. Both native mount tests require a signed, registered
+extension.
