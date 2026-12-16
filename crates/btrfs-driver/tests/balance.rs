@@ -32,6 +32,71 @@ fn check(path: &Path) {
 }
 
 #[tokio::test]
+async fn balance_moves_shared_reservations_without_staging_unwritten_bytes() {
+    use btrfs_driver::SeekKind;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reserved.img");
+    File::create_new(&path).unwrap().set_len(512 << 20).unwrap();
+    assert!(
+        Command::new("mkfs.btrfs")
+            .args(["-q", "-s", "4096", "-d", "single"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let file = tx
+        .create_file(root, b"reserved", 1, 2, 0o600)
+        .await
+        .unwrap();
+    tx.preallocate(file, 0, 10 << 20, false).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let file = tx.lookup(root, b"reserved").unwrap();
+    tx.punch_hole(file, 3 << 20, 4 << 20).await.unwrap();
+    tx.write(file, 9 << 20, &[0x35; 4096]).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let frozen = tx.snapshot(5, root, b"snapshot", true).unwrap();
+    tx.commit().await.unwrap();
+    let free = OpenOptions::new()
+        .staging_bytes(1 << 20)
+        .unwrap()
+        .balance_images([&path], 25)
+        .await
+        .unwrap();
+    assert_eq!(free, 32 << 20);
+    check(&path);
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let file = tx.lookup(root, b"reserved").unwrap();
+    assert_eq!(tx.metadata(file).unwrap().allocated, 6 << 20);
+    assert_eq!(
+        tx.base().seek(file, 0, SeekKind::Data).await.unwrap(),
+        Some(9 << 20)
+    );
+    tx.write(file, 8 << 20, b"new").await.unwrap();
+    tx.commit().await.unwrap();
+    let view = OpenOptions::new()
+        .subvolume(frozen)
+        .open_image(&path)
+        .await
+        .unwrap();
+    let file = view.lookup(root, b"reserved").await.unwrap();
+    assert_eq!(
+        &view.read_bytes(file, 8 << 20, 3).await.unwrap()[..],
+        &[0; 3]
+    );
+    assert_eq!(
+        &view.read_bytes(file, 9 << 20, 4096).await.unwrap()[..],
+        &[0x35; 4096]
+    );
+    drop(view);
+    check(&path);
+}
+
+#[tokio::test]
 async fn evacuate_shared_data_then_recover_a_stale_device_counter() {
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("disk.img");

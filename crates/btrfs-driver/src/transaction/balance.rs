@@ -134,9 +134,6 @@ fn redirect(
         }
         let item = FileExtentItem::try_mut_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
         if let Some(addr) = moved.get(&Logical(item.disk_bytenr.get())) {
-            if header.extent_type != FileExtentType::Regular {
-                return Err(WriteError::Unsupported);
-            }
             item.disk_bytenr = addr.0.into();
             item.generation = generation.into();
             changed = true;
@@ -153,12 +150,13 @@ impl Transaction {
     ///
     /// All live allocations must fit in existing free space elsewhere. The
     /// default staging budget is 8 MiB. Use [`OpenOptions::balance_images`]
-    /// to choose a different budget.
-    /// It preserves the profile, sharing, compression and inode timestamps.
+    /// to choose a different budget. Only checksummed sectors count. Unwritten
+    /// reservations move without reading or writing their contents. The profile,
+    /// sharing, compression and inode timestamps are preserved.
     ///
     /// # Errors
     /// Rejects percentages above 100, mixed groups, nonuniform data profiles,
-    /// quotas, unchecked data and relocations without full checksum coverage.
+    /// quotas, unchecksummed data and parity reservations.
     /// See [`Self::open_images`] and [`Self::commit`] for lease and failure rules.
     pub async fn balance_images(
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
@@ -237,30 +235,33 @@ impl Catalog {
             }
             let source = Logical(at);
             let target = allocation.reserve(AllocationType::DATA, size, store.sector)?;
-            // A valid preallocation can have missing checksums. Never copy
-            // unwritten sectors or treat this unsupported case as corruption.
+            // The initial catalog proved full coverage for written mappings
+            // and ruled out NODATASUM. A single allocation can also contain
+            // unwritten reservations; copying their bytes would expose stale data.
+            let mut written = Vec::new();
             self.checksums
-                .check_mapping(source, size, true)
-                .map_err(|_| WriteError::Unsupported)?;
-            if let Some(remaining) = &mut budget {
-                let charge = usize::try_from(size).map_err(|_| WriteError::NoSpace)?;
-                *remaining = remaining.checked_sub(charge).ok_or(WriteError::NoSpace)?;
+                .take_written(source, size, |run| written.push(run))?;
+            if store.storage.parity_row(target)?.is_some()
+                && written.iter().map(|r| r.end - r.start).sum::<u64>() != size
+            {
+                return Err(WriteError::Unsupported);
             }
-            self.checksums.retire(source, size)?;
-            let mut pos = 0;
-            while pos < size {
-                let count = (size - pos).min(128 << 10) as usize;
-                let mut bytes = vec![0; count];
-                base.data
-                    .editor()
-                    .read(Logical(at + pos), &mut bytes)
-                    .await?;
-                let destination = Logical(target.0 + pos);
-                self.checksums.add(destination, &bytes)?;
-                if budget.is_some() {
-                    payloads.push((destination, bytes.into()));
+            for run in written.into_iter().rev() {
+                let mut pos = run.start;
+                while pos < run.end {
+                    let count = (run.end - pos).min(128 << 10) as usize;
+                    if let Some(remaining) = &mut budget {
+                        *remaining = remaining.checked_sub(count).ok_or(WriteError::NoSpace)?;
+                    }
+                    let mut bytes = vec![0; count];
+                    base.data.editor().read(Logical(pos), &mut bytes).await?;
+                    let destination = Logical(target.0 + (pos - at));
+                    self.checksums.add(destination, &bytes)?;
+                    if budget.is_some() {
+                        payloads.push((destination, bytes.into()));
+                    }
+                    pos += count as u64;
                 }
-                pos += count as u64;
             }
             let mut record = allocation
                 .extents

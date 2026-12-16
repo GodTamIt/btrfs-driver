@@ -182,14 +182,16 @@ member tails but does not fill gaps between chunks.
 
 Live data must fit elsewhere in existing groups. The driver verifies and moves
 each stored allocation once, including compressed bytes and slices shared by
-snapshots. It updates the references, checksums and physical maps in one commit.
+snapshots. On non-parity groups it preserves reservations without reading
+or writing their unwritten sectors. It updates the references, checksums and
+physical maps in one commit.
 A failure to place all data and metadata leaves the original maps intact.
 After an interrupted publication, mirror repair must reproduce the relocation
 from the original data and free space.
 
 The command stages up to 8 MiB of stored data. For larger groups set
 `OpenOptions::staging_bytes` and call `balance_images` in Rust. Mixed groups,
-different data profiles, quotas, unchecksummed data, incomplete checksum runs
+different data profiles, quotas, unchecksummed data, parity reservations
 and retiring a selector's last group are unsupported. Balance does not move
 metadata or system groups, convert profiles or resize members.
 

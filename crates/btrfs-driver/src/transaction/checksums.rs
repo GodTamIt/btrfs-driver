@@ -87,6 +87,17 @@ impl Checksums {
     /// can convert part of a reservation without splitting the allocation,
     /// leaving gaps between the checksummed runs.
     pub(super) fn retire(&mut self, addr: Logical, len: u64) -> Result<()> {
+        self.take_written(addr, len, |_| {})
+    }
+
+    /// Remove the checksums of an allocation and visit its written runs
+    /// in descending logical order. Reservations without digests stay holes.
+    pub(super) fn take_written(
+        &mut self,
+        addr: Logical,
+        len: u64,
+        mut visit: impl FnMut(std::ops::Range<u64>),
+    ) -> Result<()> {
         let mut end = addr.0.checked_add(len).ok_or(Error::Corrupt)?;
         while end > addr.0
             && let Some((&start, run)) = self.runs.range(..Logical(end)).next_back()
@@ -97,6 +108,7 @@ impl Checksums {
             }
             let first = start.max(addr);
             self.remove(first, limit.min(end) - first.0)?;
+            visit(first.0..limit.min(end));
             end = first.0;
         }
         Ok(())

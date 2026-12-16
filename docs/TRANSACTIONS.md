@@ -664,7 +664,8 @@ is reused in the same publication. Metadata and system groups must have room
 for the replacement indexes.
 
 A zero usage threshold selects only empty groups. For live data, the staging
-budget applies to stored bytes, including sector padding. To choose a budget
+budget applies to stored bytes, including sector padding. Unwritten reservations
+move without consuming this budget on non-parity profiles. To choose a budget
 in Rust, call `OpenOptions::balance_images` after `staging_bytes`. An
 interrupted balance requires the original stripes to remain readable for
 [recovery](#interrupted-publication).
