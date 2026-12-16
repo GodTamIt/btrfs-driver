@@ -42,7 +42,7 @@ pub(super) struct Catalog {
     pub(super) quotas: Option<super::quotas::Accounting>,
     pub(super) subvolumes: Subvolumes,
     pub(super) files: Records,
-    pub(super) original: BTreeMap<u64, Vec<OriginalLeaf>>,
+    pub(super) original: BTreeMap<Slot, Vec<OriginalLeaf>>,
     pub(super) names: Names,
     /// Changes outside the data and attribute patches require a new handle map.
     pub(super) dirty: bool,
@@ -212,7 +212,7 @@ impl Catalog {
         // leaving that tree one node larger than its recorded size.
         let skinny = sb.incompat_flags.get() & IncompatFlags::SKINNY_METADATA.bits() != 0;
         let (roots, inventory) = items(&root, store, sb, skinny).await?;
-        let mut original = BTreeMap::from([(ROOT_TREE_OBJECTID, inventory.leaves)]);
+        let mut original = BTreeMap::from([(Slot::primary(ROOT_TREE_OBJECTID), inventory.leaves)]);
         if sb.root_dir_objectid.get() != ROOT_TREE_DIR_OBJECTID
             || sb.incompat_flags.get() & IncompatFlags::DEFAULT_SUBVOL.bits() == 0
                 && super::subvolumes::default_root(&roots)? != FS_TREE_OBJECTID
@@ -318,8 +318,7 @@ impl Catalog {
             {
                 return Err(LayoutError::RootRemoval(owner).into());
             }
-            let retain = mutable && (!sharded || offset == 0);
-            let (records, Inventory { blocks, leaves }) = items(&tree, store, sb, retain).await?;
+            let (records, Inventory { blocks, leaves }) = items(&tree, store, sb, mutable).await?;
             if !active && (!records.is_empty() || blocks.len() != 1) {
                 return Err(Error::Corrupt.into());
             }
@@ -358,8 +357,8 @@ impl Catalog {
                     pinned.entry(owner).or_default().push(key);
                 }
             }
-            if retain {
-                original.insert(owner, leaves);
+            if mutable && original.insert(Slot::root(owner, offset), leaves).is_some() {
+                return Err(Error::Corrupt.into());
             }
             if owner == DATA_RELOC_TREE_OBJECTID
                 && records.keys().any(|k| k.1 == KeyType::ExtentData as u8)
@@ -428,7 +427,7 @@ impl Catalog {
         super::reflink::keyed::normalize(&mut extents)?;
         let rewrite = uses.verify(&filesystems, &live, &mut extents)?;
         if rewrite.contains(&selected) {
-            original.insert(selected, Vec::new());
+            original.insert(Slot::primary(selected), Vec::new());
         }
         let mut files = filesystems.remove(&selected).ok_or(Error::NotFound)?;
         let extrefs = sb.incompat_flags.get() & IncompatFlags::EXTENDED_IREF.bits() != 0;

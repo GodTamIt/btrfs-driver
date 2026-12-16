@@ -471,7 +471,9 @@ impl Transaction {
         std::mem::swap(&mut catalog.names, &mut branch.names);
         std::mem::swap(&mut catalog.files, &mut branch.files);
         catalog.subvolumes.others.insert(old, branch);
-        catalog.original.insert(id, Vec::new());
+        catalog
+            .original
+            .insert(super::global::Slot::primary(id), Vec::new());
         catalog.attr_bytes = super::Catalog::verify_attributes(&catalog.files)?;
         catalog.attr_limit = catalog
             .attr_limit

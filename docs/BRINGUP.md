@@ -68,10 +68,10 @@ without projecting growth or estimating which bytes can be reused.
 
 ## Extent tree v2
 
-The experimental `EXTENT_TREE_V2` format requires separate block group and
-free space trees. The declared root count must fit the space charged for
-tree blocks. Each global ID
-must have an extent, checksum and free space root. The group map must agree
+[Btrfs classifies this format as experimental](https://btrfs.readthedocs.io/en/latest/Status.html#experimental-features).
+`EXTENT_TREE_V2` requires separate block group and free space trees. Every
+global ID needs an extent, checksum and free space root. Even empty roots
+must fit in the reported allocation. The group map must agree
 with the verified chunks and total usage. The group selector determines
 which checksum tree supplies a data digest and which extent tree can prove a
 deleted-source metadata reference. No lookup retries another selector. A
@@ -85,9 +85,11 @@ disposable images with the pinned btrfs-progs build:
 nix shell path:./nix#experimental-progs -c cargo test --locked -p btrfs-driver --test global_roots -- --ignored
 ```
 
-The ordinary tools can reject these images. The tests include a synthetic
-split of two active global indexes, accepted by both experimental checker
-modes before editing. This is not a kernel mount test.
+Ordinary tools can reject these images. The tests split records across two
+active selectors and leave a third idle, then exercise writes, balance,
+growth and interrupted publication. Both experimental checker modes also
+check each RAID1 member separately after recovery. These checks do not
+establish kernel mount compatibility.
 
 ## Reading files
 

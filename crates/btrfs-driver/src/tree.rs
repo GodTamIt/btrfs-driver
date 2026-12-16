@@ -484,7 +484,7 @@ impl Store {
 
     /// Advance only the roots of an unchanged physical layout. Growth must
     /// bootstrap and verify a fresh mapping from the published device set.
-    pub(crate) fn successor(&self, sb: &SuperBlock, written: Written) -> Result<Self> {
+    pub(crate) async fn successor(&self, sb: &SuperBlock, written: Written) -> Result<Self> {
         let (uuid, _) = self.writable_identity()?;
         if self.roots.0.generation.checked_add(1) != Some(sb.generation.get())
             || crate::superblock::metadata_uuid(sb) != uuid
@@ -500,7 +500,7 @@ impl Store {
             .and_then(|cache| cache.policy().max_capacity())
             .ok_or(Error::Corrupt)?;
         let node = self.node_size;
-        Ok(Self {
+        let mut next = Self {
             storage: self.storage.successor(),
             codecs: self.codecs.clone(),
             checksum: self.checksum,
@@ -521,7 +521,13 @@ impl Store {
             loads: crate::priority::Loads::new(),
             proofs: OnceLock::new(),
             writable_uuid: self.writable_uuid.clone(),
-        })
+        };
+        if let Some(count) = sb.global_roots() {
+            next.global = Some(Box::new(
+                Box::pin(global::Global::load(&next, sb, count)).await?,
+            ));
+        }
+        Ok(next)
     }
 
     /// During mounted handoff only, promote blocks reached again by the new

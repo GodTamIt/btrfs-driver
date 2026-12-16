@@ -151,7 +151,7 @@ impl Layout {
         store: &Store,
         generation: u64,
         trees: &mut BTreeMap<Slot, Vec<Leaf>>,
-        original: &BTreeMap<u64, Vec<OriginalLeaf>>,
+        original: &BTreeMap<Slot, Vec<OriginalLeaf>>,
         carry: bool,
     ) -> Result<Option<Self>> {
         let node = store.node_size as usize;
@@ -181,10 +181,7 @@ impl Layout {
                 .collect::<Vec<_>>()
         };
         let pack = |slot: Slot, records| {
-            let old = original
-                .get(&slot.owner)
-                .filter(|_| slot.selector == 0)
-                .map_or(&[][..], Vec::as_slice);
+            let old = original.get(&slot).map_or(&[][..], Vec::as_slice);
             TreeImage::changed(&records, node, old)
         };
         for _ in 0..16 {
@@ -275,9 +272,9 @@ impl Layout {
         }
         // A retained leaf can describe its own retirement. If that choice
         // oscillates, retry once with a fully repacked set of indexes.
-        if indexes
+        if original
             .iter()
-            .any(|id| original.get(id).is_some_and(|v| !v.is_empty()))
+            .any(|(slot, leaves)| indexes.contains(&slot.owner) && !leaves.is_empty())
         {
             for (slot, leaves) in trees.iter_mut() {
                 if indexes.contains(&slot.owner) {
@@ -308,10 +305,7 @@ impl Catalog {
     ) -> Result<Plan> {
         let generation = next_generation(self.generation())?;
         let local = !edits.is_empty() || !self.attribute_keys.is_empty();
-        let carry = written.enabled()
-            && (local || self.dirty)
-            && store.global_root_count().is_none()
-            && self.can_continue();
+        let carry = written.enabled() && (local || self.dirty) && self.can_continue();
         let mut plan = Plan {
             generation,
             written,
@@ -340,7 +334,7 @@ impl Catalog {
             && local
             && self.no_holes
             && self.names.removed.is_empty()
-            && !self.original[&selected].is_empty();
+            && !self.original[&Slot::primary(selected)].is_empty();
         let removed = std::mem::take(&mut self.names.removed);
         for &number in &removed {
             self.retire_data(number, 0..u64::MAX)?;
@@ -393,9 +387,15 @@ impl Catalog {
         let saved_sums = carry.then(|| self.checksums.clone());
         let sums = self.checksums.records(max_sum);
         let files = if patch {
-            TreeImage::patch(&self.original[&selected], &self.files, &ranges, node)?
+            TreeImage::patch(
+                &self.original[&Slot::primary(selected)],
+                &self.files,
+                &ranges,
+                node,
+            )?
         } else {
-            let leaves = TreeImage::changed(&self.files, node, &self.original[&selected])?;
+            let leaves =
+                TreeImage::changed(&self.files, node, &self.original[&Slot::primary(selected)])?;
             if carry {
                 self.names.discard_encoded(&mut self.files);
             } else {
@@ -434,7 +434,7 @@ impl Catalog {
             )?;
             let original = self
                 .original
-                .get(&QUOTA_TREE_OBJECTID)
+                .get(&Slot::primary(QUOTA_TREE_OBJECTID))
                 .map_or(&[][..], Vec::as_slice);
             trees.insert(
                 QUOTA_TREE_OBJECTID,
@@ -453,11 +453,7 @@ impl Catalog {
                 .contains_key(&(FREE_SPACE_TREE_OBJECTID, KeyType::RootItem as u8, 0));
         let placement = self.physical.replacement.as_deref().unwrap_or(store);
         for (slot, records) in partition(placement, CSUM_TREE_OBJECTID, sums)? {
-            let old = self
-                .original
-                .get(&slot.owner)
-                .filter(|_| slot.selector == 0)
-                .map_or(&[][..], Vec::as_slice);
+            let old = self.original.get(&slot).map_or(&[][..], Vec::as_slice);
             trees.insert(slot, TreeImage::changed(&records, node, old)?);
             trees.insert(Slot::root(EXTENT_TREE_OBJECTID, slot.selector), Vec::new());
             if space {
@@ -470,7 +466,7 @@ impl Catalog {
         // Root items are fixed width. Mark each changed root's generation
         // before reserving blocks, so the later address fixups cannot dirty
         // a retained leaf. Growth adds a device root to this set.
-        let original_roots = &self.original[&ROOT_TREE_OBJECTID];
+        let original_roots = &self.original[&Slot::primary(ROOT_TREE_OBJECTID)];
         let mut prepare_roots = |trees: &mut BTreeMap<Slot, Vec<Leaf>>| -> Result<()> {
             for (&(owner, kind, offset), bytes) in &mut self.roots {
                 if kind == KeyType::RootItem as u8 && trees.contains_key(&Slot::root(owner, offset))

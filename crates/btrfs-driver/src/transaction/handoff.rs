@@ -3,12 +3,16 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use btrfs_diskformat::{
-    SuperBlock,
+    KeyType, RootItem, SuperBlock,
     constants::{FS_TREE_OBJECTID, QUOTA_TREE_OBJECTID, ROOT_TREE_OBJECTID},
 };
-use zerocopy::TryFromBytes;
+use zerocopy::{FromBytes, TryFromBytes};
 
-use super::{Catalog, HandleHistory, Result, Transaction, trees::block_limit};
+use super::{
+    Catalog, HandleHistory, Result, Transaction,
+    global::{Slot, global},
+    trees::block_limit,
+};
 use crate::{
     Error, OpenOptions, Volume, device::ExclusiveDevice, members::DeviceId, tree::Written,
 };
@@ -33,7 +37,9 @@ impl Catalog {
             && self.subvolumes.removed.is_empty()
             && !self.subvolumes.uuid_dirty
             && self.quotas.is_none()
-            && !self.original.contains_key(&QUOTA_TREE_OBJECTID)
+            && !self
+                .original
+                .contains_key(&Slot::primary(QUOTA_TREE_OBJECTID))
             && self.metadata_format.all_skinny()
     }
 
@@ -45,9 +51,23 @@ impl Catalog {
         if generation != self.generation || volume.subvolume_id() != self.names.owner {
             return Err(Error::Corrupt.into());
         }
-        for (&owner, leaves) in &mut self.original {
+        for (&slot, leaves) in &mut self.original {
+            let owner = slot.owner;
             let tree = if owner == ROOT_TREE_OBJECTID {
                 roots.clone()
+            } else if global(owner) && store.global_root_count().is_some() {
+                // An index offset identifies a sibling, not a snapshot's
+                // creation transaction. A predecessor lookup can pick the
+                // wrong tree even when its header has the right owner.
+                let key = (owner, KeyType::RootItem as u8, slot.selector);
+                let bytes = roots.get(store, key).await?.ok_or(Error::Corrupt)?;
+                let item = RootItem::read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
+                if item.generation.get() != generation
+                    || self.roots.get(&key).map(Vec::as_slice) != Some(&*bytes)
+                {
+                    return Err(Error::Corrupt.into());
+                }
+                store.global_tree(owner, slot.selector, &item)?
             } else {
                 let (tree, item) = roots.resolve(store, owner).await?;
                 if item.generation.get() != generation {
@@ -87,7 +107,7 @@ impl Handoff {
         if previous.uuid() != sb.fsid || !old.checksum.metadata(&catalog.primary) {
             return Err(Error::Corrupt.into());
         }
-        let store = old.successor(&sb, self.written)?;
+        let store = Box::pin(old.successor(&sb, self.written)).await?;
         let staging = options.staging;
         let mut base = options.resolve(store, &sb).await?;
         catalog.refresh_paths(&base, &sb).await?;

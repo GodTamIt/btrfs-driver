@@ -457,7 +457,9 @@ Only durable publication transfers this state, the final free pool and unchanged
 member bindings. The successor verifies paths against new roots. Structural
 changes rebuild handle registrations from the graph; other edits rebind lazily.
 Changed files lose old extent validation, windows and tree pointers. Chunk
-growth, extent tree v2, label, quota and subvolume changes require reassembly.
+growth, label, quota and subvolume changes require reassembly. On an
+extent-tree-v2 volume, handoff reloads the block-group routing and checks
+each active root by its exact tree ID and selector before reusing paths.
 Name encoding, allocation planning and path checks still scale with metadata size.
 
 ## Writable mounts

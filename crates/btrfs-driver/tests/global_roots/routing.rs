@@ -111,7 +111,7 @@ pub(super) fn split(image: &Path, omit: Option<u64>) {
             continue;
         }
         let item = RootItem::mut_from_bytes(value).unwrap();
-        if indexes.contains(&owner) || owner == BLOCK_GROUP_TREE_OBJECTID {
+        if indexes.contains(&owner) && key.offset.get() < 2 || owner == BLOCK_GROUP_TREE_OBJECTID {
             item.generation = sb.generation;
             item.generation_v2 = sb.generation;
             addresses.insert((owner, key.offset.get()), item.bytenr.get());
