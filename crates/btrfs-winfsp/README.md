@@ -233,8 +233,10 @@ or `TRUNCATE_EXISTING`: WinFsp can purge dirty pages before the adapter can
 reject an unsupported overwrite. The adapter returns a sharing violation for
 such an overwrite while any binding remains open. Between Open and
 Overwrite, the provisional handle excludes competing opens through every
-name. Unmap views before replacing the destination of a rename. A mapped
-page can use the section's original file object even if a later writer
+name. Windows still decides whether a rename may replace an open target.
+A cleaned-up file object can outlive its name. The adapter keeps its inode
+and paging authority until `Close`, independent of the replacement's name
+and contents. A mapped page can use the section's original file object even if a later writer
 requested unbuffered or write-through I/O. The stricter publication policy
 then applies to paging writes until the last file object closes.
 

@@ -85,7 +85,8 @@ pub fn check_mount(root: &Path) -> Result<()> {
     let saved = dir.join("saved");
     fs::write(&saved, b"old contents")?;
     view.expect_file("conformance/saved", b"old contents")?;
-    fs::rename(&draft, &saved)?;
+    fs::rename(&draft, &saved)
+        .map_err(|error| format!("replace {saved:?} with {draft:?}: {error}"))?;
     view.expect_directory("conformance/staging", &[])?;
     fs::remove_dir(staging)?;
     let unused = dir.join("unused");

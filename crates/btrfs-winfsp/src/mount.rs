@@ -198,7 +198,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .file_info_timeout(timeout)
         .dir_info_timeout(timeout)
         .flush_and_purge_on_cleanup(volume.is_writable())
-        // SetDelete must precede the last cleanup; we cannot orphan an open inode.
+        // Keep Windows delete disposition semantics even with retained file objects.
         .supports_posix_unlink_rename(false)
         .post_disposition_only_when_necessary(false)
         // Mapped opens must reach our per-request privilege check.
@@ -641,6 +641,14 @@ impl FileSystemContext for Btrfs {
             Some(state) => Some(state.open(node.id, name, paging)?),
             None => None,
         };
+        if lease.is_some()
+            && let Err(error) = self.runtime.block_on(self.volume.retain_file(node.id))
+        {
+            if let (Some(state), Some(token)) = (state.as_mut(), token) {
+                state.close(node.id, token);
+            }
+            return Err(write_status(error).into());
+        }
         *info.as_mut() = node.info.clone();
         Ok(Handle::new(
             node,
@@ -655,7 +663,16 @@ impl FileSystemContext for Btrfs {
 
     fn close(&self, handle: Handle) {
         if let Some(token) = handle.token {
-            self.mutation.blocking_write().close(handle.node.id, token);
+            let mut state = self.mutation.blocking_write();
+            state.close(handle.node.id, token);
+            if handle.lease.is_some()
+                && let Err(error) = self
+                    .runtime
+                    .block_on(self.volume.release_file(handle.node.id))
+            {
+                eprintln!("btrfs-winfsp: close: {error}");
+                state.cleanup_error();
+            }
         }
     }
 

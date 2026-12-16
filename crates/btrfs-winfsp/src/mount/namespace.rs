@@ -35,7 +35,8 @@ pub(super) struct State {
 
 struct Binding {
     token: Arc<()>,
-    path: String,
+    // A replaced file object can still receive paging I/O until Close.
+    path: Option<String>,
     pending: bool,
     on_close: bool,
     // A dirty section can outlive its writer, but never the last file object.
@@ -58,11 +59,11 @@ impl State {
         {
             return Err(STATUS_SHARING_VIOLATION.into());
         }
-        if let Some(binding) = self
-            .names
-            .get_mut(&id)
-            .and_then(|names| names.iter_mut().find(|binding| binding.path == path))
-        {
+        if let Some(binding) = self.names.get_mut(&id).and_then(|names| {
+            names
+                .iter_mut()
+                .find(|binding| binding.path.as_deref() == Some(&path))
+        }) {
             if binding.pending {
                 return Err(STATUS_DELETE_PENDING.into());
             }
@@ -151,7 +152,7 @@ impl State {
         let token = Arc::new(());
         self.names.entry(id).or_default().push(Binding {
             token: Arc::clone(&token),
-            path,
+            path: Some(path),
             pending: on_close,
             on_close,
             paging,
@@ -180,7 +181,7 @@ impl State {
             .and_then(|names| {
                 names
                     .iter_mut()
-                    .find(|b| Arc::ptr_eq(&b.token, token) && b.path == path)
+                    .find(|b| Arc::ptr_eq(&b.token, token) && b.path.as_deref() == Some(path))
             })
             .ok_or_else(|| STATUS_FILE_DELETED.into())
     }
@@ -191,7 +192,7 @@ impl State {
         self.names
             .get(&handle.node.id)
             .and_then(|names| names.iter().find(|b| Arc::ptr_eq(&b.token, token)))
-            .map(|b| b.path.as_str())
+            .and_then(|b| b.path.as_deref())
             .ok_or_else(|| STATUS_FILE_DELETED.into())
     }
 
@@ -210,24 +211,23 @@ impl State {
     /// alive after cleanup even when there are no open handles in the tree.
     fn move_descendants(&mut self, old: &str, new: &str) {
         for binding in self.names.values_mut().flatten() {
-            if binding
-                .path
-                .strip_prefix(old)
-                .is_some_and(|tail| tail.starts_with('\\'))
+            if let Some(path) = &mut binding.path
+                && path
+                    .strip_prefix(old)
+                    .is_some_and(|tail| tail.starts_with('\\'))
             {
-                binding.path.replace_range(..old.len(), new);
+                path.replace_range(..old.len(), new);
             }
         }
     }
 
     fn removed(&mut self, id: InodeId, path: &str, last: bool) {
         if let Some(names) = self.names.get_mut(&id) {
-            names.retain(|binding| binding.path != path);
-            for binding in &mut *names {
+            for binding in names {
+                if binding.path.as_deref() == Some(path) {
+                    binding.path = None;
+                }
                 binding.lost_alias = true;
-            }
-            if names.is_empty() {
-                self.names.remove(&id);
             }
         }
         if last {
@@ -504,6 +504,9 @@ impl Btrfs {
         let depth = path.split('\\').count();
         let mut node = self.node(id, parent, depth).await?;
         node.info.ea_size = initial.packed_size;
+        if lease.is_some() {
+            self.volume.retain_file(id).await.map_err(write_status)?;
+        }
         let token = state.register(id, path, on_close, access.paging(flags), false);
         Ok(Handle::new(
             node,
@@ -614,15 +617,10 @@ impl Btrfs {
                 if let Some(binding) = state
                     .names
                     .get(&other)
-                    .and_then(|names| names.iter().find(|b| b.path == new))
+                    .and_then(|names| names.iter().find(|b| b.path.as_deref() == Some(&new)))
+                    && binding.pending
                 {
-                    if binding.pending {
-                        return Err(STATUS_DELETE_PENDING.into());
-                    }
-                    // Rename checks handles, not cleaned-up objects retained by mappings.
-                    if self.writeback.is_some() {
-                        return Err(STATUS_SHARING_VIOLATION.into());
-                    }
+                    return Err(STATUS_DELETE_PENDING.into());
                 }
                 Some((other, new.clone(), meta.nlink == 1))
             }
@@ -634,10 +632,11 @@ impl Btrfs {
             .rename(from, name, to, target, replace)
             .await
             .map_err(write_status)?;
-        binding.path = new;
         if handle.node.kind == Kind::Directory {
-            let new = binding.path.clone();
+            binding.path = Some(new.clone());
             state.move_descendants(path, &new);
+        } else {
+            binding.path = Some(new);
         }
         if let Some((other, path, last)) = victim {
             state.removed(other, &path, last);
@@ -793,7 +792,9 @@ mod tests {
         assert!(!state.fresh_binding(id));
         let new = state.open(id, "a".into(), Paging::Denied).unwrap();
         assert_eq!(state.paging(id, &new).0, Paging::Denied);
-        assert_eq!(state.paging(id, &second).0, Paging::Denied);
+        // The displaced binding still authorizes its own delayed pages,
+        // never ordinary opens or writes through the newly attached name.
+        assert_eq!(state.paging(id, &second).0, Paging::Buffered);
         assert!(!Arc::ptr_eq(&new, &second));
         state.close(id, second);
         assert!(Arc::ptr_eq(
@@ -807,6 +808,8 @@ mod tests {
         state.removed(id, "a", false);
         state.removed(id, "b", true);
         assert!(!state.sizes.contains_key(&id));
+        state.close(id, new);
+        state.close(id, alias);
         assert!(!state.names.contains_key(&id));
         assert!(state.fresh_binding(id));
     }
