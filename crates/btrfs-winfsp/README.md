@@ -207,7 +207,10 @@ it. Do not use writable mappings through multiple hard-link names. Close all
 handles to a cached writer's file before opening it with `CREATE_ALWAYS` or
 `TRUNCATE_EXISTING`: WinFsp can purge dirty pages before the adapter can
 reject an unsupported overwrite. The adapter returns a sharing violation for
-such an overwrite while the cached binding remains open.
+such an overwrite while any binding remains open. Between Open and
+Overwrite, the provisional handle excludes competing opens through every
+name. A mapped page can use the section's original file object even if a
+later full-access writer requested unbuffered or write-through file I/O.
 
 WinFsp requires an infinite file information timeout for data caching. Directory,
 EA and free-space information can be stale, and a hard-link alias may report

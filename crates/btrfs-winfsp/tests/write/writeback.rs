@@ -41,6 +41,8 @@ fn cached_writes_flush_and_reopen() -> Result<()> {
             write::check_mount(root)?;
             cached_handles(root)?;
             uncached_handles(root)?;
+            mapped_writer(root, "mapped-through", FILE_FLAG_WRITE_THROUGH.0)?;
+            mapped_writer(root, "mapped-direct", FILE_FLAG_NO_BUFFERING.0)?;
             applications::safe_save(root)?;
             // No explicit flush. Leave the final extension to last-handle
             // cleanup and shutdown, with no intervening namespace mutation.
@@ -60,6 +62,11 @@ fn cached_writes_flush_and_reopen() -> Result<()> {
             ] {
                 let id = volume.lookup(root, name.as_bytes()).await?;
                 assert_eq!(&volume.read_bytes(id, 0, 4096).await?[..], data, "{name}");
+            }
+            for name in [b"mapped-through".as_slice(), b"mapped-direct"] {
+                let id = volume.lookup(root, name).await?;
+                let bytes = volume.read_bytes(id, 0, 4096).await?;
+                assert_eq!(&bytes[11..17], b"mapped");
             }
             let file = volume.lookup(root, b"cached").await?;
             assert_eq!(
@@ -111,6 +118,57 @@ fn cached_handles(root: &Path) -> Result<()> {
     drop(writer);
     drop(reader);
     assert_eq!(fs::read(path)?, after_cleanup());
+    Ok(())
+}
+
+fn mapped_writer(root: &Path, name: &str, flags: u32) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::{
+        Win32::{
+            Foundation::HANDLE,
+            System::Memory::{
+                CreateFileMappingW, FILE_MAP_WRITE, FlushViewOfFile, MapViewOfFile, PAGE_READWRITE,
+                UnmapViewOfFile,
+            },
+        },
+        core::Owned,
+    };
+    let path = root.join(name);
+    fs::write(&path, [0x52; 4096])?;
+    let mut reader = fs::File::open(&path)?;
+    let mut bytes = [0; 4096];
+    reader.read_exact(&mut bytes)?;
+    let writer = fs::File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(flags)
+        .open(&path)?;
+    // SAFETY: Both file handles stay open and no other code changes the file
+    // or its length. The mapped write lies inside the single 4096-byte view.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mapping = Owned::new(CreateFileMappingW(
+            HANDLE(writer.as_raw_handle()),
+            None,
+            PAGE_READWRITE,
+            0,
+            0,
+            None,
+        )?);
+        let view = MapViewOfFile(*mapping, FILE_MAP_WRITE, 0, 0, bytes.len());
+        if view.Value.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        std::ptr::copy_nonoverlapping(b"mapped".as_ptr(), view.Value.cast::<u8>().add(11), 6);
+        let flushed = FlushViewOfFile(view.Value, bytes.len());
+        UnmapViewOfFile(view)?;
+        flushed?;
+    }
+    writer.sync_all()?;
+    reader.rewind()?;
+    reader.read_exact(&mut bytes)?;
+    assert_eq!(&bytes[11..17], b"mapped");
     Ok(())
 }
 

@@ -590,8 +590,6 @@ impl FileSystemContext for Btrfs {
         node.info.ea_size = self.runtime.block_on(self.ea_size(node.id, sizes))?;
         let lease = self.file_lease(node.kind)?;
         let buffered = self.buffer_writes(options, &access, node.kind);
-        let paging_writer =
-            lease.is_some() && node.cacheable && buffered && access == Access::Write;
         self.configure_cache(node.kind, options, &access, node.cacheable)?;
         let token = match state.as_mut() {
             Some(state)
@@ -602,10 +600,12 @@ impl FileSystemContext for Btrfs {
                         .block_on(self.open_temporary(state, node.id, name, options))?,
                 )
             }
-            Some(state) => {
-                state.check_overwrite(node.id, options)?;
-                Some(state.open(node.id, name, paging_writer)?)
+            // A mapped write can use a different file object, even if its
+            // writer requested write-through or noncached ordinary transfers.
+            Some(state) if lease.is_some() => {
+                Some(state.open_cached(node.id, name, options, access == Access::Write)?)
             }
+            Some(state) => Some(state.open(node.id, name, false)?),
             None => None,
         };
         *info.as_mut() = node.info.clone();
@@ -851,7 +851,15 @@ impl FileSystemContext for Btrfs {
         {
             return Err(self.denied().into());
         }
-        self.set_file_size(handle, 0, false, info)
+        self.set_file_size(handle, 0, false, info)?;
+        if handle.lease.is_some()
+            && let Some(token) = &handle.token
+        {
+            self.mutation
+                .blocking_write()
+                .overwritten(handle.node.id, token);
+        }
+        Ok(())
     }
 
     fn set_file_size(

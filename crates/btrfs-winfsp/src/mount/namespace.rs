@@ -38,11 +38,20 @@ struct Binding {
     on_close: bool,
     // A dirty section can outlive its writer, but never the last file object.
     paging_writer: bool,
+    // A provisional Open precedes WinFsp's section purge and Overwrite.
+    overwriting: bool,
 }
 
 impl State {
     /// Registers a writable mount's handle while the name is still locked.
     pub(super) fn open(&mut self, id: InodeId, path: String, writer: bool) -> Result<Arc<()>> {
+        if self
+            .names
+            .get(&id)
+            .is_some_and(|names| names.iter().any(|b| b.overwriting))
+        {
+            return Err(STATUS_SHARING_VIOLATION.into());
+        }
         if let Some(binding) = self
             .names
             .get_mut(&id)
@@ -54,21 +63,41 @@ impl State {
             binding.paging_writer |= writer;
             return Ok(Arc::clone(&binding.token));
         }
-        Ok(self.register(id, path, false, writer))
+        Ok(self.register(id, path, false, writer, false))
     }
 
-    /// WinFsp purges the section *before* calling Overwrite. A failed
-    /// overwrite must not discard another handle's dirty pages.
-    pub(super) fn check_overwrite(&self, id: InodeId, options: u32) -> Result<()> {
-        if [FILE_OVERWRITE.0, FILE_OVERWRITE_IF.0, FILE_SUPERSEDE.0].contains(&(options >> 24))
-            && self
-                .names
-                .get(&id)
-                .is_some_and(|names| names.iter().any(|b| b.paging_writer))
-        {
+    /// WinFsp purges the cache between Open and Overwrite. Keep competing
+    /// writers and mappings out until the second callback succeeds or the
+    /// provisional handle is closed, including when Overwrite fails.
+    pub(super) fn open_cached(
+        &mut self,
+        id: InodeId,
+        path: String,
+        options: u32,
+        writer: bool,
+    ) -> Result<Arc<()>> {
+        let disposition = options >> 24;
+        if disposition == FILE_SUPERSEDE.0 {
+            return Err(STATUS_NOT_SUPPORTED.into());
+        }
+        if ![FILE_OVERWRITE.0, FILE_OVERWRITE_IF.0].contains(&disposition) {
+            return self.open(id, path, writer);
+        }
+        if !writer || self.names.contains_key(&id) {
             return Err(STATUS_SHARING_VIOLATION.into());
         }
-        Ok(())
+        Ok(self.register(id, path, false, true, true))
+    }
+
+    /// A late callback must never release a replacement's reservation.
+    pub(super) fn overwritten(&mut self, id: InodeId, token: &Arc<()>) {
+        if let Some(binding) = self
+            .names
+            .get_mut(&id)
+            .and_then(|names| names.iter_mut().find(|b| Arc::ptr_eq(&b.token, token)))
+        {
+            binding.overwriting = false;
+        }
     }
 
     /// Only a full data writer on this live name can authorize dirty pages.
@@ -86,6 +115,7 @@ impl State {
         path: String,
         on_close: bool,
         paging_writer: bool,
+        overwriting: bool,
     ) -> Arc<()> {
         let token = Arc::new(());
         self.names.entry(id).or_default().push(Binding {
@@ -94,6 +124,7 @@ impl State {
             pending: on_close,
             on_close,
             paging_writer,
+            overwriting,
         });
         token
     }
@@ -362,7 +393,7 @@ impl Btrfs {
             .await
             .map_err(write_status)?;
         self.volume.check_write(id).await.map_err(write_status)?;
-        Ok(state.register(id, path, true, false))
+        Ok(state.register(id, path, true, false, false))
     }
 
     /// Create and register an empty object under one namespace lock.
@@ -409,8 +440,8 @@ impl Btrfs {
         let depth = path.split('\\').count();
         let mut node = self.node(id, parent, depth).await?;
         node.info.ea_size = initial.packed_size;
-        let paging_writer = lease.is_some() && buffered && access == Access::Write;
-        let token = state.register(id, path, on_close, paging_writer);
+        let paging_writer = lease.is_some() && access == Access::Write;
+        let token = state.register(id, path, on_close, paging_writer, false);
         Ok(Handle::new(
             node,
             access,
@@ -598,6 +629,25 @@ mod tests {
     }
 
     #[test]
+    fn overwrite_excludes_new_mappings_until_success_or_close() {
+        let mut state = State::default();
+        let id = InodeId(7);
+        let begin = |s: &mut State| s.open_cached(id, "a".into(), FILE_OVERWRITE_IF.0 << 24, true);
+        let provisional = begin(&mut state).unwrap();
+        for name in ["a", "alias"] {
+            assert!(state.open(id, name.into(), true).is_err());
+        }
+        state.close(id, provisional);
+        let next = begin(&mut state).unwrap();
+        state.overwritten(id, &Arc::new(()));
+        assert!(state.open(id, "a".into(), true).is_err());
+        state.overwritten(id, &next);
+        let reader = state.open(id, "a".into(), false).unwrap();
+        assert!(state.paging_writer(id, &reader));
+        assert!(begin(&mut state).is_err());
+    }
+
+    #[test]
     fn pending_names_and_late_closes_do_not_follow_aliases_or_reused_names() {
         let mut state = State::default();
         let id = InodeId(42);
@@ -608,10 +658,9 @@ mod tests {
         assert!(state.paging_writer(id, &first));
         assert!(
             state
-                .check_overwrite(id, FILE_OVERWRITE_IF.0 << 24)
+                .open_cached(id, "a".into(), FILE_OVERWRITE_IF.0 << 24, true)
                 .is_err()
         );
-        assert!(state.check_overwrite(id, FILE_OPEN_IF.0 << 24).is_ok());
         assert!(Arc::ptr_eq(&first, &second));
         state.names.get_mut(&id).unwrap()[0].pending = true;
         state.close(id, first);
@@ -625,7 +674,6 @@ mod tests {
         assert_eq!(state.sizes[&id], 27);
         let new = state.open(id, "a".into(), false).unwrap();
         assert!(!state.paging_writer(id, &new));
-        assert!(state.check_overwrite(id, FILE_OVERWRITE_IF.0 << 24).is_ok());
         assert!(!state.paging_writer(id, &second));
         assert!(!Arc::ptr_eq(&new, &second));
         state.close(id, second);
