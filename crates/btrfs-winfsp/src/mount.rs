@@ -126,6 +126,9 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
     if args.degraded {
         options = options.degraded();
     }
+    if args.emulated_zoned {
+        options = options.emulated_zoned();
+    }
     if args.ignore_log {
         options = options.ignore_log();
     }

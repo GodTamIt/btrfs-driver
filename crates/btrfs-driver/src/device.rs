@@ -270,17 +270,32 @@ impl Image {
     }
 
     /// Keep path order for diagnostics. All members share a bounded pool.
-    async fn open_all(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Result<Vec<Self>> {
+    async fn open_all(
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+        regular_only: bool,
+    ) -> Result<Vec<Self>> {
         let pool = FilePool::new()?;
         let mut images = Vec::new();
         for path in paths {
             let path = path.as_ref().to_owned();
             let shared = pool.clone();
             let op = DeviceOperation::Open(images.len());
-            images.push(
-                pool.run_with(move |_| Image::open(&path, shared), Some(op))
-                    .await?,
-            );
+            let image = pool
+                .run_with(
+                    move |_| {
+                        if regular_only && !path.metadata()?.is_file() {
+                            return Err(io::ErrorKind::InvalidInput.into());
+                        }
+                        Image::open(&path, shared)
+                    },
+                    Some(op),
+                )
+                .await?;
+            // Check the opened handle too: only regular files have byte geometry.
+            if regular_only && image.sector != 1 {
+                return Err(Error::Unsupported);
+            }
+            images.push(image);
         }
         Ok(images)
     }
@@ -528,7 +543,7 @@ impl Volume {
     pub async fn scrub_paths(
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> Result<crate::ScrubReport> {
-        crate::ScrubReport::scan(&Image::open_all(paths).await?).await
+        crate::ScrubReport::scan(&Image::open_all(paths, false).await?).await
     }
 
     /// Checks the committed allocation graph, all filesystem trees, namespace
@@ -542,7 +557,7 @@ impl Volume {
     pub async fn check_metadata_paths(
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> std::result::Result<crate::MetadataReport, crate::WriteError> {
-        crate::MetadataReport::check(&Image::open_all(paths).await?).await
+        crate::MetadataReport::check(&Image::open_all(paths, false).await?).await
     }
 
     /// Opens one image or device without requesting write access.
@@ -588,6 +603,7 @@ impl OpenOptions {
     /// `\\.\X:`, `\\?\Volume{GUID}` or `\\?\GLOBALROOT\Device\Harddisk2\Partition1`.
     /// Other platforms accept regular files only. Each member starts at byte
     /// zero of its path; no disks or partition tables are scanned.
+    /// [`Self::emulated_zoned`] requires a complete set of regular files.
     ///
     /// Keep all members unchanged until the volume is dropped. A shared pool
     /// runs up to four blocking operations with at most twelve more queued.
@@ -613,12 +629,12 @@ impl OpenOptions {
         self,
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> Result<Volume> {
-        let devices = Image::open_all(paths)
+        let devices = Image::open_all(paths, self.emulated_zoned)
             .await?
             .into_iter()
             .map(|image| Box::new(image) as Box<dyn ReadDevice>)
             .collect();
-        self.open_devices(devices).await
+        self.open_members(devices).await
     }
 }
 

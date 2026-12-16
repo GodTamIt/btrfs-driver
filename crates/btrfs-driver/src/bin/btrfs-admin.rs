@@ -9,7 +9,7 @@ use btrfs_diskformat::constants::FS_TREE_OBJECTID;
 use btrfs_driver::{Kind, OpenOptions, ScrubReport, SeekKind, Transaction, Volume};
 use futures_lite::future::block_on;
 
-const USAGE: &str = "Usage: btrfs-admin [--root ID] COMMAND -- IMAGE [IMAGE ...]
+const USAGE: &str = "Usage: btrfs-admin [--emulated-zoned] [--root ID] COMMAND -- IMAGE [IMAGE ...]
 
 Commands:
   check                  Check reachable metadata only, not a full filesystem check
@@ -35,6 +35,7 @@ List, check and scrub open read-only. Scrub exits nonzero even for recoverable e
 Repairs are not atomic. No other command attempts repair.
 List and edits use the top level (ID 5) unless --root selects another tree.
 Use relative paths with / within one tree. Snapshots default to read-only.
+--emulated-zoned is for list and check on regular emulated images only.
 Delete removes the entire named tree.";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -431,7 +432,9 @@ async fn run(args: &[OsString]) -> Result<String> {
         .map(|arg| arg.to_str())
         .collect::<Option<Vec<_>>>()
         .ok_or("commands and subvolume names must be UTF-8")?;
-    let (selected, args) = match command.as_slice() {
+    let args = command.as_slice();
+    let zoned = args.first() == Some(&"--emulated-zoned");
+    let (selected, args) = match &args[usize::from(zoned)..] {
         ["--root", tree, rest @ ..] => (Some(id(tree)?), rest),
         args => (None, args),
     };
@@ -457,7 +460,13 @@ async fn run(args: &[OsString]) -> Result<String> {
     for path in paths {
         check_image(Path::new(path))?;
     }
-    let top = OpenOptions::new().subvolume(selected.unwrap_or(FS_TREE_OBJECTID));
+    let mut top = OpenOptions::new().subvolume(selected.unwrap_or(FS_TREE_OBJECTID));
+    if zoned {
+        if !matches!(command, Command::List | Command::Inventory | Command::Check) {
+            return Err(USAGE.into());
+        }
+        top = top.emulated_zoned();
+    }
     match command {
         Command::List => list(&top.open_paths(paths).await?).await,
         Command::Inventory => inventory(&top.open_paths(paths).await?).await,

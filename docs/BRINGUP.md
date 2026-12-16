@@ -41,6 +41,34 @@ edits and repair never bypass a pending log.
   follows the superblock's default-subvolume flag. Explicit ID 5 selects the
   top-level tree. Tree levels range from 0 through 7.
 
+## Emulated zoned images
+
+Use `--emulated-zoned` on a read-only FUSE or WinFsp mount, or before
+`list` or `check` in `btrfs-admin`. In Rust, use
+`OpenOptions::new().emulated_zoned().open_image(path)` for a regular file
+formatted with `mkfs.btrfs -O zoned`. Use `.open_paths(paths)` instead for a
+complete set of regular images. The option requires 256 MiB zones, SINGLE data
+and SINGLE or DUP metadata and SYSTEM groups. It rejects ordinary filesystems,
+raw devices, callbacks, degraded assembly, RAID stripe trees, mixed groups,
+parity, extent tree v2 and writable opens. The default reader, editor, scrub,
+repair and discard paths do not accept zoned filesystems.
+
+These images use the conventional superblock offsets. A mirror is eligible
+to select a generation only if the backing file reaches the second zone of
+the corresponding pair at 0, 512 GiB or 4 TiB. The final zone can be partial.
+An extra conventional mirror written by Linux on a small emulated device
+must match an eligible copy. Opening reads up to 512 MiB
+per pair and requires zero bytes outside verified superblock slots. This
+conservative check can reject images with leftover data. It does not locate
+or replay the [sequential superblock logs](https://btrfs.readthedocs.io/en/latest/Zoned-mode.html#super-block)
+of native zoned devices. Do not select this option for captures of those devices.
+
+Every physical stripe occupies one aligned zone within its formatted member,
+outside the superblock pairs and conventional superblock slots. The SYSTEM
+array and the chunk tree must agree on every SYSTEM mapping.
+`Volume::estimated_free_bytes` reports unused space in existing data groups
+without projecting growth or estimating which bytes can be reused.
+
 ## Extent tree v2
 
 The experimental `EXTENT_TREE_V2` reader accepts 1 to 4,096 global roots

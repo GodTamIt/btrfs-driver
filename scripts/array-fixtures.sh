@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY send | NEW_DIRECTORY bench[-sync|-buffered|-writeback]\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|zoned|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY send | NEW_DIRECTORY bench[-sync|-buffered|-writeback]\n' "$0" >&2
     exit 1
 fi
 
@@ -141,7 +141,7 @@ for profile in "$@"; do
             images=(kernel.img fuse.img)
             accel=kvm
             cache=,cache=none ;;
-        snapshot|deleted|legacy|quota|squota) images=("$profile.img") ;;
+        snapshot|deleted|legacy|quota|squota|zoned) images=("$profile.img") ;;
         raid0|raid1|fuse-raid1) images=("$profile"-{1,2}.img) ;;
         raid1c3|raid5|fuse-raid0|fuse-raid1c3|fuse-raid5) images=("$profile"-{1,2,3}.img) ;;
         raid10|raid1c4|raid6|fuse-raid10|fuse-raid1c4|fuse-raid6) images=("$profile"-{1,2,3,4}.img) ;;
@@ -154,7 +154,11 @@ for profile in "$@"; do
     drives=()
     for image in "${images[@]}"; do
         (set -C; : > "$image")
-        truncate -s 256M "$image"
+        if [[ $profile == zoned ]]; then
+            truncate -s 4G "$image"
+        else
+            truncate -s 256M "$image"
+        fi
         drives+=(-drive "file=$image,format=raw,if=virtio$cache")
     done
     printf 'Generating %s\n' "${images[*]}"

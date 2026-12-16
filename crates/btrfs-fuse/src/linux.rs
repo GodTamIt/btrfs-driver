@@ -49,6 +49,9 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     if args.degraded {
         options = options.degraded();
     }
+    if args.emulated_zoned {
+        options = options.emulated_zoned();
+    }
     if args.ignore_log {
         options = options.ignore_log();
     }

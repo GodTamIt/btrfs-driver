@@ -34,6 +34,9 @@ BTRFS_GUEST_FUSE="${CARGO_TARGET_DIR:-target}/debug/btrfs-fuse" fixtures "$outpu
 
 fixtures "$output/replication" send
 
+fixtures "$output/zoned" zoned
+BTRFS_ZONED_IMAGE="$output/zoned/zoned.img" cargo test --locked -p btrfs-driver --test zoned -- --ignored
+
 export BTRFS_FUZZ_STEPS=64
 BTRFS_FUZZ_SEED=0 fixtures "$output/zstd-0" fuzz-zstd
 BTRFS_FUZZ_SEED=1 fixtures "$output/namespace-1" fuzz-namespace

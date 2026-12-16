@@ -19,6 +19,7 @@ use zerocopy::FromBytes;
 use crate::{
     Error, Result, SuperblockLocation,
     members::{DeviceId, Members},
+    superblock::zoned::{self, ZonedChunk, ZonedSuperblock},
 };
 
 /// A byte address in the filesystem's logical address space, not a device offset.
@@ -183,6 +184,9 @@ impl ChunkMap {
         {
             return Err(Error::Corrupt);
         }
+        if sb.is_zoned() {
+            chunk.check_zoned(start)?;
+        }
         let layout = Layout::parse(&chunk, sector)?;
         let features = IncompatFlags::from_bits_retain(sb.incompat_flags.get());
         if layout.parity != 0 && !features.contains(IncompatFlags::RAID56)
@@ -214,6 +218,9 @@ impl ChunkMap {
             };
             let offset = stripe.offset.get();
             let limit = offset.checked_add(span).ok_or(Error::Corrupt)?;
+            if sb.is_zoned() {
+                zoned::check_stripe(offset, limit)?;
+            }
             if id.0 == 0
                 || !offset.is_multiple_of(sector)
                 || limit > capacity
@@ -274,6 +281,7 @@ pub(crate) struct Storage {
     /// Identified members, including unallocated or explicitly absent devices.
     pub(crate) members: Members,
     chunks: Arc<ChunkMap>,
+    emulated_zoned: bool,
     /// Metadata admission policy, fixed for the lifetime of this generation.
     pub(crate) mode: ReadMode,
     next_mirror: AtomicUsize,
@@ -283,14 +291,23 @@ pub(crate) struct Storage {
 impl Storage {
     /// Starts with the system array from the selected superblock.
     pub(crate) fn new(members: Members, sb: &SuperBlock, mode: ReadMode) -> Result<Self> {
+        if sb.is_zoned() && mode != ReadMode::Recover {
+            return Err(Error::Unsupported);
+        }
         let chunks = ChunkMap::system(sb, &members)?;
         Ok(Self {
             members,
             chunks: Arc::new(chunks),
+            emulated_zoned: sb.is_zoned(),
             mode,
             next_mirror: AtomicUsize::new(0),
             recovered: AtomicU64::new(0),
         })
+    }
+
+    /// Whether this generation uses fixed superblocks and zone-aligned groups.
+    pub(crate) fn emulated_zoned(&self) -> bool {
+        self.emulated_zoned
     }
 
     /// Counts verified logical ranges recovered by a mirror or parity retry.
@@ -308,14 +325,28 @@ impl Storage {
         {
             return Err(Error::Corrupt);
         }
-        // A writer may move the chunk tree to any free SYSTEM block. Every
-        // such mapping must work before the new chunk tree can be read.
-        if self.mode == ReadMode::RequireAgreement
+        // A writer can move the chunk tree to any SYSTEM group. For emulated
+        // images also require complete agreement with the bootstrap placement.
+        if (self.mode == ReadMode::RequireAgreement || self.emulated_zoned())
             && chunks.ranges.iter().any(|(start, mapping)| {
                 mapping.supports(&AllocationType::SYSTEM) && !self.chunks.ranges.contains_key(start)
             })
         {
             return Err(Error::Unsupported);
+        }
+        if self.emulated_zoned() {
+            // The ordinary tail estimate cannot account for reserved zone pairs.
+            chunks.growth = Ok(0).into();
+            for (id, member) in self.members.items() {
+                let used = chunks
+                    .physical
+                    .range((id, 0)..=(id, u64::MAX))
+                    .map(|((_, start), end)| end - start)
+                    .sum::<u64>();
+                if used != member.bytes_used.get() {
+                    return Err(Error::Corrupt);
+                }
+            }
         }
         chunks.physical.clear();
         self.chunks = Arc::new(chunks);
@@ -345,6 +376,7 @@ impl Storage {
         Self {
             members: self.members.clone(),
             chunks: self.chunks.clone(),
+            emulated_zoned: self.emulated_zoned,
             mode: self.mode,
             next_mirror: AtomicUsize::new(0),
             recovered: AtomicU64::new(0),

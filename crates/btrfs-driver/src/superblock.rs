@@ -1,3 +1,5 @@
+pub(crate) mod zoned;
+
 use btrfs_diskformat::{
     IncompatFlags, SuperBlock,
     constants::{MAGIC, SUPERBLOCK_ADDRS},
@@ -5,6 +7,7 @@ use btrfs_diskformat::{
 use bytes::Bytes;
 use zerocopy::TryFromBytes;
 
+use self::zoned::ZonedSuperblock;
 use crate::{Error, ReadDevice, Result, checksum::Checksum};
 
 /// A possible location of a Btrfs superblock on a single device.
@@ -109,7 +112,7 @@ pub(crate) fn agrees(left: &[u8], right: &[u8]) -> bool {
 
 /// Selects a generation with no outstanding tree log for editing or recovery.
 pub(crate) async fn select(device: &dyn ReadDevice) -> Result<Selected> {
-    let selected = committed(device).await?;
+    let selected = committed(device, false).await?;
     if selected.header.log_root.get() != 0 {
         return Err(Error::PendingLog);
     }
@@ -119,7 +122,7 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<Selected> {
 /// Selects the latest committed roots without following any log pointer.
 /// Linux can update just the primary on fsync. Preserve a nonempty log
 /// indication from any copy of that generation, even a secondary.
-pub(super) async fn committed(device: &dyn ReadDevice) -> Result<Selected> {
+pub(super) async fn committed(device: &dyn ReadDevice, emulated_zoned: bool) -> Result<Selected> {
     // The copies differ in checksum and physical address. Compare the FSID
     // separately, then require the rest of a generation to agree byte for byte.
     const BODY: usize = core::mem::offset_of!(SuperBlock, flags);
@@ -127,7 +130,8 @@ pub(super) async fn committed(device: &dyn ReadDevice) -> Result<Selected> {
     let mut selected = Bytes::new();
     let mut agreement = Ok(());
     let mut failure = Error::Corrupt;
-    for location in SuperblockLocation::candidates(device.len_bytes()) {
+    let mut verified = [false; SUPERBLOCK_ADDRS.len()];
+    for (index, location) in SuperblockLocation::candidates(device.len_bytes()).enumerate() {
         let offset = location.byte_offset();
         let bytes = match device
             .read_bytes_at(offset, SuperblockLocation::BYTE_LEN)
@@ -155,8 +159,20 @@ pub(super) async fn committed(device: &dyn ReadDevice) -> Result<Selected> {
             agreement = Err(Error::Corrupt);
             continue;
         }
+        // Linux can also write the conventional secondary on small emulated
+        // devices. Outside the formatter's zone pairs it can only corroborate
+        // an eligible record, never choose a different generation.
+        if emulated_zoned
+            && (!copy.is_zoned()
+                || !zoned::eligible(index, device.len_bytes())
+                    && (best.is_none() || selected[BODY..] != bytes[BODY..]))
+        {
+            return Err(Error::Unsupported);
+        }
+        verified[index] = true;
         if let Some(previous) = best {
-            if previous.fsid != copy.fsid
+            if previous.is_zoned() != copy.is_zoned()
+                || previous.fsid != copy.fsid
                 || metadata_uuid(&previous) != metadata_uuid(&copy)
                 || previous.dev_item.uuid != copy.dev_item.uuid
             {
@@ -189,7 +205,6 @@ pub(super) async fn committed(device: &dyn ReadDevice) -> Result<Selected> {
     }
     let sb = best.ok_or(failure)?;
     let supported = IncompatFlags::MIXED_BACKREF
-        | IncompatFlags::MIXED_GROUPS
         | IncompatFlags::DEFAULT_SUBVOL
         | IncompatFlags::COMPRESS_LZO
         | IncompatFlags::COMPRESS_ZSTD
@@ -199,9 +214,14 @@ pub(super) async fn committed(device: &dyn ReadDevice) -> Result<Selected> {
         | IncompatFlags::NO_HOLES
         | IncompatFlags::METADATA_UUID
         | IncompatFlags::SIMPLE_QUOTA
-        | IncompatFlags::EXTENT_TREE_V2
-        | IncompatFlags::RAID1C34
-        | IncompatFlags::RAID56;
+        | if emulated_zoned {
+            IncompatFlags::ZONED
+        } else {
+            IncompatFlags::MIXED_GROUPS
+                | IncompatFlags::EXTENT_TREE_V2
+                | IncompatFlags::RAID1C34
+                | IncompatFlags::RAID56
+        };
     let unsupported = sb.incompat_flags.get() & !supported.bits();
     if unsupported != 0 {
         return Err(Error::Incompatible(unsupported));
@@ -228,6 +248,12 @@ pub(super) async fn committed(device: &dyn ReadDevice) -> Result<Selected> {
         || sb.chunk_root_generation > sb.generation
     {
         return Err(Error::Corrupt);
+    }
+    if emulated_zoned {
+        if sb.flags.get() != 1 {
+            return Err(Error::Unsupported);
+        }
+        zoned::check_logs(device, verified).await?;
     }
     Ok(Selected {
         header: sb,

@@ -26,11 +26,28 @@ impl Members {
         devices: Vec<Box<dyn ReadDevice>>,
         degraded: bool,
     ) -> Result<(Self, SuperBlock)> {
+        Self::select(devices, degraded, false).await
+    }
+
+    /// Selects fixed superblocks only on a complete set of verified regular images.
+    pub(crate) async fn emulated_zoned(
+        images: Vec<Box<dyn ReadDevice>>,
+    ) -> Result<(Self, SuperBlock)> {
+        Self::select(images, false, true).await
+    }
+
+    async fn select(
+        devices: Vec<Box<dyn ReadDevice>>,
+        degraded: bool,
+        emulated_zoned: bool,
+    ) -> Result<(Self, SuperBlock)> {
         let count = devices.len() as u64;
         let mut selected = None;
         let mut records = Vec::with_capacity(devices.len());
         for device in devices {
-            let sb = superblock::committed(&*device).await?.header;
+            let sb = superblock::committed(&*device, emulated_zoned)
+                .await?
+                .header;
             if sb.num_devices.get() != count
                 && (!degraded
                     || sb.num_devices.get() < count

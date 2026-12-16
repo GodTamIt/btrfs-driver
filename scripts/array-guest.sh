@@ -32,6 +32,23 @@ start_fuse() {
     until grep -q ' /mnt fuse' /proc/mounts; do kill -0 "$server"; sleep 0.1; done
 }
 
+if [ "$profile" = zoned ]; then
+    [ "$count" = 1 ] || exit 1
+    mkfs.btrfs -K -O zoned /dev/vda
+    mount -t btrfs -o nodiscard,nodev,noatime /dev/vda /mnt
+    mkdir /mnt/docs
+    yes 'verified emulated zoned file' | head -c 1048576 > /mnt/docs/data
+    ln /mnt/docs/data /mnt/docs/alias
+    btrfs subvolume snapshot -r /mnt /mnt/frozen
+    printf 'changed' | dd of=/mnt/docs/data conv=notrunc bs=1 seek=65534
+    sha256sum /mnt/docs/data /mnt/frozen/docs/data
+    umount /mnt
+    blockdev --setro /dev/vda
+    btrfs check --readonly --check-data-csum /dev/vda
+    echo "VERIFIED $profile"
+    exit 0
+fi
+
 if [ "$profile" = send ]; then
     [ "$count" = 3 ] && [ -b /dev/vdc ] || exit 1
     mkfs.btrfs -K /dev/vda

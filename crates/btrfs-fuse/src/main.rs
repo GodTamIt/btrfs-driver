@@ -21,6 +21,9 @@ struct Args {
     /// Read a redundant array with missing members. Absent devices may contain newer data.
     #[arg(long, conflicts_with = "write")]
     degraded: bool,
+    /// Inspect complete regular images with 256 MiB emulated zones, not native zoned devices.
+    #[arg(long,conflicts_with_all=["write","degraded"])]
+    emulated_zoned: bool,
     /// Supply another member of the same filesystem. Repeat for each member.
     #[arg(long)]
     member: Vec<std::path::PathBuf>,

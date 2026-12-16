@@ -42,6 +42,8 @@ pub struct OpenOptions {
     root: Option<Selection>,
     ignore_log: bool,
     degraded: bool,
+    /// Only the regular-file path may opt into fixed zoned superblocks.
+    pub(crate) emulated_zoned: bool,
     credential: Option<Credentials>,
     capacity: u64,
     /// Upper bound on resident replacement runs in a single edit batch.
@@ -55,6 +57,7 @@ impl Default for OpenOptions {
             root: None,
             ignore_log: false,
             degraded: false,
+            emulated_zoned: false,
             credential: None,
             capacity: 32 << 20,
             staging: 8 << 20,
@@ -77,17 +80,22 @@ impl OpenOptions {
         self
     }
 
+    fn read_only(&self) -> bool {
+        self.degraded || self.emulated_zoned || self.credential.is_some()
+    }
+
     /// Locks an offline image for editing with the configured decoders and cache.
     /// No Unix access policy applies to the privileged editor.
     ///
     /// # Errors
-    /// Rejects fixed credentials, absent roots and read-only subvolumes.
+    /// Rejects fixed credentials, degraded or emulated zoned mode, absent roots
+    /// and read-only subvolumes.
     /// See [`crate::Transaction::open_image`] for image requirements.
     pub async fn open_transaction(
         self,
         path: impl AsRef<std::path::Path>,
     ) -> std::result::Result<crate::Transaction, crate::WriteError> {
-        if self.degraded || self.credential.is_some() {
+        if self.read_only() {
             return Err(crate::WriteError::Unsupported);
         }
         crate::Transaction::open_with(self, path.as_ref()).await
@@ -102,7 +110,7 @@ impl OpenOptions {
         self,
         paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
     ) -> std::result::Result<crate::Transaction, crate::WriteError> {
-        if self.degraded || self.credential.is_some() {
+        if self.read_only() {
             return Err(crate::WriteError::Unsupported);
         }
         crate::Transaction::begin(
@@ -122,7 +130,7 @@ impl OpenOptions {
         self,
         device: impl crate::WriteDevice + 'static,
     ) -> std::result::Result<crate::Mount, crate::WriteError> {
-        if self.degraded || self.credential.is_some() {
+        if self.read_only() {
             return Err(crate::WriteError::Unsupported);
         }
         let device = crate::device::ExclusiveDevice::callback(device)?;
@@ -140,7 +148,7 @@ impl OpenOptions {
         self,
         paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
     ) -> std::result::Result<crate::Mount, crate::WriteError> {
-        if self.degraded || self.credential.is_some() {
+        if self.read_only() {
             return Err(crate::WriteError::Unsupported);
         }
         let devices = crate::device::ExclusiveDevice::open_images(paths).await?;
@@ -156,7 +164,7 @@ impl OpenOptions {
         self,
         paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
     ) -> std::result::Result<crate::Mount, crate::MountError> {
-        if self.degraded || self.credential.is_some() {
+        if self.read_only() {
             return Err(crate::MountError::Filesystem(
                 crate::WriteError::Unsupported,
             ));
@@ -170,6 +178,31 @@ impl OpenOptions {
     /// Selects the default subvolume and a 32 MiB metadata cache.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Selects read-only zoned emulation on a complete set of regular files.
+    ///
+    /// Use only with [`Self::open_image`] or [`Self::open_paths`] on images
+    /// formatted with conventional superblocks, not captures of zoned devices.
+    /// Requires 256 MiB zones, SINGLE data and SINGLE or DUP metadata and
+    /// SYSTEM groups. Opening checks up to 512 MiB per superblock zone pair
+    /// for unexpected records. This option excludes ordinary filesystems,
+    /// [`Self::degraded`], device callbacks and all writable opens.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn inspect() -> Result<(), btrfs_driver::Error> {
+    /// let volume = btrfs_driver::OpenOptions::new()
+    ///     .emulated_zoned()
+    ///     .open_paths(["zoned.img"]).await?;
+    /// let entries = volume.entries(volume.root()).await?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn emulated_zoned(mut self) -> Self {
+        self.emulated_zoned = true;
+        self
     }
 
     /// Allows read-only assembly with missing devices if every chunk retains
@@ -309,7 +342,22 @@ impl OpenOptions {
     /// for insufficient stripe coverage and [`Error::Corrupt`] for inconsistent
     /// identities, roots or stripe geometry. See [`Self::open`] for device errors.
     pub async fn open_devices(self, devices: Vec<Box<dyn ReadDevice>>) -> Result<Volume> {
-        let (mut members, sb) = Members::assemble(devices, self.degraded).await?;
+        if self.emulated_zoned {
+            return Err(Error::Unsupported);
+        }
+        self.open_members(devices).await
+    }
+
+    /// Only verified regular files may enter this path with zoned emulation enabled.
+    pub(crate) async fn open_members(self, devices: Vec<Box<dyn ReadDevice>>) -> Result<Volume> {
+        let (mut members, sb) = if self.emulated_zoned {
+            if self.degraded {
+                return Err(Error::Unsupported);
+            }
+            Members::emulated_zoned(devices).await?
+        } else {
+            Members::assemble(devices, self.degraded).await?
+        };
         if sb.log_root.get() != 0 && !self.ignore_log {
             return Err(Error::PendingLog);
         }
@@ -541,6 +589,7 @@ impl Volume {
     }
 
     /// Estimates logical data space, including growth into aligned member tails.
+    /// Emulated zoned images count only unused bytes in existing data groups.
     /// This is a filesystem statistic even on read-only volumes, not permission
     /// to write or a reservation. Future metadata growth, quotas, fragmentation
     /// and parity placement can all reduce usable space.
