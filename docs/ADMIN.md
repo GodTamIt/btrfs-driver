@@ -129,9 +129,10 @@ separate copy before deciding whether to retry.
 
 ## Subvolumes and snapshots
 
-Use `btrfs-admin COMMAND -- IMAGE [IMAGE ...]`. Each invocation performs one
-operation. Names refer to direct children of the top level (tree ID `5`),
-even when the default is a read-only snapshot. Supply a single UTF-8 name of
+Use `btrfs-admin [--root ID] COMMAND -- IMAGE [IMAGE ...]`. Each invocation
+performs one operation. Names refer to direct children of the selected tree,
+which defaults to the top level (ID `5`) regardless of the filesystem default.
+Select a writable root for edits. Supply a single UTF-8 name of
 at most 255 bytes, not `.` or `..`, a path, or a name starting with `-`.
 Neither `/` nor `\` is accepted in a name. Changes require an
 [editable layout](TRANSACTIONS.md#eligibility-and-limits). `list` uses
@@ -143,6 +144,7 @@ Empty snapshot stubs do not identify live subvolumes.
 | `list` | Print each direct subvolume's decimal ID, kind and quoted name, separated by tabs. Non-UTF-8 names appear as escaped byte strings. |
 | `--write create NAME` | Create an empty subvolume with UID and GID 0 and mode 0755 subject to the parent's default ACL. |
 | `--write snapshot [--writable] SOURCE_ID NAME` | Snapshot a tree by ID. The new snapshot is read-only unless requested otherwise. Nested subvolumes become empty stubs. |
+| `--write move NAME NEW_NAME --confirm-id ID` | Rename a subvolume or snapshot only if its ID matches and the destination does not exist. |
 | `--write set-default ID` | Select a tree for subsequent default opens. Use `5` to restore the top level. |
 | `--write set-read-only ID` or `--write set-writable ID` | Change the tree's read-only flag. The top level cannot be changed. |
 | `--write delete NAME --confirm-id ID` | Delete the named tree **and all its files** only if the ID matches under the exclusive lock. The default and trees containing live subvolumes cannot be deleted. |
@@ -151,6 +153,33 @@ Creation and snapshot commands print the new tree ID. Each successful subvolume
 change reports the resulting generation. Check `list` again before deletion:
 IDs can be reused. A snapshot shares storage with its source and is not an
 independent backup. See [subvolumes and snapshots](TRANSACTIONS.md#subvolumes-and-snapshots).
+
+## Restore and deduplicate files
+
+Use `--write clone SOURCE_ID SOURCE_PATH NEW_PATH` to restore one file from
+another tree without copying external data. The source can be a read-only
+snapshot. The destination is a new file in the selected tree with UID and
+GID 0 and requested mode 0600, subject to the destination directory's
+default ACL. This copies contents, not attributes. The name and shared
+extent references publish together. An existing name is never replaced.
+
+Use `--write dedup SOURCE_PATH DEST_PATH` for two existing nonempty files
+in the selected tree. Both sizes and all decoded bytes must match. The
+operation preserves both names, inode identities and modification times.
+See [reflink limits](TRANSACTIONS.md#reflinks) for inline data and reservations.
+
+For example, to restore from snapshot `257` into an existing directory in
+tree `256`, use these commands on the unmounted private image:
+
+```sh
+btrfs-admin --root 256 --write clone 257 docs/song.wav docs/restored.wav -- copy.img
+btrfs-admin --root 256 --write dedup docs/restored.wav docs/other.wav -- copy.img
+```
+
+Use `/` between components, including in PowerShell. Neither path follows
+symlinks or crosses a nested root. Each component follows the name rules
+above. The commands run on Windows, macOS and Linux without requiring a
+native clone callback in the mount adapter.
 
 ## Interrupted superblock publication
 

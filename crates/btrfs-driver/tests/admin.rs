@@ -32,6 +32,89 @@ fn help_and_incomplete_commands_need_no_image() {
     }
 }
 
+#[test]
+#[ignore = "requires BTRFS_FIXTURES pointing to the disposable compatibility images"]
+fn restore_a_snapshot_file_to_another_branch() {
+    use btrfs_driver::{OpenOptions, Transaction, Volume};
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = std::path::PathBuf::from(std::env::var_os("BTRFS_FIXTURES").unwrap());
+    let image = dir.path().join("private.img");
+    std::fs::copy(fixture.join("populated.img"), &image).unwrap();
+    let run = |args: &[&str], ok: bool| {
+        let result = Command::new(ADMIN)
+            .args(args)
+            .arg("--")
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{args:?}: {result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let number = |output: String| output.split_whitespace().nth(1).unwrap().to_owned();
+    futures_lite::future::block_on(async {
+        let mut tx = Transaction::open_image(&image).await.unwrap();
+        let root = tx.base().root();
+        let data = vec![0x2a; 256 << 10];
+        let original = tx
+            .create_file(root, b"original", 10, 20, 0o600)
+            .await
+            .unwrap();
+        tx.write(original, 0, &data).await.unwrap();
+        tx.commit().await.unwrap();
+        let branch = number(run(&["--write", "create", "work"], true));
+        let selected = OpenOptions::new().subvolume(branch.parse().unwrap());
+        let mut tx = selected.clone().open_transaction(&image).await.unwrap();
+        let docs = tx.create_dir(root, b"docs", 1, 2, 0o755).unwrap();
+        let existing = tx
+            .create_file(docs, b"existing", 1, 2, 0o600)
+            .await
+            .unwrap();
+        tx.write(existing, 0, &data).await.unwrap();
+        tx.commit().await.unwrap();
+        let snapshot = number(run(
+            &["--root", &branch, "--write", "snapshot", "5", "archive"],
+            true,
+        ));
+        let edit =
+            |args: &[&str], ok| run(&[&["--root", &branch, "--write"][..], args].concat(), ok);
+        edit(&["move", "archive", "frozen", "--confirm-id", "5"], false);
+        edit(
+            &["move", "archive", "frozen", "--confirm-id", &snapshot],
+            true,
+        );
+        assert!(run(&["--root", &branch, "list"], true).contains("\"frozen\""));
+        for (source, target) in [
+            ("../original", "docs/escape"),
+            ("missing", "docs/missing"),
+            ("original", "docs/existing"),
+            ("original", "/absolute"),
+        ] {
+            edit(&["clone", &snapshot, source, target], false);
+        }
+        edit(&["clone", &snapshot, "original", "docs/copy"], true);
+        edit(&["dedup", "docs/copy", "docs/existing"], true);
+        edit(&["delete", "frozen", "--confirm-id", &snapshot], true);
+        let mut tx = selected.clone().open_transaction(&image).await.unwrap();
+        let docs = tx.lookup(root, b"docs").unwrap();
+        assert_eq!(tx.entries(docs).unwrap().len(), 2);
+        let copy = tx.lookup(docs, b"copy").unwrap();
+        tx.write(copy, 0, b"edit").await.unwrap();
+        tx.commit().await.unwrap();
+        edit(&["dedup", "docs/copy", "docs/existing"], false);
+        let view = selected.open_image(&image).await.unwrap();
+        let docs = view.lookup(root, b"docs").await.unwrap();
+        let copy = view.lookup(docs, b"copy").await.unwrap();
+        let existing = view.lookup(docs, b"existing").await.unwrap();
+        assert_eq!(&view.read_bytes(copy, 0, 4).await.unwrap()[..], b"edit");
+        assert_eq!(
+            &view.read_bytes(existing, 0, data.len()).await.unwrap()[..],
+            data
+        );
+        drop(view);
+        assert!(Volume::scrub_paths([&image]).await.unwrap().is_clean());
+    });
+}
+
 #[cfg(target_os = "linux")]
 mod images {
     use std::{

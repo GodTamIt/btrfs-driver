@@ -9,7 +9,7 @@ use btrfs_diskformat::constants::FS_TREE_OBJECTID;
 use btrfs_driver::{Kind, OpenOptions, ScrubReport, SeekKind, Transaction, Volume};
 use futures_lite::future::block_on;
 
-const USAGE: &str = "Usage: btrfs-admin COMMAND -- IMAGE [IMAGE ...]
+const USAGE: &str = "Usage: btrfs-admin [--root ID] COMMAND -- IMAGE [IMAGE ...]
 
 Commands:
   check                  Check reachable metadata only, not a full filesystem check
@@ -18,8 +18,11 @@ Commands:
   --write repair-data    Repair verified data and parity sectors (8 MiB limit)
   --write repair-mirrors Finish verified interrupted superblock publication
   list                   List direct subvolume names and IDs read-only
+  --write clone SOURCE_ID SOURCE_PATH NEW_PATH
+  --write dedup SOURCE_PATH DEST_PATH
   --write create NAME
   --write snapshot [--writable] SOURCE_ID NAME
+  --write move NAME NEW_NAME --confirm-id ID
   --write set-default ID
   --write set-read-only ID
   --write set-writable ID
@@ -28,12 +31,13 @@ Commands:
 Supply every member once. Use only private, unmounted, disposable regular files.
 List, check and scrub open read-only. Scrub exits nonzero even for recoverable errors.
 Repairs are not atomic. No other command attempts repair.
-Names are direct children of the top level (ID 5). Snapshots default to read-only.
+List and edits use the top level (ID 5) unless --root selects another tree.
+Use relative paths with / for files, single names for roots. Snapshots default to read-only.
 Delete removes the entire named tree.";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-/// Only subvolume operations need an ordinary editable transaction.
+/// Checks and recovery must not require a writable selected root.
 enum Command<'a> {
     Check,
     Allocation,
@@ -41,11 +45,25 @@ enum Command<'a> {
     Scrub,
     RepairData,
     RepairMirrors,
-    Subvolume(Operation<'a>),
+    Edit(Operation<'a>),
 }
 
-/// One transaction at the top level, independent of the current default root.
+/// One transaction independent of the current default root.
 enum Operation<'a> {
+    Clone {
+        tree: u64,
+        source: &'a [u8],
+        destination: &'a [u8],
+    },
+    Dedup {
+        source: &'a [u8],
+        destination: &'a [u8],
+    },
+    Move {
+        source: &'a [u8],
+        destination: &'a [u8],
+        expected: u64,
+    },
     Create(&'a [u8]),
     Snapshot {
         source: u64,
@@ -72,9 +90,44 @@ fn name(text: &str) -> Result<&[u8]> {
     Ok(text.as_bytes())
 }
 
+fn path(text: &str) -> Result<&[u8]> {
+    for component in text.split('/') {
+        name(component)?;
+    }
+    Ok(text.as_bytes())
+}
+
+/// Only ordinary directories in this transaction are eligible parents.
+fn parent<'a>(tx: &Transaction, path: &'a [u8]) -> Result<(btrfs_driver::InodeId, &'a [u8])> {
+    let mut dir = tx.base().root();
+    let mut components = path.split(|&byte| byte == b'/');
+    let name = components.next_back().ok_or(USAGE)?;
+    for component in components {
+        dir = tx.lookup(dir, component)?;
+        if tx.metadata(dir)?.kind != Kind::Directory {
+            return Err("expected a directory in the selected tree".into());
+        }
+    }
+    Ok((dir, name))
+}
+
 impl<'a> Operation<'a> {
     fn parse(args: &[&'a str]) -> Result<Self> {
         Ok(match args {
+            ["--write", "clone", tree, source, dest] => Self::Clone {
+                tree: id(tree)?,
+                source: path(source)?,
+                destination: path(dest)?,
+            },
+            ["--write", "dedup", source, dest] => Self::Dedup {
+                source: path(source)?,
+                destination: path(dest)?,
+            },
+            ["--write", "move", source, dest, "--confirm-id", tree] => Self::Move {
+                source: name(source)?,
+                destination: name(dest)?,
+                expected: id(tree)?,
+            },
             ["--write", "create", dest] => Self::Create(name(dest)?),
             ["--write", "snapshot", source, dest] => Self::Snapshot {
                 source: id(source)?,
@@ -103,6 +156,51 @@ impl<'a> Operation<'a> {
         let root = tx.base().root();
         let mut output = String::new();
         match self {
+            Self::Clone {
+                tree,
+                source,
+                destination,
+            } => {
+                let (dir, name) = parent(&tx, destination)?;
+                let file = tx.create_file(dir, name, 0, 0, 0o600).await?;
+                tx.clone_file_from(tree, source, file)?;
+                writeln!(output, "cloned {} bytes", tx.metadata(file)?.size)?;
+            }
+            Self::Dedup {
+                source,
+                destination,
+            } => {
+                let file = |path| -> Result<_> {
+                    let (dir, name) = parent(&tx, path)?;
+                    Ok(tx.lookup(dir, name)?)
+                };
+                let (src, dst) = (file(source)?, file(destination)?);
+                let size = tx.metadata(src)?.size;
+                if size == 0 {
+                    return Err("expected nonempty files".into());
+                }
+                if size != tx.metadata(dst)?.size
+                    || !tx.deduplicate_range(src, 0, dst, 0, size).await?
+                {
+                    return Err("file contents differ".into());
+                }
+                writeln!(output, "matched {size} bytes")?;
+            }
+            Self::Move {
+                source,
+                destination,
+                expected,
+            } => {
+                if tx.subvolume_id(root, source)? != expected {
+                    return Err("subvolume ID mismatch; refusing to move".into());
+                }
+                match tx.lookup(root, destination) {
+                    Ok(_) => return Err("move destination already exists".into()),
+                    Err(btrfs_driver::WriteError::Base(btrfs_driver::Error::NotFound)) => (),
+                    Err(error) => return Err(error.into()),
+                }
+                tx.rename(root, source, root, destination)?;
+            }
             Self::Create(name) => {
                 let tree = tx.create_subvolume(root, name, 0, 0, 0o755)?;
                 writeln!(output, "subvolume {tree}")?;
@@ -291,19 +389,26 @@ async fn run(args: &[OsString]) -> Result<String> {
         .map(|arg| arg.to_str())
         .collect::<Option<Vec<_>>>()
         .ok_or("commands and subvolume names must be UTF-8")?;
-    let command = match command.as_slice() {
+    let (selected, args) = match command.as_slice() {
+        ["--root", tree, rest @ ..] => (Some(id(tree)?), rest),
+        args => (None, args),
+    };
+    let command = match args {
         ["list"] => Command::List,
         ["check"] => Command::Check,
         ["check", "--allocation"] => Command::Allocation,
         ["scrub"] => Command::Scrub,
         ["--write", "repair-data"] => Command::RepairData,
         ["--write", "repair-mirrors"] => Command::RepairMirrors,
-        args => Command::Subvolume(Operation::parse(args)?),
+        args => Command::Edit(Operation::parse(args)?),
     };
+    if selected.is_some() && !matches!(command, Command::List | Command::Edit(_)) {
+        return Err(USAGE.into());
+    }
     for path in paths {
         check_image(Path::new(path))?;
     }
-    let top = OpenOptions::new().subvolume(FS_TREE_OBJECTID);
+    let top = OpenOptions::new().subvolume(selected.unwrap_or(FS_TREE_OBJECTID));
     match command {
         Command::List => list(&top.open_paths(paths).await?).await,
         Command::Check => check(&top.open_paths(paths).await?).await,
@@ -327,7 +432,7 @@ async fn run(args: &[OsString]) -> Result<String> {
             let generation = Transaction::repair_images(paths).await?;
             Ok(format!("generation {generation}\n"))
         }
-        Command::Subvolume(operation) => {
+        Command::Edit(operation) => {
             operation
                 .execute(top.open_transaction_images(paths).await?)
                 .await

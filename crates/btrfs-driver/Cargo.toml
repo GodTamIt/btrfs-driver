@@ -29,9 +29,11 @@ zerocopy = { workspace = true, features = ["derive"] }
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 btrfs-block-device.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 crc.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [lints]

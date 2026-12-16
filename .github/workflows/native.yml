@@ -137,6 +137,10 @@ jobs:
         env:
           BTRFS_FIXTURES: ${{ github.workspace }}/fixtures
         run: cargo test --locked -p btrfs-conformance --test transaction -- --ignored --nocapture
+      - name: Restore and deduplicate a file from a frozen snapshot
+        env:
+          BTRFS_FIXTURES: ${{ github.workspace }}/fixtures
+        run: cargo test --locked -p btrfs-driver --test admin -- --ignored --nocapture
       - name: Extract the compatibility matrix
         run: tar -xzf compat.tar.gz
       - name: Check all checksum and compression combinations
