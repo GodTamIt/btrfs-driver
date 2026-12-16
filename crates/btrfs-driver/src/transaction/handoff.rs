@@ -8,7 +8,7 @@ use btrfs_diskformat::{
 };
 use zerocopy::TryFromBytes;
 
-use super::{Catalog, HandleHistory, Result, Transaction, trees::MAX_BLOCKS};
+use super::{Catalog, HandleHistory, Result, Transaction, trees::block_limit};
 use crate::{
     Error, OpenOptions, Volume, device::ExclusiveDevice, members::DeviceId, tree::Written,
 };
@@ -56,7 +56,12 @@ impl Catalog {
                 tree
             };
             *leaves = tree
-                .inventory(store, MAX_BLOCKS, true, |_, _| Ok(()))
+                .inventory(
+                    store,
+                    block_limit(store.node_size as usize),
+                    true,
+                    |_, _| Ok(()),
+                )
                 .await?
                 .leaves;
         }

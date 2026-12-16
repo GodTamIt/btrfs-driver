@@ -23,9 +23,6 @@ use crate::{
     tree::{Order, received_key, uuid_key},
 };
 
-/// Bound the aggregate number of retained tree blocks at open and publication.
-pub(super) const MAX_FS_BLOCKS: usize = 1024;
-
 /// The inactive filesystem trees stay pinned by the root tree until an
 /// explicit edit removes or replaces them. Their records need no repacking.
 pub(super) struct Branch {
@@ -576,7 +573,7 @@ impl Catalog {
             .insert((id, KeyType::RootBackref as u8, self.names.owner), edge);
     }
 
-    /// Register all reachable handles before the generation handoff. A host before the generation handoff. A host
+    /// Register all reachable handles before the generation handoff. A host
     /// may retain a child handle without repeating its ancestors' lookups.
     pub(super) async fn register(&self, volume: &Volume) -> Result<()> {
         let mut pending = vec![(self.names.owner, volume.root())];

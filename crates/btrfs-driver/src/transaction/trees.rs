@@ -19,11 +19,14 @@ use crate::{
     tree::{Child, Inventory, Order, OriginalLeaf, Store, Tree, TreeBlock},
 };
 
-/// Bound the complete verified walk as well as the planned replacement.
-pub(super) const MAX_BLOCKS: usize = 1024;
+/// The same packed-byte budget bounds each walk, all filesystem trees
+/// together and their planned replacements, regardless of node size.
+pub(super) fn block_limit(node: usize) -> usize {
+    (64 << 20) / node
+}
 
-/// Limit index memory separately from packed bytes on large-node volumes.
-pub(super) const MAX_ITEMS: usize = 1 << 18;
+/// Small items can consume more memory in the editor's indexes than on disk.
+pub(super) const MAX_ITEMS: usize = 1 << 20;
 
 /// Owned items in the same order as their on-disk keys.
 pub(super) type Records = BTreeMap<Order, Vec<u8>>;
@@ -282,10 +285,9 @@ impl Catalog {
             if filesystem(owner) {
                 uses.record(owner, &blocks)?;
                 fs_blocks += blocks.len();
-                if fs_blocks > super::subvolumes::MAX_FS_BLOCKS {
-                    return Err(
-                        LayoutError::FilesystemBlocks(super::subvolumes::MAX_FS_BLOCKS).into(),
-                    );
+                let limit = block_limit(node as usize);
+                if fs_blocks > limit {
+                    return Err(LayoutError::FilesystemBlocks(limit).into());
                 }
             }
             for block in blocks {
@@ -527,18 +529,23 @@ pub(super) fn verify_devices(store: &Store, records: &Records) -> Result<()> {
 async fn items(tree: &Tree, store: &Store, retain: bool) -> Result<(Records, Inventory)> {
     let mut items = Records::new();
     let inventory = tree
-        .inventory(store, MAX_BLOCKS, retain, |key, bytes| {
-            if items.len() >= MAX_ITEMS {
-                return Err(Error::Layout(LayoutError::TreeItems {
-                    tree: tree.owner(),
-                    limit: MAX_ITEMS,
-                }));
-            }
-            if items.insert(key, bytes.to_vec()).is_some() {
-                return Err(Error::Corrupt);
-            }
-            Ok(())
-        })
+        .inventory(
+            store,
+            block_limit(store.node_size as usize),
+            retain,
+            |key, bytes| {
+                if items.len() >= MAX_ITEMS {
+                    return Err(Error::Layout(LayoutError::TreeItems {
+                        tree: tree.owner(),
+                        limit: MAX_ITEMS,
+                    }));
+                }
+                if items.insert(key, bytes.to_vec()).is_some() {
+                    return Err(Error::Corrupt);
+                }
+                Ok(())
+            },
+        )
         .await?;
     Ok((items, inventory))
 }
@@ -717,7 +724,7 @@ impl TreeImage {
         let mut total = 0;
         loop {
             total += count;
-            if total > MAX_BLOCKS || levels.len() == 8 || fanout < 2 {
+            if total > block_limit(node) || levels.len() == 8 || fanout < 2 {
                 return Err(WriteError::NoSpace);
             }
             levels.push(count);

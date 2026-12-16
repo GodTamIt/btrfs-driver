@@ -477,7 +477,7 @@ impl Catalog {
                 fs_blocks += blocks.len();
             }
         }
-        if fs_blocks > super::subvolumes::MAX_FS_BLOCKS {
+        if fs_blocks > super::trees::block_limit(node) {
             return Err(WriteError::NoSpace);
         }
         let planned_roots = trees.remove(&ROOT_TREE_OBJECTID).ok_or(Error::Corrupt)?;

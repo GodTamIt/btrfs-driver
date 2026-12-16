@@ -75,8 +75,9 @@ do not establish that an operating system mounted the filesystem.
 ✅ Supported within the stated scope · 🟡 Partial · ⬜ Not implemented
 
 **Writable size limits:** [data-only handoff](docs/ARCHITECTURE.md#offline-transactions)
-can avoid reassembly, but writable open still visits all editable trees. Each tree must fit 1,024 blocks and 262,144 items. All
-filesystem trees together must fit 1,024 blocks (16 MiB at 16 KiB per node).
+can avoid reassembly, but writable open still visits all editable trees.
+Each tree must fit 64 MiB of packed blocks and 1,048,576 items. All filesystem
+trees together must fit 64 MiB of blocks. In-memory indexes use additional RAM.
 The data staging budget is 8 MiB per transaction, not a file size limit.
 See [eligibility](docs/TRANSACTIONS.md#eligibility-and-limits), [Linux results](docs/PERFORMANCE.md)
 and [Windows results](docs/WINDOWS_PERFORMANCE.md). Read-only opens do not

@@ -1861,12 +1861,12 @@ async fn mixed_groups_share_one_reservation_pool_across_generations() {
 }
 
 #[tokio::test]
-#[ignore = "creates a directory with more than 65,536 tree items"]
+#[ignore = "creates and reopens a directory with more than 262,144 tree items"]
 async fn a_large_directory_keeps_earlier_names_across_a_second_publication() {
-    let (_dir, image) = fixture(&["-s", "4096", "-n", "16384"]);
+    let (_dir, image) = fixture(&["-s", "4096", "-n", "16384", "-O", "no-holes"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();
     let root = tx.base().root();
-    for n in 0..17000 {
+    for n in 0..70000 {
         tx.create_file(root, format!("entry-{n}").as_bytes(), 1, 2, 0o640)
             .await
             .unwrap();
@@ -1874,20 +1874,20 @@ async fn a_large_directory_keeps_earlier_names_across_a_second_publication() {
     tx.commit().await.unwrap();
     check(&image);
     let mut tx = Transaction::open_image(&image).await.unwrap();
-    let last = tx.lookup(root, b"entry-16999").unwrap();
+    let last = tx.lookup(root, b"entry-69999").unwrap();
     tx.write(last, 0, b"last").await.unwrap();
     tx.rename(root, b"entry-8192", root, b"middle").unwrap();
     tx.commit().await.unwrap();
     check(&image);
     let volume = Volume::open_image(&image).await.unwrap();
-    assert_eq!(volume.entries(root).await.unwrap().len(), 17004);
+    assert_eq!(volume.entries(root).await.unwrap().len(), 70004);
     volume.lookup(root, b"entry-0").await.unwrap();
     volume.lookup(root, b"middle").await.unwrap();
     assert_eq!(
         volume.lookup(root, b"entry-8192").await,
         Err(Error::NotFound)
     );
-    let last = volume.lookup(root, b"entry-16999").await.unwrap();
+    let last = volume.lookup(root, b"entry-69999").await.unwrap();
     assert_eq!(volume.read_bytes(last, 0, 4).await.unwrap(), &b"last"[..]);
 }
 

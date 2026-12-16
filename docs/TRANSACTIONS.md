@@ -491,11 +491,13 @@ applies the caller's umask only when there is no template.
 - The editor walks all levels of each tree and builds balanced pointer
   levels above changed and retained leaves. Unchanged groups of children
   keep their internal node, address and generation. A split or merge can
-  change sibling groups beyond the edited path. Each tree must fit 1,024 blocks.
-  Allocation and free-space indexes must fit after including their own
-  reservations. A layout that cannot stabilize fails before writing.
-  All filesystem trees together must fit 1,024 blocks. The editor admits
-  at most 262,144 items per editable tree. Checksum capacity depends
+  change sibling groups beyond the edited path. Each tree must fit 64 MiB of
+  packed blocks, including internal nodes. This allows 16,384 blocks at 4 KiB
+  per node, 4,096 at 16 KiB and 1,024 at 64 KiB. Allocation and free-space
+  indexes must fit after including their own reservations. A layout that
+  cannot stabilize fails before writing. All filesystem trees together must
+  also fit 64 MiB of blocks. The editor admits at most 1,048,576 items per
+  editable tree. In-memory indexes and planning copies are additional costs. Checksum capacity depends
   on digest width and run packing, not a separate sector count. The same
   limits apply to the new generation.
 - Stage at most 8 MiB of replacement bytes per transaction. The budget covers

@@ -365,7 +365,8 @@ impl Transaction {
         };
         self.select_incoming(id)?;
         let mut pending = Pending::default();
-        for index in 1..super::trees::MAX_ITEMS {
+        // Bound command processing independently of the editor's leaf budget.
+        for index in 1..(1_usize << 18) {
             if index % 64 == 0 {
                 futures_lite::future::yield_now().await;
             }
