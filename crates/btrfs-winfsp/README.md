@@ -1,306 +1,21 @@
 # btrfs-winfsp
 
-`btrfs-winfsp IMAGE MOUNTPOINT [SUBVOLUME_ID]` mounts a Btrfs filesystem
-read-only by default on Windows. Omit the ID for the default subvolume or
-supply a numeric ID such as `5` for the top-level tree. Repeat `--member PATH`
-for each additional member. Use disposable images or read-only virtual disks.
-Keep every member unchanged until unmount. Use `--degraded` only for
-[read-only inspection](../../docs/BRINGUP.md#opening-a-volume) when redundant
-stripes cover every missing member. An absent device may hold newer data.
+`btrfs-winfsp IMAGE MOUNTPOINT [SUBVOLUME_ID]` mounts Btrfs read-only by
+default on Windows. Choose an unused drive letter or empty NTFS directory.
+Omit the ID for the default subvolume or use a numeric ID (`5` for the top
+level). Repeat `--member PATH` for additional members.
 
-In read-only mode the path backend accepts regular files, explicit
-`\\.\PhysicalDriveN` devices, volumes (`\\.\X:` or `\\?\Volume{GUID}`), and
-partition paths of the form `\\?\GLOBALROOT\Device\HarddiskN\PartitionM`.
-Each member begins at byte zero of its path. The adapter does not discover
-partitions or scan other disks.
-
-Lookup is case-sensitive by default. Directory listings exclude non-UTF-8 names, names
-containing Win32 path or stream delimiters, wildcards, or control characters,
-reserved DOS device names, and names ending in a dot or space.
-
-`--ignore-case` uses Windows ordinal comparison for each component and
-preserves the stored spelling. It neither normalizes Unicode nor picks a
-winner when two names compare equal. Both names are omitted from listings
-and opening either spelling fails, even for hard links. A lookup may need a
-complete directory scan. This mode requires an unrestricted mount without
-`--symlink-root`, `--act-as`, `--identity-map` or `--writeback`.
-`--write --ignore-case` uses driver buffering only unless you select `--sync`.
-
-On a writable mount, lookup and mutation share the same namespace lock.
-Create preserves the requested leaf spelling and cannot add a second name
-that compares equal. Rename can change the case of the source name. To
-replace an existing destination, use its exact spelling. Ambiguous names
-cannot be removed or replaced in this mode. Mount case-sensitively to
-resolve collisions.
-
-The adapter reports creation, access, modification, and change times in
-100-nanosecond intervals, rounded down to the preceding tick and clamped
-to the signed Windows time range. A missing creation time is reported as zero.
-
-Free space estimates include possible [profile-preserving growth](../../docs/TRANSACTIONS.md#chunk-growth).
-A positive figure on a read-only mount does not grant write access.
-By default anyone with access to the mount can read
-its contents. Select at most one [access policy](../../docs/ARCHITECTURE.md#access-policy):
-
-- `--act-as uid=1000,gid=1000,groups=10:20` enforces one credential for all callers.
-- `--identity-map PATH` synthesizes protected, read-only Windows DACLs. Write
-  one `SID uid=N,gid=N[,groups=N:N]` row per user in a UTF-8 file. Blank lines
-  and lines starting with `#` are ignored. For the current Windows account:
-
-```powershell
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-"$sid uid=1000,gid=1000,groups=10:20" | Set-Content -Encoding ascii identity.map
-.\target\debug\btrfs-winfsp.exe raid1-1.img X: --member raid1-2.img --identity-map identity.map
-```
-
-Only resolvable, numeric user SIDs are accepted. Groups, duplicates, an empty
-map, and maps requiring a descriptor larger than 1,024 bytes fail the mount.
-No account receives implicit Unix root privileges. `SetSecurity` is rejected.
-Mapped mounts deny backup-intent opens when WinFsp reports backup or restore
-privilege. Ordinary directory opens using `FILE_FLAG_BACKUP_SEMANTICS` without
-these privileges remain subject to the same DACL as other opens.
-
-Each mount uses one Tokio runtime and configures WinFsp for up to 100 pending
-requests. File reads fill WinFsp's buffers directly. The host waits for pending
-callbacks to finish before it unmounts.
-
-## Read-only caching
-
-On unrestricted read-only mounts, `--read-cache full` (the default) allows
-WinFsp to cache file data and information for the lifetime of the mount.
-`--read-cache lookups` keeps only the adapter's bounded caches of exact paths
-and packed EA sizes. `--read-cache off` disables both layers. The driver's
-verified block cache is independent of these settings. Keep the backing
-storage unchanged even with caching off.
-
-`--write`, `--act-as` and `--identity-map` reject `--read-cache` and do not
-share adapter lookup results between requests. Credential checks use zero
-info timeouts and bypass the Windows file cache. Mapped opens check privileges
-on each request and build the DACL from the ancestors of the actual path, including
-when multiple names refer to one inode.
-
-Run the [native benchmark](../../docs/WINDOWS_PERFORMANCE.md) to compare the
-three modes and measure writable mounts on disposable image copies.
-
-## Writable mounts
-
-`btrfs-winfsp --write IMAGE MOUNTPOINT` **changes the backing storage in place**.
-Use a private copy of a disposable image and restrict access to the mount.
-Anyone who can reach it can request writes. The adapter does not infer Unix
-identities from Windows accounts. `--write` conflicts with `--act-as` and
-`--identity-map`. Supply a numeric ID after the mount point to edit a
-non-default writable tree. Nested roots remain read-only through their parent.
-
-For a complete array, supply only regular images, one per member. For example:
-
-```powershell
-.\target\debug\btrfs-winfsp.exe --write copy-2.img X: 256 --member copy-1.img
-```
-
-For a single member, supply an image or an explicit volume path (`\\.\X:`,
-`\\?\Volume{GUID}` or `\\?\GLOBALROOT\Device\HarddiskN\PartitionM`, without a
-trailing slash). The driver requires an exclusive lock for the entire mount.
-It rejects whole Windows disks, busy volumes and unsupported layouts without
-falling back to a read-only mount. Keep all other writers off the storage,
-including writers on other hosts. See [transaction limits](../../docs/TRANSACTIONS.md#eligibility-and-limits).
-
-Create or open a regular file to overwrite bytes, append, truncate or extend
-it. Immutable files appear read-only. For append-only files, request
-`FILE_APPEND_DATA` without `FILE_WRITE_DATA`; the driver resolves EOF under
-the writer lock. Extensions read as zeros until written.
-
-| Command | Ordinary writes and size changes |
-| --- | --- |
-| `--write` | [Windows writeback](#windows-writeback) on eligible handles and driver buffering. |
-| `--write --writeback` | Explicitly select Windows writeback. Conflicts with `--ignore-case`. |
-| `--write --buffered` | [Driver buffering only](#buffered-writes), without the Windows file cache. |
-| `--write --sync` | Bypass both buffers and publish before replying. |
-
-Select at most one of `--writeback`, `--buffered` and `--sync`. **Call
-`FlushFileBuffers` on the file and check the result** before relying on
-buffered data. On Enter or EOF the host drains pending requests and checks
-for commit failures before releasing the lock. After an I/O failure, inspect a
-copy read-only before retrying: a failed publication may already be visible.
-
-The WinFsp volume label callback accepts up to 32 UTF-16 code units and
-rejects invalid Unicode. Changes apply to the filesystem, not the mount
-point. An empty label clears the stored name.
-
-On eligible regular files and directories, `SetFileTime` sets creation, last
-access and last write times. `SetFileInformationByHandle` with `FileBasicInfo`
-also sets change time. The requested times commit together at 100 ns precision.
-Zero omits a field. A real edit updates change time unless supplied explicitly.
-Writing back the reported values alone leaves the inode unchanged. Btrfs uses
-the Unix epoch (1970-01-01 00:00:00 UTC) for a missing creation time, so a
-request to set that exact birth time fails. Use `--buffered` or `--sync` for
-fresh timestamps and [user EAs](#extended-attributes) across hard links.
-
-Create, overwrite and basic information requests accept `NORMAL`, `ARCHIVE`,
-`TEMPORARY` and `NOT_CONTENT_INDEXED` as hints. They do not persist as DOS
-attributes. `TEMPORARY` does not enable caching or delete the file on close.
-A directory can report its `DIRECTORY` bit back unchanged. Requests to set
-`HIDDEN` or `SYSTEM`, change `READONLY` or apply other unsupported attributes
-fail as a whole, even with valid times.
-
-New files and directories take the parent directory's Unix UID and GID by
-default. Use `--uid` and `--gid` to override either ID independently. Set
-`--file-mode` (default `0600`) and `--dir-mode` (default `0700`) with three
-octal digits and an optional leading zero. The parent's default ACL can
-further restrict these permissions. These options require `--write` and do
-not change existing inodes or control Windows access. For example:
-
-```powershell
-.\target\debug\btrfs-winfsp.exe --write --uid 1000 --gid 100 --file-mode 0660 --dir-mode 0770 copy.img X:
-```
-
-Initial `user.*` EAs and a regular file's allocation request commit with the
-name. Invalid EAs and reparse data fail before creation. WinFsp's automatic
-security descriptor does not become a Unix ACL. The adapter accepts an empty
-inheritance request or a single auto-inherited full-access grant to Everyone
-(with or without both file and directory inheritance). It rejects explicit
-ACEs, restrictive inherited grants, protected or empty DACLs, owner or group
-assignments and audit rules.
-
-`FileAllocationInfo` can reserve a file prefix without extending EOF, release
-whole reserved sectors beyond EOF or truncate a file when the requested size
-is smaller than EOF. Windows sees the larger of rounded EOF and the inode's
-allocation charge. This is not a physical extent map for sparse files.
-Reservations use the driver's [transaction limits](../../docs/TRANSACTIONS.md#eligibility-and-limits)
-and require non-parity data. An overwrite can replace the reservations
-and supply initial EAs in the same publication as truncation. Supplying EAs
-requires `FILE_WRITE_EA` and a file without existing `user.*` attributes.
-The adapter rejects supersede and changes to Windows security or reparse
-points.
-
-Rename files or directories within the mount. A rename can atomically replace
-a closed regular file with another file. It cannot replace a directory or a
-second name for the source inode. The mount root, reparse points and directories
-on the configured `--symlink-root` path cannot be renamed or deleted.
-
-Use `DeleteFile` or `RemoveDirectory` to remove a file name or empty directory.
-The delete disposition can be cancelled. WinFsp defers removal until the last
-handle to that name is cleaned up; other hard links remain usable. Windows
-cannot report an error from cleanup. If removal fails, the adapter logs it and
-reports an error on subsequent flushes and unmount. `FILE_FLAG_DELETE_ON_CLOSE`
-requires a regular file, a delete grant and a parent that permits deletion.
-Use it on creation or when opening an existing file without other registered
-handles. The name stays pending until cleanup. Directories, supersede and
-overwrite of existing files do not accept this flag. POSIX-style unlink is
-not supported.
-
-Directory enumeration retains one listing per open handle. Resuming a scan
-returns the original entries and sizes. Restart the scan or open the directory
-again for a new listing. Windows can cache directory information under writeback.
-
-### Buffered writes
-
-`--write --buffered` lets ordinary writes and EOF changes share a driver
-transaction without Windows file caching. The driver reports staged lengths
-to WinFsp, finalizing timestamps on commit. Write-through and unbuffered handles
-and synchronous inodes still commit each write. Reads and file information
-queries see staged data through any alias without forcing a commit. Other
-mutations, flushes and buffered handle cleanup drain pending changes.
-**Call `FlushFileBuffers` and check the result** before relying on stored
-data. A successful buffered write can be lost on process exit. Cleanup has
-no error result; a failed flush disables further I/O and fails unmount.
-
-### Windows writeback
-
-`--write` enables the Windows Cache Manager for eligible regular files in
-addition to driver buffering. `--write --writeback` selects this explicitly.
-Windows can acknowledge a write before the adapter receives the bytes. It
-can send an EOF extension separately from the dirty pages. A crash before
-flush can lose data or leave a zero-filled extension.
-
-**Call `FlushFileBuffers` on the file and check the result.** WinFsp flushes
-that file's cached pages before the adapter commits staged data and waits for
-the device barriers. A driver commit alone cannot flush pages still held by
-Windows. Space and I/O errors can arrive after a successful write. Cleanup
-cannot report them to the client. A failed paging write or cleanup makes
-subsequent flushes and unmount report failure.
-
-Handles to the same name share a Windows cache section. WinFsp 2.1 indexes
-sections by name, not inode, so files with multiple hard links bypass the
-Windows file cache through every name. When only one name remains, close
-and reopen the surviving file objects before using the cache. Append-only
-handles, append-only and synchronous inodes, write-through handles and
-unbuffered handles also bypass it. Write-through and unbuffered handles and
-synchronous inodes bypass driver buffering too. Do not use writable mappings
-through multiple hard-link names.
-
-Close all handles and mappings before opening a file with `CREATE_ALWAYS`
-or `TRUNCATE_EXISTING`: WinFsp can purge dirty pages before the adapter can
-reject an unsupported overwrite. The adapter returns a sharing violation for
-such an overwrite while any binding remains open. Between Open and
-Overwrite, the provisional handle excludes competing opens through every
-name. Windows still decides whether a rename may replace an open target.
-A cleaned-up file object can outlive its name. The adapter keeps its inode
-and paging authority until `Close`, independent of the replacement's name
-and contents. A mapped page can use the section's original file object even if a later writer
-requested unbuffered or write-through I/O. The stricter publication policy
-then applies to paging writes until the last file object closes.
-
-An explicit modification or change time takes precedence over delayed pages
-until the next file flush. Flush after setting times before starting another
-batch of cached writes.
-
-WinFsp requires an infinite file information timeout for data caching.
-Separate zero timeouts keep directory, EA, security and volume queries from
-inheriting it. A hard-link alias can still report old file sizes and
-timestamps even after a flush. Use `--buffered` for fresh metadata across names.
-
-Close all regular files and unmap views before pressing Enter or closing
-standard input. The host requests a Windows volume flush through the root,
-waits for file objects to close while still serving paging requests, then
-drains the dispatcher and performs a final driver sync. A client that keeps
-a file or mapping open can delay unmount indefinitely. Check the host's exit
-status. Killing it bypasses these steps.
-
-## Symbolic links
-
-WinFsp exposes symbolic links as `IO_REPARSE_TAG_SYMLINK` reparse points.
-The adapter resolves chains inside the selected volume before reporting a
-relative Windows target. `..` stops at the mount root. Links to directories
-carry the directory attribute; dangling links appear as file links.
-
-Absolute Unix targets are hidden by default. With `--symlink-root /prefix`,
-`/etc/config` refers to `prefix\etc\config` inside the mounted volume. Use `/`
-for the volume root. The prefix must name a directory without following links.
-Drive, UNC and device paths are not valid targets. Listings omit unsafe or
-unrepresentable targets and chains longer than 32 links. The mount rejects
-requests to create, replace or delete reparse points. In mapped mode all
-mapped users must be able to search the directories traversed when resolving
-a link, because WinFsp shares reparse data across callers.
-
-## Extended attributes
-
-`NtQueryEaFile` returns Btrfs `user.*` attributes as Windows EAs, not alternate
-data streams. Values retain all bytes, including embedded zeros. Enumerate the
-names to distinguish an empty value from a missing attribute. Names keep their
-case, but all names in a case-insensitive collision are omitted. Only printable
-ASCII names of at most 255 bytes without Windows EA delimiters are exposed.
-If the complete list exceeds one WinFsp response, the query returns
-`STATUS_EA_TOO_LARGE`. The file remains readable.
-
-With `--write` and `FILE_WRITE_EA`, pass one or more unflagged
-`FILE_FULL_EA_INFORMATION` records to `NtSetEaFile`. Align each next record
-to a four-byte boundary and set the last offset to zero. A nonempty value
-sets or replaces a binary `user.*` attribute. A zero-length value deletes an
-existing attribute; this interface cannot store an empty value.
-
-The whole list commits together. Names match without regard to ASCII case.
-Replacements preserve the stored spelling. New names use the lowercase
-`user.` prefix and retain the supplied suffix. Duplicate or ambiguous names,
-other namespaces, malformed records and missing deletions reject the entire
-request. If any record sets a value, the resulting list must fit in one
-WinFsp response. Delete-only requests can shrink an oversized list in stages.
+Use disposable images or read-only virtual disks. Keep every member unchanged
+until unmount. Use `--degraded` only for [read-only inspection](../../docs/BRINGUP.md#opening-a-volume)
+when surviving stripes cover every missing member. An absent member can hold
+newer data.
 
 ## Build and run on Windows x64
 
 Install [WinFsp 2.1](https://winfsp.dev/), Rust for `x86_64-pc-windows-msvc`,
-Visual Studio's C++ build tools with the Windows SDK, and LLVM with `libclang.dll`
-for bindgen. In a Developer PowerShell at the workspace root, adjust these
-installation paths if necessary:
+Visual Studio's C++ build tools with the Windows SDK and LLVM with `libclang.dll`
+for bindgen. From the workspace root in Developer PowerShell, adjust the paths
+to your installation:
 
 ```powershell
 $env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"
@@ -309,14 +24,291 @@ cargo test -p btrfs-winfsp
 cargo build -p btrfs-winfsp
 ```
 
-The build uses the bundled import library and delay-loads `winfsp-x64.dll`.
-Keep the WinFsp `bin` directory on `PATH` when running the executable. On other
-operating systems the command exits with a diagnostic rather than mounting.
+The executable uses the bundled import library and delay-loads `winfsp-x64.dll`.
+Keep WinFsp's `bin` on `PATH`. Other operating systems exit with a diagnostic.
+
+For a [smoke image](../../docs/VALIDATION.md#1-get-the-fixture-set) and unused `X:`:
+
+```powershell
+.\target\debug\btrfs-winfsp.exe target\fixtures\populated.img X:
+```
+
+Press Enter or close stdin to unmount. Each mount uses one Tokio runtime
+and up to 100 pending WinFsp requests. Reads fill WinFsp buffers directly.
+The host waits for callbacks to finish before unmounting.
+
+Read-only mounts accept regular files, `\\.\PhysicalDriveN`, volumes
+(`\\.\X:` or `\\?\Volume{GUID}`) and partitions
+(`\\?\GLOBALROOT\Device\HarddiskN\PartitionM`). Each member starts at byte
+zero of its path. The adapter neither discovers partitions nor scans disks.
+
+## Names and lookup
+
+Lookup is case-sensitive by default. Listings omit non-UTF-8 names, names
+with Win32 path or stream delimiters, wildcards or control characters,
+reserved DOS device names and names ending in a dot or space.
+
+`--ignore-case` compares each component by Windows ordinal rules without
+Unicode normalization. It preserves spelling and can require a full directory
+scan. If two names compare equal, neither appears in listings or opens, even
+for hard links. Mount case-sensitively to remove or replace ambiguous names.
+This mode conflicts with `--symlink-root`, `--act-as`, `--identity-map` and
+`--writeback`.
+
+Writable lookups and mutations share the namespace lock. In case-insensitive
+mode, creation preserves the requested leaf spelling but cannot add an equal
+name. Rename can change the source's case. To replace an existing destination,
+use its exact spelling.
+
+Each open directory retains its listing, including sizes, across resumed
+scans. Restart the scan or reopen the directory to refresh it. Windows can
+cache directory information under writeback.
+
+## Read permissions
+
+Anyone with mount access can read the contents by default. Choose at most
+one [access policy](../../docs/ARCHITECTURE.md#access-policy):
+
+- `--act-as uid=1000,gid=1000,groups=10:20` checks one credential for all callers.
+- `--identity-map PATH` builds protected, read-only Windows DACLs. Put one
+  `SID uid=N,gid=N[,groups=N:N]` row per user in a UTF-8 file. Blank lines
+  and lines starting with `#` are ignored.
+
+For the current Windows account:
+
+```powershell
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+"$sid uid=1000,gid=1000,groups=10:20" | Set-Content -Encoding ascii identity.map
+.\target\debug\btrfs-winfsp.exe raid1-1.img X: --member raid1-2.img --identity-map identity.map
+```
+
+Use resolvable numeric user SIDs. Groups, duplicates, empty maps and
+descriptors over 1,024 bytes fail the mount. No account gets implicit Unix
+root privileges. `SetSecurity` fails.
+
+Mapped opens check privileges per request and build the DACL from the actual
+path's ancestors, even for hard links. Backup-intent opens fail if WinFsp
+reports backup or restore privilege. Without those privileges, directory opens
+using `FILE_FLAG_BACKUP_SEMANTICS` still obey the DACL.
+
+## Read-only caching
+
+On unrestricted read-only mounts, choose a cache policy:
+
+| Option | Cached across requests |
+| --- | --- |
+| `--read-cache full` (default) | Exact paths and packed EA sizes, plus WinFsp file data and information for the mount lifetime. |
+| `--read-cache lookups` | Only bounded adapter caches of exact paths and packed EA sizes. |
+| `--read-cache off` | Neither layer. The driver's verified block cache is independent. |
+
+Keep backing storage unchanged even with caching off. `--write`, `--act-as`
+and `--identity-map` reject `--read-cache` and disable shared lookup results.
+Credential checks use zero information timeouts and bypass the Windows file
+cache. To compare the modes and writable mounts, run the [native benchmark](../../docs/WINDOWS_PERFORMANCE.md)
+on disposable copies.
+
+## Writable mounts
+
+A pending tree log blocks writes unless you opt into [verified replay](../../docs/TRANSACTIONS.md#tree-log-replay)
+with `--write --replay-log`. To inspect the committed roots without writing,
+use `--ignore-log`; recent fsynced changes may be missing.
+
+Use [`--trim` or `--discard`](../../docs/ADMIN.md#device-trim-and-continuous-discard)
+only if you can give up recovery of deleted files. Both require `--write`.
+
+`btrfs-winfsp --write IMAGE MOUNTPOINT` **changes backing storage in place**.
+Use private disposable copies.
+Anyone who can reach the mount can request writes. Restrict access: Windows
+accounts do not imply Unix identities. `--write` rejects `--act-as` and
+`--identity-map`. Supply an ID to edit a non-default writable tree. Nested
+roots remain read-only through their parent.
+
+For an array, supply one regular image per member:
+
+```powershell
+.\target\debug\btrfs-winfsp.exe --write copy-2.img X: 256 --member copy-1.img
+```
+
+For one member, use an image or explicit volume or partition path as above,
+without a trailing slash. The driver requires an exclusive lock for the whole
+mount. It rejects whole Windows disks, busy volumes and unsupported layouts
+without falling back to read-only. Exclude all other writers, including on
+other hosts. See [transaction limits](../../docs/TRANSACTIONS.md#eligibility-and-limits).
+
+| Command | Ordinary writes and size changes |
+| --- | --- |
+| `--write` | [Windows writeback](#windows-writeback) on eligible handles plus driver buffering. |
+| `--write --ignore-case` | Driver buffering only unless you add `--sync`. |
+| `--write --writeback` | Explicit Windows writeback. Conflicts with `--ignore-case`. |
+| `--write --buffered` | [Driver buffering only](#buffered-writes), without the Windows file cache. |
+| `--write --sync` | Bypass both buffers and publish before replying. |
+
+Choose at most one of `--writeback`, `--buffered` and `--sync`. Set
+`--staging-mib N` to a positive integer in MiB (default 8) to limit staged
+file data per transaction, including on parity arrays.
+
+**Call `FlushFileBuffers` on the file and check the result.** A successful
+write can still be in memory. Close files and mappings before pressing Enter
+or closing stdin. The host drains pending requests and checks for commit
+failures before releasing the lock. Check its exit status. After an I/O error,
+inspect a copy read-only before retrying: the failed commit may already be visible.
+
+### Create and resize files
+
+Create or open a regular file to overwrite, append, truncate or extend it.
+Extensions read as zeros until written. Immutable files appear read-only.
+For append-only files, request `FILE_APPEND_DATA` without `FILE_WRITE_DATA`;
+the driver resolves EOF under the writer lock.
+
+New files and directories inherit the parent UID and GID. Override either
+independently with `--uid` and `--gid`. Use three octal digits with an optional
+leading zero for `--file-mode` (default `0600`) and `--dir-mode` (default `0700`).
+The parent's default ACL can further restrict permissions. These options require
+`--write` and affect neither existing inodes nor Windows access:
+
+```powershell
+.\target\debug\btrfs-winfsp.exe --write --uid 1000 --gid 100 --file-mode 0660 --dir-mode 0770 copy.img X:
+```
+
+Initial `user.*` EAs and regular file allocation commit with the name. Invalid
+EAs and reparse data fail before creation. WinFsp's automatic descriptor does
+not become a Unix ACL. Supply an empty inheritance request or one auto-inherited
+full-access grant to Everyone, with both file and directory inheritance or
+neither. Explicit ACEs, restrictive inherited grants, protected or empty DACLs,
+owner or group assignments and audit rules fail.
+
+`FileAllocationInfo` can reserve a prefix without extending EOF, release whole
+reserved sectors beyond EOF or truncate below EOF. Windows reports the larger
+of rounded EOF and the inode's allocation charge, not a sparse extent map.
+Reservations require non-parity data. An overwrite can replace reservations
+and set initial EAs atomically with truncation. EAs require `FILE_WRITE_EA`
+and no existing `user.*` attributes. Supersede, security changes and reparse
+point edits are unsupported.
+
+### Times, attributes and labels
+
+Creation, access, modification and change times round down to 100 ns ticks
+and clamp to the signed Windows range. Missing creation time reads as zero.
+
+- Use `SetFileTime` for creation, access and last write times on eligible
+  regular files and directories. `SetFileInformationByHandle` with `FileBasicInfo`
+  also sets change time. All requested times commit together. Zero skips a
+  field. A real edit updates change time unless supplied; writing back the
+  reported values alone changes nothing. Btrfs reserves the Unix epoch
+  (1970-01-01 00:00:00 UTC) for missing birth time, so setting it fails.
+- Create, overwrite and basic information requests accept `NORMAL`, `ARCHIVE`,
+  `TEMPORARY` and `NOT_CONTENT_INDEXED` as hints, not persistent DOS attributes.
+  `TEMPORARY` neither enables caching nor deletes on close. Directories can
+  return `DIRECTORY` unchanged. Setting `HIDDEN` or `SYSTEM`, changing `READONLY`
+  or requesting other unsupported attributes rejects the whole edit, including times.
+- The volume label callback accepts up to 32 valid UTF-16 code units. It changes
+  the filesystem label, not the mount point. An empty label clears the name.
+  Free space includes possible [profile-preserving growth](../../docs/TRANSACTIONS.md#chunk-growth).
+  Positive free space on a read-only mount does not grant write access.
+
+### Rename and delete
+
+Rename within the mount. A file can atomically replace a closed regular file,
+not a directory or another name for the source inode. The root, reparse points
+and directories on the `--symlink-root` path cannot be renamed or deleted.
+
+`DeleteFile` and `RemoveDirectory` mark a name or empty directory for deletion.
+You can cancel the disposition. WinFsp waits for cleanup of the last handle
+to that name. Other hard links remain usable. Cleanup cannot return errors;
+the adapter logs failures and reports them on subsequent flushes and unmount.
+
+Use `FILE_FLAG_DELETE_ON_CLOSE` when creating a regular file or opening one
+without other registered handles. It requires a delete grant and a parent
+that permits deletion. The name stays pending until cleanup. Directories,
+supersede and overwrite of existing files reject this flag. POSIX unlink is
+unsupported.
+
+### Buffered writes
+
+`--buffered` batches writes and EOF changes without Windows file caching.
+Reads and file queries through any alias see staged data and lengths. Timestamps
+become final at commit. Other mutations, flushes and buffered handle cleanup
+drain pending changes. Process exit can lose unflushed data. A failed cleanup
+flush disables further I/O and fails unmount.
+
+Write-through and unbuffered handles and synchronous inodes bypass both
+buffers and commit each write, even under Windows writeback.
+
+### Windows writeback
+
+Windows can acknowledge a write before the adapter receives it and send an
+EOF extension separately from dirty pages. A crash can lose data or leave a
+zero-filled extension. `FlushFileBuffers` flushes that file's cached pages
+before the driver commits and waits for device barriers. A driver commit alone
+cannot flush Windows pages. Space and I/O errors can arrive after a successful
+write. Failed paging writes or cleanup fail subsequent flushes and unmount.
+
+- **Hard links:** WinFsp 2.1 shares cache sections by name, not inode. All
+  names of a multiply linked file bypass the Windows file cache. After removing
+  links, close and reopen the surviving file objects to use the cache. Append-only
+  handles and inodes also bypass it. Do not use writable mappings through
+  multiple hard-link names.
+- **Overwrites:** close all handles and mappings before `CREATE_ALWAYS` or
+  `TRUNCATE_EXISTING`. WinFsp can purge dirty pages before the adapter rejects
+  the overwrite with a sharing violation for an open binding. Between Open
+  and Overwrite, the provisional handle excludes opens through every name.
+  Windows decides whether rename can replace an open target.
+- **Mappings:** a cleaned-up file object retains its inode and paging rights
+  until `Close`, even after replacement. A mapped page can use the section's
+  original object after a later writer requests unbuffered or write-through
+  I/O. The stricter policy applies to paging writes until the last object closes.
+- **Metadata:** explicit modification and change times override delayed pages
+  until the next file flush. Flush before another batch of cached writes.
+  WinFsp data caching requires an infinite file information timeout. Directory,
+  EA, security and volume queries use separate zero timeouts. Aliases can
+  still report stale sizes and times after flush. Use `--buffered` or `--sync`
+  for fresh metadata and [user EAs](#extended-attributes) across names.
+- **Shutdown:** the host requests a volume flush through the root and serves
+  paging requests until file objects close. It then drains the dispatcher and
+  syncs the driver. Open files or mappings can delay unmount indefinitely.
+  Killing the host skips these steps.
+
+## Symbolic links
+
+WinFsp exposes `IO_REPARSE_TAG_SYMLINK` reparse points. The adapter resolves
+chains inside the volume and reports a relative Windows target. `..` stops at
+the mount root. Directory links carry the directory attribute; dangling links
+appear as file links.
+
+Absolute Unix targets are hidden by default. With `--symlink-root /prefix`,
+`/etc/config` points to `prefix\etc\config` inside the volume. Use `/` for the
+volume root. The prefix must name a directory without following links. Drive,
+UNC and device paths are invalid. Listings omit unsafe or unrepresentable
+targets and chains longer than 32 links. Creating, replacing or deleting
+reparse points fails. In mapped mode every mapped user must be able to search
+each traversed directory because WinFsp shares reparse data across callers.
+
+## Extended attributes
+
+`NtQueryEaFile` exposes Btrfs `user.*` attributes as Windows EAs, not alternate
+data streams. Values retain embedded zeros. Enumerate names to distinguish
+empty values from missing attributes. Names retain case. Only printable ASCII
+names up to 255 bytes without Windows EA delimiters appear. Case-insensitive
+collisions hide all matching names. If the list exceeds one WinFsp response,
+the query returns `STATUS_EA_TOO_LARGE` but the file remains readable.
+
+With `--write` and `FILE_WRITE_EA`, pass one or more unflagged
+`FILE_FULL_EA_INFORMATION` records to `NtSetEaFile`. Align each next record
+to four bytes and set the last offset to zero. A nonempty value sets or
+replaces a binary attribute. Zero length deletes an existing attribute;
+this interface cannot store an empty value.
+
+Names match without regard to ASCII case. Replacements keep the stored spelling.
+New names use lowercase `user.` and the supplied suffix. Duplicate or ambiguous
+names, other namespaces, malformed records or deletion of a missing name reject
+the entire batch. If any record sets a value, the resulting list must fit in
+one response. Delete-only batches can shrink an oversized list in stages.
 
 ## Mount test
 
 [Download the shared images](../../docs/VALIDATION.md#1-get-the-fixture-set)
-into `target/fixtures/`. With `TEMP` on NTFS, run this from the workspace root:
+into `target/fixtures/`. Use `TEMP` on NTFS and run from the workspace root
+without backup or restore privileges enabled. The tests do not enable them.
 
 ```powershell
 $env:BTRFS_FIXTURES = (Resolve-Path target/fixtures).Path
@@ -324,50 +316,42 @@ cargo test --locked -p btrfs-winfsp --test mount -- --ignored --nocapture
 cargo test --locked -p btrfs-winfsp --bin btrfs-winfsp mapped_aliases -- --ignored
 ```
 
-The mount test uses private directory mounts and verifies each image after
-unmount. `mapped_aliases` checks the DACL for hard links under searchable
-and unsearchable ancestors on a private image copy without mounting it.
-Set `BTRFS_COMPAT` to the absolute path of the [compatibility matrix](../../docs/READ_COMPATIBILITY.md)
-to also check link traversal, dangling links, EA enumeration, write denial and
-mapped access with `FILE_FLAG_BACKUP_SEMANTICS`. Run without backup and restore
-privileges enabled. The test does not enable privileges.
+The mount test uses private directories and verifies images after unmount.
+Set `BTRFS_COMPAT` to the absolute [matrix path](../../docs/READ_COMPATIBILITY.md)
+to check link traversal, dangling links, EA enumeration, write denial and
+mapped `FILE_FLAG_BACKUP_SEMANTICS` access. `mapped_aliases` checks DACLs for
+hard links under searchable and unsearchable ancestors without mounting.
 
-To check writes separately, keep the same `BTRFS_FIXTURES` and run:
+For writes, keep `BTRFS_FIXTURES` set and put `robocopy.exe` on `PATH`:
 
 ```powershell
 cargo test --locked -p btrfs-winfsp --test write -- --ignored --nocapture
 ```
 
-The tests mount only private copies of `populated.img`. They check locking,
-write and truncate visibility across handles, append, unbuffered I/O, flush,
-all four timestamps and multi-record binary EA edits across aliases and on a
-directory, rejection of invalid batches and restricted descriptors, creation,
-rename, replacement, delete cancellation and final cleanup.
+Tests edit private `populated.img` copies and recheck the originals, not real
+disks or volumes. They cover locking, write and truncate visibility, append,
+unbuffered I/O, flush, four timestamps, binary EA batches across aliases and
+on directories, invalid batches, restricted descriptors, creation, rename,
+replacement, delete cancellation and final cleanup.
 
-`cached_writes_flush_and_reopen` exercises plain `--write` with a reader
-opened before the writer, partial pages, EOF changes, hard-link and direct
-I/O fallbacks, append protection, safe save, explicit flush and a read-only
-reopen after shutdown. The tests use WinFsp's paging and noncached write
-counters to check the default, each explicit mode and the `--ignore-case`
-fallback. `write_and_reopen` uses `--buffered` to check live alias metadata.
+- `cached_writes_flush_and_reopen` checks an earlier reader, partial pages,
+  EOF, hard-link and direct I/O fallbacks, append protection, safe save, flush
+  and read-only reopen. Paging and noncached write counters distinguish the
+  default, explicit modes and `--ignore-case` fallback. `write_and_reopen`
+  checks live alias metadata with `--buffered`.
+- `copy_and_safe_save` copies from NTFS with `CopyFileW` and `robocopy /COPY:DAT`,
+  flushes a temporary file and replaces a closed document with `MoveFileExW`.
+  A read-only reopen checks bytes, modification times, UID, GID and permissions.
 
-`copy_and_safe_save` requires `robocopy.exe` on `PATH`. It copies files from
-NTFS with `CopyFileW` and `robocopy /COPY:DAT`, then flushes a temporary file
-and replaces a closed document with `MoveFileExW`. It checks data, copy
-modification times, UID, GID and permissions after a read-only reopen. The
-suite verifies the original fixtures again afterwards. It does not test a
-real disk or volume.
-
-To exercise array selection, create two new 256 MiB regular files named
-`raid1-1.img` and `raid1-2.img` on Linux. Format them together with
-`mkfs.btrfs -m raid1 -d raid1 raid1-1.img raid1-2.img`. Transfer both to
+To check array selection, create two new 256 MiB regular files on Linux and
+run `mkfs.btrfs -m raid1 -d raid1 raid1-1.img raid1-2.img`. Transfer both to
 `BTRFS_FIXTURES` and run `cargo test --locked -p btrfs-winfsp --test array -- --ignored`.
-The test selects a new branch on disposable copies, writes with reversed
-member order and checks both replicas after unmount.
+The test selects a new branch on private copies, writes with reversed member
+order and verifies both replicas after unmount.
 
 ## Manual drive-letter mount
 
-In a new scratch directory on Linux (or WSL) with `btrfs-progs`:
+In a new scratch directory on Linux or WSL with `btrfs-progs`:
 
 ```sh
 mkdir -p root/docs
@@ -377,15 +361,15 @@ mkfs.btrfs -q -L smoke --rootdir root smoke.img
 mkfs.btrfs -q empty.img
 ```
 
-Copy both images to `C:\Temp` on Windows. Pick an **unused** drive letter and
-run in the same PowerShell as the build:
+Copy both images to `C:\Temp`. Pick an **unused** drive letter and run in
+the build PowerShell:
 
 ```powershell
 $before = (Get-FileHash C:\Temp\smoke.img).Hash
 .\target\debug\btrfs-winfsp.exe C:\Temp\smoke.img X:
 ```
 
-In a second PowerShell in the same session:
+In another PowerShell in the same session:
 
 ```powershell
 Get-ChildItem X:\ -Recurse                      # docs and docs\hello.txt
@@ -396,7 +380,7 @@ Test-Path X:\new.txt                          # False
 Get-Content X:\docs\hello.txt                  # unchanged
 ```
 
-Press Enter in the first terminal to unmount (EOF also unmounts). Verify
+Press Enter in the first terminal. Verify that
 `$before -eq (Get-FileHash C:\Temp\smoke.img).Hash` returns `True`. Repeat
 with `empty.img`: `Get-ChildItem X:\` should succeed with no entries.
 
