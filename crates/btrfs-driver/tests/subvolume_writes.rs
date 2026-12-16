@@ -41,6 +41,95 @@ fn fresh(dir: &Path) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+async fn frozen_roots_supply_whole_files_ranges_and_dedup_without_inode_aliasing() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let source = tx.create_file(root, b"data", 1, 2, 0o600).await.unwrap();
+    let same = tx.create_file(root, b"same", 1, 2, 0o600).await.unwrap();
+    let bytes = vec![0x41; 131072];
+    tx.set_compression(source, true).unwrap();
+    tx.write(source, 0, &bytes).await.unwrap();
+    tx.write(same, 0, &bytes).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let backup = tx.snapshot(5, root, b"backup", true).unwrap();
+    let work = tx.create_subvolume(root, b"work", 1, 2, 0o700).unwrap();
+    tx.commit().await.unwrap();
+    let mount = Mount::open_path(&image).await.unwrap();
+    let backup_root = mount.lookup(root, b"backup").await.unwrap();
+    let old = mount.lookup(backup_root, b"data").await.unwrap();
+    let current = mount.lookup(root, b"data").await.unwrap();
+    let other = mount.lookup(root, b"same").await.unwrap();
+    assert_ne!(old, current);
+    mount
+        .write(current, WritePosition::Offset(0), &[0x55; 8192])
+        .await
+        .unwrap();
+    assert!(
+        mount
+            .deduplicate_range(old, 0, other, 0, 131072)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !mount
+            .deduplicate_range(old, 0, current, 0, 8192)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        mount
+            .copy_file_range(old, 4096, current, 0, 4096)
+            .await
+            .unwrap(),
+        4096
+    );
+    let copy = mount.create_file(root, b"copy", 1, 2, 0o600).await.unwrap();
+    assert_eq!(mount.clone_file(old, copy, 131072).await.unwrap(), 131072);
+    assert_eq!(
+        &mount.read_bytes(current, 0, 8192).await.unwrap()[4096..],
+        &[0x55; 4096]
+    );
+    assert_eq!(&mount.read_bytes(copy, 0, 131072).await.unwrap()[..], bytes);
+    assert!(
+        mount
+            .copy_file_range(current, 0, old, 0, 4096)
+            .await
+            .is_err()
+    );
+    drop(mount);
+    let options = OpenOptions::new().subvolume(work);
+    let mut tx = options.clone().open_transaction(&image).await.unwrap();
+    let dst = tx
+        .create_file(root, b"restored", 1, 2, 0o600)
+        .await
+        .unwrap();
+    for path in [b"../data".as_slice(), b"/data", b"data/", b"./data"] {
+        assert!(tx.clone_file_from(backup, path, dst).is_err());
+    }
+    assert!(tx.clone_file_from(5, b"backup/data", dst).is_err());
+    tx.clone_file_from(backup, b"data", dst).unwrap();
+    tx.write(dst, 4096, b"private").await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.delete_subvolume(root, b"backup").unwrap();
+    assert!(tx.clone_file_from(backup, b"data", current).is_err());
+    tx.commit().await.unwrap();
+    check(&image);
+    let view = options.open_image(&image).await.unwrap();
+    let restored = view.lookup(root, b"restored").await.unwrap();
+    let mut expected = bytes;
+    expected[4096..4103].copy_from_slice(b"private");
+    assert_eq!(
+        &view.read_bytes(restored, 0, 131072).await.unwrap()[..],
+        expected
+    );
+}
+
+#[tokio::test]
 async fn editing_one_branch_preserves_unrelated_root_index_leaves() {
     let dir = tempfile::tempdir().unwrap();
     let image = fresh(dir.path());

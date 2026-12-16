@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use btrfs_diskformat::{
     ExtentDataRef, ExtentInlineRefType, ExtentItem, FileExtentItem, FileExtentItemHeader,
-    FileExtentType, InodeFlags, KeyType,
+    FileExtentType, InodeFlags, InodeItem, KeyType, constants::FIRST_FREE_OBJECTID,
 };
 use rscrypto::{Checksum as _, Crc32C};
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
@@ -15,8 +15,8 @@ use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 use super::{
     Result, Transaction, WriteError,
     allocation::{Allocation, FileId},
-    files::touch,
-    now,
+    files::{inode_key, touch},
+    names, now,
     trees::{Catalog, Records},
 };
 use crate::{Error, InodeId, storage::Logical};
@@ -217,6 +217,19 @@ struct Remap {
 }
 
 impl Catalog {
+    fn records(&self, tree: u64) -> Result<&Records> {
+        if tree == self.names.owner {
+            Ok(&self.files)
+        } else {
+            Ok(&self
+                .subvolumes
+                .others
+                .get(&tree)
+                .ok_or(Error::NotFound)?
+                .files)
+        }
+    }
+
     /// Visit the mappings intersecting this interval, including a predecessor
     /// that starts before it. Implicit holes have no reference to transfer.
     fn mappings(
@@ -225,16 +238,7 @@ impl Catalog {
         range: &Range<u64>,
         mut visit: impl FnMut(u64, FileExtentItem, Range<u64>) -> Result<()>,
     ) -> Result<()> {
-        let files = if file.tree == self.names.owner {
-            &self.files
-        } else {
-            &self
-                .subvolumes
-                .others
-                .get(&file.tree)
-                .ok_or(Error::Corrupt)?
-                .files
-        };
+        let files = self.records(file.tree)?;
         let key = |offset| (file.inode, KeyType::ExtentData as u8, offset);
         let first = files
             .range(key(0)..key(range.start))
@@ -396,6 +400,54 @@ impl Remap {
 }
 
 impl Transaction {
+    /// The destination always belongs to the selected tree. The source can
+    /// also be a handle reached through a live nested root, even a frozen one.
+    fn source_file(&self, source: InodeId) -> Result<FileId> {
+        if let Ok(number) = self.number(source) {
+            return Ok(self.catalog.names.file(number));
+        }
+        let object = self.base.namespace.object(source)?;
+        let (tree, inode) = object.file_key().ok_or(WriteError::InvalidInput)?;
+        if tree == self.catalog.names.owner {
+            return Err(Error::NotFound.into());
+        }
+        Ok(FileId { tree, inode })
+    }
+
+    fn source_size(&self, src: FileId) -> Result<u64> {
+        if src.tree == self.catalog.names.owner && self.edits.contains_key(&src.inode) {
+            return Err(WriteError::Unsupported);
+        }
+        let files = self.catalog.records(src.tree)?;
+        let bytes = files.get(&inode_key(src.inode)).ok_or(Error::NotFound)?;
+        let inode = InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+        if inode.mode.get() & 0o170000 != 0o100000 {
+            return Err(WriteError::InvalidInput);
+        }
+        let allowed = (InodeFlags::PREALLOC
+            | InodeFlags::COMPRESS
+            | InodeFlags::NO_COMPRESS
+            | InodeFlags::IMMUTABLE
+            | InodeFlags::APPEND
+            | InodeFlags::SYNC
+            | InodeFlags::NO_DUMP
+            | InodeFlags::NO_ATIME)
+            .bits();
+        if inode.flags.get() & !allowed != 0 {
+            return Err(WriteError::InodeFlags {
+                tree: src.tree,
+                inode: src.inode,
+                flags: inode.flags.get() & !allowed,
+            });
+        }
+        Ok(inode.size.get())
+    }
+
+    /// Size after checking the source identity and checksum policy under the writer lock.
+    pub(crate) fn clone_size(&self, source: InodeId) -> Result<u64> {
+        self.source_size(self.source_file(source)?)
+    }
+
     fn remap(
         &self,
         source: InodeId,
@@ -404,14 +456,10 @@ impl Transaction {
         destination_offset: u64,
         len: u64,
     ) -> Result<Remap> {
-        let from = self.writable_file(source)?;
-        let src = self.number(source)?;
-        if self.edits.contains_key(&src) {
-            return Err(WriteError::Unsupported);
-        }
+        let src = self.source_file(source)?;
         self.remap_from(
-            self.catalog.names.file(src),
-            from.size,
+            src,
+            self.source_size(src)?,
             source_offset,
             destination,
             destination_offset,
@@ -498,7 +546,7 @@ impl Transaction {
         let plan = self.remap(source, source_offset, destination, destination_offset, len)?;
         if source_offset == 0
             && destination_offset == 0
-            && len == self.metadata(source)?.size
+            && len == self.source_size(plan.src)?
             && self.metadata(destination)?.size == 0
             && self.metadata(destination)?.allocated == 0
         {
@@ -532,7 +580,13 @@ impl Transaction {
         let count = usize::try_from(len).map_err(|_| WriteError::Unsupported)?;
         let data = &self.base.data;
         let (coverage, same) = plan.coverage(&self.catalog, len, data.store.sector)?;
-        let (left, _) = self.catalog.file_range(data, src, source_offset, count)?;
+        let (left, _, _) = Catalog::file_range_in(
+            self.catalog.records(plan.src.tree)?,
+            data,
+            src,
+            source_offset,
+            count,
+        )?;
         let (right, _) = self
             .catalog
             .file_range(data, dst, destination_offset, count)?;
@@ -560,7 +614,44 @@ impl Transaction {
         Ok(true)
     }
 
+    /// Clones a file from any live tree into an empty file in the selected
+    /// tree, including from a read-only snapshot outside the mounted subtree.
+    /// `path` is relative to `tree` and uses `/` between raw byte components.
+    /// It cannot cross a symbolic link, nested root or snapshot stub.
+    ///
+    /// # Errors
+    /// Rejects empty or dot components, missing roots and non-files. See
+    /// [`Self::clone_file`] for destination and allocation restrictions.
+    pub fn clone_file_from(&mut self, tree: u64, path: &[u8], destination: InodeId) -> Result<()> {
+        let names = if tree == self.catalog.names.owner {
+            &self.catalog.names
+        } else {
+            &self
+                .catalog
+                .subvolumes
+                .others
+                .get(&tree)
+                .ok_or(Error::NotFound)?
+                .names
+        };
+        let mut inode = FIRST_FREE_OBJECTID;
+        for name in path.split(|&byte| byte == b'/') {
+            names::validate(name)?;
+            let link = names
+                .directory(inode)?
+                .entries
+                .get(name)
+                .ok_or(Error::NotFound)?;
+            if link.root_offset.is_some() {
+                return Err(WriteError::InvalidInput);
+            }
+            inode = link.number;
+        }
+        self.clone_into(FileId { tree, inode }, destination)
+    }
+
     /// Shares a regular file's data with a distinct, empty regular file.
+    /// The source may be in a nested subvolume or read-only snapshot.
     /// Holes remain holes. Inline bytes are copied into the destination inode's
     /// tree records. Other data and checksums stay at their original addresses.
     /// Reservations are shared only through the sector containing EOF.
@@ -568,22 +659,21 @@ impl Transaction {
     /// either file are private, including within the same transaction.
     ///
     /// # Errors
-    /// Rejects stale, identical or protected handles, nonempty destinations,
+    /// Rejects stale or identical handles, protected or nonempty destinations,
     /// pending data edits on either file and unsupported
     /// reference layouts. Failure leaves all earlier edits intact.
     pub fn clone_file(&mut self, source: InodeId, destination: InodeId) -> Result<()> {
-        let source_meta = self.writable_file(source)?;
+        self.clone_into(self.source_file(source)?, destination)
+    }
+
+    fn clone_into(&mut self, src: FileId, destination: InodeId) -> Result<()> {
+        let size = self.source_size(src)?;
         let dest_meta = self.writable_file(destination)?;
-        let src = self.number(source)?;
         let dst = self.number(destination)?;
-        if src == dst {
+        if src == self.catalog.names.file(dst) {
             return Err(WriteError::InvalidInput);
         }
-        if self.edits.contains_key(&src)
-            || self.edits.contains_key(&dst)
-            || dest_meta.size != 0
-            || dest_meta.allocated != 0
-        {
+        if self.edits.contains_key(&dst) || dest_meta.size != 0 || dest_meta.allocated != 0 {
             return Err(WriteError::Unsupported);
         }
         let key = |number, offset| (number, KeyType::ExtentData as u8, offset);
@@ -600,10 +690,9 @@ impl Transaction {
         let mut refs = Allocation::default();
         let mut inode = self.catalog.editable(dst)?;
         let mut allocated = 0;
-        let end = source_meta
-            .size
-            .next_multiple_of(self.base.data.store.sector);
-        for (&(_, _, offset), bytes) in self.catalog.files.range(key(src, 0)..key(src, end)) {
+        let end = size.next_multiple_of(self.base.data.store.sector);
+        let records = self.catalog.records(src.tree)?;
+        for (&(_, _, offset), bytes) in records.range(key(src.inode, 0)..key(src.inode, end)) {
             let (header, _) =
                 FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
             if header.extent_type == FileExtentType::Inline {
@@ -630,7 +719,7 @@ impl Transaction {
         }
         self.check_items(files.len())?;
         touch(&mut inode, now()?, self.catalog.generation() + 1)?;
-        inode.size = source_meta.size.into();
+        inode.size = size.into();
         inode.nbytes = allocated.into();
         self.catalog.allocation.extents.extend(refs.extents);
         self.catalog.files.extend(files);

@@ -1192,7 +1192,7 @@ impl Mount {
         limit: u64,
     ) -> std::result::Result<u64, WriteError> {
         self.change(async |tx| {
-            let size = tx.metadata(source)?.size;
+            let size = tx.clone_size(source)?;
             if size > limit {
                 return Err(WriteError::Unsupported);
             }
@@ -1204,6 +1204,7 @@ impl Mount {
 
     /// Shares up to `len` bytes, clipping the request at source EOF. Returns
     /// the number of bytes copied, or zero for an empty or past-EOF request.
+    /// A readable source may belong to a nested tree or read-only snapshot.
     ///
     /// # Errors
     /// See [`Transaction::clone_range`] and [`Transaction::commit`].
@@ -1216,7 +1217,7 @@ impl Mount {
         len: u64,
     ) -> std::result::Result<u64, WriteError> {
         self.change(async |tx| {
-            let size = tx.writable_file(source)?.size;
+            let size = tx.clone_size(source)?;
             tx.writable_file(destination)?;
             let count = len.min(size.saturating_sub(source_offset));
             if count != 0 {

@@ -338,8 +338,13 @@ not copy the owner, permissions, timestamps or
 attributes. A subsequent write through either inode is private. Removing
 one reference leaves the others and their checksums in place.
 
-Both files must be eligible for writes. Data extents may be sliced and
-have up to 4,096 distinct direct
+The destination must be writable in the selected tree. A source handle
+can belong to a nested root, including a read-only snapshot. An offline
+transaction can also use `tx.clone_file_from(tree_id, b"docs/file", destination)`
+to restore a file from a sibling tree. The path starts at that root and
+cannot follow links, cross subvolumes or contain dot components. Both files
+must use checksummed COW data. Data extents may be sliced and have up to
+4,096 distinct direct
 references across trees, subject to the aggregate tree limits. Multiple
 slices of one mapping contribute to a shared reference count. References
 that exceed the inline budget use separate extent-tree items. Their keys
