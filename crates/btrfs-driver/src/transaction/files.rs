@@ -20,6 +20,46 @@ use crate::{
     storage::Logical, tree::Store,
 };
 
+impl super::Transaction {
+    /// Resolve physical EOF under the same writer lock as the reservation.
+    /// Refuse a trailing sparse gap: there is no portable offset from which
+    /// to extend that file's allocation without changing its visible holes.
+    pub(crate) fn tail_range(&self, id: InodeId, len: u64) -> Result<Range<u64>> {
+        let size = self.writable_file(id)?.size;
+        let number = self.number(id)?;
+        if self.edits.contains_key(&number) {
+            return Err(WriteError::Unsupported);
+        }
+        let sector = self.base.data.store.sector;
+        let key = |offset| (number, KeyType::ExtentData as u8, offset);
+        let mut start = 0;
+        for (&(_, _, offset), bytes) in self.catalog.files.range(key(0)..=key(u64::MAX)).rev() {
+            let (header, _) =
+                FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+            if header.extent_type == FileExtentType::Inline {
+                start = header.ram_bytes.get().next_multiple_of(sector);
+                break;
+            }
+            let item = FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+            if item.disk_bytenr.get() != 0 {
+                start = offset
+                    .checked_add(item.num_bytes.get())
+                    .ok_or(Error::Corrupt)?;
+                break;
+            }
+        }
+        if start < size {
+            return Err(WriteError::Unsupported);
+        }
+        let end = start
+            .checked_add(len)
+            .and_then(|n| n.checked_next_multiple_of(sector))
+            .filter(|&n| n > start && n <= i64::MAX as u64)
+            .ok_or(WriteError::InvalidInput)?;
+        Ok(start..end)
+    }
+}
+
 /// Gaps between staged runs inside the retirement interval are zero, not
 /// references to the original data. Untouched slices stay on disk.
 #[derive(Default)]

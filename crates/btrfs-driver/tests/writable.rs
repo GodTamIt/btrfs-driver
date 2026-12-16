@@ -709,6 +709,54 @@ async fn buffered_writes_survive_reads_alias_opens_and_space_queries_until_sync(
 }
 
 #[tokio::test]
+async fn temporary_tail_reservations_do_not_discard_late_writes_or_prior_allocations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let mount = Mount::open_path(&path).await.unwrap();
+    let file = mount
+        .create_file(mount.root(), b"reserve", 1, 2, 0o600)
+        .await
+        .unwrap();
+    mount
+        .write(file, WritePosition::Append, b"hello")
+        .await
+        .unwrap();
+    let permanent = mount.preallocate_tail(file, 4096).await.unwrap();
+    assert_eq!(permanent, 4096..8192);
+    let transient = mount.preallocate_tail(file, 8193).await.unwrap();
+    assert_eq!(transient, 8192..20480);
+    assert_eq!(mount.metadata(file).await.unwrap().size, 5);
+    mount
+        .write_buffered(file, WritePosition::Offset(8192), b"data")
+        .await
+        .unwrap();
+    mount.release_tail(file, transient).await.unwrap();
+    assert_eq!(&mount.read_bytes(file, 8192, 8).await.unwrap()[..], b"data");
+    assert_eq!(mount.preallocate_tail(file, 1).await.unwrap(), 12288..16384);
+    let sparse = mount
+        .create_file(mount.root(), b"sparse", 1, 2, 0o600)
+        .await
+        .unwrap();
+    mount.set_len(sparse, 1 << 30).await.unwrap();
+    assert_eq!(
+        mount.preallocate_tail(sparse, 4096).await,
+        Err(WriteError::Unsupported)
+    );
+    drop(mount);
+    assert!(Volume::scrub_image(&path).await.unwrap().is_clean());
+    let view = Volume::open_image(path).await.unwrap();
+    let file = view.lookup(view.root(), b"reserve").await.unwrap();
+    assert_eq!(&view.read_bytes(file, 0, 5).await.unwrap()[..], b"hello");
+    assert_eq!(view.metadata(file).await.unwrap().size, 8196);
+    let result = Command::new("btrfs")
+        .args(["check", "--readonly", "--check-data-csum"])
+        .arg(dir.path().join("test.img"))
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[tokio::test]
 async fn staging_budget_survives_both_in_memory_and_full_handoffs() {
     use btrfs_driver::OpenOptions;
     let dir = tempfile::tempdir().unwrap();

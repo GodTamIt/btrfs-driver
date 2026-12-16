@@ -850,6 +850,52 @@ impl Mount {
             .await
     }
 
+    /// Appends at least `len` unwritten bytes after the last allocated file
+    /// sector, including earlier reservations past EOF. Returns the actual
+    /// sector-rounded file range. Does not promise physical contiguity or
+    /// change the visible length.
+    ///
+    /// # Errors
+    /// Rejects a trailing sparse gap, zero length or overflow. See
+    /// [`Transaction::preallocate`] and [`Transaction::commit`].
+    pub async fn preallocate_tail(
+        &self,
+        id: InodeId,
+        len: u64,
+    ) -> std::result::Result<std::ops::Range<u64>, WriteError> {
+        self.change(async |tx| {
+            let range = tx.tail_range(id, len)?;
+            tx.preallocate(id, range.start, range.end - range.start, true)
+                .await?;
+            Ok(range)
+        })
+        .await
+    }
+
+    /// Releases only complete unused sectors beyond the current EOF in a
+    /// previous reservation. The caller must own the reservation until release.
+    /// Concurrent writes and truncations serialize with the EOF check.
+    ///
+    /// # Errors
+    /// Rejects empty ranges. See [`Transaction::punch_hole`] and [`Transaction::commit`].
+    pub async fn release_tail(
+        &self,
+        id: InodeId,
+        range: std::ops::Range<u64>,
+    ) -> std::result::Result<(), WriteError> {
+        if range.is_empty() {
+            return Err(WriteError::InvalidInput);
+        }
+        self.change(async |tx| {
+            let start = range.start.max(tx.writable_file(id)?.size);
+            if start < range.end {
+                tx.punch_hole(id, start, range.end - start).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Clears and reserves a byte range, optionally retaining the current EOF.
     ///
     /// # Errors

@@ -282,6 +282,12 @@ replace all reservations including those past EOF and apply a batch of
 `user.*` changes atomically. They keep the same inode and hard links. The
 replacement reservation starts at offset zero and does not extend EOF.
 
+`Mount::preallocate_tail` appends a sector-rounded reservation after the
+last allocated file sector without extending visible EOF. It rejects files
+ending in a sparse gap. For a temporary reservation, `Mount::release_tail`
+rechecks the current EOF under the writer lock and releases only unused
+whole sectors beyond it. The caller must own that reservation until release.
+
 Use `tx.preallocate(id, offset, len, keep_size)` to reserve unwritten
 sectors. To clear existing data as well, use `tx.zero_range` with the same
 arguments. The latter verifies discarded sectors and keeps partial-sector
