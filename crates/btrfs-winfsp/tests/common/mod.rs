@@ -42,9 +42,14 @@ pub(super) fn mount<T: Send + 'static>(
             return checks.join().map_err(|_| "WinFsp check thread panicked")?;
         }
         if Instant::now() >= deadline {
+            let error = if server.stdin.is_none() {
+                "WinFsp unmount timed out"
+            } else {
+                "WinFsp request timed out"
+            };
             let _ = server.kill();
             let _ = server.wait();
-            return Err("WinFsp request or unmount timed out".into());
+            return Err(error.into());
         }
         thread::sleep(Duration::from_millis(50));
     }

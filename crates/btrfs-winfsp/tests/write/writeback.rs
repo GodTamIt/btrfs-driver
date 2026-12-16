@@ -112,6 +112,8 @@ fn writeback_posix_names_and_mappings() -> Result<()> {
                 .create_file(root, b"read-open", 1000, 1000, 0o600)
                 .await?;
             tx.write(read, 0, b"original").await?;
+            let victim = tx.create_file(root, b"victim", 1000, 1000, 0o600).await?;
+            tx.write(victim, 0, b"original").await?;
             for name in [b"mapped".as_slice(), b"linked"] {
                 let file = tx.create_file(root, name, 1000, 1000, 0o600).await?;
                 tx.write(file, 0, &[0x52; 4096]).await?;
@@ -145,20 +147,33 @@ fn writeback_posix_names_and_mappings() -> Result<()> {
             assert_eq!(&bytes, b"original");
             drop(reader);
             assert_eq!(fs::read(path)?, b"reused");
-            replace_mapped(root, "mapped")?;
-            replace_mapped(root, "linked")?;
+            let victim = root.join("victim");
+            let source = root.join("source");
+            let mut reader = fs::File::open(&victim)?;
+            reader.read_exact(&mut bytes)?;
+            reader.rewind()?;
+            fs::write(&source, b"reused")?;
+            fs::rename(&source, &victim)?;
+            reader.read_exact(&mut bytes)?;
+            assert_eq!(&bytes, b"original");
+            drop(reader);
+            assert_eq!(fs::read(victim)?, b"reused");
+            protect_mapped(root, "mapped")?;
+            protect_mapped(root, "linked")?;
             Ok(())
         })?;
         runtime.block_on(async {
             let volume = Volume::open_image(image).await?;
             let root = volume.root();
-            for name in [b"read-open".as_slice(), b"mapped", b"linked"] {
+            for name in [b"read-open".as_slice(), b"victim"] {
                 let file = volume.lookup(root, name).await?;
                 assert_eq!(&volume.read_bytes(file, 0, 4096).await?[..], b"reused");
             }
-            let survivor = volume.lookup(root, b"survivor").await?;
-            let bytes = volume.read_bytes(survivor, 0, 4096).await?;
-            assert_eq!(&bytes[11..23], b"before-after");
+            for name in [b"mapped".as_slice(), b"linked", b"survivor"] {
+                let file = volume.lookup(root, name).await?;
+                let bytes = volume.read_bytes(file, 0, 4096).await?;
+                assert_eq!(&bytes[11..23], b"before-after");
+            }
             Result::Ok(())
         })
     })
@@ -409,9 +424,9 @@ fn check_mapped_unlink(deleter: &fs::File) {
     );
 }
 
-fn replace_mapped(root: &Path, name: &str) -> Result<()> {
+fn protect_mapped(root: &Path, name: &str) -> Result<()> {
     let path = root.join(name);
-    let source = root.join("incoming");
+    let source = root.join(format!("incoming-{name}"));
     fs::write(&source, b"reused")?;
     let mut reader = fs::File::open(&path)?;
     reader.read_exact(&mut [0; 4096])?;
@@ -423,17 +438,17 @@ fn replace_mapped(root: &Path, name: &str) -> Result<()> {
     check_mapped_unlink(&deleter);
     drop(deleter);
     assert!(path.try_exists()?);
-    // The open reader requires POSIX replacement. Last Cleanup must flush
-    // the old section, and a later page must not reach the replacement.
-    fs::rename(&source, &path)?;
-    assert_eq!(fs::read(&path)?, b"reused");
-    drop(reader);
+    // The mapping outlives its writer. A rejected replacement must leave
+    // both names intact and the old section able to write back.
+    assert!(fs::rename(&source, &path).is_err());
+    assert_eq!(fs::read(&source)?, b"reused");
     assert_eq!(&page.read::<6>(11), b"before");
     page.write(17, b"-after");
     page.flush()?;
     assert_eq!(&page.read::<12>(11), b"before-after");
     drop(page);
-    assert_eq!(fs::read(path)?, b"reused");
+    drop(reader);
+    assert_eq!(&fs::read(path)?[11..23], b"before-after");
     Ok(())
 }
 

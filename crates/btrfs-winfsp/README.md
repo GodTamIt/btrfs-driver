@@ -274,13 +274,13 @@ belongs to the file object that requested it; cancelling on another handle
 doesn't disarm it. Existing handles keep the previous inode until `Close`,
 even after the name is reused.
 
-With Windows writeback, POSIX rename can replace a file with dirty mappings.
-POSIX unlink works with open readers, but can report access denied or a
-sharing violation if a handle on that name has had `FILE_WRITE_DATA`
-since the last file object closed. Even a direct writer can leave a dirty mapping on a reader's file
-object. WinFsp 2.1 purges delete-pending files without first flushing those
-pages. Close the handles and mappings and reopen for deletion, or use
-`--buffered` or `--sync` for POSIX unlink with open writers.
+With Windows writeback you can unlink or replace a file with open readers.
+If a handle on the victim name has had `FILE_WRITE_DATA` since the last
+file object closed, either operation can report access denied or a sharing
+violation. Even a direct writer can leave a dirty mapping on a reader's file
+object. WinFsp 2.1 can purge deleted pages without flushing them, and a
+displaced mapping can delay shutdown indefinitely. Close the handles and
+mappings first, or use `--buffered` or `--sync` for open writers.
 
 Windows still enforces sharing rules. Cleanup can't return errors, so the
 adapter logs failures and reports them on subsequent flushes and unmount.
@@ -584,10 +584,9 @@ also needs permission to create Windows symbolic links.
   EOF, hard-link and direct I/O fallbacks, append protection, safe save, flush
   and read-only reopen. Paging and noncached write counters distinguish the
   default, explicit modes and `--ignore-case` fallback.
-- `writeback_posix_names_and_mappings` unlinks a read-open file, checks
-  that POSIX unlink rejects dirty mappings, and replaces a mapped file while
-  the old view stays writable. A surviving hard link verifies the late page
-  after unmount.
+- `writeback_posix_names_and_mappings` unlinks and replaces read-open
+  files, then verifies both operations reject dirty mappings. A surviving
+  hard link verifies the final page after unmount.
 - `write_and_reopen` checks live alias metadata with `--buffered`.
 - `copy_and_safe_save` copies from NTFS with `CopyFileW` and
   `robocopy /COPY:DAT`, flushes a temporary file and replaces a closed
