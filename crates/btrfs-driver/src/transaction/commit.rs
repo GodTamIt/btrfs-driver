@@ -294,7 +294,7 @@ impl Catalog {
         }
         let mut ranges = Vec::new();
         if !patch && !carry {
-            self.names.encode(&mut self.files);
+            self.names.encode(&mut self.files)?;
         }
         for (number, data) in edits {
             if patch {
@@ -328,7 +328,7 @@ impl Catalog {
             // A root leaf has no reusable children and fits one node before
             // the edit. Keep the in-memory inode map free of name records.
             let mut records = self.files.clone();
-            self.names.encode(&mut records);
+            self.names.encode(&mut records)?;
             TreeImage::pack(records, node)?
         } else {
             TreeImage::changed(
@@ -367,7 +367,7 @@ impl Catalog {
         for (owner, mut branch) in std::mem::take(&mut self.subvolumes.others) {
             fs_blocks += branch.blocks.len();
             if branch.blocks.is_empty() {
-                branch.names.encode(&mut branch.files);
+                branch.names.encode(&mut branch.files)?;
                 if !self.no_holes {
                     super::holes::complete(&mut branch.files, store.sector, generation)?;
                 }

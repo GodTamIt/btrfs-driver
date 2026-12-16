@@ -115,13 +115,13 @@ impl Names {
             removed: BTreeSet::new(),
             orphans: BTreeSet::new(),
         };
-        let mut original = Records::new();
+        let mut original = BTreeMap::new();
         for (key, bytes) in files.extract_if((ORPHAN_OBJECTID, 0, 0).., |_, _| true) {
             if key.0 != ORPHAN_OBJECTID || key.1 != KeyType::OrphanItem as u8 || !bytes.is_empty() {
                 return Err(WriteError::Unsupported);
             }
             names.orphans.insert(key.2);
-            original.insert(key, bytes);
+            original.insert(key, (bytes, 0usize));
         }
         let mut metadata = BTreeMap::new();
         let mut extended = BTreeSet::new();
@@ -220,7 +220,7 @@ impl Names {
             if kind != KeyType::DirIndex as u8 {
                 names.buckets.insert(k, bytes.len());
             }
-            original.insert(k, bytes);
+            original.insert(k, (bytes, 0usize));
         }
         for (number, meta) in metadata {
             if counts.get(&number) != Some(&meta.nlink) {
@@ -251,31 +251,59 @@ impl Names {
         if visited != names.directories.len() {
             return Err(Error::Corrupt.into());
         }
-        let mut canonical = Records::new();
-        names.encode(&mut canonical);
-        if canonical != original {
+        // Consume the original packed buckets in index order. A second
+        // complete directory index would duplicate every name and reference.
+        names.emit(|key, header, name| {
+            let (bytes, used) = original.get_mut(&key).ok_or(Error::Corrupt)?;
+            let remaining = bytes[*used..]
+                .strip_prefix(header)
+                .and_then(|tail| tail.strip_prefix(name))
+                .ok_or(Error::Corrupt)?;
+            if remaining.is_empty() {
+                original.remove(&key);
+            } else {
+                *used = bytes.len() - remaining.len();
+            }
+            Ok(())
+        })?;
+        if !original.is_empty() {
             return Err(Error::Corrupt.into());
         }
         Ok(names)
     }
 
-    /// Emit all three views from the same edges, appending packed siblings
-    /// in index order for both colliding names and multiple hard links.
-    pub(super) fn encode(&self, files: &mut Records) {
+    /// Pack the name indexes alongside the staged inode and extent records.
+    pub(super) fn encode(&self, files: &mut Records) -> Result<()> {
+        self.emit(|key, header, name| {
+            let bytes = files.entry(key).or_default();
+            bytes
+                .try_reserve(header.len() + name.len())
+                .map_err(|_| WriteError::NoSpace)?;
+            bytes.extend_from_slice(header);
+            bytes.extend_from_slice(name);
+            Ok(())
+        })
+    }
+
+    /// Visit all three views of each edge in the same order during validation
+    /// and publication, including hash collisions and repeated hard links.
+    fn emit(&self, mut visit: impl FnMut(Order, &[u8], &[u8]) -> Result<()>) -> Result<()> {
         for &number in &self.orphans {
-            files.insert(
+            visit(
                 (ORPHAN_OBJECTID, KeyType::OrphanItem as u8, number),
-                Vec::new(),
-            );
+                &[],
+                &[],
+            )?;
         }
         let root = InodeRef {
             index: 0.into(),
             name_len: 2.into(),
         };
-        files.insert(
+        visit(
             (ROOT, KeyType::InodeRef as u8, ROOT),
-            [root.as_bytes(), b".."].concat(),
-        );
+            root.as_bytes(),
+            b"..",
+        )?;
         for (&parent, directory) in &self.directories {
             let mut sorted: Vec<_> = directory.entries.iter().collect();
             sorted.sort_unstable_by_key(|(_, entry)| entry.index);
@@ -298,34 +326,37 @@ impl Names {
                         Kind::Special(crate::Special::Socket) => 6,
                     },
                 };
-                let bytes = [entry.as_bytes(), name].concat();
-                files
-                    .entry((parent, KeyType::DirItem as u8, name_hash(name)))
-                    .or_default()
-                    .extend_from_slice(&bytes);
-                files.insert((parent, KeyType::DirIndex as u8, link.index), bytes);
+                visit(
+                    (parent, KeyType::DirItem as u8, name_hash(name)),
+                    entry.as_bytes(),
+                    name,
+                )?;
+                visit(
+                    (parent, KeyType::DirIndex as u8, link.index),
+                    entry.as_bytes(),
+                    name,
+                )?;
                 if link.root_offset.is_some() {
                     continue;
                 }
                 let (bucket, _) = Self::reference(parent, link.number, name, link.extended);
-                let refs = files.entry(bucket).or_default();
                 if link.extended {
                     let reference = InodeExtRef {
                         parent_objectid: parent.into(),
                         index: link.index.into(),
                         name_len: entry.name_len,
                     };
-                    refs.extend_from_slice(reference.as_bytes());
+                    visit(bucket, reference.as_bytes(), name)?;
                 } else {
                     let reference = InodeRef {
                         index: link.index.into(),
                         name_len: entry.name_len,
                     };
-                    refs.extend_from_slice(reference.as_bytes());
+                    visit(bucket, reference.as_bytes(), name)?;
                 }
-                refs.extend_from_slice(name);
             }
         }
+        Ok(())
     }
 
     /// Enumerates verified ordinary links for mounts retaining inode handles.

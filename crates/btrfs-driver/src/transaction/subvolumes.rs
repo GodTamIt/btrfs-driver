@@ -286,7 +286,7 @@ impl Transaction {
         if !names.orphans.is_empty() {
             return Err(WriteError::Unsupported);
         }
-        names.encode(&mut files);
+        names.encode(&mut files)?;
         let mut changes = Allocation::default();
         for (&(inode, kind, offset), bytes) in &files {
             if kind != KeyType::ExtentData as u8 {
