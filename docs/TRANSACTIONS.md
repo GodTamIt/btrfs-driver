@@ -27,8 +27,8 @@ and remove files and directories, with different host constraints.
 - [WinFsp](../crates/btrfs-winfsp/README.md): `--write` accepts a complete
   set of exclusive images or one lockable local volume covering one partition.
   Select a writable subvolume by ID or use the default. Whole-disk writes, spanned
-  volumes and forced dismounts are not supported. Access and last-write
-  times can be changed together. Writable EAs map to `user.*` names. A
+  volumes and forced dismounts are not supported. Access, last-write,
+  creation and change times can be updated together. Writable EAs map to `user.*` names. A
   pending deletion can be cancelled; final cleanup removes the name.
   Explicit security descriptors and reparse point changes are unsupported.
 - [FSKit](../crates/btrfs-fskit/README.md#writable-mounts): `-W` requires one
@@ -49,14 +49,16 @@ mappings. The privileged Rust editor does not enforce the caller's credentials.
 implements [`WriteDevice`](../crates/btrfs-driver/src/device/exclusive.rs)
 and enters through `Mount::open_device` or `Mount::open_devices`. Device transfer granularity must be a
 power of two no greater than 4 KiB. By default a mounted write returns after publication,
-flush and verification of the reopened generation. Append and constrained
+flush and verification of the new generation. Eligible data-only commits
+[continue in memory](ARCHITECTURE.md#offline-transactions); other commits
+reassemble the volume. Append and constrained
 writes evaluate EOF under the same lock as the mutation. Each request is a
 separate transaction; a series of writes from an application is not atomic.
 An uncertain publication, cancellation during commit or failed reopen
 fences the mount. Unmount and inspect a copy before proceeding.
 
-`Mount::write_buffered`, `Mount::write_buffered_owned` and FUSE or WinFsp
-`--write --buffered` opt into deferred publication. Appends, constrained
+`Mount::write_buffered`, `Mount::write_buffered_owned`, FUSE or WinFsp
+`--write --buffered` and FSKit `-W -B` opt into deferred publication. Appends, constrained
 writes, reads, seeks and metadata queries see the staged data and size,
 including through hard links. Data timestamps are finalized on commit.
 `Mount::sync`, explicit `Mount::pin` and ordinary changes publish earlier

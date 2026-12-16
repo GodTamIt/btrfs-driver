@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// Bound the complete verified walk as well as the planned replacement.
-const MAX_BLOCKS: usize = 1024;
+pub(super) const MAX_BLOCKS: usize = 1024;
 
 /// Limit index memory separately from packed bytes on large-node volumes.
 pub(super) const MAX_ITEMS: usize = 1 << 18;
@@ -34,7 +34,7 @@ pub(super) struct Catalog {
     pub(super) primary: Vec<u8>,
     /// Validated new label, or `None` to preserve the exact original bytes.
     pub(super) label: Option<String>,
-    generation: u64,
+    pub(super) generation: u64,
     pub(super) roots: Records,
     pub(super) physical: super::growth::Index,
     pub(super) metadata_format: super::metadata::MetadataFormat,

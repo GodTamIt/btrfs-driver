@@ -550,11 +550,15 @@ impl Object {
     }
 }
 
+type Handles = Arc<RwLock<HashMap<InodeId, Arc<Object>>>>;
+
 /// Mount-local handles. Only identities and directory parents survive eviction
 /// of a tree block. The handle lock is never held across an I/O operation.
 pub(crate) struct Namespace {
     roots: Tree,
-    handles: RwLock<HashMap<InodeId, Arc<Object>>>,
+    handles: Handles,
+    /// The last fully registered namespace, not a chain of earlier generations.
+    inherited: Option<Handles>,
     /// Reuse the ancestry proof, never the referring name or index checks.
     nested: RwLock<HashMap<u64, Arc<Root>>>,
     /// ID of the selected filesystem tree.
@@ -609,21 +613,64 @@ impl Namespace {
         let handles = HashMap::from([(Self::ROOT, Arc::new(object))]);
         Ok(Self {
             roots,
-            handles: RwLock::new(handles),
+            handles: Arc::new(RwLock::new(handles)),
+            inherited: None,
             nested: RwLock::default(),
             selected,
             uuid,
         })
     }
 
+    /// Data-only commits preserve every identity and parent. Only use this
+    /// for a single registered root with no orphan or nested-root transitions.
+    pub(crate) fn inherit_handles(&mut self, previous: &Self) -> Result<()> {
+        if self.uuid != previous.uuid || self.selected != previous.selected {
+            return Err(Error::Corrupt);
+        }
+        self.inherited = Some(
+            previous
+                .inherited
+                .as_ref()
+                .unwrap_or(&previous.handles)
+                .clone(),
+        );
+        Ok(())
+    }
+
     /// Resolves a host-visible identifier without accessing the device.
     pub(crate) fn object(&self, id: InodeId) -> Result<Arc<Object>> {
-        self.handles
+        let local = self.handles.read().map_err(|_| Error::Io)?;
+        if let Some(object) = local.get(&id) {
+            return Ok(object.clone());
+        }
+        let inherited = self.inherited.as_ref().ok_or(Error::NotFound)?;
+        let root = local.get(&Self::ROOT).ok_or(Error::Corrupt)?.root.clone();
+        drop(local);
+        let prior = inherited
             .read()
             .map_err(|_| Error::Io)?
             .get(&id)
             .cloned()
-            .ok_or(Error::NotFound)
+            .ok_or(Error::NotFound)?;
+        if prior.root.id != root.id || prior.orphan || prior.stub {
+            return Err(Error::Corrupt);
+        }
+        // Never carry an old tree pointer or extent validation across the edit.
+        let mut local = self.handles.write().map_err(|_| Error::Io)?;
+        Ok(local
+            .entry(id)
+            .or_insert_with(|| {
+                Arc::new(Object {
+                    root,
+                    number: prior.number,
+                    parent: prior.parent,
+                    kind: prior.kind,
+                    orphan: false,
+                    stub: false,
+                    verified_extents: AtomicBool::new(false),
+                })
+            })
+            .clone())
     }
 
     /// Registers the verified ordinary links in a reachable tree. Host handles
@@ -775,6 +822,10 @@ impl Namespace {
             }
             Ok(id)
         };
+        if self.inherited.is_some() {
+            let object = self.object(id)?;
+            return check(&object);
+        }
         if let Some(previous) = self.handles.read().map_err(|_| Error::Io)?.get(&id) {
             return check(previous);
         }

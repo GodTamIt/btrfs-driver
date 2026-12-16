@@ -66,7 +66,7 @@ impl btrfs_driver::WriteDevice for Device {
 }
 
 #[tokio::test]
-async fn mounted_publications_only_reread_the_superblocks_and_bootstrap_map() {
+async fn data_only_publications_handoff_the_verified_layout_without_device_reads() {
     use btrfs_driver::{Mount, WritePosition};
     let dir = tempdir().unwrap();
     let path = format(dir.path(), 800, "");
@@ -83,8 +83,7 @@ async fn mounted_publications_only_reread_the_superblocks_and_bootstrap_map() {
             .await
             .unwrap();
         let reads = trace.calls.swap(0, Relaxed);
-        // Two superblocks and one SINGLE bootstrap chunk leaf.
-        assert_eq!(reads, 3, "{reads} reads after {initial} at open");
+        assert_eq!(reads, 0, "{reads} reads after {initial} at open");
         assert_eq!(&mount.read_bytes(id, 0, 8).await.unwrap()[..], &[value; 8]);
         let other = mount.lookup(mount.root(), b"799").await.unwrap();
         assert_eq!(

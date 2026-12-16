@@ -2,7 +2,10 @@ mod parity;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 use btrfs_diskformat::{
@@ -241,7 +244,7 @@ pub(crate) enum ReadMode {
 pub(crate) struct Storage {
     /// All members are present, including those without allocated stripes.
     pub(crate) members: Members,
-    chunks: ChunkMap,
+    chunks: Arc<ChunkMap>,
     /// Metadata admission policy, fixed for the lifetime of this generation.
     pub(crate) mode: ReadMode,
     next_mirror: AtomicUsize,
@@ -254,7 +257,7 @@ impl Storage {
         let chunks = ChunkMap::system(sb, &members)?;
         Ok(Self {
             members,
-            chunks,
+            chunks: Arc::new(chunks),
             mode,
             next_mirror: AtomicUsize::new(0),
             recovered: AtomicU64::new(0),
@@ -286,7 +289,7 @@ impl Storage {
             return Err(Error::Unsupported);
         }
         chunks.physical.clear();
-        self.chunks = chunks;
+        self.chunks = Arc::new(chunks);
         Ok(())
     }
 
@@ -305,6 +308,18 @@ impl Storage {
                 .ranges
                 .iter()
                 .all(|(addr, mapping)| self.chunks.ranges.get(addr) == Some(mapping))
+    }
+
+    /// A data-only commit cannot change the member set, counters or chunk map.
+    /// Start new recovery counters without rebuilding the physical indexes.
+    pub(crate) fn successor(&self) -> Self {
+        Self {
+            members: self.members.clone(),
+            chunks: self.chunks.clone(),
+            mode: self.mode,
+            next_mirror: AtomicUsize::new(0),
+            recovered: AtomicU64::new(0),
+        }
     }
 
     /// Physical byte ranges reserved exclusively for file data on a unary

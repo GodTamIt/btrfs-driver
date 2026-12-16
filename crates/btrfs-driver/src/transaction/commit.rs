@@ -29,6 +29,7 @@ pub(super) struct Plan {
     blocks: Vec<(Physical, Bytes)>,
     stripes: StripeWrites,
     pub(super) written: crate::tree::Written,
+    pub(super) next: Option<Box<Catalog>>,
     superblocks: Vec<(Physical, Vec<u8>)>,
 }
 
@@ -96,6 +97,7 @@ impl Plan {
 struct Layout {
     reservations: BTreeMap<u64, Vec<Logical>>,
     used: u64,
+    next: Option<Allocation>,
 }
 
 impl Layout {
@@ -110,6 +112,7 @@ impl Layout {
         generation: u64,
         trees: &mut BTreeMap<u64, Vec<Leaf>>,
         original: &BTreeMap<u64, Vec<OriginalLeaf>>,
+        carry: bool,
     ) -> Result<Option<Self>> {
         let node = store.node_size as usize;
         let mut seen = std::collections::BTreeSet::new();
@@ -202,13 +205,26 @@ impl Layout {
                     format.encode(allocation.extents, node)?,
                 )?,
             );
+            // Only the fixed point may lend its newly freed space to the next
+            // generation. Never extend the pool used for these reservations.
+            let next = if carry {
+                let mut pool = Allocation::default();
+                pool.initialize(&store.storage, &free)?;
+                Some(pool)
+            } else {
+                None
+            };
             if let Some(leaves) = trees.get_mut(&FREE_SPACE_TREE_OBJECTID) {
                 let space = super::space::encode(free, store.sector, None)?;
                 *leaves = pack(FREE_SPACE_TREE_OBJECTID, space)?;
             }
             if shape(trees) == shape_before {
                 format.finish(trees, &reservations, node)?;
-                return Ok(Some(Self { reservations, used }));
+                return Ok(Some(Self {
+                    reservations,
+                    used,
+                    next,
+                }));
             }
         }
         // A retained leaf can describe its own retirement. If that choice
@@ -222,7 +238,15 @@ impl Layout {
                     leaves.clear();
                 }
             }
-            return Self::solve(base, format, store, generation, trees, &BTreeMap::new());
+            return Self::solve(
+                base,
+                format,
+                store,
+                generation,
+                trees,
+                &BTreeMap::new(),
+                carry,
+            );
         }
         Err(WriteError::NoSpace)
     }
@@ -236,7 +260,8 @@ impl Catalog {
         edits: BTreeMap<u64, super::files::Edit>,
         written: crate::tree::Written,
     ) -> Result<Plan> {
-        let generation = self.generation() + 1;
+        let generation = next_generation(self.generation())?;
+        let carry = written.enabled() && !edits.is_empty() && self.can_continue();
         let mut plan = Plan {
             generation,
             written,
@@ -268,7 +293,7 @@ impl Catalog {
             self.files.retain(|key, _| !removed.contains(&key.0));
         }
         let mut ranges = Vec::new();
-        if !patch {
+        if !patch && !carry {
             self.names.encode(&mut self.files);
         }
         for (number, data) in edits {
@@ -295,11 +320,22 @@ impl Catalog {
         let node = sb.nodesize.get() as usize;
         // A checksum run must leave room to split the item at both ends.
         let max_sum = node - size_of::<Header>() - 4 * size_of::<Item>();
+        let saved_sums = carry.then(|| self.checksums.clone());
         let sums = self.checksums.records(max_sum);
         let files = if patch {
             TreeImage::patch(&self.original[&selected], &self.files, &ranges, node)?
+        } else if carry {
+            // A root leaf has no reusable children and fits one node before
+            // the edit. Keep the in-memory inode map free of name records.
+            let mut records = self.files.clone();
+            self.names.encode(&mut records);
+            TreeImage::pack(records, node)?
         } else {
-            TreeImage::changed(self.files, node, &self.original[&selected])?
+            TreeImage::changed(
+                std::mem::take(&mut self.files),
+                node,
+                &self.original[&selected],
+            )?
         };
         let mut trees = BTreeMap::from([
             (selected, files),
@@ -319,16 +355,16 @@ impl Catalog {
             trees.insert(FREE_SPACE_TREE_OBJECTID, Vec::new());
         }
         if self.subvolumes.uuid_dirty {
-            for key in self.subvolumes.uuid_blocks {
+            for key in std::mem::take(&mut self.subvolumes.uuid_blocks) {
                 self.allocation.extents.remove(&key).ok_or(Error::Corrupt)?;
             }
             trees.insert(
                 UUID_TREE_OBJECTID,
-                TreeImage::pack(self.subvolumes.uuids, node)?,
+                TreeImage::pack(std::mem::take(&mut self.subvolumes.uuids), node)?,
             );
         }
         let mut fs_blocks = 0;
-        for (owner, mut branch) in self.subvolumes.others {
+        for (owner, mut branch) in std::mem::take(&mut self.subvolumes.others) {
             fs_blocks += branch.blocks.len();
             if branch.blocks.is_empty() {
                 branch.names.encode(&mut branch.files);
@@ -339,7 +375,7 @@ impl Catalog {
             }
         }
         let simple_since = self.quotas.as_ref().and_then(|q| q.simple_since());
-        if let Some(quotas) = self.quotas {
+        if let Some(quotas) = self.quotas.take() {
             let records = quotas.finish(
                 &self.subvolumes.keys,
                 &mut self.allocation,
@@ -386,6 +422,7 @@ impl Catalog {
                 generation,
                 &mut trees,
                 &self.original,
+                carry,
             )?
         };
         if layout.is_none() && self.physical.expanded.is_none() {
@@ -397,19 +434,23 @@ impl Catalog {
             )?;
         }
         let store = self.physical.expanded.as_deref().unwrap_or(store);
-        let Layout { reservations, used } = if let Some(layout) = layout {
+        let Layout {
+            reservations,
+            used,
+            next,
+        } = if let Some(layout) = layout {
             layout
         } else {
-            for key in self.physical.blocks {
+            for key in std::mem::take(&mut self.physical.blocks) {
                 self.allocation.extents.remove(&key).ok_or(Error::Corrupt)?;
             }
             trees.insert(
                 CHUNK_TREE_OBJECTID,
-                TreeImage::pack(self.physical.chunks, node)?,
+                TreeImage::pack(std::mem::take(&mut self.physical.chunks), node)?,
             );
             trees.insert(
                 DEV_TREE_OBJECTID,
-                TreeImage::pack(self.physical.devices, node)?,
+                TreeImage::pack(std::mem::take(&mut self.physical.devices), node)?,
             );
             prepare_roots(&mut trees)?;
             Layout::solve(
@@ -419,10 +460,11 @@ impl Catalog {
                 generation,
                 &mut trees,
                 &self.original,
+                false,
             )?
             .ok_or(WriteError::NoSpace)?
         };
-        let parity_space = self.allocation.parity_space;
+        let parity_space = &self.allocation.parity_space;
         for (owner, blocks) in &reservations {
             if super::subvolumes::filesystem(*owner) {
                 fs_blocks += blocks.len();
@@ -484,11 +526,7 @@ impl Catalog {
         for (addr, bytes) in root.blocks {
             plan.add(store, addr, AllocationType::METADATA, bytes)?;
         }
-        std::mem::take(&mut plan.stripes).finish(
-            &store.storage,
-            &parity_space,
-            &mut plan.blocks,
-        )?;
+        std::mem::take(&mut plan.stripes).finish(&store.storage, parity_space, &mut plan.blocks)?;
         advance(
             &mut self.primary,
             root.root,
@@ -513,6 +551,14 @@ impl Catalog {
         }
         plan.superblocks
             .sort_unstable_by_key(|(at, _)| (at.offset, at.device));
+        if let Some(mut pool) = next {
+            self.checksums = saved_sums.ok_or(Error::Corrupt)?;
+            pool.extents = self.allocation.extents;
+            self.allocation = pool;
+            self.primary = plan.superblocks.first().ok_or(Error::Corrupt)?.1.clone();
+            self.generation = generation;
+            plan.next = Some(Box::new(self));
+        }
         Ok(plan)
     }
 }
@@ -524,6 +570,14 @@ fn encoded_label(label: &str) -> Result<[u8; LABEL_SIZE]> {
     let mut field = [0; LABEL_SIZE];
     field[..label.len()].copy_from_slice(label.as_bytes());
     Ok(field)
+}
+
+/// Never publish a generation which cannot be admitted by the next editor.
+fn next_generation(current: u64) -> Result<u64> {
+    current
+        .checked_add(1)
+        .filter(|&next| next != u64::MAX)
+        .ok_or(WriteError::Unsupported)
 }
 
 /// The only superblock fields an ordinary transaction changes, apart from
@@ -542,9 +596,10 @@ fn advance(
         primary.label = encoded_label(label)?;
     }
     use btrfs_diskformat::IncompatFlags;
+    let generation = next_generation(primary.generation.get())?;
     let mut flags = IncompatFlags::from_bits_retain(primary.incompat_flags.get());
     if !flags.contains(IncompatFlags::SIMPLE_QUOTA)
-        && simple_since.is_some_and(|since| since != primary.generation.get() + 1)
+        && simple_since.is_some_and(|since| since != generation)
     {
         return Err(Error::Corrupt.into());
     }
@@ -554,11 +609,11 @@ fn advance(
     }
     primary.incompat_flags = flags.bits().into();
     if primary.uuid_tree_generation == primary.generation {
-        primary.uuid_tree_generation = (primary.generation.get() + 1).into();
+        primary.uuid_tree_generation = generation.into();
     }
     primary.root = root.0.into();
     primary.root_level = level;
-    primary.generation = (primary.generation.get() + 1).into();
+    primary.generation = generation.into();
     primary.bytes_used = used.into();
     let index = primary
         .super_roots

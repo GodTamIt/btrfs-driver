@@ -7,6 +7,7 @@ mod commit;
 mod directory;
 mod files;
 mod growth;
+mod handoff;
 mod holes;
 mod metadata;
 mod names;
@@ -109,7 +110,7 @@ impl std::error::Error for WriteError {
 pub(crate) struct Published {
     pub(crate) generation: u64,
     pub(crate) stats: Option<PublicationStats>,
-    pub(crate) written: crate::tree::Written,
+    pub(crate) handoff: handoff::Handoff,
 }
 
 type Result<T> = std::result::Result<T, WriteError>;
@@ -296,9 +297,8 @@ impl Transaction {
         }
         let (sb, primary) = common.ok_or(Error::NotFound)?;
         let members = Members::from_items(&sb, records)?;
-        let mut base = options
-            .assemble(members, sb, ReadMode::RequireAgreement, previous)
-            .await?;
+        let mut base =
+            Box::pin(options.assemble(members, sb, ReadMode::RequireAgreement, previous)).await?;
         let catalog = Catalog::load(primary, &sb, &base.data.store, base.subvolume_id()).await?;
         catalog.register(&base).await?;
         base.data.store.finish_handoff();
@@ -980,7 +980,7 @@ impl Transaction {
             return Ok(Published {
                 generation: self.catalog.generation(),
                 stats: None,
-                written: Default::default(),
+                handoff: Default::default(),
             });
         }
         let worker = self.devices.values().next().ok_or(Error::NotFound)?;
@@ -1000,30 +1000,32 @@ impl Transaction {
                 Ok::<_, WriteError>((plan, timing.map(|(bytes, start)| (bytes, start.elapsed()))))
             })
             .await??;
+        let mut plan = plan;
+        let next = plan
+            .next
+            .take()
+            .map(|catalog| (catalog, self.devices.clone()));
         ExclusiveDevice::publish(self.devices, move |target| {
-            let Some((staged_bytes, planning)) = timing else {
-                let generation = plan.publish(target)?;
-                return Ok(Published {
-                    generation,
-                    stats: None,
-                    written: plan.written,
-                });
-            };
-            let mut stats = PublicationStats {
+            let mut stats = timing.map(|(staged_bytes, planning)| PublicationStats {
                 staged_bytes,
                 planning,
                 ..Default::default()
+            });
+            let generation = if let Some(stats) = &mut stats {
+                let start = Instant::now();
+                stats.generation = plan.publish(&mut timing::Timed { target, stats })?;
+                stats.publication = start.elapsed();
+                stats.generation
+            } else {
+                plan.publish(target)?
             };
-            let start = Instant::now();
-            stats.generation = plan.publish(&mut timing::Timed {
-                target,
-                stats: &mut stats,
-            })?;
-            stats.publication = start.elapsed();
             Ok(Published {
-                generation: stats.generation,
-                stats: Some(stats),
-                written: plan.written,
+                generation,
+                stats,
+                handoff: handoff::Handoff {
+                    written: plan.written,
+                    next,
+                },
             })
         })
         .await

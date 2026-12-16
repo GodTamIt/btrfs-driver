@@ -24,6 +24,11 @@ pub(super) struct MetadataFormat {
 }
 
 impl MetadataFormat {
+    /// Only legacy extent records need their original advisory keys refreshed.
+    pub(super) fn all_skinny(&self) -> bool {
+        self.skinny && self.original.is_empty()
+    }
+
     /// The verified tree walk, not the extent key, decides which allocations
     /// are metadata. The normal index comparison checks the remaining bytes.
     pub(super) fn normalize(

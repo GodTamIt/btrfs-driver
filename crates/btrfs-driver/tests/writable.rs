@@ -74,6 +74,69 @@ async fn concurrent_appends_use_the_committed_eof_and_keep_existing_handles() {
 }
 
 #[tokio::test]
+async fn data_handoffs_reuse_only_retired_space_and_survive_a_namespace_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let mount = Mount::open_path(&path).await.unwrap();
+    let root = mount.root();
+    let log = mount.lookup(root, b"log").await.unwrap();
+    let other = mount
+        .create_file(root, b"spare", 0, 0, 0o600)
+        .await
+        .unwrap();
+    let mut expected = vec![7; 512 << 10];
+    mount
+        .write(log, WritePosition::Offset(0), &expected)
+        .await
+        .unwrap();
+    mount
+        .clone_file(log, other, expected.len() as u64)
+        .await
+        .unwrap();
+    // Exercise more COW bytes than the original data group can hold. The
+    // clone pins the old extents, but each superseded private run is reusable.
+    let free = mount.available_data_bytes();
+    for byte in 1..=24 {
+        expected.fill(byte);
+        mount
+            .write(log, WritePosition::Offset(0), &expected)
+            .await
+            .unwrap();
+        assert_eq!(mount.available_data_bytes(), free - expected.len() as u64);
+    }
+    mount.punch_hole(log, 4096, 8192).await.unwrap();
+    expected[4096..12288].fill(0);
+    mount.preallocate(log, 4096, 8192, true).await.unwrap();
+    mount
+        .write(log, WritePosition::Offset(8192), b"written")
+        .await
+        .unwrap();
+    expected[8192..8199].copy_from_slice(b"written");
+    assert_eq!(
+        mount.read_bytes(other, 0, expected.len()).await.unwrap()[..],
+        vec![7; expected.len()]
+    );
+    mount
+        .rename(root, b"other", root, b"renamed", false)
+        .await
+        .unwrap();
+    assert_eq!(mount.lookup(root, b"renamed").await.unwrap(), log);
+    assert_eq!(
+        mount.read_bytes(log, 0, expected.len()).await.unwrap()[..],
+        expected
+    );
+    drop(mount);
+    let report = Volume::scrub_image(&path).await.unwrap();
+    assert!(report.is_clean());
+    let output = Command::new("btrfs")
+        .args(["check", "--readonly", "--check-data-csum"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[tokio::test]
 async fn protection_distinguishes_explicit_appends_from_offsets_and_directory_replacements() {
     use btrfs_driver::{FileFlags, Transaction};
     let dir = tempfile::tempdir().unwrap();
@@ -632,6 +695,38 @@ async fn buffered_flush_failure_never_exposes_old_bytes_as_an_acknowledged_write
     let volume = Volume::open_image(path).await.unwrap();
     let file = volume.lookup(volume.root(), b"log").await.unwrap();
     assert_eq!(&volume.read_bytes(file, 0, 6).await.unwrap()[..], b"old");
+}
+
+#[tokio::test]
+async fn cancellation_while_draining_old_readers_fences_a_durable_successor() {
+    use futures_lite::future::poll_once;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let mount = Arc::new(Mount::open_path(&path).await.unwrap());
+    let file = mount.lookup(mount.root(), b"log").await.unwrap();
+    let old = mount.pin().await.unwrap();
+    let writer = mount.clone();
+    let job =
+        tokio::spawn(async move { writer.write(file, WritePosition::Offset(0), b"new").await });
+    // The writer takes the exclusive generation lock only after every barrier.
+    // At that point new readers must queue behind it, but the old lease is live.
+    timeout(Duration::from_secs(5), async {
+        while poll_once(mount.pin()).await.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(&old.read_bytes(file, 0, 3).await.unwrap()[..], b"old");
+    job.abort();
+    assert!(job.await.unwrap_err().is_cancelled());
+    drop(old);
+    assert_eq!(mount.metadata(file).await, Err(Error::Io));
+    assert_eq!(mount.sync().await, Err(WriteError::Indeterminate));
+    drop(mount);
+    let current = Volume::open_image(&path).await.unwrap();
+    let alias = current.lookup(current.root(), b"other").await.unwrap();
+    assert_eq!(&current.read_bytes(alias, 0, 3).await.unwrap()[..], b"new");
 }
 
 #[tokio::test]

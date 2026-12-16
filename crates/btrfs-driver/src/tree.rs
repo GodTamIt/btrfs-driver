@@ -80,6 +80,11 @@ pub(crate) struct Written {
 }
 
 impl Written {
+    /// Whether the mount opted into retaining publication bytes.
+    pub(crate) fn enabled(&self) -> bool {
+        self.remaining != 0
+    }
+
     /// Retain the logical allocation, not each physical stripe or replica.
     pub(crate) fn remember(
         &mut self,
@@ -429,6 +434,46 @@ impl Store {
         }
         store.storage.install(chunks)?;
         Ok(store)
+    }
+
+    /// Advance only the roots of an unchanged physical layout. Growth must
+    /// bootstrap and verify a fresh mapping from the published device set.
+    pub(crate) fn successor(&self, sb: &SuperBlock, written: Written) -> Result<Self> {
+        let (uuid, _) = self.writable_identity()?;
+        if self.roots.0.generation.checked_add(1) != Some(sb.generation.get())
+            || crate::superblock::metadata_uuid(sb) != uuid
+            || self.sector != u64::from(sb.sectorsize.get())
+            || self.node_size != sb.nodesize.get()
+            || self.checksum.0 != { sb.csum_type }
+        {
+            return Err(Error::Corrupt);
+        }
+        let capacity = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.policy().max_capacity())
+            .ok_or(Error::Corrupt)?;
+        let node = self.node_size;
+        Ok(Self {
+            storage: self.storage.successor(),
+            codecs: self.codecs.clone(),
+            checksum: self.checksum,
+            sector: self.sector,
+            metadata_uuid: uuid,
+            roots: Tree::roots(sb),
+            node_size: node,
+            cache: Some(
+                Cache::builder()
+                    .max_capacity(capacity)
+                    .weigher(move |_, _| node)
+                    .build(),
+            ),
+            previous: self.cache.clone(),
+            written,
+            loads: crate::priority::Loads::new(),
+            proofs: OnceLock::new(),
+            writable_uuid: self.writable_uuid.clone(),
+        })
     }
 
     /// During mounted handoff only, promote blocks reached again by the new

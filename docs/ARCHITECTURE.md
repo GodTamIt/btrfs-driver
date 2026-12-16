@@ -83,8 +83,10 @@ replayed through a different backend.
 Windows retains a shared lock on each read-only image. When possible it
 reopens that same file for overlapped reads so workers do not share a
 synchronous cursor. Each request holds its buffer and completion event until
-completion. Raw devices and exclusive Windows writers keep synchronous
-handles. macOS uses native positional file operations. FSKit block callbacks
+completion. Read-only raw devices also attempt overlapped reads without
+buffering. Exclusive regular images use the same overlapped handle for the
+byte-range lock, concurrent reads and ordered publication. Writable raw
+volumes keep synchronous handles. macOS uses native positional file operations. FSKit block callbacks
 and caller-provided devices do not require a file descriptor.
 
 ## Opening a volume
@@ -124,8 +126,9 @@ address, generation, level, and first-key constraints.
 allocation class within a verified volume. A load verifies the checksum,
 header, key ordering and record boundaries. Every caller checks the owner,
 snapshot ancestry and parent-supplied key bounds, even on a cache hit. A
-deleted source needs a reference proof from the current extent tree. This
-lets snapshots share a parsed block without sharing their ownership proofs.
+deleted source needs a reference proof from the current extent tree. Successful deleted-source proofs are cached separately by physical identity,
+snapshot, parent edge and fork generation. This cache never crosses a commit.
+Snapshots can share a parsed block without sharing their ownership proofs.
 Concurrent requests for the same key share a load. A failed load publishes
 no value. Exact and predecessor lookups pin the leaf's packed bytes
 rather than cloning item payloads. Eviction does not invalidate a live slice. Cancelling the loader allows another waiter to retry.
@@ -371,10 +374,9 @@ them by the same on-disk device numbers used for reads. The planner maps
 superblock exclusions from every physical stripe back into logical space.
 One worker retains all leases through publication, even after cancellation.
 Every member flushes before the first superblock write. Each copy retains its
-own device item and receives a separate barrier. Reopening creates a new cache
-and namespace. During mounted handoff, the new walk can promote verified
-blocks from the pinned predecessor after rechecking the superblocks, chunk
-tree, member identities and old stripe mappings. Only blocks reached again
+own device item and receives a separate barrier. For a general mutation the
+mount rechecks the superblocks, chunk tree, member identities and old stripe
+mappings before promoting blocks from the pinned predecessor. Only blocks reached again
 survive the handoff. For new metadata, a successful plan transfers the exact
 logical bytes sent to every device, up to the configured cache target. The
 next generation checks their checksum, identity, structure and incoming edge
@@ -383,10 +385,21 @@ and barriers, not a device readback. The temporary references expire before
 another edit. Failed commits, independent opens, scrub and recovery never
 use pending blocks.
 
+A cached, data-only commit on a single top-level tree with skinny metadata,
+implicit holes, no quotas and no orphan transitions can continue in memory.
+The planner patches inode and extent key ranges against verified child leaves
+without regenerating name buckets. It transfers the edited indexes, the final
+free pool and the unchanged member bindings only after durable publication.
+The successor verifies tree paths against the new roots and rebinds existing
+handles lazily. No old extent validation, reader window or tree pointer is
+valid for a changed file. Chunk growth or a change to any of the other indexes
+uses full reassembly. Allocation planning and path verification still scale
+with metadata size; this is not a general incremental writer.
+
 The offline editor holds one staged directory graph. It checks both directory
 indexes, ordinary and extended inode references, parent reachability, link counts and sizes
 before admitting mutations. A move validates both parents, the destination and
-the source before changing an edge. The commit rebuilds every name index from
+the source before changing an edge. A namespace commit rebuilds every name index from
 the same graph. A retained regular file loses its last name without losing
 its data. The filesystem tree carries a zero-link inode and an empty orphan
 item keyed by its inode number until final release.
@@ -398,7 +411,7 @@ resources. The writable path maintains exactly one active transaction
 under an asynchronous writer lock. A reader pins one generation until its
 final await. Use `Mount::pin` for compound reads. Call `Volume` methods
 through the returned `ReadView` and drop it before calling the mount again.
-A writer serializes placement, data change, publication and reopen.
+A writer serializes placement, data change, publication and generation handoff.
 An ordinary commit lets readers use the old generation during the device
 flushes. An acknowledged [buffered write](TRANSACTIONS.md#mounted-writes)
 sets a pending flag under the writer lock. Reads, seeks and metadata queries
@@ -443,9 +456,9 @@ into volume operations and maps the result to the host’s completion convention
 FUSE and WinFsp run deferred requests on a Tokio runtime per mount. The FSKit
 C interface waits for completion on the calling thread. A dedicated worker
 owns queued read buffers. The publication worker lends its own write buffers
-directly to Swift. The workers serialize device callbacks, not namespace
-queries. Writable callbacks retain the device context until both workers
-finish.
+directly to Swift. Two read workers can overlap direct transfers. Writes and barriers take
+exclusive access to the resource. The device context stays alive through
+the last worker callback.
 
 ## Interface invariants
 

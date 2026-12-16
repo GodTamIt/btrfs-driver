@@ -14,6 +14,7 @@ pub(crate) struct DeviceId(pub(crate) u64);
 
 /// A complete set of devices at one committed generation. Neither a matching
 /// filesystem UUID nor a valid superblock alone is sufficient to join the set.
+#[derive(Clone)]
 pub(crate) struct Members(BTreeMap<DeviceId, (DevItem, Arc<dyn ReadDevice>)>);
 
 impl Members {
