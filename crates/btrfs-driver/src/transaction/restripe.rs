@@ -343,9 +343,25 @@ impl Catalog {
 impl OpenOptions {
     /// Relocates one block group onto fresh physical stripes. With a target
     /// profile, skips groups already converted. Otherwise preserves the profile.
-    /// The returned logical start and length are in bytes. `first` is the
+    /// The returned half-open logical range is in bytes. `first` is the
     /// inclusive lower bound for the start; pass the end to continue a balance.
-    /// Returns `None` when no matching group remains.
+    /// Returns `None` when no matching group remains. Each successful call
+    /// commits independently, including if a later group can't be converted.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # async fn mirror() -> Result<(), btrfs_driver::WriteError> {
+    /// use btrfs_driver::{GroupKind, OpenOptions, Profile};
+    /// let images = ["copy-a.img", "copy-b.img"];
+    /// let mut first = 0;
+    /// while let Some(moved) = OpenOptions::new().staging_bytes(64 << 20)?
+    ///     .balance_group_images(images, GroupKind::Metadata, first, Some(Profile::Raid1))
+    ///     .await?
+    /// {
+    ///     first = moved.end;
+    /// }
+    /// # Ok(()) }
+    /// ```
     ///
     /// # Errors
     /// Requires complete writable images, enough unallocated device space for

@@ -280,6 +280,18 @@ impl super::Transaction {
     /// Extend the backing image before growing and truncate it only after a
     /// successful shrink. The driver does not change the length of the file.
     ///
+    /// # Examples
+    /// Grow a member of a disposable array after extending its image to 2 GiB:
+    ///
+    /// ```no_run
+    /// # async fn grow() -> Result<(), btrfs_driver::WriteError> {
+    /// let generation = btrfs_driver::Transaction::resize_images(
+    ///     ["copy-a.img", "copy-b.img"], 2, 2 << 30,
+    /// ).await?;
+    /// println!("generation {generation}");
+    /// # Ok(()) }
+    /// ```
+    ///
     /// # Errors
     /// Rejects unaligned lengths, changes to the set of superblock locations,
     /// and shrinking across a device extent. See [`Self::open_images`] and
