@@ -158,9 +158,11 @@ whole reserved sectors beyond EOF or truncate a file when the requested size
 is smaller than EOF. Windows sees the larger of rounded EOF and the inode's
 allocation charge. This is not a physical extent map for sparse files.
 Reservations use the driver's [transaction limits](../../docs/TRANSACTIONS.md#eligibility-and-limits)
-and require non-parity data. Supersede, allocation requests combined with
-overwriting an existing file, and changes to Windows security or reparse
-points are not supported.
+and require non-parity data. An overwrite can replace the reservations
+and supply initial EAs in the same publication as truncation. Supplying EAs
+requires `FILE_WRITE_EA` and a file without existing `user.*` attributes.
+The adapter rejects supersede and changes to Windows security or reparse
+points.
 
 Rename files or directories within the mount. A rename can atomically replace
 a closed regular file with another file. It cannot replace a directory or a
@@ -176,8 +178,7 @@ requires a regular file, a delete grant and a parent that permits deletion.
 Use it on creation or when opening an existing file without other registered
 handles. The name stays pending until cleanup. Directories, supersede and
 overwrite of existing files do not accept this flag. POSIX-style unlink is
-not supported. Writable mounts report free
-logical data bytes in existing chunks.
+not supported.
 
 Directory enumeration retains one listing per open handle. Resuming a scan
 returns the original entries and sizes. Restart the scan or open the directory

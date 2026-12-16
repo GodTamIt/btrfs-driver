@@ -165,6 +165,8 @@ fn edit_and_reopen(image: &Path) -> Result<()> {
             tx.set_protection(file, flags)?;
         }
         tx.create_file(root, b"scratch", 1000, 1000, 0o600).await?;
+        let existing = tx.create_file(root, b"existing", 1000, 1000, 0o600).await?;
+        tx.write(existing, 0, b"old contents").await?;
         tx.commit().await?;
         let mount = Mount::open_path(image).await?;
         let file = mount.lookup(mount.root(), b"hello.txt").await?;
@@ -179,12 +181,14 @@ fn edit_and_reopen(image: &Path) -> Result<()> {
 
     runtime.block_on(async {
         let volume = Volume::open_image(image).await?;
-        let initial = volume.lookup(volume.root(), b"initial").await?;
-        assert_eq!(
-            volume.get_xattr(initial, b"user.seed").await?.as_deref(),
-            Some(b"x\0y".as_slice())
-        );
-        assert_eq!(volume.read_bytes(initial, 0, 8192).await?[..], [0x33; 4096]);
+        for name in [b"initial".as_slice(), b"existing"] {
+            let id = volume.lookup(volume.root(), name).await?;
+            assert_eq!(
+                volume.get_xattr(id, b"user.seed").await?.as_deref(),
+                Some(b"x\0y".as_slice())
+            );
+            assert_eq!(volume.read_bytes(id, 0, 8192).await?[..], [0x33; 4096]);
+        }
         let journal = volume.lookup(volume.root(), b"journal").await?;
         assert_eq!(&volume.read_bytes(journal, 0, 16).await?[..], b"base-added");
         assert_eq!(volume.metadata(journal).await?.flags, FileFlags::APPEND);
@@ -359,7 +363,8 @@ fn edit(root: &Path) -> Result<()> {
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
         .open(root)?;
-    create_reserved(&directory)?;
+    create_reserved(&directory, false)?;
+    create_reserved(&directory, true)?;
     assert_ne!(next_entry(&directory, true)?.0, "zero");
 
     #[repr(align(4096))]
@@ -695,14 +700,15 @@ fn check_basic_info(writer: &fs::File, reader: &fs::File) -> Result<()> {
 }
 
 /// Exercise the original NT create, not separate create, set-EA and resize calls.
-fn create_reserved(directory: &fs::File) -> Result<()> {
+fn create_reserved(directory: &fs::File, overwrite: bool) -> Result<()> {
     use std::os::windows::io::FromRawHandle;
 
     use windows::{
         Wdk::{
             Foundation::OBJECT_ATTRIBUTES,
             Storage::FileSystem::{
-                FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+                FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OVERWRITE, FILE_SYNCHRONOUS_IO_NONALERT,
+                NtCreateFile,
             },
         },
         Win32::{
@@ -714,7 +720,12 @@ fn create_reserved(directory: &fs::File) -> Result<()> {
         },
         core::PWSTR,
     };
-    let mut name: Vec<_> = "initial".encode_utf16().collect();
+    let (name, disposition) = if overwrite {
+        ("existing", FILE_OVERWRITE)
+    } else {
+        ("initial", FILE_CREATE)
+    };
+    let mut name: Vec<_> = name.encode_utf16().collect();
     let len = (name.len() * 2) as u16;
     let name = UNICODE_STRING {
         Length: len,
@@ -743,7 +754,7 @@ fn create_reserved(directory: &fs::File) -> Result<()> {
             Some(&16384),
             FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ,
-            FILE_CREATE,
+            disposition,
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             Some(ea.0.as_ptr().cast()),
             ea.0.len() as u32,

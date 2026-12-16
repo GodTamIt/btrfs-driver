@@ -858,15 +858,44 @@ impl FileSystemContext for Btrfs {
         extra: Option<&[u8]>,
         info: &mut FileInfo,
     ) -> Result<()> {
-        // A supersede, reservation or EA change must not truncate the file first.
-        if replace_attributes
-            || allocation_size != 0
-            || attributes & !write::HINTS != 0
-            || extra.is_some_and(|ea| !ea.is_empty())
-        {
+        if handle.access != Access::Write || replace_attributes || attributes & !write::HINTS != 0 {
             return Err(self.denied().into());
         }
-        self.set_file_size(handle, 0, false, info)?;
+        let has_eas = extra.is_some_and(|ea| !ea.is_empty());
+        if allocation_size == 0 && !has_eas {
+            self.set_file_size(handle, 0, false, info)?;
+        } else {
+            if has_eas {
+                self.check_metadata_write(handle, FILE_WRITE_EA.0)?;
+            }
+            let initial = ea::Initial::new(allocation_size, extra)?;
+            self.runtime.block_on(async {
+                let mut state = self.mutation.write().await;
+                let id = handle.node.id;
+                // An initial EA list must not erase unrelated Linux attributes
+                // or introduce a second spelling of an existing Windows name.
+                if has_eas
+                    && !self
+                        .volume
+                        .user_xattrs(id)
+                        .await
+                        .map_err(status)?
+                        .is_empty()
+                {
+                    return Err(STATUS_NOT_SUPPORTED.into());
+                }
+                let edits = initial.edits();
+                self.volume
+                    .overwrite_file(id, allocation_size, &edits)
+                    .await
+                    .map_err(write_status)?;
+                if has_eas {
+                    state.sizes.insert(id, initial.packed_size);
+                }
+                *info = self.current_info(handle, &state).await?;
+                Result::Ok(())
+            })?;
+        }
         if handle.lease.is_some()
             && let Some(token) = &handle.token
         {
