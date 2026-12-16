@@ -104,7 +104,7 @@ async fn listing_reclamation_respects_counted_aliases_and_reloads_the_same_ident
 }
 
 #[tokio::test]
-async fn data_only_publications_handoff_the_verified_layout_without_device_reads() {
+async fn local_inode_edits_handoff_the_verified_layout_without_device_reads() {
     use btrfs_driver::{Mount, WritePosition};
     let dir = tempdir().unwrap();
     let path = format(dir.path(), 800, "");
@@ -120,6 +120,21 @@ async fn data_only_publications_handoff_the_verified_layout_without_device_reads
             .write(id, WritePosition::Offset(0), &[value; 8])
             .await
             .unwrap();
+        mount
+            .set_xattr(
+                id,
+                b"user.note",
+                &[value; 1000],
+                btrfs_driver::XattrMode::Create,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            mount.get_xattr(id, b"user.note").await.unwrap().unwrap(),
+            [value; 1000]
+        );
+        mount.remove_xattr(id, b"user.note").await.unwrap();
+        assert_eq!(mount.get_xattr(id, b"user.note").await.unwrap(), None);
         let reads = trace.calls.swap(0, Relaxed);
         assert_eq!(reads, 0, "{reads} reads after {initial} at open");
         assert_eq!(&mount.read_bytes(id, 0, 8).await.unwrap()[..], &[value; 8]);

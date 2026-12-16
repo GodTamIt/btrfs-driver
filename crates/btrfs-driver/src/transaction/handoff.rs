@@ -1,4 +1,4 @@
-//! Advance a data-only edit without importing the filesystem a second time.
+//! Advance local inode edits without importing the filesystem a second time.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -21,7 +21,7 @@ pub(crate) struct Handoff {
 }
 
 impl Catalog {
-    /// Only data edits leave all of these indexes unchanged. Growth and shared
+    /// Data and attribute edits preserve the namespace. Growth and shared
     /// metadata privatization require a new physical inventory instead.
     pub(super) fn can_continue(&self) -> bool {
         !self.dirty

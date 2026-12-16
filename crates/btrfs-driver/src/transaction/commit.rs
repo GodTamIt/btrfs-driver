@@ -261,7 +261,8 @@ impl Catalog {
         written: crate::tree::Written,
     ) -> Result<Plan> {
         let generation = next_generation(self.generation())?;
-        let carry = written.enabled() && !edits.is_empty() && self.can_continue();
+        let local = !edits.is_empty() || !self.attribute_keys.is_empty();
+        let carry = written.enabled() && local && self.can_continue();
         let mut plan = Plan {
             generation,
             written,
@@ -281,7 +282,7 @@ impl Catalog {
         }
         let selected = self.names.owner;
         let patch = !self.dirty
-            && !edits.is_empty()
+            && local
             && self.no_holes
             && self.names.removed.is_empty()
             && !self.original[&selected].is_empty();
@@ -293,6 +294,10 @@ impl Catalog {
             self.files.retain(|key, _| !removed.contains(&key.0));
         }
         let mut ranges = Vec::new();
+        if patch {
+            ranges.extend(self.attribute_keys.iter().map(|&key| (key, key)));
+        }
+        self.attribute_keys.clear();
         if !patch && !carry {
             self.names.encode(&mut self.files)?;
         }
@@ -564,6 +569,10 @@ impl Catalog {
             self.allocation = pool;
             self.primary = plan.superblocks.first().ok_or(Error::Corrupt)?.1.clone();
             self.generation = generation;
+            self.attr_limit = self
+                .attr_bytes
+                .checked_add(super::LIMIT)
+                .ok_or(WriteError::NoSpace)?;
             plan.next = Some(Box::new(self));
         }
         Ok(plan)

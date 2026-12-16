@@ -51,7 +51,7 @@ and enters through `Mount::open_device` or `Mount::open_devices`. Device transfe
 power of two no greater than 4 KiB. Native writable mounts buffer ordinary
 file writes by default. `--write --sync` on Linux and Windows, `-W -Y` on
 FSKit, and the explicit Rust `Mount::write` and `Mount::write_owned` methods
-return after publication, flush and verification of the new generation. Eligible data-only commits
+return after publication, flush and verification of the new generation. Eligible data and attribute commits
 [continue in memory](ARCHITECTURE.md#offline-transactions); other commits
 reassemble the volume. Append and constrained
 writes evaluate EOF under the same lock as the mutation. Application writes
@@ -65,9 +65,11 @@ Use `Mount::write_buffered`, `Mount::write_buffered_owned` and
 writes, reads, seeks and metadata queries see the staged data and size,
 including through hard links. Data timestamps are finalized on commit.
 A staged resize can precede page writeback. Unwritten portions remain holes;
-truncation followed by extension never revives discarded bytes. `Mount::set_len`
-commits a resize together with any pending data. `Mount::sync`, explicit
-`Mount::pin` and other ordinary changes publish earlier buffered writes first. If the next write exceeds the staging budget, the mount publishes
+truncation followed by extension never revives discarded bytes. A resize,
+Unix attribute change, ACL or user xattr update can commit together with
+pending data. Kernel-owned timestamps settle before explicit metadata edits.
+`Mount::sync`, explicit `Mount::pin` and namespace changes publish earlier
+buffered writes first. If the next write exceeds the staging budget, the mount publishes
 the batch and retries the request once. Synchronous inodes always commit
 immediately. A successful buffered write is **not durable** until a successful
 flush. Check `sync` before dropping the mount. On a failed flush the mount

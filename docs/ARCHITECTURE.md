@@ -404,9 +404,9 @@ and barriers, not a device readback. The temporary references expire before
 another edit. Failed commits, independent opens, scrub and recovery never
 use pending blocks.
 
-A cached, data-only commit on a single top-level tree with skinny metadata,
+A cached data or attribute commit on a single top-level tree with skinny metadata,
 implicit holes, no quotas and no orphan transitions can continue in memory.
-The planner patches inode and extent key ranges against verified child leaves
+The planner patches inode, xattr and extent key ranges against verified child leaves
 without regenerating name buckets. It transfers the edited indexes, the final
 free pool and the unchanged member bindings only after durable publication.
 The successor verifies tree paths against the new roots and rebinds existing

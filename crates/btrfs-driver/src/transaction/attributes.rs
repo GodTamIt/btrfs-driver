@@ -68,6 +68,7 @@ pub(super) struct Bucket {
 impl Bucket {
     /// Applies one prepared bucket without further validation or I/O.
     pub(super) fn apply(self, catalog: &mut Catalog) {
+        catalog.attribute_keys.insert(self.key);
         if self.bytes.is_empty() {
             catalog.files.remove(&self.key);
         } else {
@@ -89,6 +90,14 @@ fn user(name: &[u8]) -> Result<()> {
 }
 
 impl Catalog {
+    /// Attribute updates leave every directory edge intact. Record the exact
+    /// keys so a data or attribute batch can keep the registered namespace.
+    fn save_attributes(&mut self, number: u64, inode: btrfs_diskformat::InodeItem) {
+        let key = super::files::inode_key(number);
+        self.attribute_keys.insert(key);
+        self.files.insert(key, inode.as_bytes().to_vec());
+    }
+
     pub(super) fn verify_attributes(files: &Records) -> Result<usize> {
         let mut total = 0;
         for (&(_, kind, hash), bytes) in files {
@@ -236,7 +245,7 @@ impl Transaction {
         if let Some(bucket) = acl {
             bucket.apply(&mut self.catalog);
         }
-        self.catalog.save(number, inode);
+        self.catalog.save_attributes(number, inode);
         Ok(())
     }
 
@@ -488,7 +497,7 @@ impl Transaction {
         for bucket in prepared {
             bucket.apply(&mut self.catalog);
         }
-        self.catalog.save(number, inode);
+        self.catalog.save_attributes(number, inode);
         Ok(())
     }
 
@@ -554,7 +563,7 @@ impl Transaction {
             }
         }
         inode.flags = bits.into();
-        self.catalog.save(number, inode);
+        self.catalog.save_attributes(number, inode);
         Ok(())
     }
 
@@ -615,7 +624,7 @@ impl Transaction {
             property.map(CompressionProperty::as_bytes),
         )?
         .apply(&mut self.catalog);
-        self.catalog.save(number, inode);
+        self.catalog.save_attributes(number, inode);
         Ok(())
     }
 
@@ -635,7 +644,7 @@ impl Transaction {
             inode.mode = (inode.mode.get() & !0o777 | mode).into();
         }
         self.bucket(number, name, value)?.apply(&mut self.catalog);
-        self.catalog.save(number, inode);
+        self.catalog.save_attributes(number, inode);
         Ok(())
     }
 

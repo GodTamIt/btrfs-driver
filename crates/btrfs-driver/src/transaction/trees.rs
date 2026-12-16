@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use btrfs_diskformat::{
     BackrefRevision, CompatRoFlags, DevExtent, Header, IncompatFlags, Item, Key, KeyPointer,
@@ -46,7 +46,10 @@ pub(super) struct Catalog {
     pub(super) files: Records,
     pub(super) original: BTreeMap<u64, Vec<OriginalLeaf>>,
     pub(super) names: Names,
+    /// Structural changes require a full import after publication.
     pub(super) dirty: bool,
+    /// Inode and xattr keys changed independently of data replacement.
+    pub(super) attribute_keys: BTreeSet<Order>,
     pub(super) attr_limit: usize,
     pub(super) attr_bytes: usize,
     pub(super) checksums: super::checksums::Checksums,
@@ -470,6 +473,7 @@ impl Catalog {
             original,
             names,
             dirty: false,
+            attribute_keys: BTreeSet::new(),
             attr_limit: attr_bytes + super::LIMIT,
             attr_bytes,
             checksums,

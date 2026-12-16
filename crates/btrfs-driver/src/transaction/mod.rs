@@ -1013,9 +1013,17 @@ impl Transaction {
     /// Discards every reservation and staged edit without writing to the image.
     pub fn abort(self) {}
 
+    /// A cache-driven publication has its own ordering for host metadata.
+    pub(crate) fn has_writeback_times(&self) -> bool {
+        self.edits.values().any(|edit| edit.writeback.is_some())
+    }
+
     /// Whether publication would require a new generation.
     pub(crate) fn is_dirty(&self) -> bool {
-        !self.edits.is_empty() || self.catalog.dirty || self.catalog.label.is_some()
+        !self.edits.is_empty()
+            || !self.catalog.attribute_keys.is_empty()
+            || self.catalog.dirty
+            || self.catalog.label.is_some()
     }
 
     /// Publishes all staged files as one generation and returns its number.

@@ -75,7 +75,7 @@ do not establish that an operating system mounted the filesystem.
 
 ✅ Supported within the stated scope · 🟡 Partial · ⬜ Not implemented
 
-**Writable size limits:** [data-only handoff](docs/ARCHITECTURE.md#offline-transactions)
+**Writable size limits:** [local inode handoff](docs/ARCHITECTURE.md#offline-transactions)
 can avoid reassembly, but writable open still visits all editable trees.
 Each tree must fit 64 MiB of packed blocks and 1,048,576 items. All filesystem
 trees together must fit 64 MiB of blocks. In-memory indexes use additional RAM.
