@@ -17,6 +17,8 @@ Commands:
   scrub                  Verify live metadata, checksummed data copies and parity
   --write discard        Deallocate free data ranges in sparse host images
   --write replay         Replay a supported fsync log on one image
+  --write resize DEVID BYTES
+                         Resize the formatted member within its backing image
   --write balance PCT [--budget-mib N]
                          Evacuate one data group at or below PCT percent usage
   --write repair-data [--budget-mib N]
@@ -55,6 +57,7 @@ enum Command<'a> {
     RepairData(usize),
     RepairMirrors,
     Replay,
+    Resize { device: u64, bytes: u64 },
     Balance { usage: u8, budget: usize },
     Discard,
     Edit(Operation<'a>),
@@ -471,6 +474,10 @@ fn run(args: &[OsString]) -> Result<String> {
         ["--write", "repair-data", args @ ..] => Command::RepairData(budget(args)?),
         ["--write", "discard"] => Command::Discard,
         ["--write", "replay"] if paths.len() == 1 => Command::Replay,
+        ["--write", "resize", device, bytes] => Command::Resize {
+            device: device.parse()?,
+            bytes: bytes.parse()?,
+        },
         ["--write", "balance", usage, args @ ..] => Command::Balance {
             usage: usage.parse()?,
             budget: budget(args)?,
@@ -516,6 +523,11 @@ fn run(args: &[OsString]) -> Result<String> {
             let tx = execute(async || top.replay_log().open_transaction(&paths[0]).await)?;
             tx.abort();
             Ok("no outstanding tree log\n".to_owned())
+        }
+        Command::Resize { device, bytes } => {
+            let generation =
+                execute(async || Transaction::resize_images(paths, device, bytes).await)?;
+            Ok(format!("generation {generation}\n"))
         }
         Command::Balance { usage, budget } => {
             let top = top.staging_bytes(budget)?;

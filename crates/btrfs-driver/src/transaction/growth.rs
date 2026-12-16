@@ -1,4 +1,4 @@
-//! Append a data, metadata or mixed block group to unused member tails. Growth is
+//! Append a logical group backed by unmapped physical intervals. Growth is
 //! planned only after an actual contiguous allocation fails, so a compressed
 //! write or a first write to reserved sectors need not grow the filesystem.
 
@@ -40,8 +40,7 @@ impl Index {
         sb: &SuperBlock,
         class: AllocationType,
     ) -> Result<(Logical, u64)> {
-        // Every new placement starts at the updated member tails. No reader
-        // can see this intermediate map and any failure discards the plan.
+        // The replacement map includes reservations made by earlier appends.
         if self.relocation.is_some() {
             // Do not reuse any of the retiring stripes before publication.
             return Err(WriteError::NoSpace);
@@ -50,16 +49,16 @@ impl Index {
         let store = previous.as_deref().unwrap_or(store);
         let placement = store
             .storage
-            .tails(class)
+            .placement(class)
             .map_err(|error| match error {
                 Error::Unsupported => WriteError::Unsupported,
                 other => other.into(),
             })?
             .ok_or(WriteError::NoSpace)?;
-        let (span, len) = placement.next();
+        let (span, len) = (placement.span, placement.len);
         let template = placement.template;
         let start = placement.start;
-        let mut tails = placement.tails;
+        let mut offsets = placement.offsets;
         let columns = placement.columns;
         let chunk_key = |offset| (FIRST_CHUNK_TREE_OBJECTID, KeyType::ChunkItem as u8, offset);
         let mut bytes = self
@@ -84,7 +83,7 @@ impl Index {
         };
         chunk.length = len.into();
         for stripe in &mut chunk.stripe {
-            let tail = tails
+            let tail = offsets
                 .get_mut(&DeviceId(stripe.devid.get()))
                 .ok_or(Error::Corrupt)?;
             let offset = *tail;
@@ -129,15 +128,86 @@ impl Index {
         Ok((Logical(start), len))
     }
 
+    /// Adjust only the formatted length, never the host file or the device extents.
+    fn resize(
+        &mut self,
+        store: &Store,
+        sb: &mut SuperBlock,
+        id: DeviceId,
+        size: u64,
+    ) -> Result<()> {
+        let old = store.storage.members.item(id)?.total_bytes.get();
+        if size == old || !size.is_multiple_of(store.sector) {
+            return Err(WriteError::InvalidInput);
+        }
+        for (start, _, _) in store.storage.groups() {
+            let (stripes, span) = store.storage.stripes(start)?;
+            if stripes
+                .iter()
+                .any(|s| s.device == id && s.offset + span > size)
+            {
+                return Err(WriteError::NoSpace);
+            }
+        }
+        let key = (DEV_ITEMS_OBJECTID, KeyType::DevItem as u8, id.0);
+        let item = DevItem::mut_from_bytes(self.chunks.get_mut(&key).ok_or(Error::Corrupt)?)
+            .map_err(|_| Error::Corrupt)?;
+        item.total_bytes = size.into();
+        sb.total_bytes = sb
+            .total_bytes
+            .get()
+            .checked_sub(old)
+            .and_then(|n| n.checked_add(size))
+            .ok_or(WriteError::InvalidInput)?
+            .into();
+        let usage = store
+            .storage
+            .members
+            .items()
+            .map(|(id, item)| (id, item.bytes_used.get()))
+            .collect();
+        let next = store.remapped(
+            sb,
+            &usage,
+            crate::tree::ChunkChange::Resize(id, size),
+            self.chunks
+                .iter()
+                .map(|(&order, bytes)| (super::trees::key(order), bytes.as_slice())),
+        )?;
+        verify_devices(&next, &self.devices)?;
+        self.replacement = Some(Box::new(next));
+        self.relocation = Some(Vec::new());
+        Ok(())
+    }
+
     /// The newest mapping identifies the group class, not the permitted
     /// placement. Recompute all addresses and usage from the old generation.
     pub(super) fn verify_change(
         &mut self,
         store: &Store,
-        sb: &SuperBlock,
+        predicted: &mut [u8],
         new: &Index,
     ) -> Result<Option<(Logical, u64)>> {
         use std::ops::Bound::{Excluded, Unbounded};
+        let sb = SuperBlock::try_mut_from_bytes(predicted).map_err(|_| Error::Corrupt)?;
+        if self.chunks.len() == new.chunks.len() {
+            let (id, size) = store
+                .storage
+                .members
+                .items()
+                .find_map(|(id, item)| {
+                    let key = (DEV_ITEMS_OBJECTID, KeyType::DevItem as u8, id.0);
+                    let record = DevItem::read_from_bytes(new.chunks.get(&key)?).ok()?;
+                    (item.total_bytes != record.total_bytes)
+                        .then_some((id, record.total_bytes.get()))
+                })
+                .ok_or(Error::Corrupt)?;
+            self.resize(store, sb, id, size)?;
+            if self.chunks != new.chunks || self.devices != new.devices {
+                return Err(Error::Corrupt.into());
+            }
+            return Ok(None);
+        }
         if new.chunks.len() < self.chunks.len() {
             let start = self
                 .chunks
@@ -192,6 +262,36 @@ impl Index {
         // Preserve the reservation cursors of earlier writes in this plan.
         let free = Records::from([((start.0, KeyType::FreeSpaceExtent as u8, len), Vec::new())]);
         allocation.initialize(&next.storage, &free)
+    }
+}
+
+impl super::Transaction {
+    /// Changes the formatted capacity of one member and returns the committed generation.
+    ///
+    /// Supply all images. `device` is the on-disk ID, not the path position.
+    /// Extend the backing image before growing and truncate it only after a
+    /// successful shrink. The driver does not change the length of the file.
+    ///
+    /// # Errors
+    /// Rejects unaligned lengths, changes to the set of superblock locations,
+    /// and shrinking across a device extent. See [`Self::open_images`] and
+    /// [`Self::commit`] for lease and publication errors.
+    pub async fn resize_images(
+        paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
+        device: u64,
+        bytes: u64,
+    ) -> Result<u64> {
+        let mut tx = Self::open_images(paths).await?;
+        let store = &tx.base.data.store;
+        let id = DeviceId(device);
+        if store.storage.members.item(id)?.total_bytes.get() == bytes {
+            return Ok(tx.catalog.generation());
+        }
+        let sb =
+            SuperBlock::try_mut_from_bytes(&mut tx.catalog.primary).map_err(|_| Error::Corrupt)?;
+        tx.catalog.physical.resize(store, sb, id, bytes)?;
+        tx.catalog.dirty = true;
+        tx.commit().await
     }
 }
 

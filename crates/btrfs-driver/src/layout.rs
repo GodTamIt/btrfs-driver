@@ -30,7 +30,7 @@ pub enum LayoutError {
     SpaceCacheV1(u64),
     /// The read-only compatible feature mask lacks a usable free-space policy.
     FreeSpaceFlags(u64),
-    /// The device length differs from its device item, or fewer than two mirrors fit.
+    /// The device is too short or its superblock locations do not match.
     DeviceGeometry(u64),
     /// No further writable generation can be published.
     GenerationExhausted,
@@ -82,7 +82,7 @@ impl fmt::Display for LayoutError {
             }
             Self::DeviceGeometry(id) => write!(
                 f,
-                "device {id}: expected exact length and at least two superblock copies"
+                "device {id}: expected sufficient capacity and the same two or more superblock locations"
             ),
             Self::GenerationExhausted => f.write_str("Btrfs generation counter exhausted"),
             Self::UnknownTree(id) => write!(f, "unsupported Btrfs tree {id}"),

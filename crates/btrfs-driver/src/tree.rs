@@ -417,6 +417,8 @@ impl Store {
             Default::default(),
         )?;
         let mut usage = BTreeMap::new();
+        let mut updated = store.storage.members.clone();
+        let mut total = 0_u64;
         let key = |id| {
             (
                 btrfs_diskformat::constants::DEV_ITEMS_OBJECTID,
@@ -428,9 +430,11 @@ impl Store {
             .range(&store, key(0)..=key(u64::MAX), |key, bytes| {
                 let record = btrfs_diskformat::DevItem::read_from_bytes(bytes)
                     .map_err(|_| Error::Corrupt)?;
-                if usage
-                    .insert(DeviceId(key.offset.get()), record.bytes_used.get())
-                    .is_some()
+                let id = DeviceId(key.offset.get());
+                let size = record.total_bytes.get();
+                updated.resize(id, size, store.sector)?;
+                total = total.checked_add(size).ok_or(Error::Corrupt)?;
+                if usage.insert(id, record.bytes_used.get()).is_some()
                     || usage.len() > store.storage.members.len()
                 {
                     return Err(Error::Corrupt);
@@ -438,7 +442,10 @@ impl Store {
                 Ok(())
             })
             .await?;
-        store.storage.members.with_usage(&usage)
+        if total != sb.total_bytes.get() {
+            return Err(Error::Corrupt);
+        }
+        updated.with_usage(&usage)
     }
 
     /// Reads the chunk map using the system array. Zero capacity bypasses the cache.
@@ -577,7 +584,13 @@ impl Store {
         records: impl Iterator<Item = (Key, &'a [u8])>,
     ) -> Result<Self> {
         self.writable_identity()?;
-        let members = self.storage.members.with_usage(usage)?;
+        let members = if let ChunkChange::Resize(id, size) = change {
+            let mut members = self.storage.members.clone();
+            members.resize(id, size, self.sector)?;
+            members.with_usage(usage)?
+        } else {
+            self.storage.members.with_usage(usage)?
+        };
         let mut chunks = ChunkMap::default();
         let mut devices = 0;
         for (key, bytes) in records {

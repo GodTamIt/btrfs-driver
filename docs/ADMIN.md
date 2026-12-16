@@ -38,6 +38,7 @@ operation.
 | [`set-default`](#subvolumes-and-snapshots) | Yes | Select the tree for default opens. |
 | [`set-read-only`, `set-writable`](#subvolumes-and-snapshots) | Yes | Change a tree's read-only flag. |
 | [`delete`](#subvolumes-and-snapshots) | Yes | Delete a subvolume and all its files. |
+| [`resize`](#resize-a-device) | Yes | Change the formatted capacity of a member. |
 | [`balance`](#balance-data-groups) | Yes | Free one data block group. |
 | [`discard`](#discard-free-image-space) | Yes | Return free image space to the host. |
 | [`clone`](#restore-and-deduplicate-files) | Yes | Restore a file from another tree without copying data. |
@@ -265,6 +266,21 @@ regardless of the filesystem default, so select a writable root for edits.
 - `list` uses verified read-only root handles without building the editing
   catalog.
 - Empty snapshot stubs do not identify live subvolumes.
+
+## Resize a device
+
+Use the on-disk device ID and the new size in bytes. Supply all images. For
+example, after extending the first member to 1 GiB:
+
+```sh
+target/debug/btrfs-admin --write resize 1 1073741824 -- copy-a.img copy-b.img
+```
+
+`Transaction::resize_images` changes the Btrfs capacity, not the backing file.
+Extend the file first to grow. To shrink, reduce the formatted size first and
+truncate the file only after success. The new size must be sector-aligned,
+cover all allocated stripes, fit the file and preserve the number of superblock
+copies. The driver won't move a stripe to make a shrink fit.
 
 ## Balance data groups
 

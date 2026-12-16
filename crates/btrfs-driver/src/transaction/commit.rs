@@ -770,7 +770,7 @@ fn backup(sb: &SuperBlock, roots: &Records) -> Result<RootBackup> {
 struct History {
     generations: BTreeMap<u64, Vec<u8>>,
     copies: BTreeMap<(usize, DeviceId), (u64, u64)>,
-    usage: BTreeMap<(u64, DeviceId), u64>,
+    usage: BTreeMap<(u64, DeviceId), (u64, u64)>,
 }
 
 impl History {
@@ -779,7 +779,10 @@ impl History {
         let key = (sb.generation.get(), DeviceId(sb.dev_item.devid.get()));
         if self
             .usage
-            .insert(key, sb.dev_item.bytes_used.get())
+            .insert(
+                key,
+                (sb.dev_item.bytes_used.get(), sb.dev_item.total_bytes.get()),
+            )
             .is_some()
         {
             return Err(Error::Corrupt.into());
@@ -843,7 +846,9 @@ impl History {
             if self
                 .usage
                 .get(&(sb.generation.get(), id))
-                .is_some_and(|&observed| observed != item.bytes_used.get())
+                .is_some_and(|&observed| {
+                    observed != (item.bytes_used.get(), item.total_bytes.get())
+                })
             {
                 return Err(Error::Corrupt.into());
             }
@@ -919,7 +924,11 @@ impl super::Transaction {
         let remapped = old
             .as_ref()
             .is_some_and(|old| old.chunk_root != sb.chunk_root);
-        let members = Members::from_items(&sb, records)?;
+        let members = if remapped {
+            Members::recovering(&sb, records)?
+        } else {
+            Members::from_items(&sb, records)?
+        };
         let members = Box::pin(history.reconcile(members, &sb, remapped)).await?;
         let volume = OpenOptions::new()
             .assemble(members, sb, ReadMode::RequireAgreement, None)
@@ -937,20 +946,6 @@ impl super::Transaction {
                 sb.chunk_root_level,
             )?;
         }
-        advance(
-            &mut predicted,
-            Logical(sb.root.get()),
-            sb.root_level,
-            sb.bytes_used.get(),
-            &catalog.roots,
-            catalog.quotas.as_ref().and_then(|q| q.simple_since()),
-            // Re-encode rather than accepting arbitrary differences in the
-            // field: changed labels require valid UTF-8 and zero padding.
-            (old.label != sb.label).then_some(volume.label()),
-        )?;
-        if !crate::superblock::agrees(&predicted, &catalog.primary) || old.root == sb.root {
-            return Err(Error::Corrupt.into());
-        }
         // A deleted-source snapshot proves inherited blocks against its own
         // generation's extent tree. The new one may have retired all of them.
         let old_records = leases
@@ -962,7 +957,11 @@ impl super::Transaction {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let old_members = Members::from_items(&old, old_records)?;
+        let old_members = if remapped {
+            Members::recovering(&old, old_records)?
+        } else {
+            Members::from_items(&old, old_records)?
+        };
         let old_members = Box::pin(history.reconcile(old_members, &old, remapped)).await?;
         let old_volume = Box::pin(OpenOptions::new().assemble(
             old_members,
@@ -979,12 +978,12 @@ impl super::Transaction {
         ))
         .await?;
         super::global::verify_transition(store, &prior.roots, &catalog.roots)?;
-        let predicted = if remapped {
-            if let Some((start, len)) =
-                prior
-                    .physical
-                    .verify_change(&old_volume.data.store, &old, &catalog.physical)?
-            {
+        let mapping = if remapped {
+            if let Some((start, len)) = prior.physical.verify_change(
+                &old_volume.data.store,
+                &mut predicted,
+                &catalog.physical,
+            )? {
                 Box::pin(prior.verify_relocation(&old_volume, start, len, &mut catalog)).await?;
             }
             prior
@@ -996,9 +995,23 @@ impl super::Transaction {
             &old_volume.data.store
         };
         for (start, _, _) in store.storage.groups() {
-            if predicted.group_owner(start)? != store.group_owner(start)? {
+            if mapping.group_owner(start)? != store.group_owner(start)? {
                 return Err(Error::Corrupt.into());
             }
+        }
+        advance(
+            &mut predicted,
+            Logical(sb.root.get()),
+            sb.root_level,
+            sb.bytes_used.get(),
+            &catalog.roots,
+            catalog.quotas.as_ref().and_then(|q| q.simple_since()),
+            // Re-encode rather than accepting arbitrary differences in the
+            // field: changed labels require valid UTF-8 and zero padding.
+            (old.label != sb.label).then_some(volume.label()),
+        )?;
+        if !crate::superblock::agrees(&predicted, &catalog.primary) || old.root == sb.root {
+            return Err(Error::Corrupt.into());
         }
         drop(prior);
         drop(old_volume);

@@ -64,7 +64,7 @@ impl Members {
             records.push((sb.dev_item, device));
         }
         let sb = selected.ok_or(Error::NotFound)?;
-        Ok((Self::attach(&sb, records)?, sb))
+        Ok((Self::attach(&sb, records, false)?, sb))
     }
 
     fn check_generation(sb: &SuperBlock, common: &SuperBlock) -> Result<()> {
@@ -124,10 +124,26 @@ impl Members {
         if records.len() as u64 != sb.num_devices.get() {
             return Err(Error::Unsupported);
         }
-        Self::attach(sb, records)
+        Self::attach(sb, records, false)
     }
 
-    fn attach(sb: &SuperBlock, records: Vec<(DevItem, Box<dyn ReadDevice>)>) -> Result<Self> {
+    /// Build a provisional lease set for reading the chunk tree when a resize
+    /// may have reached only some primaries. Never expose this view to readers.
+    pub(crate) fn recovering(
+        sb: &SuperBlock,
+        records: Vec<(DevItem, Box<dyn ReadDevice>)>,
+    ) -> Result<Self> {
+        if records.len() as u64 != sb.num_devices.get() {
+            return Err(Error::Unsupported);
+        }
+        Self::attach(sb, records, true)
+    }
+
+    fn attach(
+        sb: &SuperBlock,
+        records: Vec<(DevItem, Box<dyn ReadDevice>)>,
+        provisional: bool,
+    ) -> Result<Self> {
         let mut members = BTreeMap::new();
         let mut uuids = HashSet::new();
         let mut total = 0_u64;
@@ -146,8 +162,10 @@ impl Members {
                 return Err(Error::Corrupt);
             }
         }
-        if total > sb.total_bytes.get()
-            || (members.len() as u64 == sb.num_devices.get()) != (total == sb.total_bytes.get())
+        if !provisional
+            && (total > sb.total_bytes.get()
+                || (members.len() as u64 == sb.num_devices.get())
+                    != (total == sb.total_bytes.get()))
         {
             return Err(Error::Corrupt);
         }
@@ -195,6 +213,22 @@ impl Members {
         }
         self.degraded = Some(Arc::new(*sb));
         self.missing = records;
+        Ok(())
+    }
+
+    /// Adjust one formatted capacity without changing the underlying lease or
+    /// introducing a new superblock location. The chunk map checks stripe ends.
+    pub(crate) fn resize(&mut self, id: DeviceId, size: u64, sector: u64) -> Result<()> {
+        let (item, device) = self.attached.get_mut(&id).ok_or(Error::NotFound)?;
+        let mirrors = |bytes| crate::SuperblockLocation::candidates(bytes).count();
+        if !size.is_multiple_of(sector)
+            || size > device.len_bytes()
+            || mirrors(size) != mirrors(device.len_bytes())
+            || mirrors(size) < 2
+        {
+            return Err(Error::Unsupported);
+        }
+        item.total_bytes = size.into();
         Ok(())
     }
 

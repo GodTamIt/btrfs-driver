@@ -170,7 +170,7 @@ There are two estimates of free space:
   runs until commit, though compression and reservation reuse can reduce the
   actual charge.
 - **`Mount::estimated_free_bytes`**, which adapters use, also includes
-  potential growth into unused member tails. `Volume::estimated_free_bytes`
+  potential growth into unmapped physical intervals. `Volume::estimated_free_bytes`
   reads committed block group usage without importing the full allocation
   graph. It checks each group against the chunk map and the total against the
   superblock.
@@ -671,7 +671,8 @@ fails writable open, check the requirements below.
 
 ### Devices and layout
 
-- **Members:** supply each member at its exact formatted size, with at least
+- **Members:** supply each member with at least its formatted capacity, the
+  same superblock locations as the formatted size, and at least
   two valid superblocks. All copies must agree on the commit. Pending logs
   require [explicit replay](#tree-log-replay).
 - **Trees:** use clean trees with no relocation in progress. [Received roots](REPLICATION.md)
@@ -764,15 +765,17 @@ writable open. Only explicit ACL or mode edits change access ACLs.
 
 If a data or metadata reservation can't fit, the writer can append chunks in
 the same transaction. The requested class needs a uniform profile, though
-mixed groups can grow for either class. Growth doesn't resize the filesystem,
-reuse gaps between chunks or change the system chunk array.
+mixed groups can grow for either class. Growth doesn't resize the filesystem
+or change the system chunk array. [Resize](ADMIN.md#resize-a-device) changes
+the formatted capacity separately.
 
 - The highest-addressed group of the class supplies stripe order, width and
   redundancy.
-- Each stripe uses whole MiB after the member's last allocated extent.
+- Each member uses the first aligned gap between physical extents or at the
+  end of the device that fits the chosen span. DUP needs two adjacent spans.
 - The target is at most 32 MiB of logical space, or 1 MiB per data column on
   wider arrays.
-- The smallest participating tail limits growth.
+- The smallest of the participating members' largest gaps limits one group.
 
 Data grows first. For metadata, the planner retries placement with each new
 group added to the same pool. The new chunk tree must fit existing system

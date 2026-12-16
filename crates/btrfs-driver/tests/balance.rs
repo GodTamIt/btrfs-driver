@@ -32,6 +32,101 @@ fn check(path: &Path) {
 }
 
 #[tokio::test]
+async fn formatted_resize_preserves_the_host_length_and_recovers_a_stale_mirror() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("resize.img");
+    let disk = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    disk.set_len(256 << 20).unwrap();
+    assert!(
+        Command::new("mkfs.btrfs")
+            .arg("-q")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let stale = header(&disk, 1);
+    disk.set_len(512 << 20).unwrap();
+    let generation = Transaction::resize_images([&path], 1, 512 << 20)
+        .await
+        .unwrap();
+    assert_eq!(
+        Volume::open_image(&path).await.unwrap().total_bytes(),
+        512 << 20
+    );
+    disk.write_all_at(&stale, SUPERBLOCK_ADDRS[1]).unwrap();
+    assert_eq!(
+        Transaction::repair_images([&path]).await.unwrap(),
+        generation
+    );
+    check(&path);
+    let before = header(&disk, 0);
+    for size in [1 << 20, 510 << 20 | 1, 513 << 20] {
+        assert!(Transaction::resize_images([&path], 1, size).await.is_err());
+        assert_eq!(header(&disk, 0), before);
+    }
+    Transaction::resize_images([&path], 1, 256 << 20)
+        .await
+        .unwrap();
+    assert_eq!(disk.metadata().unwrap().len(), 512 << 20);
+    assert_eq!(
+        Volume::open_image(&path).await.unwrap().total_bytes(),
+        256 << 20
+    );
+    disk.set_len(256 << 20).unwrap();
+    check(&path);
+}
+
+#[tokio::test]
+async fn growth_reuses_the_physical_hole_left_by_an_interior_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("holes.img");
+    File::create_new(&path).unwrap().set_len(512 << 20).unwrap();
+    assert!(
+        Command::new("mkfs.btrfs")
+            .args(["-q", "-d", "single"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"large", 1, 2, 0o600).await.unwrap();
+    tx.preallocate(file, 0, 50 << 20, false).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let before = tx.base().dedicated_data_ranges();
+    let file = tx.lookup(root, b"large").unwrap();
+    tx.punch_hole(file, 7 << 20, 34 << 20).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        Transaction::balance_images([&path], 0).await.unwrap(),
+        32 << 20
+    );
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    assert_ne!(tx.base().dedicated_data_ranges(), before);
+    let file = tx.lookup(root, b"large").unwrap();
+    tx.preallocate(file, 7 << 20, 34 << 20, false)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        Volume::open_image(&path)
+            .await
+            .unwrap()
+            .dedicated_data_ranges(),
+        before
+    );
+    check(&path);
+}
+
+#[tokio::test]
 async fn balance_moves_shared_reservations_without_staging_unwritten_bytes() {
     use btrfs_driver::SeekKind;
     let dir = tempfile::tempdir().unwrap();

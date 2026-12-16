@@ -658,7 +658,7 @@ impl Volume {
         self.total_bytes
     }
 
-    /// Estimates logical data space, including growth into aligned member tails.
+    /// Estimates logical data space, including growth into aligned gaps on members.
     /// Emulated zoned images count only unused bytes in existing data groups.
     /// This is a filesystem statistic even on read-only volumes, not permission
     /// to write or a reservation. Future metadata growth, quotas, fragmentation

@@ -140,7 +140,7 @@ struct Writer {
 }
 
 /// Keep both figures together. A pending charge can exceed the committed
-/// free pool and must also reduce the projected capacity of member tails.
+/// free pool and must also reduce the projected capacity of unallocated device space.
 struct Space {
     free: u64,
     pending: u64,
@@ -463,7 +463,7 @@ impl Mount {
         self.writer.as_ref().map_or(0, |writer| writer.available(0))
     }
 
-    /// Estimates free data space including unused member tails. On a writable
+    /// Estimates free data space including unmapped device intervals. On a writable
     /// mount, subtracts pending data charges without forcing publication.
     /// Read-only mounts report free space, not writable capacity.
     ///

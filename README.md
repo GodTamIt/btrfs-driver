@@ -29,7 +29,8 @@ platform's userspace filesystem interface, and edits unmounted images offline.
 | Send and receive | ✅ full and incremental, v1 and v2 |
 | Extent tree v2 | 🧪 |
 | Hotplug | 🟡 reattach missing members to a degraded read-only volume |
-| Device add/remove/replace, resize, degraded writes | ❌ |
+| [Resize](docs/ADMIN.md#resize-a-device) and chunk growth | 🟡 resize within mirror geometry; growth reuses gaps |
+| Device add/remove/replace, degraded writes | ❌ |
 | Metadata balance, profile conversion | ❌ |
 | Encryption, fs-verity, native zoned devices | ❌ |
 
