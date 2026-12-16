@@ -92,7 +92,8 @@ of an existing Linux access ACL. Symlink mode changes, set-ID bits, flags,
 birth and change time requests and other unsupported fields fail the entire
 request before publication.
 
-Files and directories also support binary `user.*` attributes. Create empty
+Files and directories support binary `user.*` attributes and selected
+[macOS attribute names](#macos-attribute-names). Create empty
 files and directories with an explicit numeric UID, GID and nine permission
 bits. The extension uses FSKit's supplied mode without applying another umask.
 The shared writer applies the parent's Linux default ACL, which can further
@@ -192,8 +193,18 @@ overwrite across a sector boundary, truncate, zero extension, append, visibility
 through an open reader, synchronization, rename over another file and removal.
 It unmounts and detaches, reattaches read-only to check the result, then
 reopens the detached image with the Rust reader and checks the original hash.
-If a run fails or is interrupted, inspect `hdiutil info` and `mount` before
-removing any retained directory. Never detach by a remembered device number.
+It also copies an inert text file with a quarantine attribute using `/bin/cp`
+and checks the attribute through macOS and the detached Rust reader. This is
+not a Finder test. If a run fails or is interrupted, inspect `hdiutil info`
+and `mount` before removing any retained directory. Never detach by a
+remembered device number.
+
+`mounted_throughput` in the same test binary measures a 4 MiB overwrite
+with a final sync, another with sync after each 128 KiB request, and eight
+warm rereads. It checks data after both writes and after read-only reattachment.
+Use only `BENCH` rows followed by `VERIFIED fskit-bench`. The harness does not
+purge host caches or measure raw disk throughput. No signed measurement is
+available from the ordinary hosted build.
 
 ### Manual signed workflow
 
@@ -360,9 +371,23 @@ share one live `FSItem`. Retired handles cannot alias a new item within the
 mount. Object IDs are not persistent across mounts.
 
 The extension returns [symbolic link targets](https://developer.apple.com/documentation/fskit/fsvolume/operations/readsymboliclink(_:replyhandler:))
-as bytes, without resolving them. It lists and reads only `user.*`
-[extended attributes](https://developer.apple.com/documentation/fskit/fsvolume/xattroperations),
-including the prefix. Writable mounts honor FSKit's
+as bytes, without resolving them.
+
+### macOS attribute names
+
+The extension stores [extended attributes](https://developer.apple.com/documentation/fskit/fsvolume/xattroperations)
+in the Btrfs `user.*` namespace. The following names appear without `user.`
+on macOS and with it on disk. The backing spelling is not a second macOS alias:
+
+- `com.apple.FinderInfo` (exactly 32 bytes)
+- `com.apple.ResourceFork` (only values that fit one attribute item)
+- `com.apple.quarantine`
+- `com.apple.metadata:kMDItemWhereFroms`
+- `com.apple.metadata:_kMDItemUserTags`
+
+All other user names retain their prefix. The extension does not synthesize
+quarantine state, interpret tags or store large forks in sidecar files.
+Writable mounts honor FSKit's
 [set policy](https://developer.apple.com/documentation/fskit/fsvolume/setxattrpolicy)
 under the writer lock. An unconditional set creates or replaces. Create-only
 fails with `EEXIST` for an existing name. Reading, replacing or deleting a

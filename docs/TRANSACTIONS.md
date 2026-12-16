@@ -35,8 +35,9 @@ and remove files and directories, with different host constraints.
   writable `FSBlockDeviceResource`. The caller must ensure exclusive use.
   The extension uses synchronous metadata writes and flushes. It has no
   hardware-cache control or independent exclusive-lock query. FSKit supports
-  compound ownership, mode, size and time changes, binary `user.*` edits and
-  hard and symbolic links. Retained modes keep an unlinked regular file
+  compound ownership, mode, size and time changes, binary `user.*` edits,
+  [selected macOS attributes](../crates/btrfs-fskit/README.md#macos-attribute-names)
+  and hard and symbolic links. Retained modes keep an unlinked regular file
   alive until the final close. An open directory cannot be removed.
 
 By default the driver uses host mount access as the security boundary.

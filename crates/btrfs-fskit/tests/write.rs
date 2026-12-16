@@ -2,16 +2,158 @@
 
 #![cfg(target_os = "macos")]
 
+use std::{
+    fs::{self, File},
+    io::{Read, Seek, Write},
+    path::Path,
+    process::Command,
+    time::{Duration, Instant},
+};
+
 use btrfs_conformance::{Result, write};
+use btrfs_driver::Volume;
+use futures_lite::future::block_on;
 
 mod common;
 use common::{Access, with_mount};
+
+const QUARANTINE: &str = "0081;6553f100;BtrfsTest;";
 
 #[test]
 #[ignore = "requires the signed, enabled FSKit extension and permission to mount writable images"]
 fn write_and_reopen() -> Result<()> {
     write::test_mount(|image| {
-        with_mount(image, Access::Writable, write::check_mount)?;
-        with_mount(image, Access::ReadOnly, write::check_remount)
+        let scratch = tempfile::tempdir()?;
+        let source = scratch.path().join("download.txt");
+        fs::write(&source, b"unopened test data")?;
+        if !Command::new("/usr/bin/xattr")
+            .args(["-w", "com.apple.quarantine", QUARANTINE])
+            .arg(&source)
+            .status()?
+            .success()
+        {
+            return Err("could not tag the private source".into());
+        }
+        with_mount(image, Access::Writable, |root| {
+            write::check_mount(root)?;
+            if !Command::new("/bin/cp")
+                .arg(&source)
+                .arg(root.join("download.txt"))
+                .status()?
+                .success()
+            {
+                return Err("copy of tagged file failed".into());
+            }
+            check_copy(root)
+        })?;
+        with_mount(image, Access::ReadOnly, |root| {
+            write::check_remount(root)?;
+            check_copy(root)
+        })?;
+        // An AppleDouble sidecar is not a successful xattr round trip.
+        block_on(async {
+            let volume = Volume::open_image(image).await?;
+            let id = volume.lookup(volume.root(), b"download.txt").await?;
+            assert_eq!(
+                volume
+                    .get_xattr(id, b"user.com.apple.quarantine")
+                    .await?
+                    .as_deref(),
+                Some(QUARANTINE.as_bytes())
+            );
+            Ok(())
+        })
     })
+}
+
+fn check_copy(root: &Path) -> Result<()> {
+    let copy = root.join("download.txt");
+    assert_eq!(fs::read(&copy)?, b"unopened test data");
+    let output = Command::new("/usr/bin/xattr")
+        .args(["-p", "com.apple.quarantine"])
+        .arg(copy)
+        .output()?;
+    if !output.status.success() || String::from_utf8(output.stdout)?.trim_end() != QUARANTINE {
+        return Err("missing or altered quarantine attribute".into());
+    }
+    Ok(())
+}
+
+/// A single client, fresh private image, 128 KiB requests and explicit sync.
+#[test]
+#[ignore = "requires the signed FSKit extension; times a disposable mounted image"]
+fn mounted_throughput() -> Result<()> {
+    const BLOCK: usize = 128 << 10;
+    let mut bytes = vec![0; 4 << 20];
+    let mut state = 99u64;
+    for word in bytes.as_chunks_mut::<8>().0 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *word = state.to_le_bytes();
+    }
+    let report = |operation: &str, passes: usize, duration: Duration| {
+        let seconds = duration.as_secs_f64();
+        let count = bytes.len() * passes;
+        println!(
+            "BENCH backend=fskit operation={operation} bytes={count} block_bytes={BLOCK} seconds={seconds:.6} MiB/s={:.2}",
+            count as f64 / 1048576.0 / seconds
+        );
+    };
+    write::test_mount(|image| {
+        with_mount(image, Access::Writable, |root| {
+            write::check_mount(root)?;
+            let path = root.join("workload");
+            let mut file = File::create_new(&path)?;
+            let mut observed = vec![0; bytes.len()];
+            file.write_all(&observed)?;
+            file.sync_all()?;
+            for (operation, sync) in [("overwrite-batch", false), ("overwrite-sync", true)] {
+                file.rewind()?;
+                let start = Instant::now();
+                for block in bytes.chunks(BLOCK) {
+                    file.write_all(block)?;
+                    if sync {
+                        file.sync_all()?;
+                    }
+                }
+                if !sync {
+                    file.sync_all()?;
+                }
+                report(operation, 1, start.elapsed());
+                if fs::read(&path)? != bytes {
+                    return Err("stale FSKit overwrite".into());
+                }
+                if !sync {
+                    file.rewind()?;
+                    file.write_all(&observed)?;
+                    file.sync_all()?;
+                }
+            }
+            let mut reader = File::open(path)?;
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..8 {
+                reader.rewind()?;
+                observed.fill(0);
+                let start = Instant::now();
+                for block in observed.chunks_mut(BLOCK) {
+                    reader.read_exact(block)?;
+                }
+                elapsed += start.elapsed();
+                if observed != bytes {
+                    return Err("FSKit reread mismatch".into());
+                }
+            }
+            report("read-repeat", 8, elapsed);
+            Ok(())
+        })?;
+        with_mount(image, Access::ReadOnly, |root| {
+            if fs::read(root.join("workload"))? != bytes {
+                return Err("FSKit remount mismatch".into());
+            }
+            write::check_remount(root)
+        })
+    })?;
+    println!("VERIFIED fskit-bench");
+    Ok(())
 }

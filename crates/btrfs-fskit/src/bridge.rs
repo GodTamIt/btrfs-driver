@@ -706,6 +706,41 @@ extern "C" fn btrfs_fskit_read_link(volume: &Session, inode: u64, out: &mut Byte
     }
 }
 
+/// One canonical spelling per host. Do not project arbitrary `user.*`
+/// values into security, code-signing or access-control namespaces.
+const APPLE_ATTRS: &[(&[u8], &[u8])] = &[
+    (b"com.apple.FinderInfo", b"user.com.apple.FinderInfo"),
+    (b"com.apple.ResourceFork", b"user.com.apple.ResourceFork"),
+    (b"com.apple.quarantine", b"user.com.apple.quarantine"),
+    (
+        b"com.apple.metadata:kMDItemWhereFroms",
+        b"user.com.apple.metadata:kMDItemWhereFroms",
+    ),
+    (
+        b"com.apple.metadata:_kMDItemUserTags",
+        b"user.com.apple.metadata:_kMDItemUserTags",
+    ),
+];
+
+fn stored_attr(name: &[u8]) -> Option<&[u8]> {
+    for &(native, stored) in APPLE_ATTRS {
+        if name == native {
+            return Some(stored);
+        }
+        if name == stored {
+            return None;
+        }
+    }
+    name.starts_with(b"user.").then_some(name)
+}
+
+fn native_attr(name: &[u8]) -> &[u8] {
+    APPLE_ATTRS
+        .iter()
+        .find_map(|&(native, stored)| (name == stored).then_some(native))
+        .unwrap_or(name)
+}
+
 // SAFETY: This is the sole definition of the namespaced Bridge.h get_xattr symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn btrfs_fskit_get_xattr(
@@ -717,7 +752,11 @@ unsafe extern "C" fn btrfs_fskit_get_xattr(
 ) -> Status {
     // SAFETY: Swift borrows length bytes from the name's Data until return.
     let name = unsafe { slice::from_raw_parts(name, length) };
-    match block_on(volume.mount.get_xattr(InodeId(inode), name)) {
+    let Some(stored) = stored_attr(name) else {
+        return Status::NoAttribute;
+    };
+    match block_on(volume.mount.get_xattr(InodeId(inode), stored)) {
+        Ok(Some(value)) if name == b"com.apple.FinderInfo" && value.len() != 32 => Status::Corrupt,
         Ok(Some(value)) => {
             *out = value.into();
             Status::Ok
@@ -734,9 +773,11 @@ extern "C" fn btrfs_fskit_list_xattrs(volume: &Session, inode: u64, out: &mut By
         Ok(names) => names,
         Err(error) => return error.into(),
     };
+    let mut names: Vec<_> = names.iter().map(|name| native_attr(name)).collect();
+    names.sort_unstable();
     let mut bytes = Vec::new();
     for name in names {
-        bytes.extend(name);
+        bytes.extend_from_slice(name);
         bytes.push(0);
     }
     *out = bytes.into();
@@ -761,16 +802,12 @@ unsafe extern "C" fn btrfs_fskit_read(
     length: usize,
     out: &mut usize,
 ) -> Status {
-    // SAFETY: FSKit lends Swift one non-null exclusive buffer for this call.
-    // Swift bounds length by its capacity. Initialize before forming a Rust
-    // slice because FSKit promises writable storage, not initialized bytes.
-    let buf = unsafe {
-        buffer.write_bytes(0, length);
-        slice::from_raw_parts_mut(buffer, length)
-    };
-    match block_on(volume.mount.read(InodeId(inode), offset, buf)) {
-        Ok(count) => {
-            *out = count;
+    match block_on(volume.mount.read_bytes(InodeId(inode), offset, length)) {
+        Ok(bytes) => {
+            // SAFETY: Swift lends an exclusive, possibly uninitialized buffer
+            // of length bytes. The owned result is disjoint and clipped to it.
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len()) };
+            *out = bytes.len();
             Status::Ok
         }
         Err(error) => error.into(),
@@ -845,9 +882,12 @@ unsafe extern "C" fn btrfs_fskit_set_xattr(
     }
     // SAFETY: Swift lends the name's initialized bytes until return.
     let name = unsafe { slice::from_raw_parts(name, length) };
-    if !name.starts_with(b"user.") {
-        return Status::Unsupported;
+    if name == b"com.apple.FinderInfo" && value.is_some_and(|v| v.length != 32) {
+        return Status::InvalidOption;
     }
+    let Some(name) = stored_attr(name) else {
+        return Status::Unsupported;
+    };
     let id = InodeId(inode);
     let result = match value {
         None if policy == XATTR_DELETE => block_on(volume.mount.remove_xattr(id, name)),
@@ -1271,6 +1311,10 @@ mod tests {
         let status =
             unsafe { btrfs_fskit_get_xattr(volume, inode, name.as_ptr(), name.len(), &mut value) };
         assert_eq!(status, Status::Ok);
+        check_bytes(value, expected);
+    }
+
+    fn check_bytes(value: Bytes, expected: &[u8]) {
         // SAFETY: Each successful result remains live until this sole release.
         unsafe {
             assert_eq!(slice::from_raw_parts(value.data, value.length), expected);
@@ -1297,7 +1341,8 @@ mod tests {
         for protected in [
             b"system.posix_acl_access".as_slice(),
             b"security.capability",
-            b"com.apple.FinderInfo",
+            b"com.apple.macl",
+            b"user.com.apple.quarantine",
         ] {
             assert_eq!(
                 set_xattr(volume, inode, protected, Some(b""), XATTR_SET),
@@ -1308,6 +1353,58 @@ mod tests {
                 Status::Unsupported
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+    fn finder_attributes_are_binary_and_have_no_second_spelling() {
+        fn verify(volume: &Session, root: u64) {
+            let id = hello(volume, root);
+            check_xattr(volume, id, b"com.apple.FinderInfo", &[0xab; 32]);
+            check_xattr(volume, id, b"com.apple.ResourceFork", b"resource\0\xff");
+            check_xattr(
+                volume,
+                id,
+                b"com.apple.quarantine",
+                b"0081;12345678;fixture;",
+            );
+            let mut names = Bytes::default();
+            assert_eq!(btrfs_fskit_list_xattrs(volume, id, &mut names), Status::Ok);
+            check_bytes(
+                names,
+                b"com.apple.FinderInfo\0com.apple.ResourceFork\0com.apple.quarantine\0",
+            );
+            let alias = b"user.com.apple.quarantine";
+            let mut out = Bytes::default();
+            // SAFETY: The name and writable result are disjoint and live for the call.
+            let status =
+                unsafe { btrfs_fskit_get_xattr(volume, id, alias.as_ptr(), alias.len(), &mut out) };
+            assert_eq!(status, Status::NoAttribute);
+        }
+        edit_image(
+            |volume, root| {
+                let id = hello(volume, root);
+                let set = |name: &[u8], value: &[u8]| {
+                    set_xattr(volume, id, name, Some(value), XATTR_CREATE)
+                };
+                assert_eq!(
+                    set(b"com.apple.FinderInfo", &[0; 31]),
+                    Status::InvalidOption
+                );
+                assert_eq!(set(b"com.apple.FinderInfo", &[0xab; 32]), Status::Ok);
+                assert_eq!(
+                    set(b"com.apple.ResourceFork", b"resource\0\xff"),
+                    Status::Ok
+                );
+                assert_eq!(
+                    set(b"com.apple.quarantine", b"0081;12345678;fixture;"),
+                    Status::Ok
+                );
+                assert_eq!(set(b"com.apple.quarantine", b"replace"), Status::Exists);
+                verify(volume, root);
+            },
+            verify,
+        );
     }
 
     const ATTRS: Changes = Changes {
@@ -1634,13 +1731,6 @@ mod tests {
                 unsafe { btrfs_fskit_lookup(volume, root, name.as_ptr(), name.len(), &mut inode) };
             assert_eq!(status, Status::Ok);
             inode
-        };
-        let check_bytes = |bytes: Bytes, expected: &[u8]| {
-            // SAFETY: Each successful result remains live until this sole release.
-            unsafe {
-                assert_eq!(slice::from_raw_parts(bytes.data, bytes.length), expected);
-                btrfs_fskit_free_bytes(bytes);
-            }
         };
         let mut attrs = Metadata::default();
         for (name, target) in [("link", "file"), ("dangling", "absent")] {
