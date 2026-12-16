@@ -15,6 +15,9 @@ struct Args {
     mountpoint: std::path::PathBuf,
     /// Select a subvolume or snapshot by ID instead of the default.
     subvolume_id: Option<u64>,
+    /// Read the last committed roots, even if recent fsynced changes are missing.
+    #[arg(long, conflicts_with = "write")]
+    ignore_log: bool,
     /// Supply another member of the same filesystem. Repeat for each member.
     #[arg(long)]
     member: Vec<std::path::PathBuf>,

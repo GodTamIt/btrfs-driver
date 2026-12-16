@@ -27,6 +27,9 @@ struct Args {
     mountpoint: std::ffi::OsString,
     /// Select a subvolume or snapshot by ID instead of the default.
     subvolume_id: Option<u64>,
+    /// Read the last committed roots, even if recent fsynced changes are missing.
+    #[arg(long, conflicts_with = "write")]
+    ignore_log: bool,
     /// Modify the selected root on exclusive member images or one lockable volume.
     #[arg(long, conflicts_with_all = ["act_as", "identity_map"])]
     write: bool,

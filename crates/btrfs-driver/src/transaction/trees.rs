@@ -107,6 +107,9 @@ impl Catalog {
                 .read_exact_at(location.byte_offset(), &mut bytes)
                 .await?;
             let copy = SuperBlock::try_read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
+            if copy.log_root.get() != 0 {
+                return Err(Error::PendingLog.into());
+            }
             let mut member = copy.dev_item;
             if copy.generation.get().checked_add(1) == Some(sb.generation.get())
                 && sb.chunk_root_generation == sb.generation

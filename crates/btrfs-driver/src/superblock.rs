@@ -107,9 +107,19 @@ pub(crate) fn agrees(left: &[u8], right: &[u8]) -> bool {
         && left[end..] == right[end..]
 }
 
-/// Selects the newest valid superblock and checks its features and geometry.
-/// Returns an error if copies of the same generation disagree.
+/// Selects a generation with no outstanding tree log for editing or recovery.
 pub(crate) async fn select(device: &dyn ReadDevice) -> Result<Selected> {
+    let selected = committed(device).await?;
+    if selected.header.log_root.get() != 0 {
+        return Err(Error::PendingLog);
+    }
+    Ok(selected)
+}
+
+/// Selects the latest committed roots without following any log pointer.
+/// Linux can update just the primary on fsync. Preserve a nonempty log
+/// indication from any copy of that generation, even a secondary.
+pub(super) async fn committed(device: &dyn ReadDevice) -> Result<Selected> {
     // The copies differ in checksum and physical address. Compare the FSID
     // separately, then require the rest of a generation to agree byte for byte.
     const BODY: usize = core::mem::offset_of!(SuperBlock, flags);
@@ -155,9 +165,22 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<Selected> {
             if previous.generation != copy.generation {
                 agreement = Err(Error::Corrupt);
             } else if selected[BODY..] != bytes[BODY..] {
-                return Err(Error::Corrupt);
+                const LOG: usize = core::mem::offset_of!(SuperBlock, log_root);
+                const TOTAL: usize = core::mem::offset_of!(SuperBlock, total_bytes);
+                const LEVEL: usize = core::mem::offset_of!(SuperBlock, log_root_level);
+                if previous.log_root.get() == 0 && copy.log_root.get() == 0
+                    || selected[BODY..LOG] != bytes[BODY..LOG]
+                    || selected[TOTAL..LEVEL] != bytes[TOTAL..LEVEL]
+                    || selected[LEVEL + 1..] != bytes[LEVEL + 1..]
+                {
+                    return Err(Error::Corrupt);
+                }
+                agreement = Err(Error::PendingLog);
             }
-            if previous.generation >= copy.generation {
+            if previous.generation > copy.generation
+                || previous.generation == copy.generation
+                    && (previous.log_root.get() != 0 || copy.log_root.get() == 0)
+            {
                 continue;
             }
         }
@@ -178,9 +201,6 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<Selected> {
         | IncompatFlags::SIMPLE_QUOTA
         | IncompatFlags::RAID1C34
         | IncompatFlags::RAID56;
-    if sb.log_root.get() != 0 {
-        return Err(Error::PendingLog);
-    }
     let unsupported = sb.incompat_flags.get() & !supported.bits();
     if unsupported != 0 {
         return Err(Error::Incompatible(unsupported));

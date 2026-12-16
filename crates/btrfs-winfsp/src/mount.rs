@@ -69,6 +69,9 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .map(Mappings::load)
         .transpose()?;
     let mut options = OpenOptions::new();
+    if args.ignore_log {
+        options = options.ignore_log();
+    }
     if let Some(id) = args.subvolume_id {
         options = options.subvolume(id);
     }
@@ -87,6 +90,11 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
     } else {
         runtime
             .block_on(options.open_paths(members))
+            .inspect(|view| {
+                if view.has_pending_log() {
+                    eprintln!("btrfs-winfsp: ignoring pending tree log; recent changes, including fsynced data, may be missing");
+                }
+            })
             .map(Mount::from)
             .map_err(Into::into)
     }

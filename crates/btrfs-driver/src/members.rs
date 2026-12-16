@@ -23,7 +23,7 @@ impl Members {
         let mut selected = None;
         let mut records = Vec::with_capacity(devices.len());
         for device in devices {
-            let sb = superblock::select(&*device).await?.header;
+            let sb = superblock::committed(&*device).await?.header;
             if sb.num_devices.get() != count {
                 return Err(Error::Unsupported);
             }
@@ -49,6 +49,9 @@ impl Members {
                 || sb.label != common.label
             {
                 return Err(Error::Corrupt);
+            }
+            if sb.log_root.get() != 0 {
+                selected = Some(sb);
             }
             records.push((sb.dev_item, device));
         }

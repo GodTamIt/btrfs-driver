@@ -36,6 +36,9 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let mountpoint = &args.mountpoint;
     let members = std::iter::once(&args.image).chain(&args.member);
     let mut options = OpenOptions::new();
+    if args.ignore_log {
+        options = options.ignore_log();
+    }
     if let Some(id) = args.subvolume_id {
         options = options.subvolume(id);
     }
@@ -47,6 +50,11 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
         }
         runtime
             .block_on(options.open_paths(members))
+            .inspect(|view| {
+                if view.has_pending_log() {
+                    eprintln!("btrfs-fuse: ignoring pending tree log; recent changes, including fsynced data, may be missing");
+                }
+            })
             .map(Mount::from)
             .map_err(btrfs_driver::MountError::from)
     }

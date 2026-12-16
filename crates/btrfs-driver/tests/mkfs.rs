@@ -441,6 +441,57 @@ async fn agreeing_mirrors_distinguish_log_replay_from_incompatible_features() {
 }
 
 #[tokio::test]
+async fn the_last_committed_view_omits_a_primary_only_log_without_clearing_it() {
+    use btrfs_driver::{OpenOptions, WriteError};
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("logged.img");
+    let source = dir.path().join("files");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("example"), b"committed").unwrap();
+    format(&image, &[], Some(&source));
+    let options = OpenOptions::new().ignore_log();
+    assert!(
+        !options
+            .clone()
+            .open_image(&image)
+            .await
+            .unwrap()
+            .has_pending_log()
+    );
+    let file = File::options().read(true).write(true).open(&image).unwrap();
+    let mut bytes = [0; 4096];
+    file.read_exact_at(&mut bytes, SUPERBLOCK_ADDRS[0]).unwrap();
+    let sb = SuperBlock::try_mut_from_bytes(&mut bytes).unwrap();
+    sb.log_root = 4096.into();
+    sb.log_root_level = 1;
+    reseal(&mut bytes);
+    file.write_all_at(&bytes, SUPERBLOCK_ADDRS[0]).unwrap();
+    assert_eq!(
+        Volume::open_image(&image).await.err(),
+        Some(Error::PendingLog)
+    );
+    let volume = options.clone().open_image(&image).await.unwrap();
+    assert!(volume.has_pending_log());
+    let id = volume.lookup(volume.root(), b"example").await.unwrap();
+    assert_eq!(
+        volume.read_bytes(id, 0, 32).await.unwrap(),
+        &b"committed"[..]
+    );
+    drop(volume);
+    assert_eq!(
+        options.clone().open_transaction(&image).await.err(),
+        Some(WriteError::Base(Error::PendingLog))
+    );
+    let mut check = [0; 4096];
+    file.read_exact_at(&mut check, SUPERBLOCK_ADDRS[0]).unwrap();
+    assert_eq!(check, bytes);
+    SuperBlock::try_mut_from_bytes(&mut bytes).unwrap().label[0] ^= 1;
+    reseal(&mut bytes);
+    file.write_all_at(&bytes, SUPERBLOCK_ADDRS[0]).unwrap();
+    assert_eq!(options.open_image(&image).await.err(), Some(Error::Corrupt));
+}
+
+#[tokio::test]
 async fn conflicting_mirrors_cannot_hide_a_pending_log() {
     let dir = tempdir().unwrap();
     let image = dir.path().join("conflict.img");
@@ -451,7 +502,7 @@ async fn conflicting_mirrors_cannot_hide_a_pending_log() {
             reseal(buf);
         }
     });
-    assert!(matches!(Volume::open(device).await, Err(Error::Corrupt)));
+    assert!(matches!(Volume::open(device).await, Err(Error::PendingLog)));
 }
 
 /// Modifies all copies of a filesystem leaf and recomputes their checksums.

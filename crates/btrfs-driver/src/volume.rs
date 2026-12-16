@@ -43,6 +43,7 @@ enum Selection {
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
     root: Option<Selection>,
+    ignore_log: bool,
     credential: Option<Credentials>,
     capacity: u64,
     codecs: crate::compression::Codecs,
@@ -52,6 +53,7 @@ impl Default for OpenOptions {
     fn default() -> Self {
         Self {
             root: None,
+            ignore_log: false,
             credential: None,
             capacity: 32 << 20,
             codecs: Default::default(),
@@ -151,6 +153,27 @@ impl OpenOptions {
         Self::default()
     }
 
+    /// Allows a read-only view of the last committed roots without replaying
+    /// a pending tree log. Even changes acknowledged by `fsync` can be absent.
+    /// Check [`Volume::has_pending_log`] before using the result as a backup.
+    /// This never clears the log or relaxes checks for writable opens.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn inspect() -> Result<(), btrfs_driver::Error> {
+    /// let volume = btrfs_driver::OpenOptions::new().ignore_log().open_image("disk.img").await?;
+    /// if volume.has_pending_log() {
+    ///     eprintln!("Recent changes may be missing");
+    /// }
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn ignore_log(mut self) -> Self {
+        self.ignore_log = true;
+        self
+    }
+
     /// Selects a filesystem tree by its on-disk ID. The top-level ID is 5.
     #[must_use]
     pub fn subvolume(mut self, id: u64) -> Self {
@@ -219,6 +242,9 @@ impl OpenOptions {
     /// roots or stripe geometry. See [`Self::open`] for device errors.
     pub async fn open_devices(self, devices: Vec<Box<dyn ReadDevice>>) -> Result<Volume> {
         let (members, sb) = Members::assemble(devices).await?;
+        if sb.log_root.get() != 0 && !self.ignore_log {
+            return Err(Error::PendingLog);
+        }
         self.assemble(members, sb, ReadMode::Recover, None).await
     }
 
@@ -270,6 +296,7 @@ impl OpenOptions {
             .unwrap_or(sb.label.len());
         Ok(Volume {
             uuid: sb.fsid,
+            pending_log: sb.log_root.get() != 0,
             simple_quota: sb.incompat_flags.get() & IncompatFlags::SIMPLE_QUOTA.bits() != 0,
             label: String::from_utf8_lossy(&sb.label[..end]).into_owned(),
             total_bytes: sb.total_bytes.get(),
@@ -294,6 +321,7 @@ impl OpenOptions {
 /// the volume is dropped.
 pub struct Volume {
     uuid: [u8; 16],
+    pending_log: bool,
     windows: Option<Cache<InodeId, Arc<Extents>>>,
     frames: Option<Arc<Frames>>,
     /// The quota tree must agree with the superblock's accounting mode.
@@ -360,6 +388,11 @@ impl Volume {
     /// Returns the volume label, replacing invalid UTF-8 with `�`.
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// Whether this view omits a pending tree log. See [`OpenOptions::ignore_log`].
+    pub fn has_pending_log(&self) -> bool {
+        self.pending_log
     }
 
     /// Returns the filesystem UUID in on-disk byte order, not the member UUID.
