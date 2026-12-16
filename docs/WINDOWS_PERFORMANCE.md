@@ -1,57 +1,64 @@
 # WinFsp performance
 
-Windows writeback helps most when an application reuses file data or writes
-many blocks between flushes. It makes little difference to the time needed
-to create 32 small files or replace eight documents. On the measured VM,
-waiting for storage accounts for 97% of the server time for individually
-synced overwrites.
+Use default writeback for repeated reads and for applications that sync
+after several writes. In this workload the default copies a 4 MiB file in
+120 ms and updates 32 scattered pages in 133 ms. Small-file creation takes
+about two seconds for 32 files with either write policy. Syncing each
+overwrite separately leaves the server waiting on storage most of the time.
 
 ## Application workload
 
-[Windows Server 2025, WinFsp 2.1.25156, release build `6a3ea87`](https://github.com/GodTamIt/btrfs-driver/actions/runs/49837215408).
+[Windows Server 2025, WinFsp 2.1.25156, release build `3347315`](https://github.com/GodTamIt/btrfs-driver/actions/runs/49851049690).
 Each column gives the median **elapsed milliseconds** for the whole operation
-over two runs in opposite order. The [shared client](PERFORMANCE.md#application-workload)
+over two runs in opposite policy order. The [shared client](PERFORMANCE.md#application-workload)
 checks the files through the mount and after detaching the image. These short,
 cached runs describe one hosted VM, not a physical drive.
 
-| Operation | Default | `--sync` |
-| --- | ---: | ---: |
-| Write 4 MiB and sync | 90 | 650 |
-| Read back 4 MiB | 1.8 | 10.1 |
-| Copy 4 MiB and sync the destination | 95 | 641 |
-| Read 256 scattered pages | 1.5 | 41.4 |
-| Update 32 pages with four syncs | 295 | 716 |
-| Create 32 small files | 1,213 | 1,233 |
-| Scan 32 directory entries | 0.8 | 0.9 |
-| Read 32 small files | 7.6 | 18.9 |
-| Save eight documents by replacing the originals | 476 | 487 |
-| Rename eight files | 198 | 183 |
-| Delete eight files | 170 | 182 |
+| Operation | Default | `--sync` | Default with `--direct-image` |
+| --- | ---: | ---: | ---: |
+| Write 4 MiB and sync | 116 | 997 | 146 |
+| Read back 4 MiB | 1.3 | 9.5 | 1.4 |
+| Copy 4 MiB and sync the destination | 120 | 1,009 | 142 |
+| Read 256 scattered pages | 1.2 | 35.1 | 1.2 |
+| Update 32 pages with four syncs | 133 | 1,013 | 154 |
+| Create 32 small files | 1,973 | 1,988 | 2,133 |
+| Scan 32 directory entries | 0.53 | 0.59 | 0.56 |
+| Read 32 small files | 5.3 | 15.7 | 5.5 |
+| Save eight documents by replacing the originals | 1,040 | 800 | 970 |
+| Rename eight files | 281 | 285 | 263 |
+| Delete eight files | 451 | 358 | 572 |
+
+The direct-image trials follow the cached-image trials. For a balanced
+comparison of backing file policies, use the eight-trial test below.
 
 ## Default Windows writeback
 
 The [WinFsp client](../crates/btrfs-winfsp/examples/winfsp-bench) isolates
-reads, overwrites and metadata calls. These are median **rates** over six
-trials in the same run. `--buffered` batches writes in the driver without
-using the Windows file cache. `--sync` publishes each write before replying.
-The default uses the Cache Manager for eligible handles.
+reads, overwrites and metadata calls. These are median **rates** over eight
+trials on the same VM. `--buffered` batches writes in the driver without
+using the Windows file cache for the mounted files. `--sync` publishes each
+write before replying. The default uses the Cache Manager for eligible handles.
+`--direct-image` bypasses the cache of the backing file only.
 
-| Operation | Unit | Default | `--buffered` | `--sync` |
-| --- | --- | ---: | ---: | ---: |
-| First read | MiB/s | 356 | 413 | 420 |
-| Repeated reads | MiB/s | 3,960 | 421 | 428 |
-| Reads after reopen | MiB/s | 4,075 | 428 | 428 |
-| Handle metadata | calls/s | 24,683 | 12,912 | 12,496 |
-| Open and close | pairs/s | 5,105 | 3,186 | 3,157 |
-| Directory enumeration | scans/s | 1,325 | 1,127 | 1,154 |
-| Overwrite 4 MiB, one final sync | MiB/s | 46.34 | 46.78 | 4.06 |
-| Overwrite 4 MiB, sync every 128 KiB | MiB/s | 3.95 | 3.92 | 4.14 |
+| Operation | Unit | Default | `--buffered` | `--sync` | Default with `--direct-image` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| First read | MiB/s | 418 | 484 | 480 | 53 |
+| Repeated reads | MiB/s | 5,924 | 512 | 510 | 5,662 |
+| Reads after reopen | MiB/s | 6,361 | 525 | 514 | 6,248 |
+| Handle metadata | calls/s | 28,201 | 14,679 | 14,043 | 27,888 |
+| Open and close | pairs/s | 6,623 | 4,116 | 3,898 | 6,672 |
+| Directory enumeration | scans/s | 1,884 | 1,665 | 1,641 | 1,870 |
+| Overwrite 4 MiB, one final sync | MiB/s | 43.50 | 35.02 | 2.54 | 32.16 |
+| Overwrite 4 MiB, sync every 128 KiB | MiB/s | 2.50 | 2.44 | 2.48 | 2.37 |
 
-In every default trial, the batched overwrite published a single 4 MiB
-generation. For the 192 individually synced writes, median server times
-were 0.28 ms for planning, 29.35 ms for publication and 0.30 ms for handoff.
-The 97% figure divides total barrier time by the sum of all three phases
-across those writes. It excludes client, cache and dispatch time.
+In every default trial the batched overwrite published a single 4 MiB
+generation. For the 256 individually synced writes, median server times
+were 0.20 ms for planning, 47.30 ms for publication and 0.23 ms for handoff.
+Barriers accounted for 98.5% of the sum of these phases across all writes,
+excluding client, caching and dispatch time. With `--direct-image` the
+barrier share fell to 14.3%, but the transfers themselves took longer.
+Median publication time was 49.05 ms. Bypassing the image cache also made
+the first read slower in all eight trials.
 
 ## Run on Windows
 

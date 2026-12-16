@@ -153,7 +153,7 @@ jobs:
           BTRFS_FSKIT_IMAGE: ${{ github.workspace }}/fixtures/populated.img
           BTRFS_FSKIT_RAID1: ${{ github.workspace }}/fixtures/raid1-1.img
         run: |
-          cargo test --locked -p btrfs-fskit --lib -- --ignored
+          cargo test --locked -p btrfs-fskit --lib -- --ignored --nocapture
           swiftc -warnings-as-errors crates/btrfs-fskit/Extension/MountRequest.swift \
             crates/btrfs-fskit/tests/MountOptions.swift -o target/mount-options
           target/mount-options

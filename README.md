@@ -1,22 +1,18 @@
 # btrfs-driver
 
-An experimental Btrfs driver for macOS, Windows and Linux. **Mounts default to
-read-only.** The driver reads subvolumes and snapshots from single devices
-and complete multi-device sets. [Writable mounts](docs/TRANSACTIONS.md#mounted-writes)
-can change files on eligible single devices and complete arrays.
-The three adapters support file data, names, timestamps and user attributes.
-Linux FUSE and the Rust [transaction API](docs/TRANSACTIONS.md) also edit
-POSIX ACLs.
+A Rust library and experimental Btrfs driver for macOS, Windows and Linux.
+Use it to read files and snapshots, mount an image or an array, or edit an
+unmounted copy with [btrfs-admin](docs/ADMIN.md).
 
-**Use only disposable images or virtual disks.** A writable mount changes its
-backing device in place. Never use valuable data, untrusted media, or a
-filesystem in use elsewhere. Keep every member dedicated to the driver
-until unmount. Physical-device support does not imply hardware validation.
+**Mounts default to read-only. Use disposable, trusted copies only.** A
+writable mount changes its backing storage in place. Keep every member
+dedicated to the driver until unmount. Never point the driver at valuable
+data or a filesystem in use elsewhere.
 
 **Access is permissive by default.** Anyone who can reach a writable mount
-can modify eligible files. On Linux, use `btrfs-fuse --permissions` for
-kernel mode and ACL checks, including on writable mounts. Fixed [Unix access
-policies](docs/ARCHITECTURE.md#access-policy) remain read-only.
+can modify eligible files. On Linux, use `btrfs-fuse --permissions` to have the
+kernel check modes and POSIX ACLs. Fixed [Unix credentials](docs/ARCHITECTURE.md#access-policy)
+are available only on read-only mounts.
 
 ## Rust API
 
@@ -45,38 +41,27 @@ operations into device queues and shared metadata reads. Linux uses
 positional I/O fallback. See [asynchronous I/O](docs/ARCHITECTURE.md#asynchronous-io)
 for concurrency, buffer ownership, and cancellation.
 
-Use [btrfs-admin](docs/ADMIN.md) on Linux, Windows or macOS to inspect,
-scrub, balance or repair unmounted image copies. It can also manage
-snapshots, restore a file by reflink and deduplicate files. No mount runtime
-is required.
-
 ## Native mounts
 
-Use `--write` on FUSE or WinFsp and `-W` on FSKit to request writes explicitly.
-**Writable mounts buffer ordinary writes by default.** [WinFsp](crates/btrfs-winfsp/README.md#windows-writeback)
-uses the Windows Cache Manager for eligible handles. [FUSE](crates/btrfs-fuse/README.md#kernel-writeback)
-negotiates kernel writeback when available. Use `--write --buffered` for
-driver-only buffering, including Linux sparse seeks and writes to synchronous
-or append-only inodes. FSKit `-W` batches data and uses the resource metadata
-cache. Use `--write --sync` or FSKit `-W -Y` to publish each write before
-replying. **Check file synchronization errors.** A successful
-cached write alone does not establish durability.
-FUSE accepts one or more exclusive Linux block devices or images. WinFsp accepts
-complete sets of regular images or one lockable single-partition Windows volume,
-not a whole physical disk for writing. FSKit uses one writable block resource.
+| Adapter | Writable storage | What the native tests cover |
+| --- | --- | --- |
+| [macOS FSKit](crates/btrfs-fskit/README.md) | One writable block resource | Intel and Apple silicon callbacks and unsigned builds. **Signed mounts remain unverified.** |
+| [Windows WinFsp](crates/btrfs-winfsp/README.md) | Regular images or one locked partition volume, not a whole disk | Image mounts, reparse points, EAs, ACLs, a selected RAID1 root and a disposable VHD partition. |
+| [Linux FUSE](crates/btrfs-fuse/README.md) | Images or exclusive block devices | Image and virtual block mounts, arrays, snapshots, ACLs and remounts with Linux Btrfs. |
 
-| Host    | Adapter                                 | Read verification                                              | Write verification                                                     |
-| ------- | --------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| macOS   | [FSKit](crates/btrfs-fskit/README.md)   | 🧪 Intel and Apple silicon callbacks and unsigned builds.      | 🧪 Data and metadata via callbacks. Signed mounts unverified. |
-| Windows | [WinFsp](crates/btrfs-winfsp/README.md) | ✅ Image mounts, reparse points, EAs, ACLs and a read-only VHD. | ✅ Images, selected RAID1 root and a locked partition on a disposable VHD.                    |
-| Linux   | [FUSE](crates/btrfs-fuse/README.md)     | ✅ Images, arrays, snapshots, ACLs and virtual block devices.   | ✅ Image and virtual block mounts; Linux Btrfs remount.                 |
+Request writes with `--write` on FUSE and WinFsp, or `-W` on FSKit.
+[Windows writeback](crates/btrfs-winfsp/README.md#windows-writeback) uses the
+Cache Manager for eligible handles. [FUSE](crates/btrfs-fuse/README.md#kernel-writeback)
+negotiates kernel writeback when available. Use `--buffered` instead for
+driver-only batching, including Linux sparse seeks and append-only files.
+FSKit batches data in the driver and uses the resource metadata cache.
 
-✅ Native check passed · 🧪 Partial verification. Callback and build tests
-do not establish that an operating system mounted the filesystem.
+**Check synchronization errors.** A successful buffered write can still fail
+at publication. To publish before replying to each write, use `--write --sync`
+or FSKit `-W -Y`. See [mounted writes](docs/TRANSACTIONS.md#mounted-writes)
+for open handles, timestamps and error handling.
 
 ## Btrfs feature status
-
-✅ Supported within the stated scope · 🟡 Partial · ⬜ Not implemented
 
 Writable open builds an in-memory index of all editable trees, including
 snapshots. Large filesystems need enough RAM for the index and a commit plan.
@@ -85,65 +70,56 @@ to 8 MiB per transaction. It controls batching, not file size.
 
 ### Device profiles and recovery
 
-| Profile                 | Read | Write | Recovery on a complete set                                                                                |
-| ----------------------- | ---- | ----- | --------------------------------------------------------------------------------------------------------- |
-| SINGLE                  | ✅    | 🟡    | No redundancy. Writes use the member named by the chunk.                                                                     |
-| DUP                     | ✅    | 🟡    | Retry another physical copy. Writes require agreement and update both copies.                             |
-| RAID0                   | ✅    | 🟡    | Split reads and writes at stripe boundaries. No redundancy.                                                                        |
-| RAID1, RAID1C3, RAID1C4 | ✅    | 🟡    | Retry verified mirrors. Writes update all two, three or four copies.                                           |
-| RAID10                  | ✅    | 🟡    | Retry a mirror within the striped pair. Writes update both members of each pair.                                                                   |
-| RAID5                   | ✅    | 🟡    | Reconstruct one bad stripe with P. Write only complete, previously free rows.                     |
-| RAID6                   | ✅    | 🟡    | Recover despite a second bad stripe. Write P/Q only in complete free rows, up to 255 data stripes. |
+All profiles below support reads and [conditional writes](docs/TRANSACTIONS.md#eligibility-and-limits).
+System, metadata and data chunks can use different profiles.
 
-**All members are required by default and for every write.** For [degraded
-read-only inspection](docs/BRINGUP.md#opening-a-volume), use
-`OpenOptions::degraded()`, FUSE or WinFsp `--degraded`, or FSKit `-D` on
-a single surviving member. Missing devices can contain newer changes.
-The writer can append chunks with the existing profile and stripe placement. [Write requirements](docs/TRANSACTIONS.md#eligibility-and-limits)
-apply to every profile. [Interrupted publication](docs/TRANSACTIONS.md#interrupted-publication)
-can leave the set unusable.
-The driver checks each candidate against
-the original checksum or metadata constraints. RAID6 double recovery requires
-the requested range to fit one stripe unit; failed multi-sector data reads
-retry by sector. `Volume::recovered_reads()` counts verified mirror and parity
-recoveries. Reconstruction does not repair the device. [Explicit data and parity
-repair](docs/TRANSACTIONS.md#scrub-and-repair) is offline only.
-There is no degraded write, rebuild, device add/remove/replace or
-hotplug. System, metadata and data chunks can use different profiles. See [array fixtures](docs/ARRAY_FIXTURES.md).
+| Profile | Read recovery | Write requirements |
+| --- | --- | --- |
+| SINGLE | None | Write to the member named by the chunk. |
+| DUP | Retry the other copy. | Both copies must agree. Update both. |
+| RAID0 | None | Split at stripe boundaries. |
+| RAID1, RAID1C3, RAID1C4 | Retry a verified mirror. | Update all two, three or four copies. |
+| RAID10 | Retry the other member of the pair. | Update both copies within each striped pair. |
+| RAID5 | Reconstruct one bad stripe with P. | Write complete, previously free rows only. |
+| RAID6 | Recover with up to two bad stripes. | Write P/Q in complete free rows with up to 255 data stripes. |
+
+**Every write requires all members.** For [degraded read-only inspection](docs/BRINGUP.md#opening-a-volume),
+use `OpenOptions::degraded()`, FUSE or WinFsp `--degraded`, or FSKit `-D` on
+one surviving resource. Missing devices can hold newer changes. There is no
+degraded write, rebuild, device add/remove/replace or hotplug.
+
+The reader verifies reconstructed bytes against their original checksums.
+RAID6 double recovery works within a single stripe unit; a failed multi-sector
+data read retries by sector. `Volume::recovered_reads()` counts recoveries.
+Reads never repair the device. See [offline repair](docs/TRANSACTIONS.md#scrub-and-repair)
+and [interrupted publication](docs/TRANSACTIONS.md#interrupted-publication).
 
 ### Filesystem operations and formats
 
-| Feature                        | Status | Scope                                                                                                                                       |
-| ------------------------------ | :----: | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Superblocks and members        | ✅      | Verify a common generation and both filesystem and metadata UUIDs. No automatic device discovery.                                             |
-| B-trees and cache              | ✅      | Exact, predecessor and range lookup. Verify ownership, key bounds, generation and checksums. Coalesce cache misses.                         |
-| Checksums                      | ✅      | CRC32C, xxHash64, SHA-256 and BLAKE2b-256 for data, metadata and superblocks. Preserve opaque uncompressed `NODATASUM` files on single-device edits. No unchecked data reads.                                      |
-| Files and directories          | ✅      | Raw byte names, lookup, `.` and `..`, enumeration, stable inode handles, partial reads and EOF.                                             |
-| Inodes and timestamps          | ✅      | Edit access and modification times on all adapters, birth and change times via Rust, WinFsp and FSKit. Host precision varies.                                    |
-| Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |
-| Sparse files and preallocation | ✅      | Seek data and holes, punch holes and edit shared or sliced reservations. Preallocate or zero ranges with optional `KEEP_SIZE` on non-parity data. FSKit supports temporary and persistent noncontiguous reservations at physical EOF. |
-| Compression                    | ✅      | Read and write zlib, Zstandard and Btrfs-framed LZO. [Inherit directory compression properties](docs/TRANSACTIONS.md#compression). |
-| Hard links and symbolic links  | 🟡     | Shared identity, extended inode references, raw inline targets and confined Windows reparse points. Create links offline, via FUSE or via FSKit.                    |
-| Extended attributes            | 🟡     | Read, set and remove binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes).            |
-| Permissions and ACLs           | 🟡     | Edit and inherit POSIX ACLs. Linux FUSE can enforce caller permissions. Fixed credentials and SID mapping are read-only.                        |
-| Subvolumes                     | ✅      | Select by ID on all adapters. [List nested roots, create, move, delete and change defaults or read-only flags](docs/ADMIN.md#subvolumes-and-snapshots) offline on all hosts. Only the selected tree accepts file edits.                          |
-| Snapshots                      | ✅      | [List, create, fork and delete](docs/TRANSACTIONS.md#subvolumes-and-snapshots) read-only and writable snapshots via Rust or offline tools. Shared data, private metadata on edit, deleted-source support and nonrecursive nested stubs. No native Finder or Explorer snapshot controls.             |
-| Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Grow and shrink multilevel trees. Support legacy and skinny metadata. Retain unchanged leaves and complete internal branches.                                         |
-| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. Retain displaced inodes through final close on FUSE, FSKit and WinFsp writeback. Kernel writeback by default where supported on Linux and Windows. Configurable staging budget.                            |
-| Offline namespace edits        | 🟡     | Create files and directories, move, exchange or replace names, link, unlink and remove empty directories. No cross-root moves.                    |
-| Space management               | 🟡     | Handle free-space extents, bitmaps and disabled caches. [Grow data, metadata and mixed groups](docs/TRANSACTIONS.md#chunk-growth) on single devices and arrays.                       |
-| Reflinks and deduplication     | 🟡     | [Clone](docs/TRANSACTIONS.md#reflinks) data and reservations via Rust or FUSE `copy_file_range`, including from read-only snapshots. [Offline restore and dedup](docs/ADMIN.md#restore-and-deduplicate-files) on all hosts. No native WinFsp or FSKit clone callback. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |
-| Superblock recovery            | 🟡     | Select a valid committed copy. [Explicit recovery](docs/TRANSACTIONS.md#interrupted-publication) checks a one-generation transition across all members. |
-| Tree log and replay            | 🟡     | [Opt-in replay](docs/TRANSACTIONS.md#tree-log-replay) for simple file writes, creation, full replacements and user attributes on one device. Read-only log inspection can omit fsynced changes. |
-| Special files and inode flags  | 🟡     | Inert special inodes and [inode flags](docs/TRANSACTIONS.md#inode-flags). Enforce immutable and append-only protection. No device activation or unchecked reads.                               |
-| Security metadata              | ⬜     | No security-label enforcement, capability changes, fs-verity, encryption or security descriptor writes.                                     |
-| Quotas                         | 🟡     | [Enable and enforce full or simple quotas](docs/TRANSACTIONS.md#quota-groups). Manage parent groups and limits. No repair of inconsistent counters. |
-| Replication                    | 🟡     | [Full and incremental v1/v2 streams](docs/REPLICATION.md), including v2 encoded writes, preallocation and selected inode flags. Bounded receive; no encryption.                                                                                      |
-| Maintenance                    | 🟡     | [Checks, scrub, offline repair](docs/ADMIN.md), [data balance](docs/ADMIN.md#balance-data-groups), labels and [file defrag](docs/TRANSACTIONS.md#file-defragmentation). No metadata balance, profile conversion or resize. |
-| Discard and TRIM               | 🟡     | [Sparse images, device TRIM and continuous discard](docs/ADMIN.md#device-trim-and-continuous-discard) on FUSE and WinFsp. Offline image discard on all hosts. No FSKit resource discard. |
-| Extent tree v2                 | 🟡     | [Reads, edits, chunk growth, data balance and recovery](docs/BRINGUP.md#extent-tree-v2) across global roots. Verified with experimental tools, not a native kernel mount. |
-| Zoned storage                  | 🟡     | [Read-only emulated zoned images](docs/BRINGUP.md#emulated-zoned-images) with fixed superblocks and 256 MiB zones. No native sequential allocation or zone reset. |
-| Additional storage formats     | 🟡     | Mixed data/metadata groups with equal node and sector sizes. No seed/sprout or RAID stripe tree.                         |
+| Feature | Support and restrictions |
+| --- | --- |
+| Superblocks and members | Check a common generation, filesystem UUID and metadata UUID. Supply paths explicitly. |
+| B-trees | Exact, predecessor and range lookup. Verify checksums, ownership, key bounds and generations. Concurrent misses share a load. |
+| Checksums | CRC32C, xxHash64, SHA-256 and BLAKE2b-256. Single-device edits preserve uncompressed `NODATASUM` files but the reader never returns unchecked data. |
+| Files and directories | Raw names, stable inode handles, enumeration, inline prefixes, shared extent slices and partial reads. |
+| Timestamps | All adapters edit access and modification times. Rust, WinFsp and FSKit also edit birth and change times. |
+| [Sparse files](docs/TRANSACTIONS.md#sparse-ranges-and-reservations) | Seek data and holes, punch holes and edit reservations. Preallocate and zero ranges on non-parity data. |
+| [Compression](docs/TRANSACTIONS.md#compression) | Read and write zlib, Zstandard and Btrfs-framed LZO. Inherit directory properties. |
+| Links | Hard links, extended references, inline symlinks and confined Windows reparse points. Create links offline, via FUSE or via FSKit. |
+| Extended attributes | Read, set and remove binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes). |
+| Permissions | Edit and inherit POSIX ACLs. FUSE can enforce them. SID mapping is read-only. No security-label enforcement, capability edits, fs-verity or encryption. |
+| [Subvolumes and snapshots](docs/ADMIN.md#subvolumes-and-snapshots) | Select by ID. Create, fork, move, delete and set defaults offline. Nested subvolumes become stubs in snapshots. No cross-root moves. |
+| [Transactions](docs/TRANSACTIONS.md) | Stage, read, abort and commit. Grow and shrink multilevel trees. Retain unchanged branches. Support legacy and skinny metadata. |
+| [Space management](docs/TRANSACTIONS.md#chunk-growth) | Free-space extents, bitmaps and disabled caches. Grow data, metadata and mixed groups. Mixed groups require equal node and sector sizes. |
+| [Reflinks](docs/TRANSACTIONS.md#reflinks) | Clone data and reservations via Rust or FUSE `copy_file_range`. Offline restore and deduplication. No native WinFsp or FSKit clone operation. |
+| [Tree log](docs/TRANSACTIONS.md#tree-log-replay) | Opt-in replay of simple writes, creation, full replacements and user attributes on one device. Read-only inspection can omit fsynced changes. |
+| [Inode flags](docs/TRANSACTIONS.md#inode-flags) | Enforce immutable and append-only protection. Special inodes never activate host devices. |
+| [Quotas](docs/TRANSACTIONS.md#quota-groups) | Full and simple quotas, parent groups and limits. No repair of inconsistent counters. |
+| [Replication](docs/REPLICATION.md) | Full and incremental v1/v2 streams, including encoded writes, preallocation and selected flags. |
+| [Maintenance](docs/ADMIN.md) | Check, scrub, repair, label, [balance data groups](docs/ADMIN.md#balance-data-groups) and [defragment files](docs/TRANSACTIONS.md#file-defragmentation). No metadata balance, profile conversion or resize. |
+| [Discard and TRIM](docs/ADMIN.md#device-trim-and-continuous-discard) | Offline image discard on all hosts. Device TRIM and continuous discard on FUSE and WinFsp. |
+| [Extent tree v2](docs/BRINGUP.md#extent-tree-v2) | Reads, edits, growth, balance and recovery across global roots. Verified with experimental tools, not a kernel mount. |
+| [Zoned storage](docs/BRINGUP.md#emulated-zoned-images) | Read-only emulated images with 256 MiB zones. No sequential allocation, zone reset, seed/sprout or RAID stripe tree. |
 
 [Mount benchmarks](docs/PERFORMANCE.md) cover copies, small files, document saves
 and explicit syncs. See [Windows results](docs/WINDOWS_PERFORMANCE.md) for

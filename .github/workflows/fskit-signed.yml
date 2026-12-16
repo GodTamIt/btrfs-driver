@@ -2,6 +2,11 @@ name: Signed FSKit mounts
 
 on:
   workflow_dispatch:
+    inputs:
+      benchmark:
+        description: Run paired application workloads on signed mounts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -83,3 +88,8 @@ jobs:
           set -euo pipefail
           test -x "$BTRFS_FSKIT_EXECUTABLE"
           cargo test --locked -p btrfs-fskit --test mount --test write -- --ignored --nocapture --test-threads=1
+      - name: Measure copies, page updates and document saves
+        if: inputs.benchmark
+        env:
+          BTRFS_FIXTURES: ${{ github.workspace }}/fixtures
+        run: cargo test --locked --release -p btrfs-fskit --test workload -- --ignored --nocapture

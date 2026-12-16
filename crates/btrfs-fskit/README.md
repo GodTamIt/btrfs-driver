@@ -303,7 +303,9 @@ connecting a runner:
    Keep the signing identity and profiles on the Mac. Verify unattended signing
    and mounting. Quit the setup app and remove conflicting registrations.
 
-Select **Signed FSKit mounts → Run workflow → main**. Review the dispatched
+Select **Signed FSKit mounts → Run workflow → main**. To include the
+[application workload](../../docs/PERFORMANCE.md#application-workload), check
+**Run paired application workloads on signed mounts**. Review the dispatched
 commit before approving access. Linux supplies both smoke images and
 `sha256-zstd.img` from that commit. The Mac builds the same SHA in a run-specific
 path, checks signatures and entitlement and opens the app. At each mount the
