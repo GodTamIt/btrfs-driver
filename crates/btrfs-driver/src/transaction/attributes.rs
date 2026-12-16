@@ -26,8 +26,8 @@ pub struct XattrEdit<'a> {
     pub value: Option<&'a [u8]>,
 }
 
-/// One atomic Unix metadata update. Omitted fields retain their values,
-/// except that changing size updates modification time by default.
+/// One atomic metadata update. By default a change advances the change time,
+/// and resizing also updates modification time. Other omitted fields are preserved.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SetAttributes {
     /// Permission and sticky bits, without file type or set-ID bits.
@@ -42,6 +42,10 @@ pub struct SetAttributes {
     pub accessed: Option<Timestamp>,
     /// Modification time, including when supplied together with a size.
     pub modified: Option<Timestamp>,
+    /// Creation time. The all-zero timestamp is reserved for an absent origin.
+    pub created: Option<Timestamp>,
+    /// Explicit inode change time instead of the time of this update.
+    pub changed: Option<Timestamp>,
 }
 
 fn disk_time(stamp: Timestamp) -> Result<Time> {
@@ -160,7 +164,8 @@ impl Transaction {
         if attrs == SetAttributes::default() {
             return Ok(());
         }
-        if attrs.uid == Some(u32::MAX)
+        if attrs.created == Some(Timestamp::default())
+            || attrs.uid == Some(u32::MAX)
             || attrs.gid == Some(u32::MAX)
             || attrs.mode.is_some_and(|mode| mode > 0o1777)
         {
@@ -191,6 +196,12 @@ impl Transaction {
         if let Some(stamp) = attrs.accessed {
             inode.atime = disk_time(stamp)?;
         }
+        if let Some(stamp) = attrs.created {
+            inode.otime = disk_time(stamp)?;
+        }
+        if let Some(stamp) = attrs.changed {
+            inode.ctime = disk_time(stamp)?;
+        }
         let modified = attrs.modified.map(disk_time).transpose()?;
         if let Some(stamp) = modified {
             inode.mtime = stamp;
@@ -198,10 +209,11 @@ impl Transaction {
         if let Some(size) = attrs.size {
             self.set_len(id, size).await?;
         }
-        if modified.is_some()
-            && let Some(edit) = self.edits.get_mut(&number)
-        {
-            edit.modified = modified;
+        if let Some(edit) = self.edits.get_mut(&number) {
+            if modified.is_some() {
+                edit.modified = modified;
+            }
+            edit.preserve_ctime = attrs.changed.is_some();
         }
         if let Some(bucket) = acl {
             bucket.apply(&mut self.catalog);

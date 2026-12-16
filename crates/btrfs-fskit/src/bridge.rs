@@ -420,6 +420,7 @@ impl From<&Changes> for SetAttributes {
             mode: changes.has_mode.then_some(changes.mode),
             uid: changes.has_uid.then_some(changes.uid),
             gid: changes.has_gid.then_some(changes.gid),
+            ..SetAttributes::default()
         }
     }
 }

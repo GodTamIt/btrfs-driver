@@ -424,7 +424,10 @@ Use `tx.set_attributes(id, attrs)` to stage the fields supplied in
 `SetAttributes` as one change. A failed length change leaves the mode,
 ACL, UID, GID and timestamps unchanged. An explicit modification time takes
 precedence over a simultaneous length change. A subsequent write updates it
-again. Creation time and file type cannot be changed.
+again. `SetAttributes::created` and `SetAttributes::changed` restore the
+birth and change times, including in the same call as a resize. An all-zero
+birth time denotes an absent value and cannot be set. File type cannot be
+changed.
 
 Use `tx.set_access_acl(id, Some(bytes))` to install a Linux POSIX access ACL
 or `None` to remove it. The mode reflects the owner, mask (or owning group

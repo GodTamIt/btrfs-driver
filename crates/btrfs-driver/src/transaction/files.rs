@@ -32,6 +32,8 @@ pub(super) struct Edit {
     force_regular: bool,
     /// Explicit mtime supplied with or after the most recent data change.
     pub(super) modified: Option<Time>,
+    /// A host restored ctime with or after the latest data edit.
+    pub(super) preserve_ctime: bool,
 }
 
 /// Only complete, retired unwritten allocations enter this map. They read
@@ -85,6 +87,7 @@ impl Edit {
             runs: BTreeMap::new(),
             force_regular: true,
             modified: None,
+            preserve_ctime: false,
         }))
     }
 
@@ -678,6 +681,7 @@ impl Catalog {
                 size,
                 allocated: retained,
                 modified: None,
+                preserve_ctime: false,
                 force_regular: retained != 0 || previous.is_some_and(|prior| prior.force_regular),
                 runs: BTreeMap::new(),
                 unwritten,
@@ -853,7 +857,11 @@ impl Catalog {
         let extent = |offset| (number, KeyType::ExtentData as u8, offset);
         let generation = self.generation() + 1;
         let mut inode = self.inode(number)?;
+        let ctime = inode.ctime;
         touch(&mut inode, time, generation)?;
+        if edit.preserve_ctime {
+            inode.ctime = ctime;
+        }
         if let Some(mtime) = edit.modified {
             inode.mtime = mtime;
         }

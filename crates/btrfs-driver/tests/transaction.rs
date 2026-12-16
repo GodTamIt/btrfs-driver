@@ -510,6 +510,14 @@ async fn compound_metadata_updates_preserve_acl_entries_and_explicit_mtime() {
         gid: Some(102),
         size: Some(u64::MAX),
         modified: Some(modified),
+        created: Some(Timestamp {
+            seconds: -42,
+            nanos: 17,
+        }),
+        changed: Some(Timestamp {
+            seconds: 1234,
+            nanos: 567,
+        }),
         ..Default::default()
     };
     assert_eq!(
@@ -519,6 +527,22 @@ async fn compound_metadata_updates_preserve_acl_entries_and_explicit_mtime() {
     assert_eq!(tx.metadata(file).unwrap(), before);
     assert_eq!(tx.access_acl(file).unwrap(), Some(&acl[..]));
     attrs.size = Some(2);
+    let mut invalid = attrs;
+    invalid.created = Some(Timestamp::default());
+    assert_eq!(
+        tx.set_attributes(file, invalid).await,
+        Err(WriteError::InvalidInput)
+    );
+    invalid = attrs;
+    invalid.changed = Some(Timestamp {
+        seconds: 7,
+        nanos: 1_000_000_000,
+    });
+    assert_eq!(
+        tx.set_attributes(file, invalid).await,
+        Err(WriteError::InvalidInput)
+    );
+    assert_eq!(tx.metadata(file).unwrap(), before);
     tx.set_attributes(file, attrs).await.unwrap();
     tx.commit().await.unwrap();
     check(&image);
@@ -535,6 +559,8 @@ async fn compound_metadata_updates_preserve_acl_entries_and_explicit_mtime() {
         ),
         (101, 102, 2, 0o640, modified)
     );
+    assert_eq!(meta.created, attrs.created);
+    assert_eq!(Some(meta.changed), attrs.changed);
     let user: Credentials = "uid=321,gid=456".parse().unwrap();
     let rights = volume.permissions(id, &user).await.unwrap();
     assert!(rights.read && !rights.write && !rights.execute);

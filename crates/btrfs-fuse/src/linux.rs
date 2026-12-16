@@ -446,6 +446,7 @@ impl Filesystem for Image {
                 size,
                 accessed: atime.map(|time| timestamp(time, now)).transpose()?,
                 modified: mtime.map(|time| timestamp(time, now)).transpose()?,
+                ..SetAttributes::default()
             };
             self.volume
                 .set_attributes(id, attrs)
