@@ -282,7 +282,19 @@ impl Catalog {
             }
             let retain = mutable;
             let (records, Inventory { blocks, leaves }) = items(&tree, store, retain).await?;
-            if item.bytes_used.get() != node * blocks.len() as u64 {
+            let occupied = node * blocks.len() as u64;
+            // A Linux extent-tree leaf split can leave its own root charge
+            // one node short. Use the walk, never this advisory count, for
+            // backrefs, group usage and the independent superblock total.
+            let late_split = owner == EXTENT_TREE_OBJECTID
+                && item.level == 1
+                && item.generation == sb.generation
+                && item.bytes_used.get() >= 2 * node
+                && item.bytes_used.get().checked_add(node) == Some(occupied)
+                && blocks
+                    .iter()
+                    .any(|block| block.level == 0 && block.generation == sb.generation.get());
+            if item.bytes_used.get() != occupied && !late_split {
                 return Err(LayoutError::TreeUsage(owner).into());
             }
             if filesystem(owner) {

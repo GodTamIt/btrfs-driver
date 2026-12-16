@@ -510,6 +510,11 @@ applies the caller's umask only when there is no template.
   editable tree. In-memory indexes and planning copies are additional costs. Checksum capacity depends
   on digest width and run packing, not a separate sector count. The same
   limits apply to the new generation.
+- A level-one extent tree can report one node less than the verified walk
+  after a same-generation leaf split. The editor accepts this discrepancy
+  only for the current extent root with a current-generation leaf. All
+  block references, block group charges and superblock totals must agree
+  with the walk. The next commit records the exact replacement tree size.
 - Stage up to 8 MiB of replacement data per transaction by default. Set
   `OpenOptions::staging_bytes` in Rust, `--staging-mib N` on FUSE or WinFsp,
   or `-T=N` with FSKit `-W` to set a budget from 1 to 64 MiB. A larger batch

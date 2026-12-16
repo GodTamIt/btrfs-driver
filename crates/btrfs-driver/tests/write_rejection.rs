@@ -429,6 +429,81 @@ async fn an_orphan_marker_is_not_authority_to_reap_a_linked_inode() {
 }
 
 #[tokio::test]
+async fn an_extent_tree_one_leaf_short_is_recounted_but_other_discrepancies_fail() {
+    fn usage(leaf: &mut [u8], owner: u64) -> &mut RootItem {
+        let (_, bytes) = item(leaf, |key, _| {
+            key.objectid.get() == owner && key.key_type == KeyType::RootItem as u8
+        });
+        RootItem::mut_from_bytes(bytes).unwrap()
+    }
+    let image = Image::new().await;
+    let mut tx = Transaction::open_image(image.file.path()).await.unwrap();
+    let root = tx.base().root();
+    for n in 0..400 {
+        let id = tx
+            .create_file(root, format!("record-{n}").as_bytes(), 1, 2, 0o600)
+            .await
+            .unwrap();
+        tx.write(id, 0, &[0x57; 4096]).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let image = Image::load(image.file).await;
+    let original = read(image.file.as_file(), image.roots[0], NODE);
+    let used = usage(&mut original.clone(), EXTENT_TREE_OBJECTID)
+        .bytes_used
+        .get();
+    assert!(used >= 3 * NODE as u64);
+    for (owner, difference) in [
+        (EXTENT_TREE_OBJECTID, -2),
+        (EXTENT_TREE_OBJECTID, 1),
+        (FS_TREE_OBJECTID, -1),
+    ] {
+        image
+            .reject(&image.roots, |leaf| {
+                leaf.copy_from_slice(&original);
+                let item = usage(leaf, owner);
+                item.bytes_used = item
+                    .bytes_used
+                    .get()
+                    .checked_add_signed(difference * NODE as i64)
+                    .unwrap()
+                    .into();
+            })
+            .await;
+    }
+    image.change(&image.roots, |leaf| {
+        leaf.copy_from_slice(&original);
+        usage(leaf, EXTENT_TREE_OBJECTID).bytes_used = (used - NODE as u64).into();
+    });
+    let mut tx = Transaction::open_image(image.file.path()).await.unwrap();
+    tx.set_label("recounted").unwrap();
+    tx.commit().await.unwrap();
+    let image = Image::load(image.file).await;
+    let mut roots = read(image.file.as_file(), image.roots[0], NODE);
+    let extent = usage(&mut roots, EXTENT_TREE_OBJECTID);
+    let block = read(
+        image.file.as_file(),
+        image.tree_leaves(EXTENT_TREE_OBJECTID)[0],
+        NODE,
+    );
+    let (header, _) = Header::try_read_from_prefix(&block).unwrap();
+    assert_eq!(header.level, 1);
+    assert_eq!(
+        extent.bytes_used.get(),
+        u64::from(header.num_items.get() + 1) * NODE as u64
+    );
+    assert!(
+        Command::new("btrfs")
+            .args(["check", "--readonly", "--check-data-csum"])
+            .arg(image.file.path())
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[tokio::test]
 async fn nodatasum_cannot_hide_checksums_or_share_with_a_checked_file() {
     for shared in [false, true] {
         let image = Image::new().await;
