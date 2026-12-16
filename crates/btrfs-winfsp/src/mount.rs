@@ -96,6 +96,9 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .map(Mappings::load)
         .transpose()?;
     let mut options = OpenOptions::new();
+    if let Some(mib) = args.staging_mib {
+        options = options.staging_bytes(usize::from(mib) << 20)?;
+    }
     if args.degraded {
         options = options.degraded();
     }

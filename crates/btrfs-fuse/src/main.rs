@@ -39,6 +39,9 @@ struct Args {
     /// Publish each write before replying, including ordinary buffered file handles.
     #[arg(long, requires = "write", conflicts_with_all = ["buffered", "writeback"])]
     sync: bool,
+    /// Maximum MiB of staged file data per transaction (1–64, default 8).
+    #[arg(long, requires = "write", value_parser=clap::value_parser!(u8).range(1..=64))]
+    staging_mib: Option<u8>,
     /// Enable Linux page-cache writeback. Implies --buffered. Check fsync for delayed errors.
     #[arg(long, requires = "write")]
     writeback: bool,

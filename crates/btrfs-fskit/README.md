@@ -157,7 +157,8 @@ default explicitly and conflicts with `-Y`. Buffered writes can return
 before publication. Reads and attributes
 see staged data and length; data timestamps are finalized at publication.
 A conflicting mutation, a synchronous inode or the staging limit can force
-earlier publication. Buffered mounts also enable [kernel buffer-cache writeback and
+earlier publication. `-T=N` sets the file staging budget in MiB (1–64,
+default 8). Buffered mounts also enable [kernel buffer-cache writeback and
 bounded direct read-ahead](#caching-and-writeback).
 
 **Check the result of synchronization before unmounting.** A crash can lose

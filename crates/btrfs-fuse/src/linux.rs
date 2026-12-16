@@ -40,6 +40,11 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let mountpoint = &args.mountpoint;
     let members = std::iter::once(&args.image).chain(&args.member);
     let mut options = OpenOptions::new();
+    if let Some(mib) = args.staging_mib {
+        options = options
+            .staging_bytes(usize::from(mib) << 20)
+            .map_err(|error| error.to_string())?;
+    }
     if args.degraded {
         options = options.degraded();
     }

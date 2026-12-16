@@ -44,6 +44,9 @@ struct Args {
     /// Publish each write and size change before replying.
     #[arg(long, requires = "write", conflicts_with_all = ["buffered", "writeback"])]
     sync: bool,
+    /// Maximum MiB of staged file data per transaction (1–64, default 8).
+    #[arg(long, requires = "write", value_parser=clap::value_parser!(u8).range(1..=64))]
+    staging_mib: Option<u8>,
     /// Allow Windows to cache writes in addition to driver buffering. Check flush errors.
     #[arg(long, requires = "write")]
     writeback: bool,

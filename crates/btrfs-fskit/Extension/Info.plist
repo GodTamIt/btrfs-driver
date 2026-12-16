@@ -15,7 +15,7 @@
         <key>FSActivateOptionSyntax</key>
         <dict>
             <key>shortOptions</key>
-            <string>o:rP:WBYS:LD</string>
+            <string>o:rP:WBYS:LDT:</string>
         </dict>
         <key>FSPersonalities</key>
         <dict>

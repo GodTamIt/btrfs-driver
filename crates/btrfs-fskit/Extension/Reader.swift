@@ -194,7 +194,8 @@ final class Reader {
         let device = Device(resource)
         var info = BtrfsInfo()
         var options = BtrfsOptions(subvolume: request.subvolume ?? 0, ignore_log: request.ignoreLog,
-                                   buffered: request.buffered, degraded: request.degraded)
+                                   buffered: request.buffered, degraded: request.degraded,
+                                   staging_mib: request.stagingMiB ?? 0)
         let status: BtrfsStatus
         if request.writable {
             guard resource.isWritable else { throw POSIXError(.EROFS) }

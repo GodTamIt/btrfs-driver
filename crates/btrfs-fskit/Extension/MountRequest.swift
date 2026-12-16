@@ -5,6 +5,7 @@ struct MountRequest {
 
     private(set) var policy: String?
     private(set) var subvolume: UInt64?
+    private(set) var stagingMiB: UInt8?
     private(set) var writable = false
     private var deferWrites: Bool?
     var buffered: Bool { writable && deferWrites != false }
@@ -29,12 +30,24 @@ struct MountRequest {
             subvolume = id
         }
 
+        func setBudget(_ value: Substring) throws {
+            guard value.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let mib = UInt8(value), (1...64).contains(mib),
+                  request.stagingMiB == nil || request.stagingMiB == mib else { throw Failure.invalid }
+            request.stagingMiB = mib
+        }
+
         func setPolicy(_ value: Substring) throws {
             guard policy == nil, !value.isEmpty, !value.utf8.contains(0) else { throw Failure.invalid }
             policy = String(value)
         }
 
         while let argument = arguments.next() {
+            if argument == "-T" {
+                guard let value = arguments.next() else { throw Failure.invalid }
+                try setBudget(value[...])
+                continue
+            }
             if argument == "-P" || argument == "-S" {
                 guard let value = arguments.next() else { throw Failure.invalid }
                 if argument == "-P" { try setPolicy(value[...]) } else { try select(value[...]) }
@@ -65,7 +78,10 @@ struct MountRequest {
                 case "rw", "nosuid", "nodev", "noexec", "nobrowse", "noowners": break
                 default:
                     let name = flag.hasPrefix("--") ? flag.dropFirst(2) : flag
-                    if flag.hasPrefix("-S") || flag.hasPrefix("-P") {
+                    if flag.hasPrefix("-T") {
+                        let suffix = flag.dropFirst(2)
+                        try setBudget(suffix.first == "=" ? suffix.dropFirst() : suffix)
+                    } else if flag.hasPrefix("-S") || flag.hasPrefix("-P") {
                         let suffix = flag.dropFirst(2)
                         let value = suffix.first == "=" ? suffix.dropFirst() : suffix
                         if flag.hasPrefix("-P") { try setPolicy(value) } else { try select(value) }
@@ -93,7 +109,7 @@ struct MountRequest {
                   (request.policy ?? "permissive") == "permissive" else {
                 throw Failure.unsupported
             }
-        } else if final && request.deferWrites != nil {
+        } else if final && (request.deferWrites != nil || request.stagingMiB != nil) {
             throw Failure.invalid
         }
         return request

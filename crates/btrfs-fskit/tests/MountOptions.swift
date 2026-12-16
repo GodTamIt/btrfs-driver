@@ -20,6 +20,8 @@ struct MountOptionsTests {
         precondition(synchronous.writable && !synchronous.buffered)
         let buffered = try initial.applying(["--buffered"]).applying(["-W", "-S=5"], final: true)
         precondition(buffered.writable && buffered.buffered && buffered.subvolume == 5)
+        let budget = try initial.applying(["-T", "16"]).applying(["-W", "-T=16"], final: true)
+        precondition(budget.stagingMiB == 16)
         let short = try initial.applying(["-o", "-W,-B,-S=257"], final: true)
         precondition(short.writable && short.buffered && short.subvolume == 257)
         let fixed = try initial.applying(["-o", "rdonly,-S5,-P=act-as:uid=1;gid=2"], final: true)
@@ -36,6 +38,10 @@ struct MountOptionsTests {
                     "nologreplay=false", "--buffered", "-B", "-S"] {
             reject([bad])
         }
+        reject(["-T=16"])
+        reject(["-W", "-T=0"])
+        reject(["-W", "-T=65"])
+        reject(["-T=8"], after: budget)
         reject(["-Y"])
         reject(["-Y"], after: buffered)
         reject(["-B"], after: synchronous)

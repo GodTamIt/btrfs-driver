@@ -49,7 +49,7 @@ struct Writer {
     write: Write,
     flush: Flush,
     release: Release,
-    // Only -W,-B sessions retain direct reads and defer cached writes.
+    // Synchronous mounts neither retain direct reads nor defer cached writes.
     buffered: Option<ReadAhead>,
     state: CacheState,
 }
@@ -490,12 +490,21 @@ struct Options {
     ignore_log: bool,
     buffered: bool,
     degraded: bool,
+    staging_mib: u8,
 }
 
 impl Options {
     fn apply(&self, mut options: OpenOptions, writable: bool) -> Result<OpenOptions, Status> {
         if (self.buffered && !writable) || ((self.ignore_log || self.degraded) && writable) {
             return Err(Status::InvalidOption);
+        }
+        if self.staging_mib != 0 {
+            if !writable {
+                return Err(Status::InvalidOption);
+            }
+            options = options
+                .staging_bytes(usize::from(self.staging_mib) << 20)
+                .map_err(Status::from)?;
         }
         if self.subvolume != 0 {
             options = options.subvolume(self.subvolume);
