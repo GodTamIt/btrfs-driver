@@ -217,8 +217,8 @@ pub(super) fn with_mount(
     let mut disk = Attachment::attach(&image, access)?;
     let options = match access {
         Access::ReadOnly => "rdonly,nosuid,nodev,noexec,nobrowse",
-        Access::Writable => "nosuid,nodev,noexec,nobrowse,noowners,-W",
-        Access::Buffered => "nosuid,nodev,noexec,nobrowse,noowners,-W,-B",
+        Access::Writable => "nosuid,nodev,noexec,nobrowse,noowners,-W,-Y",
+        Access::Buffered => "nosuid,nodev,noexec,nobrowse,noowners,-W",
     };
     run(Command::new("/sbin/mount")
         .args(["-t", "btrfs", "-o", options])

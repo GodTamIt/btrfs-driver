@@ -48,17 +48,20 @@ mappings. The privileged Rust editor does not enforce the caller's credentials.
 `Mount::open_path` and `Mount::open_paths` own one lease per member across all generations. A host resource
 implements [`WriteDevice`](../crates/btrfs-driver/src/device/exclusive.rs)
 and enters through `Mount::open_device` or `Mount::open_devices`. Device transfer granularity must be a
-power of two no greater than 4 KiB. By default a mounted write returns after publication,
-flush and verification of the new generation. Eligible data-only commits
+power of two no greater than 4 KiB. Native writable mounts buffer ordinary
+file writes by default. `--write --sync` on Linux and Windows, `-W -Y` on
+FSKit, and the explicit Rust `Mount::write` and `Mount::write_owned` methods
+return after publication, flush and verification of the new generation. Eligible data-only commits
 [continue in memory](ARCHITECTURE.md#offline-transactions); other commits
 reassemble the volume. Append and constrained
-writes evaluate EOF under the same lock as the mutation. Each request is a
-separate transaction; a series of writes from an application is not atomic.
+writes evaluate EOF under the same lock as the mutation. Application writes
+can span several requests. A series of writes is not atomic.
 An uncertain publication, cancellation during commit or failed reopen
 fences the mount. Unmount and inspect a copy before proceeding.
 
-`Mount::write_buffered`, `Mount::write_buffered_owned`, `Mount::set_len_buffered`, FUSE or WinFsp
-`--write --buffered` and FSKit `-W -B` opt into deferred publication. Appends, constrained
+Use `Mount::write_buffered`, `Mount::write_buffered_owned` and
+`Mount::set_len_buffered` for the same deferred publication policy in Rust.
+`--buffered` and FSKit `-B` explicitly select the native default. Appends, constrained
 writes, reads, seeks and metadata queries see the staged data and size,
 including through hard links. Data timestamps are finalized on commit.
 A staged resize can precede page writeback. Unwritten portions remain holes;
@@ -75,7 +78,7 @@ With [FUSE writeback](../crates/btrfs-fuse/README.md#kernel-writeback) or
 the host can also retain dirty pages above the driver. Only a host file sync
 can request those pages before the device barriers. The Linux adapter stages
 kernel-supplied inode times with dirty pages, including when the timestamp
-arrives first. FSKit `-W -B` can delay cached metadata writes until the
+arrives first. FSKit `-W` can delay cached metadata writes until the
 resource barrier; it never hands out writable physical mappings.
 
 Pair each `Mount::retain_file` with `release_file` to keep a regular file
@@ -274,8 +277,8 @@ calling `commit`. Reopen the image after commit and obtain new handles.
 a transaction or writable mount to change `SYNC`, `DIR_SYNC`, `NO_DUMP`,
 `NO_ATIME` and `COMPRESS`. `DIR_SYNC` requires a directory.
 `Mount::update_file_flags` applies a mask under the writer lock so an
-adapter can preserve flags its host interface cannot represent. Mounts already
-commit each mutation synchronously and do not update access times on reads.
+adapter can preserve flags its host interface cannot represent. Synchronous
+inodes bypass driver buffering. Mounts do not update access times on reads.
 An explicit transaction still becomes durable only at `commit`.
 
 Turning `COMPRESS` on selects zlib. Turning it off removes the explicit

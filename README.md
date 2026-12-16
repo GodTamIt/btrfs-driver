@@ -52,7 +52,8 @@ publication on unmounted image copies. No native mount runtime is required.
 ## Native mounts
 
 Use `--write` on FUSE or WinFsp and `-W` on FSKit to request writes explicitly.
-For deferred publication, add `--buffered` or use FSKit `-W -B`. For kernel
+**Writable mounts buffer ordinary file writes by default.** Use `--write --sync`
+or FSKit `-W -Y` to publish every write before replying. For kernel
 file caching on writable [FUSE](crates/btrfs-fuse/README.md#kernel-writeback)
 or [WinFsp](crates/btrfs-winfsp/README.md#windows-writeback) mounts, use
 `--write --writeback`. **Check file synchronization errors.** A successful
@@ -126,7 +127,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Subvolumes                     | 🟡     | Select by ID on all adapters. Move roots via Rust or FUSE. [Create, delete and change defaults or read-only flags](docs/TRANSACTIONS.md#subvolumes-and-snapshots) via Rust.                          |
 | Snapshots                      | 🟡     | Create snapshots and edit branches with shared internal nodes and leaves, including deleted-source snapshots. Writes privatize affected trees.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Grow and shrink multilevel trees. Support legacy and skinny metadata. Retain unchanged leaves and complete internal branches.                                         |
-| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. Optional buffered publication on all adapters and kernel writeback on Linux and Windows. 8 MiB staging budget.                            |
+| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. Buffered by default, with optional kernel file writeback on Linux and Windows. 8 MiB staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move, exchange or replace names, link, unlink and remove empty directories. No cross-root moves.                    |
 | Space management               | 🟡     | Handle free-space extents, bitmaps and disabled caches. [Grow data, metadata and mixed groups](docs/TRANSACTIONS.md#chunk-growth) on single devices and arrays.                       |
 | Reflinks and deduplication     | 🟡     | Clone data and reservations via Rust or FUSE `copy_file_range`. Deduplicate via Rust. Inline and keyed references. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |

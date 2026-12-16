@@ -133,15 +133,17 @@ or replacing an open directory returns `EBUSY`. A directory
 stream retains the names and types from its first read.
 
 By default all file handles use FUSE direct I/O, shared writable mappings
-are unavailable and attributes expire immediately. Each successful mutation
-is durable before the reply. A single system call can span several FUSE
+are unavailable and attributes expire immediately. Direct I/O at the FUSE
+boundary does not disable the driver's own buffering. Use `--write --sync`
+to publish each write before replying. A system call can span several FUSE
 requests. `fsync`, `fdatasync` and flush
 report synchronization errors. After an I/O error, unmount and inspect the
 image before retrying; a failed publication can already be visible.
 
 ### Buffered writes
 
-`--write --buffered` lets ordinary writes share a driver transaction.
+`--write` lets ordinary writes share a driver transaction by default.
+`--buffered` selects this policy explicitly.
 This does not enable the kernel write-back cache. A successful write can
 still be in memory. **Use `fsync` and check its result** before relying on
 the data. A crash can lose the unsynchronized batch. Reads, seeks and

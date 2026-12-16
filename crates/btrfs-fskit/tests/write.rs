@@ -145,7 +145,7 @@ fn mounted_throughput() -> Result<()> {
         );
     };
     write::test_mount(|image| {
-        with_mount(image, Access::Writable, |root| {
+        with_mount(image, Access::Buffered, |root| {
             write::check_mount(root)?;
             let path = root.join("workload");
             let mut file = File::create_new(&path)?;

@@ -34,7 +34,7 @@ these arms:
 | `off` | Off | Zero | Disabled on open |
 | `lookups` | On | Zero | Disabled on open |
 | `full` | On | `u32::MAX` | Allowed |
-| `writable` | Off | Zero | Disabled on open and create |
+| `writable` | Off | Zero | Disabled; `--sync` publishes each write |
 | `buffered` | Off | Zero | Disabled; the driver batches writes |
 | `writeback` | Off | Host cache policy | Windows Cache Manager and driver batching |
 
@@ -42,8 +42,8 @@ Even trials reverse the three read-only arms. Compare `lookups` with `off`
 to measure the adapter changes, and `full` with `lookups` to measure the host
 cache policy. Pair rows by trial and operation. Report the number of verified
 pairs and median rates or paired ratios. Three writable arms follow the
-read-only trials. Compare `--write`, `--write --buffered` and `--write
---writeback` at the same application flush points.
+read-only trials. Compare `--write --sync`, `--write` and `--write --writeback`
+at the same application flush points.
 
 Use a multiple of six trials to balance both orders. Rotate the three
 writable modes one place each trial. All three modes run `overwrite-batch`
@@ -200,6 +200,5 @@ hardware cache. Copying the seed can warm both. `read-first` is the first
 client pass, not cold storage. The driver's verified block cache remains
 active in every mode. A timing difference alone does not identify a cache
 hit or a WinFsp callback count. A single application transfer can span several
-requests. The default writable server commits each mutation before replying.
-The buffered arm can defer publication until the application requests a
-flush. A successful buffered write alone does not establish durability.
+requests. The `writable` arm requests immediate publication. The `buffered`
+arm measures the default, where ordinary writes can share a transaction. A successful buffered write alone does not establish durability.

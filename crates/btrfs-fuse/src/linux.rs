@@ -67,7 +67,7 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let volume = Arc::new(volume);
     let reads = Arc::new(ReadQueue::new(slots.clone()));
     let admission = runtime.spawn(Read::dispatch(reads.clone(), volume.clone()));
-    let writes = Writes::new(args.buffered, args.writeback);
+    let writes = Writes::new(args.write && !args.sync, args.writeback);
     let filesystem = Image {
         permissions: args.permissions,
         writes: writes.clone(),

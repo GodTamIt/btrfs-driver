@@ -188,7 +188,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         lookups: (cache != ReadCache::Off).then(Lookups::default),
         folded: args.ignore_case.then(case::Directories::default),
         host_cache,
-        buffered: args.buffered || args.writeback,
+        buffered: args.write && !args.sync,
         writeback: writeback.clone(),
         creation: args.creation,
     };

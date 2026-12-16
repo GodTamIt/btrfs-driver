@@ -6,7 +6,8 @@ struct MountRequest {
     private(set) var policy: String?
     private(set) var subvolume: UInt64?
     private(set) var writable = false
-    private(set) var buffered = false
+    private var deferWrites: Bool?
+    var buffered: Bool { writable && deferWrites != false }
     private(set) var ignoreLog = false
     private var readOnly = false
     private var unsupported = false
@@ -50,7 +51,12 @@ struct MountRequest {
             for flag in flags.split(separator: ",", omittingEmptySubsequences: false) {
                 switch flag {
                 case "-W": request.writable = true
-                case "-B", "--buffered": request.buffered = true
+                case "-B", "--buffered":
+                    guard request.deferWrites != false else { throw Failure.invalid }
+                    request.deferWrites = true
+                case "-Y", "--sync", "sync", "synchronous":
+                    guard request.deferWrites != true else { throw Failure.invalid }
+                    request.deferWrites = false
                 case "-L", "nologreplay", "--nologreplay": request.ignoreLog = true
                 case "--rdonly", "-r", "ro", "rdonly", "readonly", "read-only": request.readOnly = true
                 case "-f": throw Failure.unsupported
@@ -84,7 +90,7 @@ struct MountRequest {
             guard !request.ignoreLog, !request.unsupported, (request.policy ?? "permissive") == "permissive" else {
                 throw Failure.unsupported
             }
-        } else if final && request.buffered {
+        } else if final && request.deferWrites != nil {
             throw Failure.invalid
         }
         return request

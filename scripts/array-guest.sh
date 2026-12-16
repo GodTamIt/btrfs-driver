@@ -158,7 +158,7 @@ if [ "$profile" = send ]; then
     exit 0
 fi
 
-if [ "$profile" = bench ] || [ "$profile" = bench-buffered ] || [ "$profile" = bench-writeback ]; then
+if [ "$profile" = bench ] || [ "$profile" = bench-sync ] || [ "$profile" = bench-buffered ] || [ "$profile" = bench-writeback ]; then
     [ "$count" = 2 ] && [ -b /dev/vdb ] && [ -c /dev/fuse ] || exit 1
     printf 'BENCH kernel=%s\n' "$(uname -r)"
     for device in "$@"; do
@@ -174,9 +174,9 @@ if [ "$profile" = bench ] || [ "$profile" = bench-buffered ] || [ "$profile" = b
         else
             backend=fuse
             case $profile in
-                bench-buffered) start_fuse "$device" --buffered ;;
+                bench-sync) start_fuse "$device" --sync ;;
                 bench-writeback) start_fuse "$device" --writeback ;;
-                bench) start_fuse "$device" ;;
+                bench|bench-buffered) start_fuse "$device" ;;
             esac
         fi
         (cd /mnt && mount-bench "$backend")

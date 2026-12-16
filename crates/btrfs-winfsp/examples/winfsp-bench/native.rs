@@ -142,8 +142,8 @@ impl Trial {
                 "writeback" => {
                     command.arg("--writeback");
                 }
-                "buffered" => {
-                    command.arg("--buffered");
+                "writable" => {
+                    command.arg("--sync");
                 }
                 _ => (),
             }

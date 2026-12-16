@@ -59,9 +59,11 @@ The driver's metadata cache and guest block cache can still help. QEMU uses
 `cache=none` to request direct host I/O, not to flush host or hardware caches.
 The first pass is not a cold-storage measurement.
 
-Linux can batch buffered writes until `fsync`. By default the driver [commits, flushes
-and installs the new generation](TRANSACTIONS.md#mounted-writes) before replying to each FUSE
-write request. One application transfer can span multiple requests. Compare
+Both Linux and writable FUSE batch ordinary writes by default. A FUSE write
+can return before [publication](TRANSACTIONS.md#mounted-writes). Check
+`fsync` for durability and delayed errors. Use the `bench-sync` profile for
+`--write --sync`, which publishes each request before replying. One
+application transfer can span multiple requests. Compare
 `overwrite-sync` for the same application durability points, not identical
 on-disk transactions. A successful check after clean unmount does not test
 power loss.
@@ -183,13 +185,12 @@ leaves. Both still verify and publish every write. Median MiB/s:
 
 The overwrite medians increased, but the ranges overlap. The guest has very
 little metadata and does not measure scaling to a large tree. For the native
-Windows workload, see [WinFsp measurements](WINDOWS_PERFORMANCE.md#hosted-measurements).
+Windows workload, see [WinFsp measurements](WINDOWS_PERFORMANCE.md#cache-manager-writeback).
 
 ### Buffered write comparison
 
-Pass `bench-buffered` as the second argument to `just bench-mount` to
-measure FUSE `--write --buffered`. This changes when writes become durable:
-the application must check `fsync` rather than relying on a successful write.
+`bench` and `bench-buffered` both measure the default FUSE `--write` policy.
+The immediate columns below correspond to `bench-sync`.
 Four verified pairs in alternating order used identical release binaries on
 Linux `7.3.6-xanmod1` and fresh disks for each trial. Median MiB/s:
 

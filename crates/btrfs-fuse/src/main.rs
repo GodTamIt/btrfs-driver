@@ -30,9 +30,12 @@ struct Args {
     /// Exclusively open all supplied members to edit files, names and attributes.
     #[arg(long, conflicts_with = "act_as")]
     write: bool,
-    /// Batch ordinary writes until sync, close or a conflicting change.
+    /// Batch ordinary writes until sync, close or a conflicting change (default with --write).
     #[arg(long, requires = "write")]
     buffered: bool,
+    /// Publish each write before replying, including ordinary buffered file handles.
+    #[arg(long, requires = "write", conflicts_with_all = ["buffered", "writeback"])]
+    sync: bool,
     /// Enable Linux page-cache writeback. Implies --buffered. Check fsync for delayed errors.
     #[arg(long, requires = "write")]
     writeback: bool,
@@ -67,7 +70,16 @@ mod tests {
         let args = ["btrfs-fuse", "image", "mnt"];
         assert!(Args::try_parse_from(args.into_iter().chain(["--writeback"])).is_err());
         let writer = args.into_iter().chain(["--write"]);
-        assert!(!Args::try_parse_from(writer.clone()).unwrap().writeback);
+        let default = Args::try_parse_from(writer.clone()).unwrap();
+        assert!(!default.writeback && !default.sync);
+        assert!(
+            Args::try_parse_from(writer.clone().chain(["--sync"]))
+                .unwrap()
+                .sync
+        );
+        for option in ["--buffered", "--writeback"] {
+            assert!(Args::try_parse_from(writer.clone().chain(["--sync", option])).is_err());
+        }
         assert!(
             Args::try_parse_from(writer.clone().chain(["--buffered", "--writeback"]))
                 .unwrap()

@@ -145,12 +145,13 @@ and `RENAME_EXCL` before calling the macOS 26.4
 require the macOS 27.3 `FSVolume.Handler` interface, which the extension does
 not implement.
 
-By default, each successful change has passed the driver's publication
-barriers. To batch ordinary file writes, add `-B` (`--buffered`) alongside
-`-W`. Buffered writes can return before publication. Reads and attributes
+`-W` buffers ordinary file writes by default. Use `-W,-Y` to require
+publication before each write reply. `-B` (`--buffered`) selects the
+default explicitly and conflicts with `-Y`. Buffered writes can return
+before publication. Reads and attributes
 see staged data and length; data timestamps are finalized at publication.
 A conflicting mutation, a synchronous inode or the staging limit can force
-earlier publication. `-B` also enables [kernel buffer-cache writeback and
+earlier publication. Buffered mounts also enable [kernel buffer-cache writeback and
 bounded direct read-ahead](#caching-and-writeback).
 
 **Check the result of synchronization before unmounting.** A crash can lose
@@ -243,7 +244,7 @@ image hashes. Set `BTRFS_COMPAT` to the absolute path of the [compatibility
 matrix](../../docs/READ_COMPATIBILITY.md) to check the default subvolume of
 `sha256-zstd.img` too.
 
-The writable test uses `-W` and `noowners` inside a private directory so the
+The synchronous test uses `-W,-Y` and `noowners` inside a private directory so the
 Linux fixture owner's UID need not match the Mac account.
 It runs the [same checks as FUSE and WinFsp](../btrfs-conformance/src/write.rs):
 overwrite across a sector boundary, truncate, zero extension, append, visibility
@@ -256,7 +257,7 @@ not a Finder test. If a run fails or is interrupted, inspect `hdiutil info`
 and `mount` before removing any retained directory. Never detach by a
 remembered device number.
 
-`buffered_shared_mapping_copy_and_flush` uses `-W,-B` on another private
+`buffered_shared_mapping_copy_and_flush` uses `-W` on another private
 copy. It requires `/usr/bin/python3` and `/bin/cp`. It checks writes through
 a shared writable mapping and a hard link in both directions, copies the
 file while mapped, calls `msync` and `fsync`, then verifies the names and
@@ -428,8 +429,8 @@ The extension distinguishes three FSKit interfaces:
 
 - **Block buffer cache.** Probes, superblock stripes, metadata, mixed groups
   and chunks added during the mount use aligned 4096-byte cached transfers.
-  The buffer cache keys by offset, not length. `-W` uses synchronous
-  `metadataWrite`. With `-W,-B`, non-superblock writes on this path use
+  The buffer cache keys by offset, not length. `-W,-Y` uses synchronous
+  `metadataWrite`. With `-W`, non-superblock writes on this path use
   [`delayedMetadataWrite`](https://developer.apple.com/documentation/fskit/fsblockdeviceresource/delayedmetadatawrite(from:startingat:length:)).
   The driver waits for [`metadataFlush()`](https://developer.apple.com/documentation/fskit/fsblockdeviceresource/metadataflush())
   before publishing roots. Superblocks still use synchronous `metadataWrite`
@@ -442,7 +443,7 @@ The extension distinguishes three FSKit interfaces:
   [`DataCacheHandler`](https://developer.apple.com/documentation/fskit/fsvolume/datacachehandler)
   and [`writeBack`](https://developer.apple.com/documentation/fskit/fsvolume/kernelcachecoherencytype/writeback)
   coherency mode require macOS 27 and a different open/close lifecycle. This
-  extension doesn't request them. `-B` stages file writes in the driver;
+  extension doesn't request them. `-W` stages file writes in the driver;
   it doesn't switch on kernel file-page writeback.
 - **Kernel-offloaded I/O.** The extension uses
   [`ReadWriteOperations`](https://developer.apple.com/documentation/fskit/fsvolume/readwriteoperations),
@@ -451,7 +452,7 @@ The extension distinguishes three FSKit interfaces:
   would bypass checksum verification and decompression. Such writes could
   overwrite live or shared blocks instead of publishing new CoW extents.
 
-For direct data ranges `-B` keeps up to eight physical read windows of at
+For direct data ranges the default buffered writer keeps up to eight physical read windows of at
 most 128 KiB each. A read immediately following a window can fetch ahead
 within the same direct range. If the longer transfer fails, the worker
 tries only the requested bytes, still by direct I/O. Writes invalidate
@@ -460,7 +461,7 @@ cache is below file decoding and verification, so even a hit still takes
 the driver's normal checksum path. No kernel block mapping is exported.
 
 `sequential_reads_use_fewer_device_callbacks_after_sync` compares four
-512 KiB passes in 4 KiB requests with and without `-B`. Run the ignored
+512 KiB passes in 4 KiB requests with and without buffering. Run the ignored
 callback test with `--nocapture` and `BTRFS_FSKIT_IMAGE` as above. It counts
 direct calls to a file-backed substitute, not native FSKit I/O or disk
 throughput.

@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY send | NEW_DIRECTORY bench[-buffered|-writeback]\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY send | NEW_DIRECTORY bench[-sync|-buffered|-writeback]\n' "$0" >&2
     exit 1
 fi
 
@@ -32,11 +32,11 @@ fi
 tools=(btrfs mkfs.btrfs setfacl getfacl)
 fuse=
 bench=
-if [[ ${2:-} == fuse-* || ( $# == 2 && ( $2 == bench || $2 == bench-buffered || $2 == bench-writeback ) ) ]]; then
+if [[ ${2:-} == fuse-* || ( $# == 2 && ( $2 == bench || $2 == bench-sync || $2 == bench-buffered || $2 == bench-writeback ) ) ]]; then
     fuse=$(realpath "${BTRFS_GUEST_FUSE:?Set BTRFS_GUEST_FUSE to the btrfs-fuse binary}")
     tools+=(fusermount3)
     drivers+=(fuse)
-    if [[ $2 == bench || $2 == bench-buffered || $2 == bench-writeback ]]; then
+    if [[ $2 == bench || $2 == bench-sync || $2 == bench-buffered || $2 == bench-writeback ]]; then
         bench=$(realpath "${BTRFS_GUEST_BENCH:?Set BTRFS_GUEST_BENCH to the mount-bench binary}")
     fi
 fi
@@ -136,7 +136,7 @@ for profile in "$@"; do
         send)
             [[ -n $reader && $# == 1 ]] || { printf 'Run send separately\n' >&2; exit 1; }
             images=(source.img receiver.img imported.img) ;;
-        bench|bench-buffered|bench-writeback)
+        bench|bench-sync|bench-buffered|bench-writeback)
             [[ -n $bench ]] || { printf 'Run bench separately\n' >&2; exit 1; }
             images=(kernel.img fuse.img)
             accel=kvm

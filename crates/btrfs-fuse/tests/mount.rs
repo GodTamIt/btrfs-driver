@@ -8,7 +8,7 @@ use std::{
     io::Write,
     os::unix::{
         ffi::OsStrExt,
-        fs::{FileExt, MetadataExt, symlink},
+        fs::{FileExt, MetadataExt, OpenOptionsExt, symlink},
     },
     path::Path,
     process::{Child, Command, ExitStatus},
@@ -124,6 +124,53 @@ fn empty_image(image: &Path) -> Result<()> {
     File::create_new(image)?.set_len(256 << 20)?;
     let status = Command::new("mkfs.btrfs").arg("-q").arg(image).status()?;
     assert!(status.success(), "mkfs.btrfs: {status}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires btrfs-progs, /dev/fuse and fusermount3"]
+fn ordinary_writes_share_a_commit_unless_the_mount_or_handle_requests_sync() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let image = temp.path().join("batch.img");
+    empty_image(&image)?;
+    for (options, flags, name, sync) in [
+        (vec!["--write"], 0, "ordinary", false),
+        (vec!["--write"], libc::O_SYNC, "sync-handle", true),
+        (vec!["--write", "--sync"], 0, "sync-mount", true),
+    ] {
+        let disk = File::open(&image)?;
+        with_options(&image, options, move |root| {
+            // Spawning dump-super here would close an inherited FUSE descriptor
+            // on exec, issuing a FLUSH before we could observe the pending batch.
+            let primary = || -> Result<Vec<u8>> {
+                use btrfs_driver::SuperblockLocation;
+                let at = SuperblockLocation::candidates(disk.metadata()?.len())
+                    .next()
+                    .unwrap();
+                let mut bytes = vec![0; SuperblockLocation::BYTE_LEN];
+                disk.read_exact_at(&mut bytes, at.byte_offset())?;
+                Ok(bytes)
+            };
+            let mut file = File::options()
+                .write(true)
+                .create_new(true)
+                .custom_flags(flags)
+                .open(root.join(name))?;
+            let before = primary()?;
+            file.write_all(&[1; 4096])?;
+            let first = primary()?;
+            file.write_all(&[2; 4096])?;
+            assert_eq!(file.metadata()?.len(), 8192);
+            let second = primary()?;
+            assert_eq!(before != first, sync, "{name}");
+            assert_eq!(first != second, sync, "{name}");
+            file.sync_all()?;
+            let after = primary()?;
+            assert!(before != after, "{name}");
+            assert_eq!(second == after, sync, "{name}");
+            Ok(())
+        })?;
+    }
     Ok(())
 }
 

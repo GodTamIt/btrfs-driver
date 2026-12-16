@@ -12,6 +12,10 @@ struct MountOptionsTests {
         let selected = try activation.applying(["-o=subvol=258"], final: true)
         precondition(!selected.writable && selected.ignoreLog && selected.subvolume == 258)
         precondition(selected.policy == "act-as:uid=1;gid=2")
+        let ordinary = try initial.applying(["-W"], final: true)
+        precondition(ordinary.buffered)
+        let synchronous = try initial.applying(["-Y"]).applying(["-W"], final: true)
+        precondition(synchronous.writable && !synchronous.buffered)
         let buffered = try initial.applying(["--buffered"]).applying(["-W", "-S=5"], final: true)
         precondition(buffered.writable && buffered.buffered && buffered.subvolume == 5)
         let short = try initial.applying(["-o", "-W,-B,-S=257"], final: true)
@@ -30,6 +34,9 @@ struct MountOptionsTests {
                     "nologreplay=false", "--buffered", "-B", "-S"] {
             reject([bad])
         }
+        reject(["-Y"])
+        reject(["-Y"], after: buffered)
+        reject(["-B"], after: synchronous)
         reject(["-o", "rdonly,-S"])
         reject(["-o", "rdonly,-P"])
         reject(["subvol=259"], after: load)
