@@ -714,24 +714,23 @@ impl OriginalLeaf {
         order(self.child.pointer.key)
     }
 
+    /// Lend the verified records when only part of a leaf needs replacement.
+    pub(crate) fn items(&self) -> Result<impl ExactSizeIterator<Item = (Order, &[u8])>> {
+        let Block::Leaf { items, body, .. } = &*self.block else {
+            return Err(Error::Corrupt);
+        };
+        Ok(items
+            .iter()
+            .map(|item| (order(item.key), &body[payload_range(item)])))
+    }
+
     /// Compares a complete proposed replacement, including item order.
     pub(crate) fn matches<'a>(
         &self,
         proposed: impl Iterator<Item = (&'a Order, &'a Vec<u8>)>,
     ) -> bool {
-        let Block::Leaf { items, body, .. } = &*self.block else {
-            return false;
-        };
-        items
-            .iter()
-            .map(|item| {
-                let start = item.offset.get() as usize;
-                (
-                    order(item.key),
-                    &body[start..start + item.size.get() as usize],
-                )
-            })
-            .eq(proposed.map(|(key, bytes)| (*key, bytes.as_slice())))
+        self.items()
+            .is_ok_and(|items| items.eq(proposed.map(|(key, bytes)| (*key, bytes.as_slice()))))
     }
 }
 

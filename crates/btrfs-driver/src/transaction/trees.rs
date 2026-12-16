@@ -545,6 +545,72 @@ pub(super) struct TreeImage {
 }
 
 impl TreeImage {
+    /// Replace only the specified inclusive key ranges. Route insertions by
+    /// the original separators, never by the first key after a deletion.
+    /// Adjacent dirty leaves may split or merge without moving clean records.
+    pub(super) fn patch(
+        original: &[OriginalLeaf],
+        records: &Records,
+        ranges: &[(Order, Order)],
+        node: usize,
+    ) -> Result<Vec<Leaf>> {
+        let locate = |key| {
+            original
+                .partition_point(|leaf| leaf.first() <= key)
+                .saturating_sub(1)
+        };
+        let mut changed = BTreeMap::<usize, Records>::new();
+        for &(start, end) in ranges {
+            let first = locate(start);
+            let last = locate(end);
+            for index in first..=last {
+                let entry = match changed.entry(index) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let leaf = original.get(index).ok_or(Error::Corrupt)?;
+                        entry.insert(
+                            leaf.items()?
+                                .map(|(key, bytes)| (key, bytes.to_vec()))
+                                .collect(),
+                        )
+                    }
+                };
+                entry.retain(|key, _| *key < start || *key > end);
+            }
+            for (&key, value) in records.range(start..=end) {
+                changed
+                    .get_mut(&locate(key))
+                    .ok_or(Error::Corrupt)?
+                    .insert(key, value.clone());
+            }
+        }
+        let mut leaves = Vec::with_capacity(original.len());
+        let mut dirty = Records::new();
+        let mut count = 0;
+        for (index, leaf) in original.iter().enumerate() {
+            if let Some(replacement) = changed.remove(&index)
+                && !leaf.matches(replacement.iter())
+            {
+                count += replacement.len();
+                dirty.extend(replacement);
+            } else {
+                count += leaf.items()?.len();
+                if !dirty.is_empty() {
+                    leaves.extend(Self::pack(std::mem::take(&mut dirty), node)?);
+                }
+                leaves.push(Leaf::Retained(leaf.child.clone()));
+            }
+            if count > MAX_ITEMS {
+                return Err(WriteError::NoSpace);
+            }
+        }
+        if !dirty.is_empty() {
+            leaves.extend(Self::pack(dirty, node)?);
+        }
+        Self::levels(leaves.len(), node)?;
+        Ok(leaves)
+    }
+
     /// Preserve unchanged leaves even when inserts or deletes shift the
     /// packing of earlier keys. Merge adjacent dirty ranges before repacking.
     pub(super) fn changed(

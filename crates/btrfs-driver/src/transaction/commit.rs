@@ -254,6 +254,12 @@ impl Catalog {
                 }
             }
         }
+        let selected = self.names.owner;
+        let patch = !self.dirty
+            && !edits.is_empty()
+            && self.no_holes
+            && self.names.removed.is_empty()
+            && !self.original[&selected].is_empty();
         let removed = std::mem::take(&mut self.names.removed);
         for &number in &removed {
             self.retire_data(number, 0..u64::MAX)?;
@@ -261,8 +267,25 @@ impl Catalog {
         if !removed.is_empty() {
             self.files.retain(|key, _| !removed.contains(&key.0));
         }
-        self.names.encode(&mut self.files);
+        let mut ranges = Vec::new();
+        if !patch {
+            self.names.encode(&mut self.files);
+        }
         for (number, data) in edits {
+            if patch {
+                let inode = super::files::inode_key(number);
+                ranges.push((inode, inode));
+                // A sliced overwrite can shorten the preceding mapping and
+                // insert a suffix exactly at the end of the replacement.
+                let extent = |offset| (number, KeyType::ExtentData as u8, offset);
+                let start = extent(data.range.start);
+                let first = self
+                    .files
+                    .range(extent(0)..start)
+                    .next_back()
+                    .map_or(start, |(&key, _)| key);
+                ranges.push((first, extent(data.range.end)));
+            }
             self.replace(store, &mut plan, number, data, time)?;
         }
         if !self.no_holes {
@@ -273,12 +296,13 @@ impl Catalog {
         // A checksum run must leave room to split the item at both ends.
         let max_sum = node - size_of::<Header>() - 4 * size_of::<Item>();
         let sums = self.checksums.records(max_sum);
-        let selected = self.names.owner;
+        let files = if patch {
+            TreeImage::patch(&self.original[&selected], &self.files, &ranges, node)?
+        } else {
+            TreeImage::changed(self.files, node, &self.original[&selected])?
+        };
         let mut trees = BTreeMap::from([
-            (
-                selected,
-                TreeImage::changed(self.files, node, &self.original[&selected])?,
-            ),
+            (selected, files),
             (
                 CSUM_TREE_OBJECTID,
                 TreeImage::changed(sums, node, &self.original[&CSUM_TREE_OBJECTID])?,

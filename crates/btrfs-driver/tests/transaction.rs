@@ -1111,6 +1111,44 @@ async fn scrub_counts_bad_replicas_without_repair_or_double_counting_reflinks() 
 }
 
 #[tokio::test]
+async fn data_only_edits_split_and_collapse_extent_leaves_without_losing_links() {
+    let (_dir, image) = fixture(&["-s", "4096", "-n", "4096", "-O", "no-holes"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.lookup(root, b"hello").unwrap();
+    let mut expected = vec![0x31; 6 << 20];
+    tx.write(file, 0, &expected).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let alias = tx.lookup(root, b"alias").unwrap();
+    let edge = (4 << 20) + 4096;
+    tx.punch_hole(alias, edge, 4096).await.unwrap();
+    expected[edge as usize..edge as usize + 4096].fill(0);
+    tx.commit().await.unwrap();
+    check(&image);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let file = tx.lookup(root, b"hello").unwrap();
+    assert_eq!(
+        tx.base().read_bytes(file, 0, expected.len()).await.unwrap()[..],
+        expected
+    );
+    tx.set_len(file, 4).await.unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    let alias = tx.lookup(root, b"alias").unwrap();
+    assert_eq!(alias, tx.lookup(root, b"hello").unwrap());
+    assert_eq!(
+        tx.base().read_bytes(alias, 0, 8).await.unwrap()[..],
+        expected[..4]
+    );
+    assert_eq!(
+        tx.read_link(tx.lookup(root, b"link").unwrap()).unwrap(),
+        b"hello"
+    );
+}
+
+#[tokio::test]
 async fn mounted_reads_retry_a_bad_copy_but_overwriting_it_requires_agreement() {
     use std::os::unix::fs::FileExt;
 
