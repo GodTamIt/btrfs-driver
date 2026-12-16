@@ -289,12 +289,16 @@ impl super::Transaction {
         device: u64,
         bytes: u64,
     ) -> Result<u64> {
-        let mut tx = Self::open_images(paths).await?;
+        let mut tx = crate::OpenOptions::new()
+            .subvolume(FS_TREE_OBJECTID)
+            .open_transaction_images(paths)
+            .await?;
         let store = &tx.base.data.store;
         let id = DeviceId(device);
         if store.storage.members.item(id)?.total_bytes.get() == bytes {
             return Ok(tx.catalog.generation());
         }
+        tx.catalog.check_physical_edit()?;
         let sb =
             SuperBlock::try_mut_from_bytes(&mut tx.catalog.primary).map_err(|_| Error::Corrupt)?;
         tx.catalog.physical.resize(store, sb, id, bytes)?;
@@ -304,6 +308,15 @@ impl super::Transaction {
 }
 
 impl Catalog {
+    /// Recovery requires identical file records across a physical-only edit.
+    /// Do not combine it with automatic cleanup of abandoned open handles.
+    pub(super) fn check_physical_edit(&self) -> Result<()> {
+        if !self.names.removed.is_empty() || !self.names.orphans.is_empty() {
+            return Err(WriteError::Unsupported);
+        }
+        Ok(())
+    }
+
     /// The committed store is still in use by concurrent readers. Only the
     /// publication plan can address the prospective stripes.
     pub(super) fn placement<'a>(&'a self, original: &'a Store) -> &'a Store {

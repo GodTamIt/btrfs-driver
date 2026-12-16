@@ -281,7 +281,9 @@ target/debug/btrfs-admin --write resize 1 1073741824 -- copy-a.img copy-b.img
 Extend the file first to grow. To shrink, reduce the formatted size first and
 truncate the file only after success. The new size must be sector-aligned,
 cover all allocated stripes, fit the file and preserve the number of superblock
-copies. The driver won't move a stripe to make a shrink fit.
+copies. The driver won't move a stripe to make a shrink fit. Resize and
+physical relocation reject pending orphan cleanup. If a previous mount left
+open files unlinked, commit an ordinary edit to reap them first.
 
 ## Balance data groups
 

@@ -210,11 +210,8 @@ impl Catalog {
         len: u64,
         mut budget: Option<usize>,
     ) -> Result<()> {
-        if self.quotas.is_some()
-            || self.checksums.unchecked_allocations != 0
-            || !self.names.removed.is_empty()
-            || !self.names.orphans.is_empty()
-        {
+        self.check_physical_edit()?;
+        if self.quotas.is_some() || self.checksums.unchecked_allocations != 0 {
             return Err(WriteError::Unsupported);
         }
         let store = &base.data.store;
@@ -306,7 +303,9 @@ impl Catalog {
     pub(super) fn verify_contents(&mut self, current: &mut Self) -> Result<()> {
         self.names.encode(&mut self.files)?;
         current.names.encode(&mut current.files)?;
+        let default = super::subvolumes::default_key();
         if self.files != current.files
+            || self.roots.get(&default) != current.roots.get(&default)
             || self.subvolumes.keys != current.subvolumes.keys
             || self.checksums.clone().records(128 << 10)
                 != current.checksums.clone().records(128 << 10)

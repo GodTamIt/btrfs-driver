@@ -374,6 +374,7 @@ impl OpenOptions {
         }) else {
             return Ok(None);
         };
+        tx.catalog.check_physical_edit()?;
         let range = start.0..start.0 + len;
         let sb =
             SuperBlock::try_mut_from_bytes(&mut tx.catalog.primary).map_err(|_| Error::Corrupt)?;

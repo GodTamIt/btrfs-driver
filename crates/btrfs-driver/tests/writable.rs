@@ -333,6 +333,18 @@ async fn abandoned_orphans_are_reaped_only_by_a_later_mutation() {
         .unwrap();
     mount.unlink(root, b"temporary").await.unwrap();
     drop(mount);
+    // A physical relocation must not implicitly change the file graph:
+    // mirror recovery relies on comparing both generations byte for byte.
+    assert_eq!(
+        btrfs_driver::OpenOptions::new()
+            .balance_group_images([&path], btrfs_driver::GroupKind::System, 0, None)
+            .await,
+        Err(WriteError::Unsupported)
+    );
+    assert_eq!(
+        btrfs_driver::Transaction::resize_images([&path], 1, 240 << 20).await,
+        Err(WriteError::Unsupported)
+    );
     let mount = Mount::open_path(&path).await.unwrap();
     assert_eq!(mount.available_data_bytes(), free - 8192);
     assert_eq!(mount.metadata(id).await, Err(Error::NotFound));
