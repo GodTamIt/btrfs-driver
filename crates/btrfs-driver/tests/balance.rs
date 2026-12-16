@@ -161,9 +161,13 @@ async fn evacuate_shared_data_then_recover_a_stale_device_counter() {
             &prefix == b"relocate"
         })
         .unwrap();
-    let released = Transaction::balance_images([&image], 25).await.unwrap();
-    assert_eq!(released, 32 << 20);
-    assert_eq!(before - allocated(&disk), released);
+    let result = Command::new(env!("CARGO_BIN_EXE_btrfs-admin"))
+        .args(["--write", "balance", "25", "--budget-mib", "3", "--"])
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(before - allocated(&disk), 32 << 20);
     check(&image);
     disk.write_all_at(&stale, SUPERBLOCK_ADDRS[1]).unwrap();
     assert!(Transaction::open_image(&image).await.is_err());

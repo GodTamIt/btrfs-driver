@@ -17,8 +17,10 @@ Commands:
   scrub                  Verify live metadata, checksummed data copies and parity
   --write discard        Deallocate free data ranges in sparse host images
   --write replay         Replay a supported fsync log on one image
-  --write balance PCT    Evacuate one data group at or below PCT percent usage
-  --write repair-data    Repair verified data and parity sectors (8 MiB limit)
+  --write balance PCT [--budget-mib N]
+                         Evacuate one data group at or below PCT percent usage
+  --write repair-data [--budget-mib N]
+                         Repair verified data and parity sectors
   --write repair-mirrors Finish verified interrupted superblock publication
   list                   List direct subvolume names and IDs read-only
   list --recursive       Show nested paths, flags and snapshot ancestry
@@ -35,6 +37,7 @@ Commands:
 Supply every member once. Use only private, unmounted, disposable regular files.
 List, check and scrub open read-only. Scrub exits nonzero even for recoverable errors.
 Repairs are not atomic. No other command attempts repair.
+Balance and data repair stage at most 8 MiB by default.
 List and edits use the top level (ID 5) unless --root selects another tree.
 Use relative paths with / within one tree. Snapshots default to read-only.
 --emulated-zoned is for list and check on regular emulated images only.
@@ -49,10 +52,10 @@ enum Command<'a> {
     List,
     Inventory,
     Scrub,
-    RepairData,
+    RepairData(usize),
     RepairMirrors,
     Replay,
-    Balance(u8),
+    Balance { usage: u8, budget: usize },
     Discard,
     Edit(Operation<'a>),
 }
@@ -85,6 +88,17 @@ enum Operation<'a> {
         name: &'a [u8],
         expected: u64,
     },
+}
+
+fn budget(args: &[&str]) -> Result<usize> {
+    let mib = match args {
+        [] => 8,
+        ["--budget-mib", n] => n.parse::<usize>()?,
+        _ => return Err(USAGE.into()),
+    };
+    mib.checked_mul(1 << 20)
+        .filter(|&bytes| bytes != 0)
+        .ok_or_else(|| "invalid staging budget".into())
 }
 
 fn id(text: &str) -> Result<u64> {
@@ -454,10 +468,13 @@ fn run(args: &[OsString]) -> Result<String> {
         ["check"] => Command::Check,
         ["check", "--allocation"] => Command::Allocation,
         ["scrub"] => Command::Scrub,
-        ["--write", "repair-data"] => Command::RepairData,
+        ["--write", "repair-data", args @ ..] => Command::RepairData(budget(args)?),
         ["--write", "discard"] => Command::Discard,
         ["--write", "replay"] if paths.len() == 1 => Command::Replay,
-        ["--write", "balance", usage] => Command::Balance(usage.parse()?),
+        ["--write", "balance", usage, args @ ..] => Command::Balance {
+            usage: usage.parse()?,
+            budget: budget(args)?,
+        },
         ["--write", "repair-mirrors"] => Command::RepairMirrors,
         args => Command::Edit(Operation::parse(args)?),
     };
@@ -500,16 +517,18 @@ fn run(args: &[OsString]) -> Result<String> {
             tx.abort();
             Ok("no outstanding tree log\n".to_owned())
         }
-        Command::Balance(usage) => {
-            let bytes = execute(async || Transaction::balance_images(paths, usage).await)?;
+        Command::Balance { usage, budget } => {
+            let top = top.staging_bytes(budget)?;
+            let bytes = execute(async || top.balance_images(paths, usage).await)?;
             Ok(format!("logical data group bytes released {bytes}\n"))
         }
         Command::Discard => {
             let bytes = execute(async || Transaction::discard_images(paths).await)?;
             Ok(format!("physical bytes submitted for discard {bytes}\n"))
         }
-        Command::RepairData => {
-            let count = execute(async || Transaction::repair_data_images(paths).await)?;
+        Command::RepairData(bytes) => {
+            let count =
+                execute(async || Transaction::repair_data_images_with_budget(paths, bytes).await)?;
             Ok(format!("repaired physical sectors {count}\n"))
         }
         Command::RepairMirrors => {

@@ -120,13 +120,13 @@ target/debug/btrfs-admin --write repair-data -- copy-a.img copy-b.img
 target/debug/btrfs-admin scrub -- copy-a.img copy-b.img
 ```
 
-`--write repair-data` calls `Transaction::repair_data_images` under exclusive
-locks. It rescans rather than trusting an earlier report. A replacement needs
+`--write repair-data` rescans all members under exclusive locks. A replacement needs
 an agreeing good data copy or a checksum-verified reconstruction. The same
 command can rebuild P/Q only when no data requires parity reconstruction.
-Unreadable sectors, conflicting valid copies, uncorrectable data, more than
-8 MiB of proposed repairs across all members, or a failed scrub of the proposed
-result prevent all writes.
+Unreadable sectors, conflicting copies, uncorrectable data or a failed scrub
+of the proposed result prevent all writes. The repair plan must fit 8 MiB
+across all members by default. Use `--write repair-data --budget-mib 32`
+to allow 32 MiB of replacement sectors.
 
 The command reports physical sectors replaced (zero on a clean set). After
 writing, the driver flushes all members and scrubs again. It does not change
@@ -189,8 +189,9 @@ A failure to place all data and metadata leaves the original maps intact.
 After an interrupted publication, mirror repair must reproduce the relocation
 from the original data and free space.
 
-The command stages up to 8 MiB of stored data. For larger groups set
-`OpenOptions::staging_bytes` and call `balance_images` in Rust. Mixed groups,
+The default budget is 8 MiB of stored data. For example, `--write balance 10
+--budget-mib 128` allows up to 128 MiB for a group at most 10% full. In Rust,
+set `OpenOptions::staging_bytes` before calling `balance_images`. Mixed groups,
 different data profiles, quotas, unchecksummed data, parity reservations
 and retiring a selector's last group are unsupported. Balance does not move
 metadata or system groups, convert profiles or resize members.

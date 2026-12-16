@@ -502,8 +502,19 @@ mod images {
         parity.read_exact_at(&mut byte, p + 4096).unwrap();
         assert_eq!(byte, [0xee]);
         parity.write_all_at(&[0x33], p + 4096).unwrap();
+        for invalid in ["0", "-1", "18446744073709551615"] {
+            admin(
+                &["--write", "repair-data", "--budget-mib", invalid],
+                &paths,
+                false,
+            );
+        }
         assert_eq!(
-            admin(&repair, &paths, true),
+            admin(
+                &["--write", "repair-data", "--budget-mib", "1"],
+                &paths,
+                true
+            ),
             "repaired physical sectors 1\n"
         );
         assert_eq!(admin(&["scrub"], &paths, true), clean);
