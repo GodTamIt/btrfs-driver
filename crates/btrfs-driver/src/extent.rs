@@ -1,7 +1,9 @@
 use std::{ops::Range, sync::Arc};
 
+use async_lock::OnceCell;
 use btrfs_diskformat::{CompressionType, FileExtentItem, FileExtentItemHeader, FileExtentType};
 use bytes::Bytes;
+use futures_lite::future::or;
 use moka::future::Cache;
 use zerocopy::TryFromBytes;
 
@@ -381,24 +383,24 @@ impl Extents {
         self.read_with(data, offset, out, Data::read).await
     }
 
-    /// Reads stored bytes through `read`, which verifies complete sectors
-    /// before returning, including the padding after a compressed stream.
+    /// Overlaps two extents, each with at most two windows of two RAID0
+    /// units. The reads borrow disjoint output and verify complete sectors,
+    /// including padding after a compressed stream.
     async fn read_with<R: ?Sized>(
         &self,
         data: &R,
         offset: u64,
-        out: &mut [u8],
+        mut out: &mut [u8],
         read: impl AsyncFn(&R, Logical, &mut [u8]) -> Result<()>,
     ) -> Result<()> {
         if out.is_empty() {
             return Ok(());
         }
         let end = offset.checked_add(out.len() as u64).ok_or(Error::Corrupt)?;
-        let mut filled = 0;
-        // A reflink or partial overwrite can leave several slices of one
-        // compressed allocation. Keep just the last stream for this read.
+        let read = &read;
+        let mut pending = None;
         let mut previous = None;
-        let mut decoded = Bytes::new();
+        let mut cursor = offset;
         let first = self.items.partition_point(|extent| extent.end <= offset);
         for extent in self.items[first..]
             .iter()
@@ -406,40 +408,83 @@ impl Extents {
         {
             let from = extent.start.max(offset);
             let to = extent.end.min(end);
-            let start = (from - offset) as usize;
-            out[filled..start].fill(0);
-            filled = (to - offset) as usize;
-            let part = &mut out[start..filled];
+            let (gap, rest) = out.split_at_mut((from - cursor) as usize);
+            gap.fill(0);
+            let (part, tail) = rest.split_at_mut((to - from) as usize);
+            out = tail;
+            cursor = to;
             let skip = from - extent.start;
-            match &extent.source {
-                Source::Inline(bytes) => part.copy_from_slice(&bytes[skip as usize..to as usize]),
-                Source::Disk(addr) => read(data, Logical(addr.0 + skip), part).await?,
+            let (addr, compressed) = match &extent.source {
+                Source::Inline(bytes) => {
+                    part.copy_from_slice(&bytes[skip as usize..to as usize]);
+                    continue;
+                }
+                Source::Prealloc | Source::Hole => {
+                    part.fill(0);
+                    continue;
+                }
+                Source::Disk(addr) => (Logical(addr.0 + skip), None),
                 Source::Compressed {
                     addr,
                     stored,
                     encoding,
                     slice,
                 } => {
+                    // Slices left by a partial overwrite can share a pending
+                    // decode even when the volume's frame cache is disabled.
                     let stream = (*addr, *stored, encoding);
-                    if previous != Some(stream) {
-                        decoded = self
-                            .decoded(*addr, *stored, encoding, async {
-                                let mut input = vec![0; *stored];
-                                read(data, *addr, &mut input).await?;
-                                Ok(input.into())
-                            })
-                            .await?;
-                        previous = Some(stream);
-                    }
-                    let bytes = decoded.get(slice.clone()).ok_or(Error::Corrupt)?;
-                    let start = skip as usize;
-                    let part_bytes = bytes.get(start..start + part.len()).ok_or(Error::Corrupt)?;
-                    part.copy_from_slice(part_bytes);
+                    let frame = match &previous {
+                        Some((key, frame)) if *key == stream => Arc::clone(frame),
+                        _ => {
+                            let frame = Arc::new(OnceCell::new());
+                            previous = Some((stream, frame.clone()));
+                            frame
+                        }
+                    };
+                    (*addr, Some((*stored, encoding, slice, frame)))
                 }
-                Source::Prealloc | Source::Hole => part.fill(0),
+            };
+            let load = async move {
+                let Some((stored, encoding, slice, frame)) = compressed else {
+                    return read(data, addr, part).await;
+                };
+                let decoded = frame
+                    .get_or_try_init(|| {
+                        self.decoded(addr, stored, encoding, async {
+                            let mut input = vec![0; stored];
+                            read(data, addr, &mut input).await?;
+                            Ok(input.into())
+                        })
+                    })
+                    .await?;
+                let bytes = decoded.get(slice.clone()).ok_or(Error::Corrupt)?;
+                let start = skip as usize;
+                let part_bytes = bytes.get(start..start + part.len()).ok_or(Error::Corrupt)?;
+                part.copy_from_slice(part_bytes);
+                Ok(())
+            };
+            if pending.is_none() && to == end {
+                return load.await;
             }
+            // Refill either slot on completion, including a frame cache hit.
+            // Borrow the futures so the unfinished read survives the race.
+            let mut next = Box::pin(load);
+            if let Some(mut first) = pending.take() {
+                let (result, first_done) = or(async { ((&mut first).await, true) }, async {
+                    ((&mut next).await, false)
+                })
+                .await;
+                result?;
+                if !first_done {
+                    next = first;
+                }
+            }
+            pending = Some(next);
         }
-        out[filled..].fill(0);
+        if let Some(last) = pending {
+            last.await?;
+        }
+        out.fill(0);
         Ok(())
     }
 }

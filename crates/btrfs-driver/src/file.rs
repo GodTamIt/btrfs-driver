@@ -1,4 +1,7 @@
-use std::sync::Mutex;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::RwLock,
+};
 
 use btrfs_diskformat::{AllocationType, KeyType, constants::EXTENT_CSUM_OBJECTID};
 use bytes::Bytes;
@@ -16,13 +19,29 @@ pub(crate) struct Data {
     pub(crate) store: Store,
     /// Packed runs of sector checksums, keyed by logical address.
     pub(crate) checksums: Tree,
-    runs: Option<Mutex<Vec<Run>>>,
+    runs: Option<RwLock<Runs>>,
 }
 
-/// A checksum item whose length and both neighbors have already been checked.
-struct Run {
-    base: u64,
-    bytes: Bytes,
+/// Verified, non-overlapping runs. FIFO eviction keeps hits read-only.
+struct Runs {
+    items: BTreeMap<u64, Bytes>,
+    order: VecDeque<u64>,
+    limit: usize,
+}
+
+impl Runs {
+    fn insert(&mut self, base: u64, sums: &Bytes) {
+        if self.items.contains_key(&base) {
+            return;
+        }
+        if self.items.len() == self.limit
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.items.remove(&oldest);
+        }
+        self.items.insert(base, sums.clone());
+        self.order.push_back(base);
+    }
 }
 
 impl Data {
@@ -30,11 +49,17 @@ impl Data {
 
     /// Each pinned run can keep a whole leaf live, including after eviction.
     pub(crate) fn new(store: Store, checksums: Tree, capacity: u64) -> Self {
-        let count = (capacity / u64::from(store.node_size)).min(8) as usize;
+        let limit = (capacity / u64::from(store.node_size)).min(64) as usize;
         Self {
             store,
             checksums,
-            runs: (count > 0).then(|| Mutex::new(Vec::with_capacity(count))),
+            runs: (limit > 0).then(|| {
+                RwLock::new(Runs {
+                    items: BTreeMap::new(),
+                    order: VecDeque::new(),
+                    limit,
+                })
+            }),
         }
     }
 
@@ -109,13 +134,11 @@ impl Data {
     async fn sums(&self, start: Logical) -> Result<(Bytes, usize)> {
         let width = self.store.checksum.width();
         if let Some(runs) = &self.runs {
-            let runs = runs.lock().map_err(|_| Error::Io)?;
-            for run in runs.iter().rev() {
-                if let Some(at) = start.0.checked_sub(run.base) {
-                    let index = at / self.store.sector;
-                    if index < (run.bytes.len() / width) as u64 {
-                        return Ok((run.bytes.clone(), index as usize * width));
-                    }
+            let runs = runs.read().map_err(|_| Error::Io)?;
+            if let Some((&base, bytes)) = runs.items.range(..=start.0).next_back() {
+                let index = (start.0 - base) / self.store.sector;
+                if index < (bytes.len() / width) as u64 {
+                    return Ok((bytes.clone(), index as usize * width));
                 }
             }
         }
@@ -136,16 +159,7 @@ impl Data {
         }
         let sums = sums.share();
         if let Some(runs) = &self.runs {
-            let mut runs = runs.lock().map_err(|_| Error::Io)?;
-            if !runs.iter().any(|run| run.base == base) {
-                if runs.len() == runs.capacity() {
-                    runs.remove(0);
-                }
-                runs.push(Run {
-                    base,
-                    bytes: sums.clone(),
-                });
-            }
+            runs.write().map_err(|_| Error::Io)?.insert(base, &sums);
         }
         Ok((sums, index * width))
     }

@@ -2,7 +2,7 @@ mod parity;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use btrfs_diskformat::{
@@ -243,6 +243,7 @@ pub(crate) struct Storage {
     pub(crate) members: Members,
     chunks: ChunkMap,
     mode: ReadMode,
+    next_mirror: AtomicUsize,
     recovered: AtomicU64,
 }
 
@@ -254,6 +255,7 @@ impl Storage {
             members,
             chunks,
             mode,
+            next_mirror: AtomicUsize::new(0),
             recovered: AtomicU64::new(0),
         })
     }
@@ -497,6 +499,21 @@ impl Storage {
         Ok((size, copies))
     }
 
+    /// Rotate the first RAID1 mirror once per request, then try every other
+    /// copy exactly once. DUP has no second device to share the load.
+    fn copies(&self, layout: &Layout) -> impl Iterator<Item = usize> {
+        use btrfs_diskformat::aliases as bg;
+        let first = match layout.profile {
+            bg::BTRFS_BLOCK_GROUP_RAID1
+            | bg::BTRFS_BLOCK_GROUP_RAID1C3
+            | bg::BTRFS_BLOCK_GROUP_RAID1C4 => {
+                self.next_mirror.fetch_add(1, Ordering::Relaxed) % layout.copies
+            }
+            _ => 0,
+        };
+        (first..layout.copies).chain(0..first)
+    }
+
     /// Transfer a contiguous range without a caller-side bounce buffer. A
     /// mirror must supply the entire verified range. Cross-stripe reads and
     /// parity recovery use the assembling path instead.
@@ -555,7 +572,7 @@ impl Storage {
             return Ok(Some((data, value)));
         }
         let mut error = Error::Io;
-        for copy in 0..layout.copies {
+        for (attempt, copy) in self.copies(layout).enumerate() {
             let data = match read(copy).await {
                 Ok(data) => data,
                 Err(failure) => {
@@ -566,7 +583,7 @@ impl Storage {
                 }
             };
             if let Some(value) = verify(&data) {
-                if copy != 0 {
+                if attempt != 0 {
                     self.recovered.fetch_add(1, Ordering::Relaxed);
                 }
                 return Ok(Some((data, value)));
@@ -621,8 +638,8 @@ impl Storage {
             return verify(buf).ok_or(Error::Corrupt);
         }
         let mut failure = Error::Io;
-        let attempts = layout.copies + usize::from(layout.parity > 0);
-        for copy in 0..attempts {
+        let parity = (layout.parity > 0).then_some(layout.copies);
+        for (attempt, copy) in self.copies(layout).chain(parity).enumerate() {
             if let Err(error) = self.transfer(mapping, addr.0 - start.0, copy, buf).await {
                 if failure == Error::Io {
                     failure = error;
@@ -630,7 +647,7 @@ impl Storage {
                 continue;
             }
             if let Some(value) = verify(buf) {
-                if copy != 0 {
+                if attempt != 0 {
                     self.recovered.fetch_add(1, Ordering::Relaxed);
                 }
                 return Ok(value);
@@ -783,9 +800,28 @@ impl Storage {
             let offset = row * layout.unit + within;
             if copy < layout.copies {
                 let stripe = mapping.stripes[column];
-                self.members
-                    .read(stripe.device, stripe.offset + offset, part)
-                    .await?;
+                let first = self
+                    .members
+                    .read(stripe.device, stripe.offset + offset, part);
+                if self.mode == ReadMode::Recover
+                    && layout.copies == 1
+                    && layout.parity == 0
+                    && !tail.is_empty()
+                {
+                    // The second RAID0 unit starts at a stripe boundary, possibly
+                    // on the next row. Both transfers borrow disjoint output.
+                    let (second, rest) = tail.split_at_mut(tail.len().min(layout.unit as usize));
+                    let (row, column) = layout.position(at / layout.unit + 1, 0);
+                    let stripe = mapping.stripes[column];
+                    let next =
+                        self.members
+                            .read(stripe.device, stripe.offset + row * layout.unit, second);
+                    futures_lite::future::try_zip(first, next).await?;
+                    at += (count + second.len()) as u64;
+                    out = rest;
+                    continue;
+                }
+                first.await?;
             } else {
                 part.fill(0);
                 let mut scratch = vec![0; count];

@@ -235,14 +235,16 @@ sector padding, limits its window to 128 KiB, and splits Btrfs LZO records into
 individual LZO1X segments. Backends verify stream checksums and must reject
 truncation. A decoder error never selects a different codec.
 
-For a stored extent, `Data` reads up to two 128 KiB ranges concurrently.
-Each range covers complete sectors. Adjacent sectors in one checksum item
-can share a device request. Up to eight checksum items remain pinned after
-checking their lengths and neighboring runs. They are valid only in the same
+A request overlaps up to two extents. For each stored extent, `Data` reads
+up to two 128 KiB ranges concurrently. Each range covers complete sectors.
+Adjacent sectors in one checksum item can share a device request. Up to 64
+checksum items remain pinned after checking their lengths and neighboring runs. They are valid only in the same
 generation. Each sector must still pass its own checksum check.
 
 `Storage` checks allocation class and chunk bounds. A striped read splits at
-stripe boundaries. DUP and RAID1 variants retry the other copies. RAID10
+stripe boundaries. Read-only RAID0 requests can transfer two stripe units
+at a time. RAID1 variants rotate the first choice across devices. DUP and
+RAID1 variants retry the other copies on failure. RAID10
 pairs adjacent mirrors. RAID5 and RAID6 rotate data and parity by row and can
 reconstruct one damaged stripe from P. For two bad stripes, RAID6 uses the
 P and Q residuals to recover a single requested stripe unit, checking each

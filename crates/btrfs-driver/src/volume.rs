@@ -208,7 +208,7 @@ impl OpenOptions {
     }
 
     /// Sets the target cache capacity in bytes of tree blocks. Zero disables
-    /// caching. In addition to tree blocks, a volume may retain eight packed
+    /// caching. In addition to tree blocks, a volume may retain up to 64 packed
     /// checksum items, up to 2 MiB of extent windows and up to 4 MiB of
     /// decoded frames. Eviction is best-effort and does not revoke active reads.
     #[must_use]
@@ -728,14 +728,19 @@ impl Volume {
         let key = |start| (object.number, KeyType::ExtentData as u8, start);
         let end = offset + len;
         // Only a complete pass can distinguish a hole from a missing extent.
-        // Keep nearby mappings from that pass without issuing extra reads.
+        // Refill a whole mapping window after a miss, including on later passes.
         let verified = object.verified_extents.load(Ordering::Relaxed);
         let keep = match count {
             None => 0..0,
-            Some(_) if !verified && self.windows.is_some() => {
+            Some(_) if self.windows.is_some() => {
                 offset..metadata.size.min(end.max(offset.saturating_add(1 << 20)))
             }
             Some(_) => offset..end,
+        };
+        let last = if verified {
+            end.max(keep.end) - 1
+        } else {
+            u64::MAX
         };
         let mut extents = Extents::for_range(keep, &store.codecs);
         let tree = object.tree();
@@ -759,7 +764,6 @@ impl Volume {
             }
             start = offset + 1;
         }
-        let last = if verified { end - 1 } else { u64::MAX };
         tree.range_while(store, key(start)..=key(last), |key, bytes| {
             record(key.offset.get(), bytes)
         })

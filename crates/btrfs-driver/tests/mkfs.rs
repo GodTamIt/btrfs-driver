@@ -269,7 +269,7 @@ async fn pending_windows_can_be_cancelled_and_retried() {
     let image = dir.path().join("pending.img");
     let seed = dir.path().join("seed");
     fs::create_dir(&seed).unwrap();
-    let bytes: Vec<_> = (0..100_000_u32).flat_map(u32::to_le_bytes).collect();
+    let bytes: Vec<_> = (0..400_000_u32).flat_map(u32::to_le_bytes).collect();
     fs::write(seed.join("data"), &bytes).unwrap();
     format(&image, &["-s", "4096"], Some(&seed));
     let pause = Arc::new(AtomicBool::new(false));
@@ -288,11 +288,15 @@ async fn pending_windows_can_be_cancelled_and_retried() {
     pause.store(true, Ordering::Relaxed);
     let mut read = Box::pin(volume.read(file, 37, &mut buf));
     assert!(poll_once(&mut read).await.is_none());
-    let (first, len) = observed.try_recv().unwrap();
-    let (second, _) = observed.try_recv().unwrap();
-    assert!(len > 4096);
-    assert_ne!(first, second);
-    assert!(observed.try_recv().is_err());
+    // mkfs can split the file across extents. At most two extents each
+    // have two windows in flight on this unstriped image.
+    let mut pending: Vec<_> = std::iter::from_fn(|| observed.try_recv().ok()).collect();
+    assert!((2..=4).contains(&pending.len()), "{pending:?}");
+    assert!(pending.iter().any(|&(_, len)| len > 4096));
+    pending.sort_unstable();
+    for pair in pending.windows(2) {
+        assert!(pair[0].0 + pair[0].1 as u64 <= pair[1].0);
+    }
     drop(read);
 
     buf.fill(0xaa);
