@@ -13,6 +13,40 @@ use crate::{
     tree::Store,
 };
 
+/// Summary of a successful [`crate::Volume::check_metadata_paths`] walk.
+/// This checks references to file data, not the external payload bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct MetadataReport {
+    /// Committed generation shared by all validated superblocks.
+    pub generation: u64,
+    /// Number of verified device records, including unallocated members.
+    pub devices: usize,
+    /// Number of filesystem trees, including the top level and snapshots.
+    pub filesystem_trees: usize,
+    /// Logical bytes free inside existing data chunks, excluding superblock stripes.
+    pub free_data_bytes: u64,
+    /// External allocations with no data checksums, counted once per allocation.
+    pub unchecked_allocations: u64,
+}
+
+impl MetadataReport {
+    /// Reuse editor admission without granting a write lease or scanning data.
+    pub(crate) async fn check(
+        devices: &[impl ReadDevice + Clone + 'static],
+    ) -> super::Result<Self> {
+        let options = OpenOptions::new().subvolume(btrfs_diskformat::constants::FS_TREE_OBJECTID);
+        let (_, catalog, ids) = Transaction::verified(options, devices, None).await?;
+        Ok(Self {
+            generation: catalog.generation(),
+            devices: ids.len(),
+            filesystem_trees: catalog.subvolumes.keys.len(),
+            free_data_bytes: catalog.allocation.free_data(),
+            unchecked_allocations: catalog.checksums.unchecked_allocations,
+        })
+    }
+}
+
 /// Results of a complete [`Volume::scrub_paths`](crate::Volume::scrub_paths).
 /// Counts cover stored data sectors, including compression padding, not
 /// decoded bytes. Reflinks count once. Holes and unwritten space are skipped.

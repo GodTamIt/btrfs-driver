@@ -36,7 +36,7 @@ pub use self::{
     attributes::{SetAttributes, XattrEdit},
     directory::CreateOptions,
     receive::ReceiveError,
-    scrub::ScrubReport,
+    scrub::{MetadataReport, ScrubReport},
     timing::PublicationStats,
 };
 use crate::{

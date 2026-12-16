@@ -253,6 +253,22 @@ struct Image {
 }
 
 impl Image {
+    /// Keep path order for diagnostics. All members share a bounded pool.
+    async fn open_all(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Result<Vec<Self>> {
+        let pool = FilePool::new()?;
+        let mut images = Vec::new();
+        for path in paths {
+            let path = path.as_ref().to_owned();
+            let shared = pool.clone();
+            let op = DeviceOperation::Open(images.len());
+            images.push(
+                pool.run_with(move |_| Image::open(&path, shared), Some(op))
+                    .await?,
+            );
+        }
+        Ok(images)
+    }
+
     fn open(path: &Path, pool: FilePool) -> io::Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let (file, len, sector, alignment) = {
@@ -496,18 +512,21 @@ impl Volume {
     pub async fn scrub_paths(
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> Result<crate::ScrubReport> {
-        let pool = FilePool::new()?;
-        let mut images = Vec::new();
-        for path in paths {
-            let path = path.as_ref().to_owned();
-            let shared = pool.clone();
-            let op = DeviceOperation::Open(images.len());
-            images.push(
-                pool.run_with(move |_| Image::open(&path, shared), Some(op))
-                    .await?,
-            );
-        }
-        crate::ScrubReport::scan(&images).await
+        crate::ScrubReport::scan(&Image::open_all(paths).await?).await
+    }
+
+    /// Checks the committed allocation graph, all filesystem trees, namespace
+    /// references, checksums, quotas and space indexes. Opens every member
+    /// read-only and requires the same metadata agreement as the editor.
+    /// Use [`Self::scrub_paths`] to verify external data and parity as well.
+    ///
+    /// # Errors
+    /// Reports invalid or unsupported layouts, damaged metadata and read errors.
+    /// All members must be present and remain stable through the scan.
+    pub async fn check_metadata_paths(
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> std::result::Result<crate::MetadataReport, crate::WriteError> {
+        crate::MetadataReport::check(&Image::open_all(paths).await?).await
     }
 
     /// Opens one image or device without requesting write access.
@@ -578,20 +597,11 @@ impl OpenOptions {
         self,
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> Result<Volume> {
-        let paths: Vec<_> = paths.into_iter().map(|p| p.as_ref().to_owned()).collect();
-        if paths.is_empty() {
-            return Err(Error::NotFound);
-        }
-        let pool = FilePool::new()?;
-        let mut devices: Vec<Box<dyn ReadDevice>> = Vec::with_capacity(paths.len());
-        for path in paths {
-            let shared = pool.clone();
-            let op = DeviceOperation::Open(devices.len());
-            let image = pool
-                .run_with(move |_| Image::open(&path, shared), Some(op))
-                .await?;
-            devices.push(Box::new(image));
-        }
+        let devices = Image::open_all(paths)
+            .await?
+            .into_iter()
+            .map(|image| Box::new(image) as Box<dyn ReadDevice>)
+            .collect();
         self.open_devices(devices).await
     }
 }

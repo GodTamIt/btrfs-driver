@@ -397,6 +397,11 @@ impl Object {
         self.root.source
     }
 
+    /// A snapshot stub is a directory, not a handle to a live tree.
+    pub(crate) fn root_id(&self) -> Option<u64> {
+        (!self.stub && self.number == self.root.directory).then_some(self.root.id)
+    }
+
     /// Reads the inode and checks its type against the referring directory entry.
     pub(crate) async fn metadata(&self, store: &Store) -> Result<Metadata> {
         self.read_inode(store, false).await

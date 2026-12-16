@@ -6,17 +6,18 @@ use std::{
 };
 
 use btrfs_diskformat::constants::FS_TREE_OBJECTID;
-use btrfs_driver::{Kind, OpenOptions, ScrubReport, SeekKind, Transaction, Volume, WriteError};
+use btrfs_driver::{Kind, OpenOptions, ScrubReport, SeekKind, Transaction, Volume};
 use futures_lite::future::block_on;
 
 const USAGE: &str = "Usage: btrfs-admin COMMAND -- IMAGE [IMAGE ...]
 
 Commands:
   check                  Check reachable metadata only, not a full filesystem check
+  check --allocation     Check all metadata and references, not external payloads
   scrub                  Verify live metadata, checksummed data copies and parity
   --write repair-data    Repair verified data and parity sectors (8 MiB limit)
   --write repair-mirrors Finish verified interrupted superblock publication
-  list                   List subvolumes (requires exclusive read/write access)
+  list                   List direct subvolume names and IDs read-only
   --write create NAME
   --write snapshot [--writable] SOURCE_ID NAME
   --write set-default ID
@@ -25,7 +26,7 @@ Commands:
   --write delete NAME --confirm-id ID
 
 Supply every member once. Use only private, unmounted, disposable regular files.
-Check and scrub open read-only. Scrub exits nonzero even for recoverable errors.
+List, check and scrub open read-only. Scrub exits nonzero even for recoverable errors.
 Repairs are not atomic. No other command attempts repair.
 Names are direct children of the top level (ID 5). Snapshots default to read-only.
 Delete removes the entire named tree.";
@@ -35,6 +36,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 /// Only subvolume operations need an ordinary editable transaction.
 enum Command<'a> {
     Check,
+    Allocation,
+    List,
     Scrub,
     RepairData,
     RepairMirrors,
@@ -43,7 +46,6 @@ enum Command<'a> {
 
 /// One transaction at the top level, independent of the current default root.
 enum Operation<'a> {
-    List,
     Create(&'a [u8]),
     Snapshot {
         source: u64,
@@ -73,7 +75,6 @@ fn name(text: &str) -> Result<&[u8]> {
 impl<'a> Operation<'a> {
     fn parse(args: &[&'a str]) -> Result<Self> {
         Ok(match args {
-            ["list"] => Self::List,
             ["--write", "create", dest] => Self::Create(name(dest)?),
             ["--write", "snapshot", source, dest] => Self::Snapshot {
                 source: id(source)?,
@@ -102,28 +103,6 @@ impl<'a> Operation<'a> {
         let root = tx.base().root();
         let mut output = String::new();
         match self {
-            Self::List => {
-                for entry in tx.base().entries(root).await? {
-                    let tree = match tx.subvolume_id(root, &entry.name) {
-                        Ok(tree) => tree,
-                        Err(WriteError::InvalidInput) => continue,
-                        Err(error) => return Err(error.into()),
-                    };
-                    let kind = if tx.base().snapshot_source(entry.id)?.is_some() {
-                        "snapshot"
-                    } else {
-                        "subvolume"
-                    };
-                    match str::from_utf8(&entry.name) {
-                        Ok(name) => writeln!(output, "{tree}\t{kind}\t{name:?}")?,
-                        Err(_) => {
-                            writeln!(output, "{tree}\t{kind}\tb\"{}\"", entry.name.escape_ascii())?
-                        }
-                    }
-                }
-                tx.abort();
-                return Ok(output);
-            }
             Self::Create(name) => {
                 let tree = tx.create_subvolume(root, name, 0, 0, 0o755)?;
                 writeln!(output, "subvolume {tree}")?;
@@ -148,6 +127,26 @@ impl<'a> Operation<'a> {
         writeln!(output, "generation {}", tx.commit().await?)?;
         Ok(output)
     }
+}
+
+/// Only live root handles have tree IDs. Snapshot stubs are not subvolumes.
+async fn list(volume: &Volume) -> Result<String> {
+    let mut output = String::new();
+    for entry in volume.entries(volume.root()).await? {
+        let Some(tree) = volume.subvolume_root_id(entry.id)? else {
+            continue;
+        };
+        let kind = if volume.snapshot_source(entry.id)?.is_some() {
+            "snapshot"
+        } else {
+            "subvolume"
+        };
+        match str::from_utf8(&entry.name) {
+            Ok(name) => writeln!(output, "{tree}\t{kind}\t{name:?}")?,
+            Err(_) => writeln!(output, "{tree}\t{kind}\tb\"{}\"", entry.name.escape_ascii())?,
+        }
+    }
+    Ok(output)
 }
 
 /// Walk the namespace from tree 5, including nested roots, without following
@@ -266,7 +265,9 @@ async fn run(args: &[OsString]) -> Result<String> {
         .collect::<Option<Vec<_>>>()
         .ok_or("commands and subvolume names must be UTF-8")?;
     let command = match command.as_slice() {
+        ["list"] => Command::List,
         ["check"] => Command::Check,
+        ["check", "--allocation"] => Command::Allocation,
         ["scrub"] => Command::Scrub,
         ["--write", "repair-data"] => Command::RepairData,
         ["--write", "repair-mirrors"] => Command::RepairMirrors,
@@ -277,7 +278,19 @@ async fn run(args: &[OsString]) -> Result<String> {
     }
     let top = OpenOptions::new().subvolume(FS_TREE_OBJECTID);
     match command {
+        Command::List => list(&top.open_paths(paths).await?).await,
         Command::Check => check(&top.open_paths(paths).await?).await,
+        Command::Allocation => {
+            let report = Volume::check_metadata_paths(paths).await?;
+            Ok(format!(
+                "checked metadata and allocation indexes (external data not read)\ngeneration {}\ndevices {} filesystem trees {}\nfree data bytes in existing groups {}\nunchecked NODATASUM allocations {}\n",
+                report.generation,
+                report.devices,
+                report.filesystem_trees,
+                report.free_data_bytes,
+                report.unchecked_allocations
+            ))
+        }
         Command::Scrub => scrub_report(Volume::scrub_paths(paths).await?),
         Command::RepairData => {
             let count = Transaction::repair_data_images(paths).await?;

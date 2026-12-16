@@ -448,6 +448,16 @@ impl Volume {
         Ok(self.namespace.object(id)?.source())
     }
 
+    /// Returns the tree ID if this handle names a live subvolume root, including
+    /// the selected root. Ordinary directories and empty snapshot stubs return
+    /// `None`. This does not follow symbolic links.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] for an unknown handle.
+    pub fn subvolume_root_id(&self, id: InodeId) -> Result<Option<u64>> {
+        Ok(self.namespace.object(id)?.root_id())
+    }
+
     /// Returns the volume label, replacing invalid UTF-8 with `�`.
     pub fn label(&self) -> &str {
         &self.label

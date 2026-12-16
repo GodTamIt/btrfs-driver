@@ -14,7 +14,7 @@ exits. File locks are advisory on Unix and cannot exclude another host.
 
 Put `--` before the image paths. Supply every member exactly once, in any
 order, from the same copy of the filesystem. Nothing scans for devices, checks
-for mounts or dismounts a volume. `check` and `scrub` open the files read-only.
+for mounts or dismounts a volume. `list`, `check` and `scrub` open the files read-only.
 Every command that can change bytes requires `--write` and exclusive access.
 The editor does not enforce Unix credentials.
 
@@ -29,6 +29,7 @@ image="$scratch/work.img"
 cp target/fixtures/populated.img "$image"
 admin=target/debug/btrfs-admin
 "$admin" check -- "$image"
+"$admin" check --allocation -- "$image"
 "$admin" scrub -- "$image"
 "$admin" --write snapshot 5 before -- "$image"
 "$admin" --write create work -- "$image"
@@ -43,6 +44,7 @@ $image = Join-Path $dir.FullName 'work.img'
 Copy-Item .\target\fixtures\populated.img $image
 $admin = '.\target\debug\btrfs-admin.exe'
 & $admin check -- $image
+& $admin check --allocation -- $image
 & $admin scrub -- $image
 & $admin --write snapshot 5 before -- $image
 & $admin --write create work -- $image
@@ -63,6 +65,14 @@ mirror or parity retry to recover a tree block.
 superblock and leave other replicas untried. The walk does not check unreachable
 trees, reconcile allocation or free-space indexes, or verify external file data.
 A successful `check` does not imply a clean `scrub`.
+
+`check --allocation` uses `Volume::check_metadata_paths` for the editor's
+complete metadata walk. It checks agreement across metadata replicas and
+superblocks, accounts for every filesystem tree, cross-checks device and
+extent references, checksums, quota counters and free-space records and
+reports committed free bytes in existing groups. It does not read external
+data or check parity. A layout outside the editor's supported subset can fail
+this check without being corrupt.
 
 `scrub` uses `Volume::scrub_paths`. It requires the editor's
 [layout and size limits](TRANSACTIONS.md#eligibility-and-limits), checks the
@@ -116,10 +126,10 @@ Use `btrfs-admin COMMAND -- IMAGE [IMAGE ...]`. Each invocation performs one
 operation. Names refer to direct children of the top level (tree ID `5`),
 even when the default is a read-only snapshot. Supply a single UTF-8 name of
 at most 255 bytes, not `.` or `..`, a path, or a name starting with `-`.
-Neither `/` nor `\` is accepted in a name. These commands require an
-[editable layout](TRANSACTIONS.md#eligibility-and-limits). Even `list` needs
-exclusive read/write access to resolve nested tree IDs through the transaction
-catalog. It discards the transaction without writing.
+Neither `/` nor `\` is accepted in a name. Changes require an
+[editable layout](TRANSACTIONS.md#eligibility-and-limits). `list` uses
+verified read-only root handles without building the editing catalog.
+Empty snapshot stubs do not identify live subvolumes.
 
 | Command | Effect |
 | --- | --- |

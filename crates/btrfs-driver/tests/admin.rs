@@ -127,7 +127,12 @@ mod images {
         let mut read_only = original.clone();
         read_only.set_readonly(true);
         disk.set_permissions(read_only).unwrap();
+        assert_eq!(
+            run(&["list"]),
+            format!("{snapshot}\tsnapshot\t\"frozen π\"\n{source}\tsubvolume\t\"work\"\n")
+        );
         assert!(run(&["check"]).contains("inodes 5\n"));
+        assert!(run(&["check", "--allocation"]).contains("devices 1 filesystem trees 3\n"));
         assert!(run(&["scrub"]).starts_with("scrub clean\n"));
         disk.set_permissions(original).unwrap();
         drop(volume);
@@ -143,10 +148,6 @@ mod images {
             &["--write", "delete", "work", "--confirm-id", &id],
             &paths,
             false,
-        );
-        assert_eq!(
-            run(&["list"]),
-            format!("{snapshot}\tsnapshot\t\"frozen π\"\n{source}\tsubvolume\t\"work\"\n")
         );
         run(&delete);
         assert_eq!(run(&["list"]), format!("{source}\tsubvolume\t\"work\"\n"));
@@ -194,6 +195,7 @@ mod images {
             disk.write_all_at(&previous, mirror).unwrap();
             admin(&["repair-mirrors"], &paths, false);
             admin(&["--write", "create", "unexpected"], &paths, false);
+            admin(&["check", "--allocation"], &paths, false);
             admin(&["scrub"], &paths, false);
             admin(&["--write", "repair-data"], &paths, false);
             if count > 1 {
@@ -271,6 +273,7 @@ mod images {
             file.write_all_at(&[0xff], *offset).unwrap();
         }
         admin(&["check"], &paths, false);
+        admin(&["check", "--allocation"], &paths, false);
         admin(&["scrub"], &paths, false);
         admin(&["--write", "repair-data"], &paths, false);
         for (file, offset) in copies {
@@ -309,6 +312,7 @@ mod images {
         data.write_all_at(&[0x91], offset).unwrap();
         // Check walks the extent map but does not verify file contents.
         assert!(admin(&["check"], &paths, true).contains("not a full filesystem check"));
+        assert!(admin(&["check", "--allocation"], &paths, true).contains("external data not read"));
         let report = admin(&["scrub"], &paths, false);
         assert!(report.contains("checksum errors 1\n"));
         assert!(report.contains("uncorrectable sectors 0 reconstructed sectors 1"));
