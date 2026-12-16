@@ -147,34 +147,26 @@ impl Global {
         })
     }
 
-    fn growth_selector(&self) -> Option<usize> {
-        match self.active.as_slice() {
-            [id] => Some(*id as usize),
-            _ => None,
-        }
-    }
-
-    /// A prospective map can only append chunks after every existing group.
-    /// Preserve the uniform selector. Do not infer a distribution policy for
-    /// devices containing groups assigned to different global roots.
-    pub(super) fn expanded(&self, storage: &crate::storage::Storage) -> Result<Box<Self>> {
-        let selector = self.growth_selector().ok_or(Error::Unsupported)?;
+    /// Inherit the stripe template's selector. Recovery can reproduce this
+    /// choice from the predecessor without trusting the new group item.
+    pub(super) fn expanded(
+        &self,
+        storage: &crate::storage::Storage,
+        template: Logical,
+    ) -> Result<Box<Self>> {
+        let selector = self.region(template)?.1.selector;
         let mut next = Box::new(self.clone());
         let (start, len, _) = storage.groups().last().ok_or(Error::Corrupt)?;
-        if next
-            .regions
-            .last_key_value()
-            .is_none_or(|(_, r)| r.end > start.0)
-        {
+        let mut last = next.regions.last_entry().ok_or(Error::Corrupt)?;
+        if last.get().end > start.0 {
             return Err(Error::Corrupt);
         }
-        next.regions.insert(
-            start,
-            Region {
-                end: start.0 + len,
-                selector,
-            },
-        );
+        let end = start.0 + len;
+        if last.get().end == start.0 && last.get().selector == selector {
+            last.get_mut().end = end;
+        } else {
+            next.regions.insert(start, Region { end, selector });
+        }
         Ok(next)
     }
 
@@ -222,18 +214,6 @@ impl Store {
     /// the original zero-offset root item regardless of chunk object ID.
     pub(crate) fn active_indexes(&self) -> &[u64] {
         self.global.as_deref().map_or(&[0], |g| g.active.as_slice())
-    }
-
-    /// Project only member tails that the current routing policy can grow into.
-    pub(crate) fn data_growth(&self) -> Result<u64> {
-        if self
-            .global
-            .as_ref()
-            .is_some_and(|index| index.growth_selector().is_none())
-        {
-            return Ok(0);
-        }
-        self.storage.data_growth()
     }
 
     /// Global root offset and exclusive upper bound for an allocation item.

@@ -570,6 +570,7 @@ impl Store {
         &self,
         sb: &SuperBlock,
         usage: &BTreeMap<DeviceId, u64>,
+        template: Logical,
         records: impl Iterator<Item = (Key, &'a [u8])>,
     ) -> Result<Self> {
         self.writable_identity()?;
@@ -595,7 +596,7 @@ impl Store {
             global: self
                 .global
                 .as_ref()
-                .map(|global| global.expanded(&storage))
+                .map(|global| global.expanded(&storage, template))
                 .transpose()?,
             storage,
             codecs: self.codecs.clone(),

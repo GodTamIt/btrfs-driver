@@ -469,7 +469,7 @@ impl Mount {
         let Some(writer) = &self.writer else {
             return view.estimated_free_bytes().await;
         };
-        let growth = view.data.store.data_growth()?;
+        let growth = view.data.store.storage.data_growth()?;
         Ok(writer.available(growth).min(self.total))
     }
 

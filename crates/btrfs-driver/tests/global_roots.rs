@@ -84,12 +84,7 @@ async fn edit(image: &Path, count: usize, grow: bool) {
         .write(copy, WritePosition::Offset((8 << 20) - 9), b"private bytes")
         .await
         .unwrap();
-    if !grow {
-        assert_eq!(
-            mount.estimated_free_bytes().await.unwrap(),
-            mount.available_data_bytes()
-        );
-    }
+    assert!(mount.estimated_free_bytes().await.unwrap() > mount.available_data_bytes());
     mount.set_label("routed").await.unwrap();
     let mirror = SuperblockLocation::candidates(image.metadata().unwrap().len())
         .nth(1)
@@ -212,6 +207,10 @@ async fn writes_split_checksums_and_recompute_each_active_sibling() {
     routing::split(&image, None);
     check(&image);
     check_payload(&image, 2).await;
+    edit(&image, 2, true).await;
+    let other = tempfile::tempdir().unwrap();
+    let image = format(other.path(), 2);
+    routing::split(&image, None);
     edit(&image, 2, false).await;
     for owner in [
         CSUM_TREE_OBJECTID,

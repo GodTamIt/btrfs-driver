@@ -118,6 +118,7 @@ impl Index {
         let next = store.expanded(
             sb,
             &usage,
+            template,
             self.chunks
                 .iter()
                 .map(|(&order, bytes)| (key(order), bytes.as_slice())),

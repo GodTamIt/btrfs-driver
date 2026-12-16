@@ -520,9 +520,9 @@ placement of each extent, checksum and free-space item before combining
 the indexes. It preserves unused sibling roots and reserves blocks for
 each active sibling independently. The planner splits packed checksum runs
 at selector boundaries. The aggregate per-index block and item limits apply
-across all siblings. Appending chunks requires a single active selector,
-which the new groups inherit. Device extent records still point into the
-original chunk tree. Backup slots leave the legacy extent and checksum
+across all siblings. A new group inherits its selector and stripe order
+from the last group of the same class. Recovery repeats that choice against
+the previous generation. Device extent records point into the chunk tree. Backup slots leave the legacy extent and checksum
 pointers empty. Mounted publication rebuilds routing before the next edit.
 
 ## Eligibility and limits

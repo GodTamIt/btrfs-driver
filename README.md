@@ -146,7 +146,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Replication                    | 🟡     | [Full and incremental v1/v2 streams](docs/REPLICATION.md), including v2 encoded writes, preallocation and selected inode flags. Bounded receive; no encryption.                                                                                      |
 | Maintenance                    | 🟡     | [Metadata and allocation checks, scrub and offline repair](docs/ADMIN.md), labels and [bounded defrag](docs/TRANSACTIONS.md#file-defragmentation). No balance, relocation or resize. |
 | Image discard                  | ✅     | [Reclaim verified free data space](docs/ADMIN.md#discard-free-image-space) offline in sparse Linux, Windows and macOS images. Includes mirrors and complete parity rows. No device TRIM or continuous discard. |
-| Extent tree v2                 | 🟡     | [Experimental reads, edits and recovery](docs/BRINGUP.md#extent-tree-v2) across global roots. Chunk growth requires a single active selector. Verified with experimental tools, not a native kernel mount. |
+| Extent tree v2                 | 🟡     | [Reads, edits, chunk growth and recovery](docs/BRINGUP.md#extent-tree-v2) across global roots. Verified with experimental tools, not a native kernel mount. |
 | Zoned storage                  | 🟡     | [Read-only emulated zoned images](docs/BRINGUP.md#emulated-zoned-images) with fixed superblocks and 256 MiB zones. No native sequential allocation or zone reset. |
 | Additional storage formats     | 🟡     | Mixed data/metadata groups with equal node and sector sizes. No seed/sprout or RAID stripe tree.                         |
 
