@@ -84,13 +84,13 @@ async fn edit(image: &Path, count: usize, grow: bool) {
         .write(copy, WritePosition::Offset((8 << 20) - 9), b"private bytes")
         .await
         .unwrap();
-    if grow {
-        mount
-            .preallocate(copy, 16 << 20, 42 << 20, true)
-            .await
-            .unwrap();
+    if !grow {
+        assert_eq!(
+            mount.estimated_free_bytes().await.unwrap(),
+            mount.available_data_bytes()
+        );
     }
-    drop(mount);
+    mount.set_label("routed").await.unwrap();
     let mirror = SuperblockLocation::candidates(image.metadata().unwrap().len())
         .nth(1)
         .unwrap()
@@ -100,9 +100,18 @@ async fn edit(image: &Path, count: usize, grow: bool) {
         .unwrap()
         .read_exact_at(&mut old, mirror)
         .unwrap();
-    let mut tx = Transaction::open_image(image).await.unwrap();
-    tx.set_label("routed").unwrap();
-    tx.commit().await.unwrap();
+    if grow {
+        mount
+            .preallocate(copy, 16 << 20, 42 << 20, true)
+            .await
+            .unwrap();
+    } else {
+        mount
+            .write(copy, WritePosition::Offset(1234), b"patch")
+            .await
+            .unwrap();
+    }
+    drop(mount);
     File::options()
         .write(true)
         .open(image)
@@ -141,6 +150,54 @@ fn check(image: &Path) {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires experimental mkfs.btrfs with --num-global-roots"]
+async fn repair_rejects_exchanged_empty_indexes_without_writing_the_stale_mirror() {
+    for (a, b) in [(0, 1), (1, 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("empty.img");
+        let disk = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&image)
+            .unwrap();
+        disk.set_len(512 << 20).unwrap();
+        assert!(
+            Command::new("mkfs.btrfs")
+                .args([
+                    "-q",
+                    "-m",
+                    "single",
+                    "-O",
+                    "extent-tree-v2",
+                    "--num-global-roots",
+                    "3"
+                ])
+                .arg(&image)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mirror = SuperblockLocation::candidates(disk.metadata().unwrap().len())
+            .nth(1)
+            .unwrap()
+            .byte_offset();
+        let mut original = [0; SuperblockLocation::BYTE_LEN];
+        disk.read_exact_at(&mut original, mirror).unwrap();
+        let mut tx = Transaction::open_image(&image).await.unwrap();
+        tx.set_label("changed").unwrap();
+        tx.commit().await.unwrap();
+        routing::swap_checksums(&image, a, b);
+        Transaction::open_image(&image).await.unwrap().abort();
+        disk.write_all_at(&original, mirror).unwrap();
+        assert!(Transaction::repair_images([&image]).await.is_err());
+        let mut after = [0; SuperblockLocation::BYTE_LEN];
+        disk.read_exact_at(&mut after, mirror).unwrap();
+        assert_eq!(after, original);
     }
 }
 

@@ -64,6 +64,31 @@ impl Disk {
     }
 }
 
+/// Swap only the descriptors, retaining both sets of empty checksum blocks.
+pub(super) fn swap_checksums(image: &Path, first: u64, second: u64) {
+    let file = File::options().read(true).write(true).open(image).unwrap();
+    let mut bytes = [0; size_of::<SuperBlock>()];
+    file.read_exact_at(&mut bytes, PRIMARY_SUPERBLOCK_ADDR)
+        .unwrap();
+    let sb = SuperBlock::try_read_from_bytes(&bytes).unwrap();
+    let disk = Disk { file, sb };
+    let mut roots = disk.leaf(sb.root.get(), ROOT_TREE_OBJECTID);
+    let find = |index| {
+        roots
+            .iter()
+            .position(|(k, _)| {
+                k.objectid.get() == CSUM_TREE_OBJECTID
+                    && k.key_type == KeyType::RootItem as u8
+                    && k.offset.get() == index
+            })
+            .unwrap()
+    };
+    let (first, second) = (find(first), find(second));
+    let [a, b] = roots.get_disjoint_mut([first, second]).unwrap();
+    std::mem::swap(&mut a.1, &mut b.1);
+    disk.save(sb.root.get(), roots);
+}
+
 /// Route metadata and the second data group to selector one. Omitting any
 /// one index leaves individually valid checksums but a misplaced record.
 pub(super) fn split(image: &Path, omit: Option<u64>) {

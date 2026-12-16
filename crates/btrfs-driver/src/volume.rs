@@ -551,7 +551,7 @@ impl Volume {
     pub async fn estimated_free_bytes(&self) -> Result<u64> {
         let bytes = self.free.get_or_try_init(|| self.free_in_groups()).await?;
         Ok(bytes
-            .saturating_add(self.data.store.storage.data_growth()?)
+            .saturating_add(self.data.store.data_growth()?)
             .min(self.total_bytes))
     }
 

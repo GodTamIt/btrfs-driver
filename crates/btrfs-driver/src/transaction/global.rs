@@ -3,9 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use btrfs_diskformat::constants::{
-    CSUM_TREE_OBJECTID, EXTENT_TREE_OBJECTID, FREE_SPACE_TREE_OBJECTID,
+use btrfs_diskformat::{
+    KeyType, RootItem,
+    constants::{CSUM_TREE_OBJECTID, EXTENT_TREE_OBJECTID, FREE_SPACE_TREE_OBJECTID},
 };
+use zerocopy::FromBytes;
 
 use super::{
     Result, WriteError,
@@ -72,6 +74,40 @@ impl Slot {
         }
         Ok(())
     }
+}
+
+/// A valid inventory alone cannot distinguish exchanged empty siblings.
+/// This publisher preserves idle root items exactly and always writes fresh
+/// root blocks for active indexes, even if no data record changed.
+pub(super) fn verify_transition(
+    store: &Store,
+    previous: &Records,
+    current: &Records,
+) -> Result<()> {
+    let Some(count) = store.global_root_count() else {
+        return Ok(());
+    };
+    let generation = store.root_tree().1;
+    for owner in [
+        EXTENT_TREE_OBJECTID,
+        CSUM_TREE_OBJECTID,
+        FREE_SPACE_TREE_OBJECTID,
+    ] {
+        for selector in 0..count as u64 {
+            let key = (owner, KeyType::RootItem as u8, selector);
+            let before = previous.get(&key).ok_or(Error::Corrupt)?;
+            let after = current.get(&key).ok_or(Error::Corrupt)?;
+            if store.active_indexes().binary_search(&selector).is_ok() {
+                let item = RootItem::read_from_bytes(after).map_err(|_| Error::Corrupt)?;
+                if item.generation.get() != generation {
+                    return Err(Error::Corrupt.into());
+                }
+            } else if before != after {
+                return Err(Error::Corrupt.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn address(owner: u64, key: Order) -> Logical {

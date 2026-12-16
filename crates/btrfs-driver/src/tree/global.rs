@@ -147,13 +147,18 @@ impl Global {
         })
     }
 
+    fn growth_selector(&self) -> Option<usize> {
+        match self.active.as_slice() {
+            [id] => Some(*id as usize),
+            _ => None,
+        }
+    }
+
     /// A prospective map can only append chunks after every existing group.
     /// Preserve the uniform selector. Do not infer a distribution policy for
     /// devices containing groups assigned to different global roots.
     pub(super) fn expanded(&self, storage: &crate::storage::Storage) -> Result<Box<Self>> {
-        let [selector] = self.active.as_slice() else {
-            return Err(Error::Unsupported);
-        };
+        let selector = self.growth_selector().ok_or(Error::Unsupported)?;
         let mut next = Box::new(self.clone());
         let (start, len, _) = storage.groups().last().ok_or(Error::Corrupt)?;
         if next
@@ -167,7 +172,7 @@ impl Global {
             start,
             Region {
                 end: start.0 + len,
-                selector: *selector as usize,
+                selector,
             },
         );
         Ok(next)
@@ -217,6 +222,18 @@ impl Store {
     /// the original zero-offset root item regardless of chunk object ID.
     pub(crate) fn active_indexes(&self) -> &[u64] {
         self.global.as_deref().map_or(&[0], |g| g.active.as_slice())
+    }
+
+    /// Project only member tails that the current routing policy can grow into.
+    pub(crate) fn data_growth(&self) -> Result<u64> {
+        if self
+            .global
+            .as_ref()
+            .is_some_and(|index| index.growth_selector().is_none())
+        {
+            return Ok(0);
+        }
+        self.storage.data_growth()
     }
 
     /// Global root offset and exclusive upper bound for an allocation item.

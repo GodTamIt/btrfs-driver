@@ -934,6 +934,7 @@ impl super::Transaction {
             FS_TREE_OBJECTID,
         ))
         .await?;
+        super::global::verify_transition(store, &prior.roots, &catalog.roots)?;
         if grew {
             prior
                 .physical
