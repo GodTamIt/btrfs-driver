@@ -70,6 +70,14 @@ immediately. A successful buffered write is **not durable** until a successful
 flush. Check `sync` before dropping the mount. On a failed flush the mount
 reports the error and fences further I/O, including on allocation failure.
 
+With [FUSE writeback](../crates/btrfs-fuse/README.md#kernel-writeback) or
+[WinFsp writeback](../crates/btrfs-winfsp/README.md#windows-writeback),
+the host can also retain dirty pages above the driver. Only a host file sync
+can request those pages before the device barriers. The Linux adapter stages
+kernel-supplied inode times with dirty pages, including when the timestamp
+arrives first. FSKit `-W -B` can delay cached metadata writes until the
+resource barrier; it never hands out writable physical mappings.
+
 Pair each `Mount::retain_file` with `release_file` to keep a regular file
 accessible after its last name disappears. The mount orders retention against
 last-link removal and rejects a stale handle. Use `create_open_file_masked`

@@ -52,6 +52,11 @@ publication on unmounted image copies. No native mount runtime is required.
 ## Native mounts
 
 Use `--write` on FUSE or WinFsp and `-W` on FSKit to request writes explicitly.
+For deferred publication, add `--buffered` or use FSKit `-W -B`. For kernel
+file caching on writable [FUSE](crates/btrfs-fuse/README.md#kernel-writeback)
+or [WinFsp](crates/btrfs-winfsp/README.md#windows-writeback) mounts, use
+`--write --writeback`. **Check file synchronization errors.** A successful
+cached write alone does not establish durability.
 FUSE accepts one or more exclusive Linux block devices or images. WinFsp accepts
 complete sets of regular images or one lockable single-partition Windows volume,
 not a whole physical disk for writing. FSKit uses one writable block resource.
@@ -110,17 +115,17 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | B-trees and cache              | ✅      | Exact, predecessor and range lookup. Verify ownership, key bounds, generation and checksums. Coalesce cache misses.                         |
 | Checksums                      | ✅      | CRC32C, xxHash64, SHA-256 and BLAKE2b-256 for data, metadata and superblocks. Preserve opaque uncompressed `NODATASUM` files on single-device edits. No unchecked data reads.                                      |
 | Files and directories          | ✅      | Raw byte names, lookup, `.` and `..`, enumeration, stable inode handles, partial reads and EOF.                                             |
-| Inodes and timestamps          | ✅      | Edit access and modification times through all adapters; owner and mode via FUSE, FSKit and Rust. Host precision varies.                                    |
+| Inodes and timestamps          | ✅      | Edit access and modification times on all adapters, birth and change times via Rust, WinFsp and FSKit. Host precision varies.                                    |
 | Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |
 | Sparse files and preallocation | ✅      | Seek data and holes, punch holes and edit shared or sliced reservations. Preallocate or zero ranges with optional `KEEP_SIZE` on non-parity data. |
 | Compression                    | ✅      | Read and write zlib, Zstandard and Btrfs-framed LZO. [Inherit directory compression properties](docs/TRANSACTIONS.md#compression). |
 | Hard links and symbolic links  | 🟡     | Shared identity, extended inode references, raw inline targets and confined Windows reparse points. Create links offline, via FUSE or via FSKit.                    |
 | Extended attributes            | 🟡     | Read, set and remove binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes).            |
 | Permissions and ACLs           | 🟡     | Edit and inherit POSIX ACLs. Linux FUSE can enforce caller permissions. Fixed credentials and SID mapping are read-only.                        |
-| Subvolumes                     | 🟡     | Select and move roots via Rust or FUSE. [Create, delete and change defaults or read-only flags](docs/TRANSACTIONS.md#subvolumes-and-snapshots) via Rust.                          |
+| Subvolumes                     | 🟡     | Select by ID on all adapters. Move roots via Rust or FUSE. [Create, delete and change defaults or read-only flags](docs/TRANSACTIONS.md#subvolumes-and-snapshots) via Rust.                          |
 | Snapshots                      | 🟡     | Create snapshots and edit branches with shared internal nodes and leaves, including deleted-source snapshots. Writes privatize affected trees.             |
 | Copy-on-write transactions     | 🟡     | Stage, read, abort and commit. Grow and shrink multilevel trees. Support legacy and skinny metadata. Retain unchanged leaves and complete internal branches.                                         |
-| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. Immediate publication by default; optional buffered Rust, FUSE and WinFsp writes. 8 MiB staging budget.                            |
+| Mounted writes                 | 🟡     | Create, rename and remove names on all adapters. FUSE and FSKit preserve open files after unlink. Optional buffered publication on all adapters and kernel writeback on Linux and Windows. 8 MiB staging budget.                            |
 | Offline namespace edits        | 🟡     | Create files and directories, move, exchange or replace names, link, unlink and remove empty directories. No cross-root moves.                    |
 | Space management               | 🟡     | Handle free-space extents, bitmaps and disabled caches. [Grow data, metadata and mixed groups](docs/TRANSACTIONS.md#chunk-growth) on single devices and arrays.                       |
 | Reflinks and deduplication     | 🟡     | Clone data and reservations via Rust or FUSE `copy_file_range`. Deduplicate via Rust. Inline and keyed references. No `FICLONE` or `FIDEDUPERANGE` ioctls.                                                            |

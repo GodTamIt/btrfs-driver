@@ -52,18 +52,39 @@ comparisons, close and unmount.
 | `overwrite-batch` | Overwrite a 4 MiB file in 32 blocks, then `fsync` once. |
 | `overwrite-sync` | Overwrite a second 4 MiB file, calling `fsync` after each block. |
 
-Linux can serve repeats from its file page cache. Writable FUSE uses direct
-I/O at the FUSE boundary, not necessarily at the underlying block device.
+Linux can serve repeats from its file page cache. By default writable FUSE
+uses direct I/O at the FUSE boundary, not necessarily at the underlying block
+device. `bench-writeback` enables the kernel file cache on the FUSE mount.
 The driver's metadata cache and guest block cache can still help. QEMU uses
 `cache=none` to request direct host I/O, not to flush host or hardware caches.
 The first pass is not a cold-storage measurement.
 
 Linux can batch buffered writes until `fsync`. By default the driver [commits, flushes
-and reopens](TRANSACTIONS.md#mounted-writes) before replying to each FUSE
+and installs the new generation](TRANSACTIONS.md#mounted-writes) before replying to each FUSE
 write request. One application transfer can span multiple requests. Compare
 `overwrite-sync` for the same application durability points, not identical
 on-disk transactions. A successful check after clean unmount does not test
 power loss.
+
+## Kernel writeback
+
+Run `just bench-mount NEW_DIRECTORY bench-writeback` for FUSE `--write
+--writeback`. At `921cb8b` four trials of each mode used the same two
+release binaries and guest Linux `7.3.6-xanmod1`. Each trial included a
+fresh kernel Btrfs control. All twelve passed the independent remount and
+checksum checks. Median MiB/s:
+
+| Operation | Kernel | Immediate | Kernel | Buffered | Kernel | Writeback |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `read-first` | 602.25 | 740.68 | 677.76 | 870.65 | 687.67 | 1,143.30 |
+| `read-repeat` | 10,653.81 | 1,111.08 | 11,721.04 | 1,033.84 | 11,095.99 | 9,514.89 |
+| `overwrite-batch` | 235.47 | 43.23 | 278.98 | 210.19 | 272.58 | 200.76 |
+| `overwrite-sync` | 60.66 | 41.94 | 71.16 | 38.07 | 73.53 | 44.16 |
+
+The largest difference is in repeated reads, which can bypass the adapter.
+Writeback did not beat driver buffering on the median batch write. Batched
+writeback ranged from 186.45 to 214.11 MiB/s; buffered results ranged from
+154.28 to 258.27 MiB/s. Control throughput also varied across runs.
 
 ## Example results
 

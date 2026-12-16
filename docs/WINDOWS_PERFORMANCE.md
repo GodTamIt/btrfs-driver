@@ -80,6 +80,31 @@ cover the whole server lifetime, including work outside timed operations.
 Their position relative to `BENCH` rows does not identify the operation
 that triggered a publication.
 
+## Cache Manager writeback
+
+[Six verified trials](https://github.com/GodTamIt/btrfs-driver/actions/runs/49714527816)
+at `8305694` used `windows-2025` image `20261207.335.1`, WinFsp 2.1.25156
+and synchronized private NTFS image copies. Median results:
+
+| Operation | Unit | Immediate | Buffered | Writeback |
+| --- | --- | ---: | ---: | ---: |
+| First read | MiB/s | 438.62 | 440.82 | 387.86 |
+| Repeated reads | MiB/s | 445.98 | 443.67 | 6,422.47 |
+| Reads after reopen | MiB/s | 447.01 | 446.78 | 6,224.16 |
+| Handle metadata | ops/s | 13,756 | 13,914 | 376,980 |
+| Open and close | ops/s | 2,854 | 2,865 | 4,294 |
+| Directory listing | ops/s | 996 | 987 | 1,468 |
+| Batched overwrite | MiB/s | 2.65 | 41.22 | 47.30 |
+| Synced overwrite | MiB/s | 2.66 | 2.61 | 2.64 |
+
+Caching improved repeat reads in every trial but reduced first-pass throughput.
+The buffered and writeback arms each published one 4 MiB generation plus 32
+128 KiB generations per trial. Immediate mode published 64 per trial. The
+median generation handoff took 0.29–0.31 ms across these modes; device
+publication took 44.5–45.3 ms. Batching did not remove the cost of each
+explicit barrier. This workload uses single-name files eligible for caching,
+not the uncached hard-link fallback.
+
 ## Synchronized copies and server measurements
 
 [Four verified pairs](https://github.com/GodTamIt/btrfs-driver/actions/runs/49704117991)
