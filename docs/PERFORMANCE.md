@@ -54,6 +54,17 @@ Use results only if the run ends with `VERIFIED winfsp-workload` or
 the mount and again through the Rust reader after unmount. A clean unmount
 test does not establish power-loss durability.
 
+## FSKit callbacks
+
+Without a signed extension, use the [callback tests](../crates/btrfs-fskit/README.md#mount-test)
+to measure how many transfers reach the resource. For example, the
+[Apple silicon check](https://github.com/GodTamIt/btrfs-driver/actions/runs/49857420968/job/153635450208)
+writes 512 KiB, syncs, then reads the same bytes four times in 4 KiB pages.
+Both policies issue one direct data write. The synchronous session makes
+512 direct reads; the buffered session makes five. The test verifies each
+page and uses a file in place of `FSBlockDeviceResource`. These counts do
+not measure Finder latency or physical disk throughput.
+
 ## Linux mounts
 
 Use an unprivileged account on x86_64 NixOS with [guest prerequisites](ARRAY_FIXTURES.md),

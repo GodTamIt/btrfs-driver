@@ -213,7 +213,8 @@ mounts](../README.md#native-mounts) for verification status.
   Macs do **not** mount images. [Signed mounts](../.github/workflows/fskit-signed.yml)
   require a [provisioned Mac](../crates/btrfs-fskit/README.md#manual-signed-workflow)
   and manual dispatch on protected `main`.
-- **Linux:** experimental tools check [extent tree v2](BRINGUP.md#extent-tree-v2).
+- **Linux:** the [extent tree v2](BRINGUP.md#extent-tree-v2) guest writes
+  through FUSE, runs both experimental checker modes and remounts read-only.
   The guest powers off without unmounting after `fsync`. The [replay tests](../crates/btrfs-driver/tests/replay.rs)
   check overwrites, appends, creation, truncation, user attributes, corrupt
   data and interrupted publication. An unsupported rename must leave the

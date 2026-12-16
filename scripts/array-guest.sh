@@ -62,6 +62,33 @@ case $profile in
         exit 0 ;;
 esac
 
+if [ "$profile" = fuse-v2 ]; then
+    # Stock kernels may reject the experimental format. Exercise the raw
+    # FUSE path on both mounts and use the experimental checkers as oracles.
+    mkfs.btrfs -K -O extent-tree-v2 --num-global-roots 17 -m dup -d single /dev/vda
+    start_fuse /dev/vda --buffered
+    dd if=/dev/zero of=/expected bs=131072 count=88
+    dd if=/expected of=/mnt/file bs=131072 conv=fsync
+    ln /mnt/file /mnt/alias
+    printf 'across groups' | dd of=/mnt/alias bs=1 seek=8388603 conv=notrunc,fsync
+    printf 'across groups' | dd of=/expected bs=1 seek=8388603 conv=notrunc
+    cmp /expected /mnt/file
+    umount /mnt
+    wait "$server"
+    blockdev --setro /dev/vda
+    for mode in original lowmem; do
+        btrfs check --readonly --check-data-csum --mode "$mode" /dev/vda
+    done
+    btrfs-fuse /dev/vda /mnt &
+    await_mount "$!"
+    cmp /expected /mnt/alias
+    cmp /expected /mnt/file
+    umount /mnt
+    wait "$server"
+    echo "VERIFIED $profile"
+    exit 0
+fi
+
 if [ "$profile" = fuse-replay ]; then
     [ "$count" = 1 ] || exit 1
     printf 'short\n' > /expected

@@ -85,11 +85,24 @@ disposable images with the pinned btrfs-progs build:
 nix shell path:./nix#experimental-progs -c cargo test --locked -p btrfs-driver --test global_roots -- --ignored
 ```
 
-Ordinary tools can reject these images. The tests split records across two
-active selectors and leave a third idle, then exercise writes, balance,
-growth and interrupted publication. Both experimental checker modes also
-check each RAID1 member separately after recovery. These checks do not
-establish kernel mount compatibility.
+Ordinary tools can reject these images. The tests cover two active selectors,
+an idle sibling, data balance, growth and interrupted publication. Both
+experimental checker modes also check each RAID1 member separately after
+recovery.
+
+To exercise the mounted driver on a virtual block device, use the [array
+guest prerequisites](ARRAY_FIXTURES.md) and a new output directory:
+
+```sh
+cargo build --locked -p btrfs-fuse
+BTRFS_GUEST_FUSE="$PWD/target/debug/btrfs-fuse" \
+  nix shell --inputs-from path:./nix path:./nix#experimental-progs \
+  nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c \
+  scripts/array-fixtures.sh target/v2 fuse-v2
+```
+
+The guest writes and remounts through FUSE, with an independent checksum
+check between mounts. This does not test the Linux kernel's Btrfs driver.
 
 ## Reading files
 

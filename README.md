@@ -118,7 +118,7 @@ and [interrupted publication](docs/TRANSACTIONS.md#interrupted-publication).
 | [Replication](docs/REPLICATION.md) | Full and incremental v1/v2 streams, including encoded writes, preallocation and selected flags. |
 | [Maintenance](docs/ADMIN.md) | Check, scrub, repair, label, [balance data groups](docs/ADMIN.md#balance-data-groups) and [defragment files](docs/TRANSACTIONS.md#file-defragmentation). No metadata balance, profile conversion or resize. |
 | [Discard and TRIM](docs/ADMIN.md#device-trim-and-continuous-discard) | Offline image discard on all hosts. Device TRIM and continuous discard on FUSE and WinFsp. |
-| [Extent tree v2](docs/BRINGUP.md#extent-tree-v2) | Reads, edits, growth, balance and recovery across global roots. Verified with experimental tools, not a kernel mount. |
+| [Extent tree v2](docs/BRINGUP.md#extent-tree-v2) | Reads, edits, growth, balance and recovery across global roots. Verified through FUSE and experimental tools, not the Linux Btrfs driver. |
 | [Zoned storage](docs/BRINGUP.md#emulated-zoned-images) | Read-only emulated images with 256 MiB zones. No sequential allocation, zone reset, seed/sprout or RAID stripe tree. |
 
 [Mount benchmarks](docs/PERFORMANCE.md) cover copies, small files, document saves

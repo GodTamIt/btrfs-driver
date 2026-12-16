@@ -19,8 +19,10 @@ export BTRFS_GUEST_LINUX="$work/linux"
 nix build --inputs-from path:./nix --out-link "$BTRFS_GUEST_LINUX" 'nixpkgs#linux^out,modules'
 
 fixtures() {
+    local -a format_tools=()
+    if [[ ${2:-} == fuse-v2 ]]; then format_tools+=(path:./nix#experimental-progs); fi
     # Put host tools and attr before the static BusyBox applets.
-    nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#kmod nixpkgs#cpio \
+    nix shell --inputs-from path:./nix "${format_tools[@]}" nixpkgs#qemu_kvm nixpkgs#kmod nixpkgs#cpio \
         nixpkgs#coreutils nixpkgs#findutils nixpkgs#gnugrep nixpkgs#gawk nixpkgs#xz nixpkgs#zstd \
         nixpkgs#attr nixpkgs#fuse3 nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$@"
 }
@@ -36,6 +38,7 @@ BTRFS_GUEST_FUSE="${CARGO_TARGET_DIR:-target}/debug/btrfs-fuse" fixtures "$outpu
     log-overwrite log-append log-new log-files log-rename fuse-replay
 BTRFS_LOGS="$output/logs" cargo test --locked -p btrfs-driver --test replay -- --ignored
 
+BTRFS_GUEST_FUSE="${CARGO_TARGET_DIR:-target}/debug/btrfs-fuse" fixtures "$output/v2" fuse-v2
 fixtures "$output/replication" send
 
 fixtures "$output/zoned" zoned

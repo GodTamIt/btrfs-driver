@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|zoned|log-overwrite|log-append|log-new|log-files|fuse-replay|log-rename|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY send | NEW_DIRECTORY bench[-sync|-buffered|-writeback]\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|zoned|log-overwrite|log-append|log-new|log-files|fuse-replay|log-rename|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY fuse-v2 | NEW_DIRECTORY send | NEW_DIRECTORY bench[-sync|-buffered|-writeback]\n' "$0" >&2
     exit 1
 fi
 
@@ -13,6 +13,12 @@ busybox=$(command -v busybox) || { printf 'Missing BusyBox; see docs/ARRAY_FIXTU
 export LC_ALL=C
 # Resolve the toolchain before switching to the host module utilities.
 strip_debug=$(command -v strip || true)
+# The experimental format tools belong only to the dedicated v2 guest.
+experimental=
+if [[ ${2:-} == fuse-v2 ]]; then
+    [[ $# == 2 ]] || { printf 'Run fuse-v2 separately\n' >&2; exit 1; }
+    experimental=$(dirname "$(command -v mkfs.btrfs)")
+fi
 drivers=(virtio_pci virtio_blk btrfs)
 if [[ -n ${BTRFS_GUEST_LINUX:-} ]]; then
     kernel=$BTRFS_GUEST_LINUX/bzImage
@@ -25,6 +31,7 @@ else
     kernel=/run/current-system/kernel
     modules=/run/current-system/kernel-modules
 fi
+if [[ -n $experimental ]]; then export PATH="$experimental:$PATH"; fi
 reader=
 if [[ -n ${BTRFS_GUEST_READER:-} ]]; then
     reader=$(realpath "$BTRFS_GUEST_READER")
@@ -134,7 +141,7 @@ for profile in "$@"; do
         fuse-replay)
             [[ -f log-files.img ]] || { printf 'Generate log-files before fuse-replay\n' >&2; exit 1; }
             images=("$profile.img") ;;
-        fuse-write|fuse-mixed|fuse-nocache|fuse-subvolume|fuse-quota|fuse-squota)
+        fuse-write|fuse-mixed|fuse-nocache|fuse-subvolume|fuse-quota|fuse-squota|fuse-v2)
             [[ -n $fuse ]] || { printf 'Run fuse-write separately\n' >&2; exit 1; }
             if [[ $profile == fuse-write ]]; then cache=,discard=unmap; fi
             images=("$profile.img") ;;
