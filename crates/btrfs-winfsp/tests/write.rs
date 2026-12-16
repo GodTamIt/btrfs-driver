@@ -298,10 +298,12 @@ fn edit(root: &Path) -> Result<()> {
 fn namespace(root: &Path) -> Result<()> {
     let secured = root.join("secured");
     reject_security(&secured)?;
+    // A pending cleanup must not make unsupported creation attributes safe.
     assert!(
         fs::File::options()
             .write(true)
             .create_new(true)
+            .attributes(FILE_ATTRIBUTE_HIDDEN.0)
             .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
             .open(&secured)
             .is_err()
