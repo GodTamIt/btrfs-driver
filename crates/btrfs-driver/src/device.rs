@@ -699,11 +699,26 @@ impl Volume {
     /// # Ok(()) }
     /// ```
     pub async fn attach_path(&mut self, path: impl AsRef<Path>) -> Result<u64> {
-        let image = Image::open_all([path], false)
+        self.attach_device(Image::returning(path).await?).await
+    }
+}
+
+impl Image {
+    async fn returning(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_all([path], false)
             .await?
             .pop()
-            .ok_or(Error::NotFound)?;
-        self.attach_device(image).await
+            .ok_or(Error::NotFound)
+    }
+}
+
+impl crate::Mount {
+    /// Opens a returning member read-only and attaches it after pinned readers drain.
+    ///
+    /// # Errors
+    /// See [`OpenOptions::open_paths`] and [`Self::attach_device`].
+    pub async fn attach_path(&self, path: impl AsRef<Path>) -> Result<u64> {
+        self.attach_device(Image::returning(path).await?).await
     }
 }
 

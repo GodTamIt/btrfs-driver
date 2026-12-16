@@ -650,7 +650,11 @@ impl Volume {
     /// for an inconsistent identity or generation, or [`Error::PendingLog`] if
     /// the log differs. See [`OpenOptions::open`] for device errors.
     pub async fn attach_device(&mut self, device: impl ReadDevice + 'static) -> Result<u64> {
-        Ok(self.data.store.storage.members.rejoin(device).await?.0)
+        if self.missing_devices().len() == 0 {
+            return Err(Error::Unsupported);
+        }
+        let returning = crate::members::Returning::read(device).await?;
+        Ok(self.data.store.storage.members.rejoin(returning)?.0)
     }
 
     /// Returns sorted, disjoint physical byte ranges in data-only chunks

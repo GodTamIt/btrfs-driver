@@ -119,6 +119,24 @@ async fn recovering_resize_when_only_another_members_primary_was_published() {
 }
 
 #[tokio::test]
+async fn concurrent_member_returns_merge_into_one_open_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = format(dir.path(), "raid1c3", 3);
+    let mount = Mount::from(
+        OpenOptions::new()
+            .degraded()
+            .open_image(&paths[0])
+            .await
+            .unwrap(),
+    );
+    let (a, b) = tokio::join!(mount.attach_path(&paths[1]), mount.attach_path(&paths[2]));
+    assert_ne!(a.unwrap(), b.unwrap());
+    let view = mount.pin().await.unwrap();
+    assert_eq!(view.device_count(), 3);
+    assert_eq!(view.missing_devices().len(), 0);
+}
+
+#[tokio::test]
 async fn returning_member_must_match_the_open_generation_and_preserves_handles() {
     let dir = tempfile::tempdir().unwrap();
     let paths = format(dir.path(), "raid1", 2);

@@ -21,6 +21,24 @@ pub(crate) struct Members {
     degraded: Option<Arc<SuperBlock>>,
 }
 
+/// Keep the selected superblock bound to its lease while waiting for readers
+/// to drain. No device I/O runs under the mount's generation lock.
+pub(crate) struct Returning {
+    device: Arc<dyn ReadDevice>,
+    sb: Box<SuperBlock>,
+}
+
+impl Returning {
+    /// Selects the candidate's generation independently of the open volume.
+    pub(crate) async fn read(device: impl ReadDevice + 'static) -> Result<Self> {
+        let selected = superblock::committed(&device, false).await?;
+        Ok(Self {
+            device: Arc::new(device),
+            sb: Box::new(selected.header),
+        })
+    }
+}
+
 impl Members {
     /// Selects mirrors independently, then reconciles their common roots and geometry.
     pub(crate) async fn assemble(
@@ -97,17 +115,19 @@ impl Members {
     }
 
     /// Bind a returning lease to its previously validated chunk-tree identity.
-    pub(crate) async fn rejoin(&mut self, device: impl ReadDevice + 'static) -> Result<DeviceId> {
+    pub(crate) fn rejoin(&mut self, Returning { device, sb }: Returning) -> Result<DeviceId> {
         let common = self.degraded.as_deref().ok_or(Error::Unsupported)?;
-        let sb = superblock::committed(&device, false).await?.header;
         Self::check_generation(&sb, common)?;
-        if sb.log_root != common.log_root || sb.log_root_level != common.log_root_level {
+        if sb.log_root != common.log_root
+            || sb.log_root_level != common.log_root_level
+            || sb.log_root_transid != common.log_root_transid
+        {
             return Err(Error::PendingLog);
         }
         let id = DeviceId(sb.dev_item.devid.get());
         let expected = self.missing.get(&id).ok_or(Error::Corrupt)?;
         Self::check_device(expected, &sb.dev_item)?;
-        self.attached.insert(id, (sb.dev_item, Arc::new(device)));
+        self.attached.insert(id, (sb.dev_item, device));
         self.missing.remove(&id);
         if self.missing.is_empty() {
             self.degraded = None;

@@ -105,7 +105,7 @@ disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 | Rebuild onto a new device | ❌ |
 | Add, remove or replace a device | ❌ |
 | [Resize a device](ADMIN.md#resize-a-device) | 🟡 Grow or shrink within the same mirror geometry, without moving allocated stripes |
-| Hotplug | 🟡 `Volume::attach_device` or `attach_path` for a returning member of a degraded read-only volume |
+| Hotplug | 🟡 `attach_device` or `attach_path` on a degraded read-only `Volume` or `Mount` |
 
 ## Filesystem features
 
@@ -136,7 +136,7 @@ disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 | [Tree log replay](TRANSACTIONS.md#tree-log-replay) | 🟡 | Opt-in. Replays simple writes, creations, full replacements and user attributes on one device. Read-only opens can skip the log, but they may miss fsynced changes. |
 | [Quotas](TRANSACTIONS.md#quota-groups) | 🟡 | Full and simple quotas, parent groups and limits. Inconsistent counters aren't repaired and block writable opens. |
 | [Chunk growth](TRANSACTIONS.md#chunk-growth) | 🟡 | Grows data, metadata and mixed groups into aligned gaps between chunks and at member tails. |
-| Large filesystems | 🟡 | Writable opens share packed checksum leaves with the run index. RAM must still fit the editable trees and commit plan. The [staging budget](TRANSACTIONS.md#memory-and-space) defaults to 8 MiB per transaction. It limits batching, not file size. |
+| Large filesystems | 🟡 | Writable opens share packed checksum leaves. Common layouts reuse the extent map during planning. RAM must still fit the editable trees and commit plan. The [staging budget](TRANSACTIONS.md#memory-and-space) defaults to 8 MiB per transaction. It limits batching, not file size. |
 
 ### Subvolumes, snapshots and replication
 

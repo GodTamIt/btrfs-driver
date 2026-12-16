@@ -373,6 +373,23 @@ impl Mount {
         self
     }
 
+    /// Attaches a returning member to a degraded read-only mount. Reads can
+    /// continue during superblock selection. Installation waits for outstanding
+    /// [`Self::pin`] guards and preserves existing handles and caches.
+    ///
+    /// # Errors
+    /// Rejects writable mounts. See [`Volume::attach_device`] for identity and
+    /// generation checks. Cancellation never installs a partial member.
+    pub async fn attach_device(&self, device: impl crate::ReadDevice + 'static) -> Result<u64> {
+        if self.is_writable() || self.published().await?.missing_devices().len() == 0 {
+            return Err(Error::Unsupported);
+        }
+        let returning = crate::members::Returning::read(device).await?;
+        let mut current = self.current.write().await;
+        let volume = Arc::get_mut(&mut current).ok_or(Error::Io)?;
+        Ok(volume.data.store.storage.members.rejoin(returning)?.0)
+    }
+
     /// Whether this mount was opened for mutations.
     pub fn is_writable(&self) -> bool {
         self.writer.is_some()

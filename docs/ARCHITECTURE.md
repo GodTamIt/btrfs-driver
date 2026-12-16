@@ -443,7 +443,9 @@ complete device index.
 - Every mapping needs sufficient coverage before lookup.
 - Missing devices get no lease. `Volume::attach_device` and `attach_path`
   can supply one later. They check the pinned generation, log and missing
-  device record before installing it. Existing handles remain valid.
+  device record before installing it. The corresponding `Mount` methods read
+  candidate superblocks without holding the generation lock, then wait for
+  pinned readers to drain. Existing handles remain valid.
 - Reads retry mirrors or reconstruct checksummed data.
 - Writable opens, scrub and repair require all members.
 
