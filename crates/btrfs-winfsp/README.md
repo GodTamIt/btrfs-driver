@@ -12,9 +12,16 @@ partition paths of the form `\\?\GLOBALROOT\Device\HarddiskN\PartitionM`.
 Each member begins at byte zero of its path. The adapter does not discover
 partitions or scan other disks.
 
-Lookup is case-sensitive. Directory listings exclude non-UTF-8 names, names
+Lookup is case-sensitive by default. Directory listings exclude non-UTF-8 names, names
 containing Win32 path or stream delimiters, wildcards, or control characters,
 reserved DOS device names, and names ending in a dot or space.
+
+`--ignore-case` uses Windows ordinal comparison for each component and
+preserves the stored spelling. It neither normalizes Unicode nor picks a
+winner when two names compare equal. Both names are omitted from listings
+and opening either spelling fails, even for hard links. A lookup may need a
+complete directory scan. This mode requires an unrestricted read-only mount
+without `--symlink-root`, `--act-as` or `--identity-map`.
 
 The adapter reports creation, access, modification, and change times in
 100-nanosecond intervals, rounded down to the preceding tick and clamped

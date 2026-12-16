@@ -291,6 +291,9 @@ impl Btrfs {
             let root = self.volume.root();
             return self.node(root, root, 0).await;
         }
+        if let Some(dirs) = &self.folded {
+            return self.folded_path(dirs, path).await;
+        }
         let (parent, name) = self.walk_parent(path, visit).await?;
         let id = self.volume.lookup(parent, name).await.map_err(status)?;
         self.node(id, parent, path.split('\\').count()).await

@@ -34,6 +34,7 @@ use winfsp::{
 };
 
 mod cache;
+mod case;
 mod ea;
 mod link;
 mod namespace;
@@ -127,7 +128,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         // Mapped opens must reach our per-request privilege check.
         .allow_open_in_kernel_mode(false)
         .persistent_acls(mappings.is_some())
-        .case_sensitive_search(true)
+        .case_sensitive_search(!args.ignore_case)
         .case_preserved_names(true)
         .reparse_points(true)
         .extended_attributes(true)
@@ -142,6 +143,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         symlink_root: args.symlink_root,
         mappings,
         lookups: (cache != ReadCache::Off).then(Lookups::default),
+        folded: args.ignore_case.then(case::Directories::default),
         host_cache,
         buffered: args.buffered,
     };
@@ -178,6 +180,7 @@ struct Btrfs {
     symlink_root: Option<String>,
     mappings: Option<Mappings>,
     lookups: Option<Lookups>,
+    folded: Option<case::Directories>,
     host_cache: bool,
     buffered: bool,
 }
@@ -191,6 +194,7 @@ struct Node {
     depth: usize,
     info: FileInfo,
     link: Option<Link>,
+    canonical: Vec<u16>,
 }
 
 /// WinFsp resumes directory reads by name, independently for each open handle.
@@ -312,6 +316,7 @@ impl Btrfs {
             depth,
             info,
             link,
+            canonical: Vec::new(),
         })
     }
 
@@ -333,10 +338,16 @@ impl Btrfs {
             listing.push((".", self.current_info(handle, &state).await?));
             listing.push(("..", info));
         }
+        let index = self.folded.as_ref().map(|_| case::Index::new(&entries));
         for entry in &entries {
             if let Ok(name) = str::from_utf8(&entry.name)
                 && visible(name)
             {
+                if let Some(index) = &index
+                    && !matches!(index.find(name), Ok(Some((id, _))) if id == entry.id)
+                {
+                    continue;
+                }
                 let mut info = match self.node(entry.id, dir.id, depth + 1).await {
                     Ok(node) => node.info,
                     Err(e) if e.to_ntstatus() == STATUS_REPARSE_POINT_NOT_RESOLVED.0 => continue,
@@ -419,6 +430,15 @@ impl FileSystemContext for Btrfs {
             .is_writable()
             .then(|| self.mutation.blocking_write());
         let (mut node, descriptor) = self.runtime.block_on(self.resolve_open(&name))?;
+        if !node.canonical.is_empty() {
+            let bytes = size_of_val(node.canonical.as_slice());
+            if bytes > usize::from(info.normalized_name_size())
+                || bytes >= winfsp::constants::FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX
+            {
+                return Err(windows::Win32::Foundation::STATUS_NAME_TOO_LONG.into());
+            }
+            info.set_normalized_name(&node.canonical, None);
+        }
         let access = Access::open(
             self.volume.is_writable(),
             node.kind,

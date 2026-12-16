@@ -131,7 +131,17 @@ impl Btrfs {
                     target.names.push(name);
                     continue;
                 };
-                let child = match self.volume.lookup(dir, name.as_bytes()).await {
+                let resolved = if let Some(dirs) = &self.folded {
+                    let index = self.case_index(dirs, dir).await?;
+                    index
+                        .find(&name)
+                        .map_err(|_| STATUS_REPARSE_POINT_NOT_RESOLVED)?
+                        .map(|(id, _)| id)
+                        .ok_or(Error::NotFound)
+                } else {
+                    self.volume.lookup(dir, name.as_bytes()).await
+                };
+                let child = match resolved {
                     Err(Error::NotFound) => {
                         current = None;
                         target.names.push(name);

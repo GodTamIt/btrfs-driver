@@ -67,7 +67,11 @@ impl Drop for Server {
 fn mount_read_only() -> Result<()> {
     test_mounts(|image, fixture| {
         if fixture != Fixture::Compatibility {
-            return check_mount(image, fixture, &[], false);
+            check_mount(image, fixture, &[], false)?;
+            if fixture == Fixture::Populated {
+                check_mount(image, fixture, &["--ignore-case"], false)?;
+            }
+            return Ok(());
         }
         check_mount(image, fixture, &["--symlink-root", "/archive"], false)?;
         check_mount(image, fixture, &["--act-as", "uid=100123,gid=100123"], true)?;
@@ -105,6 +109,7 @@ fn check_mount(image: &Path, fixture: Fixture, options: &[&str], restricted: boo
             .spawn()?,
     );
     let root = point.clone();
+    let folded = options.contains(&"--ignore-case");
     // A request can block in the driver. Poll the process outside the mount.
     let checks = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -132,6 +137,15 @@ fn check_mount(image: &Path, fixture: Fixture, options: &[&str], restricted: boo
                 }
                 fixture.check_mount(&root)?;
                 if fixture == Fixture::Populated {
+                    if folded {
+                        assert_eq!(fs::read(root.join("HELLO.TXT"))?, b"Hello, Btrfs!\n");
+                        assert_eq!(
+                            fs::read(root.join("DoCs/HELLO"))?,
+                            fs::read(root.join("docs/hello"))?
+                        );
+                    } else {
+                        assert!(fs::File::open(root.join("HELLO.TXT")).is_err());
+                    }
                     assert!(fs::create_dir(root.join("new-directory")).is_err());
                     assert!(fs::rename(root.join("hello.txt"), root.join("moved")).is_err());
                     assert!(fs::remove_file(root.join("hello.txt")).is_err());

@@ -289,6 +289,7 @@ mod tests {
                 "{SID} uid=100123,gid=100123"
             ))?)),
             lookups: None,
+            folded: None,
             host_cache: false,
             buffered: false,
         };
