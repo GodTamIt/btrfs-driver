@@ -31,7 +31,7 @@ fn report(backend: &str, operation: &str, bytes: usize, elapsed: Duration) {
 
 fn main() -> io::Result<()> {
     let action = env::args().nth(1).expect("prepare, kernel, fuse or verify");
-    // Leave room for COW in the existing data chunks. The driver cannot grow them.
+    // Leave room for COW so chunk growth is not the object of the measurement.
     let original = payload(24 * MIB, 1);
     let replacement = payload(4 * MIB, 2);
     let targets = [("overwrite-batch", false), ("overwrite-sync", true)];
