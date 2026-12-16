@@ -1472,9 +1472,9 @@ impl Mount {
             fenced: &self.fenced,
             installed: false,
         };
-        let (result, stats) = match tx.commit_measured(self.observer.is_some()).await {
-            Ok((generation, stats)) => (Ok(generation), stats),
-            Err(error) => (Err(error), None),
+        let (result, stats, written) = match tx.commit_mounted(self.observer.is_some()).await {
+            Ok(commit) => (Ok(commit.generation), commit.stats, commit.written),
+            Err(error) => (Err(error), None, Default::default()),
         };
         let handoff = stats.map(|stats| (stats, std::time::Instant::now()));
         if let Err(error) = result
@@ -1485,7 +1485,7 @@ impl Mount {
         let next = Transaction::reopen(
             writer.options.clone(),
             writer.devices.clone(),
-            Some((&previous, history)),
+            Some((&previous, history, written)),
         )
         .await
         .map_err(|_| WriteError::Indeterminate)?;

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     marker::PhantomData,
     ops::{Deref, Range, RangeInclusive},
     sync::{Arc, OnceLock},
@@ -53,6 +53,40 @@ struct BlockKey {
 }
 
 type Blocks = Cache<BlockKey, Arc<Block>>;
+
+/// Encoded metadata still owned by a publication. These bytes cannot serve a
+/// read until all barriers succeed, and still need normal edge verification.
+#[derive(Default)]
+pub(crate) struct Written {
+    remaining: u64,
+    blocks: HashMap<BlockKey, bytes::Bytes>,
+}
+
+impl Written {
+    /// Retain the logical allocation, not each physical stripe or replica.
+    pub(crate) fn remember(
+        &mut self,
+        addr: Logical,
+        generation: u64,
+        bytes: &bytes::Bytes,
+    ) -> Result<()> {
+        let Some(left) = self.remaining.checked_sub(bytes.len() as u64) else {
+            return Ok(());
+        };
+        let (header, _) = Header::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+        let key = BlockKey {
+            addr,
+            generation,
+            level: header.level,
+            system: false,
+        };
+        if self.blocks.insert(key, bytes.clone()).is_some() {
+            return Err(Error::Corrupt);
+        }
+        self.remaining = left;
+        Ok(())
+    }
+}
 
 /// Parent-supplied constraints, checked independently on every cache hit.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -269,6 +303,7 @@ pub(crate) struct Store {
     pub(crate) node_size: u32,
     cache: Option<Blocks>,
     previous: Option<Blocks>,
+    written: Written,
     loads: crate::priority::Loads<BlockKey>,
     writable_uuid: Option<OnceLock<[u8; 16]>>,
 }
@@ -293,6 +328,7 @@ impl Store {
             roots: Tree::roots(sb),
             node_size,
             previous: None,
+            written: Written::default(),
             loads: crate::priority::Loads::new(),
             cache: (capacity > 0).then(|| {
                 Cache::builder()
@@ -379,7 +415,7 @@ impl Store {
     /// During mounted handoff only, promote blocks reached again by the new
     /// walk. The previous generation is still pinned, so none of its live
     /// metadata can have been reused. Never inherit on recovery or a new open.
-    pub(crate) fn inherit(&mut self, old: &Self) -> Result<()> {
+    pub(crate) fn inherit(&mut self, old: &Self, written: Written) -> Result<()> {
         let generation = self.roots.0.generation;
         if !matches!(generation.checked_sub(old.roots.0.generation), Some(0 | 1))
             || self.node_size != old.node_size
@@ -391,12 +427,26 @@ impl Store {
             return Err(Error::Corrupt);
         }
         self.previous = old.cache.clone();
+        self.written = written;
         Ok(())
+    }
+
+    /// Bound the transient transfer by the same node-byte target as the cache.
+    pub(crate) fn publication_cache(&self) -> Written {
+        Written {
+            remaining: self
+                .cache
+                .as_ref()
+                .and_then(|cache| cache.policy().max_capacity())
+                .unwrap_or(0),
+            blocks: HashMap::new(),
+        }
     }
 
     /// Discard unreachable entries before the allocator can reuse old blocks.
     pub(crate) fn finish_handoff(&mut self) {
         self.previous = None;
+        self.written = Written::default();
     }
 
     /// Builds an isolated publication map from prospective chunk records.
@@ -436,6 +486,7 @@ impl Store {
             node_size: self.node_size,
             cache: None,
             previous: None,
+            written: Written::default(),
             loads: crate::priority::Loads::new(),
             writable_uuid: self.writable_uuid.clone(),
         })
@@ -573,6 +624,12 @@ impl Store {
             Some(Arc::new(block))
         };
         let len = self.node_size as usize;
+        if let Some(bytes) = self.written.blocks.get(&expected.key()) {
+            if bytes.len() != len {
+                return Err(Error::Corrupt);
+            }
+            return verify(bytes).ok_or(Error::Corrupt);
+        }
         if let Some((_, block)) = self
             .storage
             .read_contiguous(expected.addr, &class, len, verify)

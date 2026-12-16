@@ -374,8 +374,13 @@ own device item and receives a separate barrier. Reopening creates a new cache
 and namespace. During mounted handoff, the new walk can promote verified
 blocks from the pinned predecessor after rechecking the superblocks, chunk
 tree, member identities and old stripe mappings. Only blocks reached again
-survive the handoff. Newly written blocks still require readback and replica
-agreement. Independent opens, scrub and recovery never inherit a cache.
+survive the handoff. For new metadata, a successful plan transfers the exact
+logical bytes sent to every device, up to the configured cache target. The
+next generation checks their checksum, identity, structure and incoming edge
+before admitting them into its cache. This trusts successful complete writes
+and barriers, not a device readback. The temporary references expire before
+another edit. Failed commits, independent opens, scrub and recovery never
+use pending blocks.
 
 The offline editor holds one staged directory graph. It checks both directory
 indexes, ordinary and extended inode references, parent reachability, link counts and sizes

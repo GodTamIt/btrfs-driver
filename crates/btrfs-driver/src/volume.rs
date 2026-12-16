@@ -272,14 +272,14 @@ impl OpenOptions {
         members: Members,
         sb: btrfs_diskformat::SuperBlock,
         mode: ReadMode,
-        previous: Option<&Volume>,
+        previous: Option<(&Volume, crate::tree::Written)>,
     ) -> Result<Volume> {
         let mut store = Store::open(members, &sb, self.capacity, mode, self.codecs).await?;
-        if let Some(old) = previous {
+        if let Some((old, written)) = previous {
             if old.uuid != sb.fsid {
                 return Err(Error::Corrupt);
             }
-            store.inherit(&old.data.store)?;
+            store.inherit(&old.data.store, written)?;
         }
         let roots = Tree::roots(&sb);
         let selected = match self.root {

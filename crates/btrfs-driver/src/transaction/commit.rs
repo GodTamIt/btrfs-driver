@@ -28,6 +28,7 @@ pub(super) struct Plan {
     members: Vec<DeviceId>,
     blocks: Vec<(Physical, Bytes)>,
     stripes: StripeWrites,
+    pub(super) written: crate::tree::Written,
     superblocks: Vec<(Physical, Vec<u8>)>,
 }
 
@@ -40,6 +41,9 @@ impl Plan {
         bytes: impl Into<Bytes>,
     ) -> Result<()> {
         let bytes = bytes.into();
+        if class.bits() == AllocationType::METADATA.bits() {
+            self.written.remember(addr, self.generation, &bytes)?;
+        }
         if store.storage.parity_row(addr)?.is_some() {
             self.stripes.add(&store.storage, addr, &class, bytes)?;
             return Ok(());
@@ -230,10 +234,12 @@ impl Catalog {
         mut self,
         store: &Store,
         edits: BTreeMap<u64, super::files::Edit>,
+        written: crate::tree::Written,
     ) -> Result<Plan> {
         let generation = self.generation() + 1;
         let mut plan = Plan {
             generation,
+            written,
             ..Plan::default()
         };
         let time = now()?;
@@ -913,7 +919,10 @@ mod tests {
         tx.write(new, 0, &[b't'; 5000]).await.unwrap();
         // Include the system and device tree updates in every power-cut case.
         tx.preallocate(new, 1 << 20, 10 << 20, true).await.unwrap();
-        let plan = tx.catalog.plan(&tx.base.data.store, tx.edits).unwrap();
+        let plan = tx
+            .catalog
+            .plan(&tx.base.data.store, tx.edits, Default::default())
+            .unwrap();
         let published = SuperBlock::try_read_from_bytes(&plan.superblocks[0].1).unwrap();
         assert_eq!(published.chunk_root_generation.get(), plan.generation);
         drop((tx.base, tx.devices));

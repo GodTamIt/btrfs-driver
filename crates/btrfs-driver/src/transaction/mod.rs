@@ -105,6 +105,13 @@ impl std::error::Error for WriteError {
     }
 }
 
+/// A completed commit. Only the mount that owns the leases may reuse its bytes.
+pub(crate) struct Published {
+    pub(crate) generation: u64,
+    pub(crate) stats: Option<PublicationStats>,
+    pub(crate) written: crate::tree::Written,
+}
+
 type Result<T> = std::result::Result<T, WriteError>;
 const LIMIT: usize = 8 * 1024 * 1024;
 const INLINE: usize = 2048;
@@ -219,10 +226,12 @@ impl Transaction {
     pub(crate) async fn reopen(
         options: OpenOptions,
         images: Vec<ExclusiveDevice>,
-        previous: Option<(&Volume, HandleHistory)>,
+        previous: Option<(&Volume, HandleHistory, crate::tree::Written)>,
     ) -> Result<Self> {
-        let (base, mut catalog, ids) =
-            Self::verified(options, &images, previous.as_ref().map(|(view, _)| *view)).await?;
+        let (previous, history) = previous
+            .map(|(view, history, written)| ((view, written), history))
+            .unzip();
+        let (base, mut catalog, ids) = Self::verified(options, &images, previous).await?;
         if catalog
             .subvolumes
             .item(&catalog.roots, catalog.names.owner)?
@@ -233,7 +242,7 @@ impl Transaction {
             return Err(Error::PermissionDenied.into());
         }
         let names = &mut catalog.names;
-        if let Some((_, history)) = previous {
+        if let Some(history) = history {
             names.history = history;
         }
         // After a crash there are no surviving open descriptions. Reap those
@@ -259,7 +268,7 @@ impl Transaction {
     async fn verified(
         options: OpenOptions,
         images: &[impl crate::ReadDevice + Clone + 'static],
-        previous: Option<&Volume>,
+        previous: Option<(&Volume, crate::tree::Written)>,
     ) -> Result<(Volume, Catalog, Vec<DeviceId>)> {
         let mut common: Option<(btrfs_diskformat::SuperBlock, Vec<u8>)> = None;
         let mut ids = Vec::with_capacity(images.len());
@@ -941,19 +950,25 @@ impl Transaction {
     /// its flush fails, returns [`WriteError::Indeterminate`]. Reopen the image
     /// after this error or a cancelled commit; do not assume rollback.
     pub async fn commit(self) -> Result<u64> {
-        self.commit_measured(false)
+        self.commit_with(Default::default(), false)
             .await
-            .map(|(generation, _)| generation)
+            .map(|result| result.generation)
     }
 
-    /// Return device timings to the mount only after all barriers succeed.
-    pub(crate) async fn commit_measured(
-        self,
-        measure: bool,
-    ) -> Result<(u64, Option<PublicationStats>)> {
+    /// Transfer new blocks and optional device timings only after all barriers succeed.
+    pub(crate) async fn commit_mounted(self, measure: bool) -> Result<Published> {
+        let written = self.base.data.store.publication_cache();
+        self.commit_with(written, measure).await
+    }
+
+    async fn commit_with(self, written: crate::tree::Written, measure: bool) -> Result<Published> {
         use std::time::Instant;
         if !self.is_dirty() {
-            return Ok((self.catalog.generation(), None));
+            return Ok(Published {
+                generation: self.catalog.generation(),
+                stats: None,
+                written: Default::default(),
+            });
         }
         let worker = self.devices.values().next().ok_or(Error::NotFound)?;
         let (plan, timing) = worker
@@ -967,13 +982,19 @@ impl Transaction {
                         .sum();
                     (staged, Instant::now())
                 });
-                let plan = self.catalog.plan(&self.base.data.store, self.edits)?;
+                let store = &self.base.data.store;
+                let plan = self.catalog.plan(store, self.edits, written)?;
                 Ok::<_, WriteError>((plan, timing.map(|(bytes, start)| (bytes, start.elapsed()))))
             })
             .await??;
         ExclusiveDevice::publish(self.devices, move |target| {
             let Some((staged_bytes, planning)) = timing else {
-                return plan.publish(target).map(|generation| (generation, None));
+                let generation = plan.publish(target)?;
+                return Ok(Published {
+                    generation,
+                    stats: None,
+                    written: plan.written,
+                });
             };
             let mut stats = PublicationStats {
                 staged_bytes,
@@ -986,7 +1007,11 @@ impl Transaction {
                 stats: &mut stats,
             })?;
             stats.publication = start.elapsed();
-            Ok((stats.generation, Some(stats)))
+            Ok(Published {
+                generation: stats.generation,
+                stats: Some(stats),
+                written: plan.written,
+            })
         })
         .await
         .map_err(|_| WriteError::Indeterminate)?
