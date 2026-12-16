@@ -183,6 +183,22 @@ Every buffered batched overwrite (95.41–220.76 MiB/s) exceeded its immediate
 counterpart (37.56–44.48 MiB/s). Syncing every block leaves no opportunity
 to batch. The sync results include an immediate trial at 3.80 MiB/s.
 
+Four further alternating pairs at `2754727` use the same workload binary.
+For adjacent whole runs, staging moves the already verified buffers instead
+of copying the growing prefix. All eight trials passed Linux remount and
+checksum validation. Median MiB/s:
+
+| Operation | Linux Btrfs | FUSE (immediate) | Linux Btrfs | FUSE (buffered) |
+| --- | ---: | ---: | ---: | ---: |
+| `read-first` | 687.05 | 1,003.22 | 694.93 | 999.44 |
+| `read-repeat` | 13,330.22 | 1,227.14 | 14,003.08 | 1,247.66 |
+| `overwrite-batch` | 281.31 | 49.83 | 285.40 | 272.22 |
+| `overwrite-sync` | 83.83 | 49.68 | 86.71 | 50.66 |
+
+Buffered batched writes ranged from 250.94 to 274.92 MiB/s. Host conditions
+and other code also changed between runs. This does not isolate the effect
+of reusing staged buffers, or measure workloads larger than one transaction.
+
 These short, fixed-order runs measure the mounted paths, not raw disk speed
 or FUSE overhead in isolation. Host load, storage, virtualization and extent
 layout affect the results. Repeat on the same host and kernel before
