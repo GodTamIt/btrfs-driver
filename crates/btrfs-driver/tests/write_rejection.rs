@@ -407,6 +407,46 @@ async fn a_forged_free_bit_cannot_reassign_a_live_sector() {
 }
 
 #[tokio::test]
+async fn removing_the_last_possible_directory_index_allows_creation_without_remount() {
+    use btrfs_diskformat::{InodeRef, constants::FIRST_FREE_OBJECTID};
+    let image = Image::new().await;
+    let mut tx = Transaction::open_image(image.file.path()).await.unwrap();
+    let root = tx.base().root();
+    tx.create_file(root, b"last", 1, 2, 0o600).await.unwrap();
+    tx.commit().await.unwrap();
+    let image = Image::load(image.file).await;
+    image.change(&image.tree_leaves(FS_TREE_OBJECTID), |leaf| {
+        let (header, body) = Header::try_mut_from_prefix(leaf).unwrap();
+        let mut changed = false;
+        for i in 0..header.num_items.get() as usize {
+            let (record, _) = Item::mut_from_prefix(&mut body[i * size_of::<Item>()..]).unwrap();
+            if record.key.key_type == KeyType::DirIndex as u8 {
+                assert!(!changed);
+                record.key.offset = u64::MAX.into();
+                changed = true;
+            }
+        }
+        assert!(changed);
+        let (_, bytes) = item(leaf, |key, _| {
+            key.key_type == KeyType::InodeRef as u8 && key.objectid.get() != FIRST_FREE_OBJECTID
+        });
+        InodeRef::mut_from_prefix(bytes).unwrap().0.index = u64::MAX.into();
+    });
+    let mount = btrfs_driver::Mount::open_path(image.file.path())
+        .await
+        .unwrap();
+    assert_eq!(
+        mount.create_file(root, b"next", 1, 2, 0o600).await,
+        Err(WriteError::NoSpace)
+    );
+    mount.unlink(root, b"last").await.unwrap();
+    mount.create_file(root, b"next", 1, 2, 0o600).await.unwrap();
+    drop(mount);
+    let tx = Transaction::open_image(image.file.path()).await.unwrap();
+    assert_eq!(tx.entries(root).unwrap()[0].name, b"next");
+}
+
+#[tokio::test]
 async fn an_orphan_marker_is_not_authority_to_reap_a_linked_inode() {
     let image = Image::new().await;
     let mount = btrfs_driver::Mount::open_path(image.file.path())

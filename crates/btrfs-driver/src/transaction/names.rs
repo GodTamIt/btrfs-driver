@@ -51,7 +51,18 @@ pub(super) struct Directory {
 impl Directory {
     /// Reserve zero and one for the implicit dot entries.
     pub(super) fn next_index(&self) -> Result<u64> {
-        self.last.max(1).checked_add(1).ok_or(WriteError::NoSpace)
+        // A mounted handoff can retain the high-water mark after unlink.
+        // Only rescan the directory when that mark would otherwise overflow.
+        let last = if self.last == u64::MAX {
+            self.entries
+                .values()
+                .map(|link| link.index)
+                .max()
+                .unwrap_or_default()
+        } else {
+            self.last
+        };
+        last.max(1).checked_add(1).ok_or(WriteError::NoSpace)
     }
 }
 
