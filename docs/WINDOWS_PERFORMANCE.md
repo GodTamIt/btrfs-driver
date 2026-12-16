@@ -74,6 +74,22 @@ order on different files. Their difference does not establish a benefit
 from requesting extra flushes. These measurements do not compare Windows
 with a Linux kernel mount or characterize physical drive performance.
 
+### Buffered writes
+
+Two more hosted runs on the same runner image each verified four pairs with
+both writable modes. Rates below are medians in MiB/s. The second run also
+used overlapped reads for read-only images and single-pass EA enumeration.
+The jobs did not share a VM; compare modes within each row, not between jobs.
+
+| Revision | Batch, immediate | Batch, buffered | Sync, immediate | Sync, buffered |
+| --- | ---: | ---: | ---: | ---: |
+| [`31342c2`](https://github.com/GodTamIt/btrfs-driver/actions/runs/49677472316) | 1.13 | 2.02 | 2.45 | 2.45 |
+| [`594e446`](https://github.com/GodTamIt/btrfs-driver/actions/runs/49678990272) | 1.04 | 2.12 | 2.27 | 2.35 |
+
+Buffering increased the batch rate in all eight pairs. Per-block flushes
+showed no consistent gain. The single-client benchmark does not establish a
+throughput gain from overlapped I/O on concurrent reads.
+
 ## Timed work
 
 One client uses ordinary Windows file handles. `BENCH` rows report elapsed
