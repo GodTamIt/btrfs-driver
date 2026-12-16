@@ -214,6 +214,12 @@ mounts](../README.md#native-mounts) for verification status.
   require a [provisioned Mac](../crates/btrfs-fskit/README.md#manual-signed-workflow)
   and manual dispatch on protected `main`.
 - **Linux:** experimental tools check [extent tree v2](BRINGUP.md#extent-tree-v2).
+  The guest powers off without unmounting after `fsync`. The [replay tests](../crates/btrfs-driver/tests/replay.rs)
+  check overwrites, appends, creation, truncation, user attributes, corrupt
+  data and interrupted publication. An unsupported rename must leave the
+  image unchanged. FUSE replays a separate copy and appends to a recovered
+  file. Linux checks the data checksums and reads the result on a read-only
+  remount.
   A guest emulates zoning on a conventional 4 GiB virtual disk, creates a hard
   link and read-only snapshot and changes the live file across a 64 KiB
   boundary. The host compares both views with the emulation reader. Other

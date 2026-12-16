@@ -148,6 +148,63 @@ async fn a_bad_logged_sector_cannot_publish_or_clear_the_log() {
 }
 
 #[tokio::test]
+#[ignore = "requires log-files and log-rename in BTRFS_LOGS"]
+async fn replay_a_batch_of_creations_and_truncation_but_reject_directory_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = copy(dir.path(), "files");
+    let result = Command::new(env!("CARGO_BIN_EXE_btrfs-admin"))
+        .args(["--write", "replay", "--"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let view = Volume::open_image(&path).await.unwrap();
+    for (name, expected) in [
+        ("empty", Vec::new()),
+        ("large", vec![0; 65536]),
+        ("file", b"short\n".to_vec()),
+    ] {
+        let file = view.lookup(view.root(), name.as_bytes()).await.unwrap();
+        assert_eq!(
+            view.metadata(file).await.unwrap().size,
+            expected.len() as u64
+        );
+        assert_eq!(view.read_bytes(file, 0, 65537).await.unwrap(), expected);
+    }
+    let file = view.lookup(view.root(), b"file").await.unwrap();
+    assert_eq!(
+        view.get_xattr(file, b"user.note").await.unwrap(),
+        Some(b"hello".to_vec())
+    );
+    drop(view);
+    let check = Command::new("btrfs")
+        .args(["check", "--readonly", "--check-data-csum"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "{check:?}");
+
+    let path = copy(dir.path(), "rename");
+    let hash = || {
+        Command::new("sha256sum")
+            .arg(&path)
+            .output()
+            .unwrap()
+            .stdout
+    };
+    let before = hash();
+    assert_eq!(
+        OpenOptions::new()
+            .replay_log()
+            .open_transaction(&path)
+            .await
+            .err(),
+        Some(WriteError::Unsupported)
+    );
+    assert_eq!(hash(), before);
+}
+
+#[tokio::test]
 #[ignore = "requires log-overwrite, log-append and log-new in BTRFS_LOGS"]
 async fn replay_linux_fsync_then_edit_and_reopen() {
     for profile in ["overwrite", "append", "new"] {

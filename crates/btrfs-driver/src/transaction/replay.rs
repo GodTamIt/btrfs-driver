@@ -9,12 +9,13 @@ use btrfs_diskformat::{
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
 use super::{
-    Catalog, Result, Transaction, WriteError, checksums::Checksums, files::inode_key,
+    Catalog, Result, Transaction, WriteError, XattrEdit, checksums::Checksums, files::inode_key,
     trees::Records,
 };
 use crate::{
     Error, Kind, Metadata,
     extent::Extents,
+    namespace::Record,
     storage::{Logical, ReadMode},
     tree::{Store, Tree},
 };
@@ -48,24 +49,32 @@ impl Catalog {
     async fn verify_log_data(&mut self, store: &Store, sums: Checksums) -> Result<()> {
         let sector = store.sector as usize;
         let width = store.checksum.width();
-        for (addr, digests) in sums.windows() {
-            let mut data = vec![0; digests.len() / width * sector];
-            store
-                .storage
-                .read(
-                    ReadMode::RequireAgreement,
-                    addr,
-                    AllocationType::DATA,
-                    &mut data,
-                    |data| {
-                        data.chunks_exact(sector)
-                            .zip(digests.chunks_exact(width))
-                            .all(|(bytes, sum)| store.checksum.matches(bytes, sum))
-                            .then_some(())
-                    },
-                )
-                .await?;
-            self.checksums.add(addr, &data)?;
+        for (mut addr, mut pending) in sums.windows() {
+            while !pending.is_empty() {
+                let (size, _) = store
+                    .storage
+                    .data_window(addr, (pending.len() / width * sector) as u64)?;
+                let (digests, rest) = pending.split_at(size as usize / sector * width);
+                let mut data = vec![0; size as usize];
+                store
+                    .storage
+                    .read(
+                        ReadMode::RequireAgreement,
+                        addr,
+                        AllocationType::DATA,
+                        &mut data,
+                        |data| {
+                            data.chunks_exact(sector)
+                                .zip(digests.chunks_exact(width))
+                                .all(|(bytes, sum)| store.checksum.matches(bytes, sum))
+                                .then_some(())
+                        },
+                    )
+                    .await?;
+                self.checksums.add(addr, &data)?;
+                pending = rest;
+                addr.0 += size;
+            }
         }
         Ok(())
     }
@@ -82,11 +91,18 @@ impl Catalog {
     ) -> Result<()> {
         let size = inode.size.get();
         let old = self.inode(number)?.size.get();
-        if size < old || size > i64::MAX as u64 || files.is_empty() {
+        if size > i64::MAX as u64 || files.is_empty() && size != 0 {
             return Err(WriteError::Unsupported);
         }
         let sector = store.sector;
-        let mut covered = old;
+        // A shrink is safe only when the log supplies every surviving byte.
+        // Otherwise a truncate followed by extension could resurrect old data.
+        let mut covered = if size < old {
+            self.retire_data(number, 0..u64::MAX)?;
+            0
+        } else {
+            old
+        };
         let mut logged = Extents::for_range(0..0, &store.codecs);
         for (key @ (_, kind, start), bytes) in files {
             if kind != KeyType::ExtentData as u8 {
@@ -170,7 +186,7 @@ impl Transaction {
         let bytes = records
             .remove(&inode_key(number))
             .ok_or(WriteError::Unsupported)?;
-        let inode = InodeItem::read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
+        let mut inode = InodeItem::read_from_bytes(&bytes).map_err(|_| Error::Corrupt)?;
         let generation = self.catalog.generation + 1;
         if Metadata::decode(&bytes)?.kind != Kind::File
             || inode.transid.get() != generation
@@ -226,9 +242,33 @@ impl Transaction {
         if new {
             expected.otime = inode.otime;
         }
-        if expected.as_bytes() != bytes {
+        // Linux fsync records can contain nonzero padding here. Do not copy
+        // unused log bytes to disk or compare them as inode identity.
+        inode._unused = expected._unused;
+        if expected.as_bytes() != inode.as_bytes() {
             return Err(WriteError::Unsupported);
         }
+        let attrs: Records = records
+            .extract_if(attr(0)..=attr(u64::MAX), |_, _| true)
+            .collect();
+        let mut edits = Vec::new();
+        for (&(_, _, hash), bucket) in &attrs {
+            let mut rest = bucket.as_slice();
+            if rest.is_empty() {
+                return Err(Error::Corrupt.into());
+            }
+            while !rest.is_empty() {
+                let record = Record::attribute(&mut rest, hash)?;
+                if record.item.transid.get() != generation || !record.name.starts_with(b"user.") {
+                    return Err(WriteError::Unsupported);
+                }
+                edits.push(XattrEdit {
+                    name: record.name,
+                    value: Some(record.value),
+                });
+            }
+        }
+        self.edit_xattrs(self.catalog.names.id(number), &edits)?;
         self.catalog
             .replay_extents(&self.base.data.store, records, sums, inode, number)
     }

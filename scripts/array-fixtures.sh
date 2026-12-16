@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|zoned|log-overwrite|log-append|log-new|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY send | NEW_DIRECTORY bench[-sync|-buffered|-writeback]\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|zoned|log-overwrite|log-append|log-new|log-files|fuse-replay|log-rename|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY send | NEW_DIRECTORY bench[-sync|-buffered|-writeback]\n' "$0" >&2
     exit 1
 fi
 
@@ -30,9 +30,10 @@ if [[ -n ${BTRFS_GUEST_READER:-} ]]; then
     reader=$(realpath "$BTRFS_GUEST_READER")
 fi
 tools=(btrfs mkfs.btrfs setfacl getfacl)
+if [[ " $* " == *' log-files '* ]]; then tools+=(setfattr getfattr); fi
 fuse=
 bench=
-if [[ ${2:-} == fuse-* || ( $# == 2 && ( $2 == bench || $2 == bench-sync || $2 == bench-buffered || $2 == bench-writeback ) ) ]]; then
+if [[ ${2:-} == fuse-* || " $* " == *' fuse-replay '* || ( $# == 2 && ( $2 == bench || $2 == bench-sync || $2 == bench-buffered || $2 == bench-writeback ) ) ]]; then
     fuse=$(realpath "${BTRFS_GUEST_FUSE:?Set BTRFS_GUEST_FUSE to the btrfs-fuse binary}")
     tools+=(fusermount3)
     drivers+=(fuse)
@@ -130,6 +131,9 @@ for profile in "$@"; do
         fuzz|fuzz-zstd|fuzz-zlib|fuzz-write|fuzz-mixed|fuzz-explicit|fuzz-namespace)
             [[ -n $fuzz_args ]] || { printf 'Run fuzz separately\n' >&2; exit 1; }
             images=("$profile.img") ;;
+        fuse-replay)
+            [[ -f log-files.img ]] || { printf 'Generate log-files before fuse-replay\n' >&2; exit 1; }
+            images=("$profile.img") ;;
         fuse-write|fuse-mixed|fuse-nocache|fuse-subvolume|fuse-quota|fuse-squota)
             [[ -n $fuse ]] || { printf 'Run fuse-write separately\n' >&2; exit 1; }
             if [[ $profile == fuse-write ]]; then cache=,discard=unmap; fi
@@ -142,7 +146,7 @@ for profile in "$@"; do
             images=(kernel.img fuse.img)
             accel=kvm
             cache=,cache=none ;;
-        snapshot|deleted|legacy|quota|squota|zoned|log-overwrite|log-append|log-new)
+        snapshot|deleted|legacy|quota|squota|zoned|log-overwrite|log-append|log-new|log-files|log-rename)
             images=("$profile.img") ;;
         raid0|raid1|fuse-raid1) images=("$profile"-{1,2}.img) ;;
         raid1c3|raid5|fuse-raid0|fuse-raid1c3|fuse-raid5) images=("$profile"-{1,2,3}.img) ;;
@@ -156,7 +160,9 @@ for profile in "$@"; do
     drives=()
     for image in "${images[@]}"; do
         (set -C; : > "$image")
-        if [[ $profile == zoned ]]; then
+        if [[ $profile == fuse-replay ]]; then
+            cp log-files.img "$image"
+        elif [[ $profile == zoned ]]; then
             truncate -s 4G "$image"
         else
             truncate -s 256M "$image"

@@ -544,11 +544,13 @@ Replay requires one member, `NO_HOLES`, no quotas and a log for the selected
 subvolume only. The primary must name the log. All other superblocks must
 agree on the underlying commit without a log.
 
-Only overwrites, appends and simple file creation qualify. Each file needs one
+Replay handles ordinary overwrites, appends, file creation and truncation
+when the log supplies every surviving byte. It can add `user.*` attributes
+to files with no existing attributes. Each file needs one
 ordinary inode reference. A new file's inode number and directory index must
-match the next available pair. Other directory changes, truncation, attributes,
-special flags, compressed or shared logged allocations and unknown records
-fail replay. Use Linux on a separate copy for other logs.
+match the next available pair. Renames, partial truncations, special flags,
+compressed or shared logged allocations and unknown records fail replay.
+Use Linux on a separate copy for other logs.
 
 Replay first runs a full scrub of the committed allocations. Unchecked data
 or a failed scrub prevents replay. The allocator protects log trees and logged

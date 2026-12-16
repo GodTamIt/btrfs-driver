@@ -311,8 +311,9 @@ impl OpenOptions {
     /// or transaction. A successful replay publishes a separate generation,
     /// even if the caller later aborts its own transaction.
     ///
-    /// Only single-member logs for the selected root with ordinary file writes
-    /// or simple file creation are accepted. Unsupported records fail the open
+    /// Accepts single-member logs for the selected root with ordinary writes,
+    /// creation, full replacements and new user attributes on previously
+    /// untagged files. Unsupported records fail the open
     /// before publication. Cannot be combined with [`Self::ignore_log`].
     /// Read-only opens never replay a log.
     #[must_use]

@@ -33,7 +33,7 @@ start_fuse() {
 }
 
 case $profile in
-    log-overwrite|log-append|log-new)
+    log-overwrite|log-append|log-new|log-files|log-rename)
         [ "$count" = 1 ] || exit 1
         # BusyBox poweroff -f alone would sync and commit the log.
         trap 'poweroff -nf' EXIT
@@ -45,10 +45,46 @@ case $profile in
             log-overwrite) printf 'REPLAYED' | dd of=/mnt/file bs=4096 seek=1 conv=notrunc,fsync ;;
             log-append) printf 'appended\n' | dd of=/mnt/file oflag=append conv=notrunc,fsync ;;
             log-new) printf 'created\n' | dd of=/mnt/new conv=fsync ;;
+            log-files)
+                setfattr -n user.note -v hello /mnt/file
+                printf 'short\n' | dd of=/mnt/file conv=fsync
+                dd if=/dev/null of=/mnt/empty conv=fsync
+                dd if=/dev/zero of=/mnt/large bs=4096 count=16 conv=fsync ;;
+            log-rename)
+                mv /mnt/file /mnt/renamed
+                printf 'NEW' | dd of=/mnt/renamed conv=notrunc,fsync ;;
         esac
         printf 'FSYNC %s\n' "$profile"
         exit 0 ;;
 esac
+
+if [ "$profile" = fuse-replay ]; then
+    [ "$count" = 1 ] || exit 1
+    printf 'short\n' > /expected
+    dd if=/dev/zero of=/zeros bs=65536 count=1
+    check_replay() {
+        cmp /expected /mnt/file
+        [ "$(getfattr --only-values -n user.note /mnt/file)" = hello ]
+        [ -f /mnt/empty ]
+        [ ! -s /mnt/empty ]
+        cmp /zeros /mnt/large
+    }
+    if btrfs-fuse --write /dev/vda /mnt; then exit 1; fi
+    start_fuse /dev/vda --replay-log
+    check_replay
+    printf 'appended' >> /mnt/file
+    printf 'appended' >> /expected
+    umount /mnt
+    wait "$server"
+    blockdev --setro /dev/vda
+    btrfs check --readonly --check-data-csum /dev/vda
+    btrfs inspect-internal dump-super /dev/vda | grep -E '^log_root[[:space:]]+0$'
+    mount -t btrfs -o ro /dev/vda /mnt
+    check_replay
+    umount /mnt
+    echo "VERIFIED $profile"
+    exit 0
+fi
 
 if [ "$profile" = zoned ]; then
     [ "$count" = 1 ] || exit 1
