@@ -394,6 +394,58 @@ fn edit_directory(volume: &Session, root: u64) {
 
 #[test]
 #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn final_close_releases_only_the_unused_temporary_tail() {
+    edit_image(
+        |session, root| {
+            let file = create(
+                session,
+                root,
+                b"reserve",
+                ItemKind::File,
+                attributes(0o600),
+                None,
+            )
+            .unwrap();
+            let reserve = |persist| {
+                let mut bytes = 0;
+                let status = btrfs_fskit_preallocate(session, file, 8191, persist, &mut bytes);
+                (status, bytes)
+            };
+            assert_eq!(
+                btrfs_fskit_open_item(session, file, true, false),
+                Status::Ok
+            );
+            assert_eq!(reserve(false), (Status::Unsupported, 0));
+            assert_eq!(btrfs_fskit_open_item(session, file, true, true), Status::Ok);
+            assert_eq!(reserve(true), (Status::Ok, 8192));
+            assert_eq!(reserve(false), (Status::Ok, 8192));
+            assert_eq!(reserve(false), (Status::Ok, 8192));
+            assert_eq!(reserve(true), (Status::Unsupported, 0));
+            assert_eq!(metadata(session, file).size, 0);
+            assert_eq!(btrfs_fskit_close_item(session, file, true), Status::Ok);
+            assert_eq!(metadata(session, file).allocated, 24576);
+            let mut count = 0;
+            // SAFETY: The source and output are distinct for the whole call.
+            let status =
+                unsafe { btrfs_fskit_write(session, file, 8192, b"kept".as_ptr(), 4, &mut count) };
+            assert_eq!((status, count), (Status::Ok, 4));
+            assert_eq!(btrfs_fskit_close_item(session, file, false), Status::Ok);
+            assert_eq!(metadata(session, file).allocated, 12288);
+        },
+        |session, root| {
+            let file = lookup(session, root, b"reserve").unwrap();
+            let info = metadata(session, file);
+            assert_eq!((info.size, info.allocated), (8196, 12288));
+            assert_eq!(
+                &block_on(session.mount.read_bytes(InodeId(file), 8190, 10)).unwrap()[..],
+                b"\0\0kept"
+            );
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
 fn creation_requires_representable_attributes_and_inherits_the_parent_acl() {
     edit_image(
         |volume, root| {

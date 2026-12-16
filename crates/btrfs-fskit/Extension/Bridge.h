@@ -128,6 +128,10 @@ BtrfsStatus btrfs_fskit_open_item(const BtrfsVolume *_Nonnull volume, uint64_t i
                                    bool read, bool write);
 BtrfsStatus btrfs_fskit_close_item(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                                     bool retained);
+// Append a reservation at physical EOF. A temporary reservation is released
+// past the final visible EOF on close with no retained modes.
+BtrfsStatus btrfs_fskit_preallocate(const BtrfsVolume *_Nonnull volume, uint64_t inode,
+                                     uint64_t length, bool persist, uint64_t *_Nonnull allocated);
 void btrfs_fskit_reclaim(const BtrfsVolume *_Nonnull volume, uint64_t inode);
 
 // A zero resume verifier starts or rewinds. Otherwise resume that exact listing.

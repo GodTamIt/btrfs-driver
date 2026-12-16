@@ -59,11 +59,17 @@ impl<const N: usize> Drop for Reservation<'_, N> {
     }
 }
 
+struct OpenItem {
+    kind: Kind,
+    writer: bool,
+    temporary: Option<std::ops::Range<u64>>,
+}
+
 #[derive(Default)]
 struct Namespace {
     busy: HashSet<Slot>,
     // closeItem reports modes to retain, not the number of handles closed.
-    open: HashMap<InodeId, Kind>,
+    open: HashMap<InodeId, OpenItem>,
     // Remember only discovered names. When a hard link disappears the surviving
     // parent may be unknown; omit parentID rather than reporting a stale one.
     names: HashMap<InodeId, HashSet<(InodeId, Vec<u8>)>>,
@@ -229,7 +235,11 @@ impl Session {
                 block_on(self.mount.check_write(id))?;
             }
         }
-        if !writable || self.lock()?.open.contains_key(&id) {
+        if !writable {
+            return Ok(());
+        }
+        if let Some(open) = self.lock()?.open.get_mut(&id) {
+            open.writer |= write;
             return Ok(());
         }
         match kind {
@@ -237,8 +247,40 @@ impl Session {
             Kind::Directory => block_on(self.mount.retain_directory(id))?,
             _ => (),
         }
-        self.lock()?.open.insert(id, kind);
+        self.lock()?.open.insert(
+            id,
+            OpenItem {
+                kind,
+                writer: write,
+                temporary: None,
+            },
+        );
         Ok(())
+    }
+
+    fn preallocate(&self, id: InodeId, len: u64, persist: bool) -> Result<u64> {
+        let _access = self.writable([Access(id)])?;
+        {
+            let state = self.lock()?;
+            let open = state.open.get(&id).ok_or(Status::Unsupported)?;
+            if open.kind != Kind::File || !open.writer || (persist && open.temporary.is_some()) {
+                return Err(Status::Unsupported);
+            }
+        }
+        let range = block_on(self.mount.preallocate_tail(id, len))?;
+        let allocated = range.end - range.start;
+        if !persist {
+            // Persistent reservations may precede, but never interrupt, the
+            // temporary suffix. Truncation can move its start backwards.
+            let mut state = self.lock()?;
+            let open = state.open.get_mut(&id).ok_or(Status::Io)?;
+            let start = open
+                .temporary
+                .as_ref()
+                .map_or(range.start, |prior| prior.start.min(range.start));
+            open.temporary = Some(start..range.end);
+        }
+        Ok(allocated)
     }
 
     fn close(&self, id: InodeId, retained: bool) -> Result<()> {
@@ -248,16 +290,25 @@ impl Session {
         let _access = self.reserve([Access(id)])?;
         let opened = self.lock()?.open.remove(&id);
         match opened {
-            Some(Kind::File) => {
+            Some(OpenItem {
+                kind: Kind::File,
+                temporary,
+                ..
+            }) => {
                 // A failed flush still consumes this last open reference.
-                let sync = if self.buffered {
+                let sync = if let Some(range) = temporary {
+                    block_on(self.mount.release_tail(id, range))
+                } else if self.buffered {
                     block_on(self.mount.sync())
                 } else {
                     Ok(())
                 };
                 sync.and(block_on(self.mount.release_file(id)))?;
             }
-            Some(Kind::Directory) => block_on(self.mount.release_directory(id))?,
+            Some(OpenItem {
+                kind: Kind::Directory,
+                ..
+            }) => block_on(self.mount.release_directory(id))?,
             _ => (),
         }
         Ok(())
@@ -454,6 +505,24 @@ pub(super) extern "C" fn btrfs_fskit_close_item(
     retained: bool,
 ) -> Status {
     volume.close(InodeId(inode), retained).into()
+}
+
+// SAFETY: This is the sole definition of the namespaced Bridge.h preallocate symbol.
+#[unsafe(no_mangle)]
+pub(super) extern "C" fn btrfs_fskit_preallocate(
+    volume: &Session,
+    inode: u64,
+    length: u64,
+    persist: bool,
+    allocated: &mut u64,
+) -> Status {
+    match volume.preallocate(InodeId(inode), length, persist) {
+        Ok(bytes) => {
+            *allocated = bytes;
+            Status::Ok
+        }
+        Err(status) => status,
+    }
 }
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h reclaim symbol.

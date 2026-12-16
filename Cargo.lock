@@ -235,6 +235,7 @@ dependencies = [
  "btrfs-driver",
  "bytes",
  "futures-lite",
+ "libc",
  "plist",
  "tempfile",
 ]

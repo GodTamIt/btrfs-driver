@@ -140,6 +140,15 @@ initial access, modification, change and nonzero birth times with the name
 and inherited ACL. It leaves unsupported flags unconsumed and never
 substitutes its own credentials.
 
+[Preallocation](https://developer.apple.com/documentation/fskit/fsvolume/preallocateoperations)
+uses `F_PREALLOCATE` from physical EOF without changing visible file length.
+The adapter reserves complete sectors, all or nothing. It releases unused
+sectors beyond EOF on final close unless `F_ALLOCATEPERSIST` was requested.
+It rejects contiguous placement, a trailing sparse gap, a persistent request
+after a temporary one on the same open item, and preallocation on parity data.
+An interrupted session can leave unused reservations allocated. This operation
+does not expose disk mappings to the kernel.
+
 Create hard links to regular files. Unlink individual names, remove empty
 directories or rename across directories. A plain rename can atomically
 replace a compatible item only if it matches FSKit's earlier lookup. Open

@@ -293,6 +293,14 @@ final class Reader {
         try check(btrfs_fskit_close_item(handle, inode, !modes.isEmpty))
     }
 
+    func preallocate(_ inode: UInt64, length: Int, persist: Bool) throws -> Int {
+        defer { withExtendedLifetime(self) {} }
+        guard length > 0 else { throw POSIXError(.EINVAL) }
+        var allocated: UInt64 = 0
+        try check(btrfs_fskit_preallocate(handle, inode, UInt64(length), persist, &allocated))
+        return Int(allocated)
+    }
+
     func reclaim(_ inode: UInt64) {
         withExtendedLifetime(self) { btrfs_fskit_reclaim(handle, inode) }
     }

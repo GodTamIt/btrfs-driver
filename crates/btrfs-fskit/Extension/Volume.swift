@@ -112,7 +112,8 @@ private final class Item: FSItem {
 }
 
 final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperations,
-                         FSVolume.ReadWriteOperations, FSVolume.XattrOperations {
+                         FSVolume.ReadWriteOperations, FSVolume.XattrOperations,
+                         FSVolume.PreallocateOperations {
     private let device: FSBlockDeviceResource
     private let ranges: TransferRanges
     private let loadRequest: MountRequest
@@ -479,6 +480,25 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
             reply(nil)
         } catch {
             reply(error)
+        }
+    }
+
+    func preallocateSpace(for item: FSItem, at offset: off_t, length: Int,
+                          flags: FSVolume.PreallocateFlags,
+                          replyHandler reply: @escaping @Sendable (Int, Error?) -> Void) {
+        guard let item = item as? Item else { return reply(0, POSIXError(.EINVAL)) }
+        // fromEOF ignores the supplied offset. All supported requests are
+        // all-or-nothing, but a Btrfs reservation need not be contiguous.
+        guard flags.contains(.fromEOF), flags.isSubset(of: [.fromEOF, .all, .persist]) else {
+            return reply(0, POSIXError(.ENOTSUP))
+        }
+        do {
+            let count = try withReader(writing: true) { reader in
+                try reader.preallocate(item.inode, length: length, persist: flags.contains(.persist))
+            }
+            reply(count, nil)
+        } catch {
+            reply(0, error)
         }
     }
 

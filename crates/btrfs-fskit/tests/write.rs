@@ -123,6 +123,49 @@ fn buffered_shared_mapping_copy_and_flush() -> Result<()> {
     })
 }
 
+#[test]
+#[ignore = "requires signed FSKit and writable image attachment"]
+fn preallocation_respects_persistence_without_extending_the_file() -> Result<()> {
+    use std::os::fd::AsRawFd;
+    write::test_mount(|image| {
+        with_mount(image, Access::Buffered, |root| {
+            write::check_mount(root)?;
+            for (name, flags) in [("temporary", 0), ("persistent", libc::F_ALLOCATEPERSIST)] {
+                let mut file = File::create_new(root.join(name))?;
+                let mut store = libc::fstore_t {
+                    fst_flags: libc::F_ALLOCATEALL | flags,
+                    fst_posmode: libc::F_PEOFPOSMODE,
+                    fst_offset: 0,
+                    fst_length: 65536,
+                    fst_bytesalloc: 0,
+                };
+                // SAFETY: The file and fstore_t are live for the synchronous control call.
+                #[allow(unsafe_code)]
+                if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &raw mut store) }
+                    == -1
+                {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                assert_eq!(store.fst_bytesalloc, 65536);
+                assert_eq!(file.metadata()?.len(), 0);
+                file.write_all(&[0x69; 4096])?;
+                file.sync_all()?;
+            }
+            Ok(())
+        })?;
+        block_on(async {
+            let view = Volume::open_image(image).await?;
+            for (name, allocated) in [(b"temporary".as_slice(), 4096), (b"persistent", 65536)] {
+                let file = view.lookup(view.root(), name).await?;
+                let meta = view.metadata(file).await?;
+                assert_eq!((meta.size, meta.allocated), (4096, allocated));
+                assert_eq!(&view.read_bytes(file, 0, 8192).await?[..], &[0x69; 4096]);
+            }
+            Ok(())
+        })
+    })
+}
+
 /// A single client, fresh private image, 128 KiB requests and explicit sync.
 #[test]
 #[ignore = "requires the signed FSKit extension; times a disposable mounted image"]
