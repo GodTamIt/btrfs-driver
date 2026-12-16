@@ -1,8 +1,9 @@
 //! Access to explicit image files, disks and partitions.
-#![cfg(any(target_os = "linux", target_os = "windows"))]
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::{fs::File, io, path::Path};
 
+mod discard;
 #[cfg(target_os = "linux")]
 mod disjoint;
 #[cfg(target_os = "linux")]
@@ -16,6 +17,7 @@ mod reader;
 #[cfg(target_os = "linux")]
 mod ring;
 
+pub use discard::discard_image;
 #[cfg(target_os = "linux")]
 pub use disjoint::check_disjoint;
 #[cfg(target_os = "windows")]
@@ -26,6 +28,7 @@ pub use reader::{ExclusiveImage, SharedReader};
 pub use ring::Ring;
 
 /// The byte ranges and buffers accepted by a file or device handle.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
     /// Capacity of this member, in bytes from the start of the file or device.
@@ -36,6 +39,7 @@ pub struct Geometry {
     pub alignment: usize,
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 impl Geometry {
     fn image(len_bytes: u64) -> Self {
         Self {
@@ -87,6 +91,7 @@ impl Geometry {
 /// assert_eq!(geometry.len_bytes, file.metadata()?.len());
 /// # Ok::<(), std::io::Error>(())
 /// ```
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn open(path: &Path) -> io::Result<(File, Geometry)> {
     host::open(path)
 }
@@ -128,10 +133,12 @@ pub fn open(path: &Path) -> io::Result<(File, Geometry)> {
 /// drop(file);
 /// # Ok::<(), std::io::Error>(())
 /// ```
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn open_for_update(path: &Path) -> io::Result<(File, Geometry)> {
     host::open_for_update(path)
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn lock_image(file: File) -> io::Result<(File, Geometry)> {
     file.try_lock().map_err(io::Error::from)?;
     let metadata = file.metadata()?;
@@ -166,11 +173,12 @@ fn lock_image(file: File) -> io::Result<(File, Geometry)> {
 /// assert_eq!(file.metadata()?.len(), 512);
 /// # Ok::<(), std::io::Error>(())
 /// ```
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn open_image_for_update(path: &Path) -> io::Result<File> {
     host::open_image_for_update(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 mod tests {
     use std::fs;
 

@@ -1,9 +1,10 @@
 use std::{
     fs::File,
     io,
+    ops::Range,
     os::windows::{
         fs::FileExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
 };
@@ -20,7 +21,8 @@ use windows::Win32::{
         WriteFile,
     },
     System::{
-        IO::{GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0},
+        IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0},
+        Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA},
         Threading::{CreateEventW, INFINITE, WaitForSingleObject},
     },
 };
@@ -150,15 +152,20 @@ impl ExclusiveImage {
     /// # Errors
     /// Returns an error if the checked image cannot be opened for overlapped
     /// access, locked immediately or measured.
-    #[allow(unsafe_code, reason = "GetFileSizeEx measures the locked handle")]
     pub fn open(path: &Path) -> io::Result<(Self, Geometry)> {
         let file = super::host::reopen_for_update(path, true)?;
         Request::new(&file)?.run(Operation::Lock, 0)?;
+        let image = Self(file);
+        let geometry = Geometry::image(image.len_bytes()?);
+        Ok((image, geometry))
+    }
+
+    #[allow(unsafe_code, reason = "GetFileSizeEx measures the locked handle")]
+    fn len_bytes(&self) -> io::Result<u64> {
         let mut len = 0;
         // SAFETY: The locked handle and output live through the synchronous query.
-        unsafe { GetFileSizeEx(HANDLE(file.as_raw_handle()), &mut len) }.map_err(io_error)?;
-        let len = u64::try_from(len).map_err(|_| io::ErrorKind::InvalidData)?;
-        Ok((Self(file), Geometry::image(len)))
+        unsafe { GetFileSizeEx(HANDLE(self.0.as_raw_handle()), &mut len) }.map_err(io_error)?;
+        u64::try_from(len).map_err(|_| io::ErrorKind::InvalidData.into())
     }
 
     /// Reads at byte `offset`, returning the prefix length or zero at EOF.
@@ -178,6 +185,16 @@ impl ExclusiveImage {
         Request::new(&self.0)?.run(Operation::Write(buf), offset)
     }
 
+    /// Discards a byte range on the handle holding the exclusive lock.
+    /// Follow the alignment, ownership and ordering rules of [`crate::discard_image`].
+    ///
+    /// # Errors
+    /// Returns an error for an invalid range or a failed size query or discard.
+    pub fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+        let range = crate::discard::checked_range(self.len_bytes()?, offset, len)?;
+        punch(&self.0, range)
+    }
+
     /// Flushes all preceding writes and their metadata to storage.
     ///
     /// # Errors
@@ -192,16 +209,29 @@ impl ExclusiveImage {
     }
 }
 
+/// Submit both controls on the locked handle, whether synchronous or overlapped.
+pub(super) fn punch(file: &impl AsHandle, range: Range<i64>) -> io::Result<()> {
+    let data = FILE_ZERO_DATA_INFORMATION {
+        FileOffset: range.start,
+        BeyondFinalZero: range.end,
+    };
+    Request::new(file)?.run(Operation::SetSparse, 0)?;
+    Request::new(file)?.run(Operation::ZeroData(&data), 0)?;
+    Ok(())
+}
+
 enum Operation<'a> {
     Read(&'a mut [u8]),
     Write(&'a [u8]),
     Lock,
+    SetSparse,
+    ZeroData(&'a FILE_ZERO_DATA_INFORMATION),
 }
 
 /// A private event prevents another worker's completion from releasing
 /// this request's stack storage or transfer buffer.
 struct Request<'a> {
-    file: &'a OwnedHandle,
+    file: BorrowedHandle<'a>,
     event: OwnedHandle,
 }
 
@@ -210,13 +240,16 @@ impl<'a> Request<'a> {
         unsafe_code,
         reason = "each overlapped request needs a manual-reset event"
     )]
-    fn new(file: &'a OwnedHandle) -> io::Result<Self> {
+    fn new(file: &'a impl AsHandle) -> io::Result<Self> {
         // SAFETY: This unnamed, initially unsignalled event has just one owner.
         let event = unsafe {
             let event = CreateEventW(None, true, false, None).map_err(io_error)?;
             OwnedHandle::from_raw_handle(event.0)
         };
-        Ok(Self { file, event })
+        Ok(Self {
+            file: file.as_handle(),
+            event,
+        })
     }
 
     #[allow(
@@ -242,6 +275,7 @@ impl<'a> Request<'a> {
         let request = &raw mut request;
         let read = matches!(operation, Operation::Read(_));
         let lock = matches!(operation, Operation::Lock);
+        let control = matches!(operation, Operation::SetSparse | Operation::ZeroData(_));
         let mut transferred = 0;
         // SAFETY: Both handles, the stack request and the worker's buffer
         // stay live and untouched until the operation completes or the private
@@ -264,8 +298,30 @@ impl<'a> Request<'a> {
                     u32::MAX,
                     request,
                 ),
+                Operation::SetSparse => DeviceIoControl(
+                    handle,
+                    FSCTL_SET_SPARSE,
+                    None,
+                    0,
+                    None,
+                    0,
+                    Some(&raw mut transferred),
+                    Some(request),
+                ),
+                Operation::ZeroData(data) => DeviceIoControl(
+                    handle,
+                    FSCTL_SET_ZERO_DATA,
+                    Some(std::ptr::from_ref(data).cast()),
+                    size_of_val(data) as u32,
+                    None,
+                    0,
+                    Some(&raw mut transferred),
+                    Some(request),
+                ),
             };
             match submitted {
+                // Synchronous handles ignore OVERLAPPED. Neither control returns data.
+                Ok(()) if control => Ok(()),
                 Err(e) if e.code() != ERROR_IO_PENDING.to_hresult() => Err(e),
                 submitted => {
                     if submitted.is_err() {
@@ -394,6 +450,25 @@ mod tests {
         drop(image);
         assert_eq!(fs::read(&alias)?, data);
         ExclusiveImage::open(&alias)?;
+        Ok(())
+    }
+
+    #[test]
+    fn discard_uses_the_locked_overlapped_handle() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("disk.img");
+        let mut data = vec![7; 3 * BLOCK];
+        fs::write(&path, &data)?;
+        let (image, _) = ExclusiveImage::open(&path)?;
+        let error = image.discard(BLOCK as u64, data.len() as u64).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        image.discard(BLOCK as u64, BLOCK as u64)?;
+        data[BLOCK..2 * BLOCK].fill(0);
+        let mut actual = vec![0; data.len()];
+        assert_eq!(image.read_at(&mut actual, 0)?, data.len());
+        assert_eq!(actual, data);
+        drop(image);
+        assert_eq!(fs::metadata(path)?.len(), data.len() as u64);
         Ok(())
     }
 

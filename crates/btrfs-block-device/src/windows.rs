@@ -106,13 +106,18 @@ fn pin_image(path: &Path) -> io::Result<File> {
         .access_mode(FILE_READ_ATTRIBUTES.0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
-    let metadata = pinned.metadata()?;
+    image_len(&pinned)?;
+    Ok(pinned)
+}
+
+/// Measures only regular disk files, excluding all reparse points.
+pub(super) fn image_len(file: &File) -> io::Result<u64> {
+    let metadata = file.metadata()?;
     let special = FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT;
-    if !is_disk_file(&pinned) || !metadata.is_file() || metadata.file_attributes() & special.0 != 0
-    {
+    if !is_disk_file(file) || !metadata.is_file() || metadata.file_attributes() & special.0 != 0 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    Ok(pinned)
+    Ok(metadata.len())
 }
 
 pub(super) fn open_image_for_update(path: &Path) -> io::Result<File> {
