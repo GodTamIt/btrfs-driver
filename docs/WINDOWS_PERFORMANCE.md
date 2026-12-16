@@ -105,6 +105,22 @@ publication took 44.5–45.3 ms. Batching did not remove the cost of each
 explicit barrier. This workload uses single-name files eligible for caching,
 not the uncached hard-link fallback.
 
+[Six further trials](https://github.com/GodTamIt/btrfs-driver/actions/runs/49720246660)
+at `ca435ea` passed `--write` without a cache switch for the buffered arm
+and `--write --sync` for the immediate arm. Each default batch still published
+one 4 MiB generation. Median rates in MiB/s:
+
+| Operation | `--sync` | Default | `--writeback` |
+| --- | ---: | ---: | ---: |
+| First read | 478.39 | 484.57 | 433.73 |
+| Repeated reads | 486.43 | 486.13 | 7,179.96 |
+| Batched overwrite | 3.73 | 59.63 | 54.07 |
+| Synced overwrite | 3.78 | 3.83 | 3.71 |
+
+The order of the two batched write rates reversed between VMs. Both
+buffered policies outperformed immediate publication on batched overwrites;
+neither removed the storage cost of a flush after every block.
+
 ## Synchronized copies and server measurements
 
 [Four verified pairs](https://github.com/GodTamIt/btrfs-driver/actions/runs/49704117991)

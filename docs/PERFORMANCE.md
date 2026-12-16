@@ -88,6 +88,24 @@ Writeback did not beat driver buffering on the median batch write. Batched
 writeback ranged from 186.45 to 214.11 MiB/s; buffered results ranged from
 154.28 to 258.27 MiB/s. Control throughput also varied across runs.
 
+### Default write policy
+
+At `91b5c1f` twelve more KVM trials used one pair of release binaries and
+rotated the three modes, four trials per mode. All passed Linux remount and
+checksum verification. Median MiB/s with each mode's kernel control:
+
+| Operation | Kernel | `--sync` | Kernel | Default | Kernel | `--writeback` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `read-first` | 574.15 | 978.25 | 618.53 | 988.06 | 612.92 | 1,186.97 |
+| `read-repeat` | 11,767.44 | 1,164.54 | 12,034.66 | 1,209.11 | 12,713.85 | 9,288.51 |
+| `overwrite-batch` | 202.44 | 42.14 | 241.00 | 266.89 | 250.76 | 149.97 |
+| `overwrite-sync` | 63.89 | 43.32 | 64.68 | 48.80 | 64.47 | 45.55 |
+
+The default trades the kernel's repeat-read speed for direct delivery of
+writes to the driver batch. Its batch write rate ranged from 154.66 to
+280.54 MiB/s, overlapping the paired kernel range of 205.44–275.74 MiB/s.
+These short trials do not establish an advantage over kernel Btrfs.
+
 ## Example results
 
 Median MiB/s over five verified trials per build with guest
