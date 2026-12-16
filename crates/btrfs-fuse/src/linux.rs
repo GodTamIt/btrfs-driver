@@ -44,8 +44,8 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     if args.replay_log {
         options = options.replay_log();
     }
-    if args.partial_stripe_writes {
-        options = options.partial_stripe_writes();
+    if args.full_stripe_writes {
+        options = options.full_stripe_writes();
     }
     if args.discard {
         options = options.discard();

@@ -335,7 +335,7 @@ impl Mount {
     pub async fn open_devices(
         devices: Vec<Box<dyn WriteDevice>>,
     ) -> std::result::Result<Self, WriteError> {
-        Self::writable(OpenOptions::new(), ExclusiveDevice::callbacks(devices)?).await
+        OpenOptions::new().open_writable_devices(devices).await
     }
 
     /// Pins the selected tree and decoder configuration across publications.

@@ -800,7 +800,11 @@ async fn traced(paths: &[PathBuf], fail: Event, trace: &Arc<Mutex<Vec<Event>>>) 
             }) as Box<dyn WriteDevice>
         })
         .collect();
-    Mount::open_devices(devices).await.unwrap()
+    OpenOptions::new()
+        .full_stripe_writes()
+        .open_writable_devices(devices)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -926,7 +930,7 @@ async fn failed_hole_fill_does_not_change_parity_covering_live_data() {
             .create_file(tx.base().root(), b"reserved", 1, 2, 0o600)
             .await
             .unwrap();
-        // The default first write must use a fresh row, even with a
+        // The whole-row policy must use a fresh row, even with a
         // private reservation sharing parity with live data.
         tx.write(id, 0, &vec![0x57; 65536]).await.unwrap();
         tx.preallocate(id, 65536, 65536, false).await.unwrap();
@@ -985,7 +989,6 @@ async fn first_writes_share_parity_across_handoffs_and_zero_range_preserves_edge
         assert!(initial.is_clean());
         assert_eq!(initial.data_sectors, 16);
         let mount = OpenOptions::new()
-            .partial_stripe_writes()
             .discard()
             .open_writable_images(&paths)
             .await
@@ -1071,14 +1074,14 @@ async fn occupied_data_gaps_are_a_last_resort_and_never_trimmed() {
         assert_eq!(mount.available_data_bytes(), 131072);
         assert_eq!(mount.trim().await.unwrap(), 0);
         drop(mount);
-        let default = Mount::open_paths(&paths).await.unwrap();
-        assert_eq!(default.available_data_bytes(), 0);
-        drop(default);
-        let mount = OpenOptions::new()
-            .partial_stripe_writes()
+        let full = OpenOptions::new()
+            .full_stripe_writes()
             .open_writable_images(&paths)
             .await
             .unwrap();
+        assert_eq!(full.available_data_bytes(), 0);
+        drop(full);
+        let mount = Mount::open_paths(&paths).await.unwrap();
         let file = mount.lookup(mount.root(), b"last").await.unwrap();
         mount
             .write(file, WritePosition::Append, &vec![0x39; 131072])
@@ -1150,11 +1153,7 @@ async fn partial_writes_recheck_data_and_both_equations_after_open() {
         }
         let before = mirrors(&paths);
         for bad in 0..lanes.len() {
-            let mut tx = OpenOptions::new()
-                .partial_stripe_writes()
-                .open_transaction_images(&paths)
-                .await
-                .unwrap();
+            let mut tx = Transaction::open_images(&paths).await.unwrap();
             let id = tx.lookup(root, b"reserved").unwrap();
             tx.write(id, 0, &[0x39; 4096]).await.unwrap();
             // Lane zero contributes with coefficient one. Changing it and

@@ -85,8 +85,8 @@ and data chunks can each use a different profile.
 | RAID0 | ✅ | ✅ | None. Writes split at stripe boundaries. |
 | RAID1, RAID1C3, RAID1C4 | ✅ | ✅ | Retry a verified mirror. Writes update all 2, 3 or 4 copies. |
 | RAID10 | ✅ | ✅ | Retry the other member of the pair. |
-| RAID5 | ✅ | 🟡 | Rebuild one bad stripe from P. Partial data writes are opt-in. |
-| RAID6 | ✅ | 🟡 | Rebuild up to two bad stripes. [Partial data writes](TRANSACTIONS.md#parity-writes) are opt-in. Up to 255 data stripes. |
+| RAID5 | ✅ | 🟡 | Rebuild one bad stripe from P. Partial data writes are on by default. |
+| RAID6 | ✅ | 🟡 | Rebuild up to two bad stripes. [Partial data writes](TRANSACTIONS.md#parity-writes) are on by default. Up to 255 data stripes. |
 
 Rebuilt bytes are checked against their original checksums before they're
 returned, and `Volume::recovered_reads()` counts each recovery. RAID6

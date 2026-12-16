@@ -67,7 +67,7 @@ impl Default for OpenOptions {
             capacity: 32 << 20,
             staging: 8 << 20,
             discard: false,
-            partial_stripe_writes: false,
+            partial_stripe_writes: true,
             codecs: Default::default(),
         }
     }
@@ -145,6 +145,20 @@ impl OpenOptions {
         }
         let device = crate::device::ExclusiveDevice::callback(device)?;
         crate::Mount::writable(self, vec![device]).await
+    }
+
+    /// Takes exclusive ownership of all members supplied by a host adapter.
+    ///
+    /// # Errors
+    /// See [`crate::Mount::open_devices`]. Rejects read-only options.
+    pub async fn open_writable_devices(
+        self,
+        devices: Vec<Box<dyn crate::WriteDevice>>,
+    ) -> std::result::Result<crate::Mount, crate::WriteError> {
+        if self.read_only() {
+            return Err(crate::WriteError::Unsupported);
+        }
+        crate::Mount::writable(self, crate::device::ExclusiveDevice::callbacks(devices)?).await
     }
 
     /// Exclusively leases regular images for a writable mount of the selected
@@ -327,9 +341,8 @@ impl OpenOptions {
 
     /// Allows RAID5/6 file writes to update partially occupied data rows.
     ///
-    /// By default, parity writes require completely free rows, even on the
-    /// first write to a reservation. This option allows first writes to reuse
-    /// private reservations and new allocations to use gaps when no complete
+    /// This is the default. First writes can reuse private reservations
+    /// and new allocations can use gaps in occupied data rows when no complete
     /// free row fits. Metadata, mixed groups and balance still require free rows.
     /// At each affected position, written sectors and their parity must verify
     /// before submission. If no lane has written data, unused lanes are zeroed.
@@ -343,6 +356,15 @@ impl OpenOptions {
     #[must_use]
     pub fn partial_stripe_writes(mut self) -> Self {
         self.partial_stripe_writes = true;
+        self
+    }
+
+    /// Requires completely free RAID5/6 rows, even for the first write to a
+    /// private reservation. This avoids updating parity protecting committed
+    /// data but may require more space than [the default](Self::partial_stripe_writes).
+    #[must_use]
+    pub fn full_stripe_writes(mut self) -> Self {
+        self.partial_stripe_writes = false;
         self
     }
 

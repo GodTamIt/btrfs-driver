@@ -51,8 +51,15 @@ struct Args {
     /// Discard newly freed data after each commit.
     #[arg(long, requires = "write")]
     discard: bool,
-    /// Allow partial RAID5/6 data rows. A crash can leave live parity stale.
+    /// Only write free RAID5/6 rows. By default, a crash can leave live parity stale.
     #[arg(long, requires = "write")]
+    full_stripe_writes: bool,
+    #[arg(
+        long,
+        hide = true,
+        requires = "write",
+        conflicts_with = "full_stripe_writes"
+    )]
     partial_stripe_writes: bool,
     /// Maximum MiB of staged file data per transaction (default 8).
     #[arg(long, requires = "write", value_parser=clap::value_parser!(u64).range(1..=(usize::MAX >> 20) as u64))]

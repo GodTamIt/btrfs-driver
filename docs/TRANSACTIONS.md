@@ -317,8 +317,8 @@ sliced reservations.
 
 A first write can reuse private reserved sectors, but metadata, staging and
 copy-on-write space for existing written bytes are still required. On RAID5/6,
-preallocation and zeroing work with either write policy. By default, a first
-write needs a fresh row. See [parity writes](#parity-writes).
+preallocation and zeroing work with either write policy. With whole-row
+writes, a first write needs a fresh row. See [parity writes](#parity-writes).
 
 ## Stage namespace changes
 
@@ -818,16 +818,16 @@ records must match exactly.
 ## Parity writes
 
 RAID5 and RAID6 writes require all members and at most 255 data stripes per
-row. By default, only rows that were entirely free before the transaction
-and clear of reserved superblock stripes qualify. The planner zeros unused
-sectors and computes P or P/Q before writing.
+row. The planner prefers entirely free rows clear of reserved superblock
+stripes, zeros unused sectors and computes P or P/Q before writing.
 
-`OpenOptions::partial_stripe_writes` or FUSE `--partial-stripe-writes` also
-allows first writes into private reservations and allocations in gaps of
-partially occupied data-only rows. The planner prefers free rows. It verifies
+By default, first writes can reuse private reservations and new allocations
+can fill gaps in partially occupied data-only rows. The planner verifies
 live data and the old P/Q equations at each affected sector position, merges
 changes, and updates parity without rewriting unchanged live sectors.
 Metadata, mixed groups, discard and ordinary evacuation still use whole rows.
+To require wholly free rows for file data too, use
+`OpenOptions::full_stripe_writes` or `--full-stripe-writes` on FUSE or WinFsp.
 
 > [!WARNING]
 > With partial writes enabled, a crash or I/O failure can leave stale parity

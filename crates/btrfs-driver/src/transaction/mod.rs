@@ -155,8 +155,9 @@ pub(crate) struct HandleHistory {
 /// subvolumes are validated but not selected for edits. The writer requires
 /// a valid free space tree or a disabled space cache. New data, metadata and
 /// mixed chunks preserve the existing profile and stripe order.
-/// Parity writes require complete free rows unless you opt into
-/// [`OpenOptions::partial_stripe_writes`].
+/// RAID5/6 data writes can update live parity by default. See the
+/// [crash risk](OpenOptions::partial_stripe_writes) and
+/// [`OpenOptions::full_stripe_writes`].
 /// Staged contents default to an 8 MiB [budget](OpenOptions::staging_bytes). Space and tree capacity
 /// are checked again at commit. No device writes occur during staging.
 ///

@@ -20,7 +20,7 @@ platform's userspace filesystem interface, and edits unmounted images offline.
 | Area | Status |
 | --- | --- |
 | Reads: all profiles, checksums and compression codecs | ✅ |
-| Writes: files, directories, links, attributes, ACLs | ✅ on every profile. [Partial RAID5/6 data writes](docs/TRANSACTIONS.md#parity-writes) are opt-in. |
+| Writes: files, directories, links, attributes, ACLs | ✅ on every profile. [Partial RAID5/6 data writes](docs/TRANSACTIONS.md#parity-writes) are on by default. A crash can leave stale parity. |
 | Linux mounts (FUSE) | ✅ read and write |
 | Windows mounts (WinFsp) | ✅ read and write · 🟡 [reparse creation, DOS attributes, POSIX deletion and supersede](crates/btrfs-winfsp/README.md) |
 | macOS mounts (FSKit) | 🧪 [BSD flags, special files, labels and properties](crates/btrfs-fskit/README.md); signed native mounts not yet verified |

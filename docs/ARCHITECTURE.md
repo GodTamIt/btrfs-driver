@@ -562,7 +562,7 @@ and device indexes.
 - `Allocation` reserves only previously free ranges.
 - Aborting a reservation writes nothing.
 - Retired blocks become reusable in a later generation.
-- Outside parity groups, or with partial data writes enabled, a private
+- Outside parity groups, or with the default partial data writes, a private
   reservation can take its first write at the
   same file offset. The planner splits runs at reservation boundaries and never
   lends those sectors to another file. Old readers still see zeros.
@@ -584,14 +584,14 @@ records.
 ### Parity rows and balance
 
 `StripeWrites` groups non-overlapping RAID5/6 slices by logical row, and each
-row normally must fit the original free intervals.
+new row must fit the original free intervals unless it uses verified gaps.
 
 - Unused sectors get zeros.
 - P gets the XOR of the data lanes.
 - Q uses recovery's GF(256) coefficients.
 
 Physical rotation follows logical encoding. With [partial data writes](TRANSACTIONS.md#parity-writes)
-enabled, the planner also records sector ranges in occupied rows. After the
+enabled (the default), the planner also records sector ranges in occupied rows. After the
 placement worker returns, the driver verifies the old sectors and parity,
 then recomputes affected P/Q positions before submission. Failure during a
 live parity update is indeterminate even before superblock publication.
