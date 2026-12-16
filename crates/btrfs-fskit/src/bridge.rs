@@ -1210,6 +1210,7 @@ mod tests {
     fn symlink_metadata_preserves_signed_times_and_optional_birth_time() {
         let stamp = |seconds, nanos| btrfs_driver::Timestamp { seconds, nanos };
         let mut source = btrfs_driver::Metadata {
+            generation: 1,
             flags: btrfs_driver::FileFlags::empty(),
             kind: Kind::Symlink,
             size: 6,

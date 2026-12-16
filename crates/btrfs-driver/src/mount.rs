@@ -473,6 +473,47 @@ impl Mount {
         check_search(id: InodeId) -> ();
     }
 
+    /// Looks up a name, checks its metadata and takes a lookup reference for
+    /// clients with explicit cache eviction. Pair with [`Self::forget_lookups`].
+    /// Writable mounts keep a complete registry and do not require these counts.
+    ///
+    /// # Errors
+    /// See [`Self::lookup`] and [`Self::metadata`]. No count is added on error.
+    pub async fn lookup_counted(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+    ) -> Result<(InodeId, Metadata)> {
+        if self.is_writable() {
+            let id = self.lookup(parent, name).await?;
+            return Ok((id, self.metadata(id).await?));
+        }
+        let view = self.published().await?;
+        let id = view.lookup(parent, name).await?;
+        let meta = view.metadata(id).await?;
+        view.namespace.retain_lookup(id)?;
+        Ok((id, meta))
+    }
+
+    /// Releases read-only lookup references, shared by all hard links. A count
+    /// of zero discards an unreferenced directory listing entry. The last release
+    /// invalidates uncounted handles too: use this only when the client tracks
+    /// all active references through [`Self::lookup_counted`]. Directories are
+    /// retained for `..` traversal. Writable mounts ignore these notifications.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] if the handle registry is unavailable.
+    pub async fn forget_lookups(
+        &self,
+        entries: impl IntoIterator<Item = (InodeId, u64)>,
+    ) -> Result<()> {
+        if self.is_writable() {
+            return Ok(());
+        }
+        let view = self.current.write().await;
+        view.namespace.forget(entries)
+    }
+
     /// Captures `..`, names and file types from one generation for a directory
     /// stream. An entry can become stale before the stream reaches it.
     ///

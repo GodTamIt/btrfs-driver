@@ -305,6 +305,7 @@ mod tests {
     use crate::{Kind, Timestamp};
 
     const DIR: Metadata = Metadata {
+        generation: 1,
         flags: crate::FileFlags::empty(),
         mode: 0o40754,
         uid: 42,

@@ -66,6 +66,44 @@ impl btrfs_driver::WriteDevice for Device {
 }
 
 #[tokio::test]
+async fn listing_reclamation_respects_counted_aliases_and_reloads_the_same_identity() {
+    let dir = tempdir().unwrap();
+    let seed = dir.path().join("seed");
+    fs::create_dir_all(seed.join("sub")).unwrap();
+    fs::write(seed.join("file"), b"cached").unwrap();
+    fs::hard_link(seed.join("file"), seed.join("sub/alias")).unwrap();
+    fs::write(seed.join("unreferenced"), b"ignored").unwrap();
+    let mount =
+        btrfs_driver::Mount::from(Volume::open_image(image(dir.path(), &seed)).await.unwrap());
+    let root = mount.root();
+    let (directory, _) = mount.lookup_counted(root, b"sub").await.unwrap();
+    let (id, meta) = mount.lookup_counted(root, b"file").await.unwrap();
+    assert_eq!(
+        mount.lookup_counted(directory, b"alias").await.unwrap().0,
+        id
+    );
+    let (_, listing) = mount.directory_snapshot(root).await.unwrap();
+    let unused = mount.lookup(root, b"unreferenced").await.unwrap();
+    mount
+        .forget_lookups(listing.iter().map(|(entry, _)| (entry.id, 0)))
+        .await
+        .unwrap();
+    assert_eq!(mount.metadata(unused).await, Err(Error::NotFound));
+    mount
+        .forget_lookups([(id, 1), (directory, 1)])
+        .await
+        .unwrap();
+    assert_eq!(&mount.read_bytes(id, 0, 6).await.unwrap()[..], b"cached");
+    assert_eq!(mount.lookup(directory, b"..").await.unwrap(), root);
+    mount.forget_lookups([(id, 1)]).await.unwrap();
+    assert_eq!(mount.read_bytes(id, 0, 6).await, Err(Error::NotFound));
+    let (again, after) = mount.lookup_counted(directory, b"alias").await.unwrap();
+    assert_eq!(again, id);
+    assert_eq!(meta.generation, after.generation);
+    assert_eq!(&mount.read_bytes(again, 0, 6).await.unwrap()[..], b"cached");
+}
+
+#[tokio::test]
 async fn data_only_publications_handoff_the_verified_layout_without_device_reads() {
     use btrfs_driver::{Mount, WritePosition};
     let dir = tempdir().unwrap();

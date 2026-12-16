@@ -409,7 +409,7 @@ impl OpenOptions {
 pub struct Volume {
     uuid: [u8; 16],
     pending_log: bool,
-    windows: Option<Cache<InodeId, Arc<Extents>>>,
+    windows: Option<Cache<(u64, u64), Arc<Extents>>>,
     frames: Option<Arc<Frames>>,
     /// The quota tree must agree with the superblock's accounting mode.
     pub(crate) simple_quota: bool,
@@ -852,8 +852,9 @@ impl Volume {
         offset: u64,
         len: usize,
     ) -> Result<(Arc<Extents>, usize)> {
-        if let Some(windows) = &self.windows
-            && let Some(extents) = windows.get(&id).await
+        let key = self.namespace.object(id)?.file_key();
+        if let (Some(windows), Some(key)) = (&self.windows, key)
+            && let Some(extents) = windows.get(&key).await
             && extents.covers(offset, len)
         {
             self.check_read(id).await?;
@@ -863,9 +864,9 @@ impl Volume {
         let extents = Arc::new(extents);
         if count != 0
             && count <= 1 << 20
-            && let Some(windows) = &self.windows
+            && let (Some(windows), Some(key)) = (&self.windows, key)
         {
-            windows.insert(id, extents.clone()).await;
+            windows.insert(key, extents.clone()).await;
         }
         Ok((extents, count as usize))
     }

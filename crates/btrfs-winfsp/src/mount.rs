@@ -1135,6 +1135,7 @@ mod tests {
     use super::*;
 
     const FILE: Metadata = Metadata {
+        generation: 1,
         flags: btrfs_driver::FileFlags::empty(),
         kind: Kind::File,
         size: 4097,

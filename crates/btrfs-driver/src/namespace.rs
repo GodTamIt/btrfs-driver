@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, RwLock, atomic::AtomicBool},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use btrfs_diskformat::{
@@ -136,6 +139,9 @@ bitflags::bitflags! {
 /// Attributes read from an inode rather than its directory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Metadata {
+    /// On-disk creation transaction of this inode, not the most recent
+    /// modification. A synthetic snapshot stub reports zero.
+    pub generation: u64,
     /// The file type.
     pub kind: Kind,
     /// Length in bytes. Directory size is not an entry count.
@@ -184,6 +190,7 @@ impl Metadata {
         };
         let origin = Timestamp::try_from(item.otime)?;
         Ok(Self {
+            generation: item.generation.get(),
             kind,
             mode,
             size: item.size.get(),
@@ -379,9 +386,17 @@ pub(crate) struct Object {
     pub(crate) orphan: bool,
     /// Whether the complete, immutable extent list agrees with the inode.
     pub(crate) verified_extents: AtomicBool,
+    /// References granted to a counted read-only mount client, across all names.
+    lookups: AtomicU64,
 }
 
 impl Object {
+    /// Cache addresses use the full identity. Forgetting a handle cannot
+    /// make its old extent window available to a colliding object.
+    pub(crate) fn file_key(&self) -> Option<(u64, u64)> {
+        (self.kind == Kind::File).then_some((self.root.id, self.number))
+    }
+
     /// Returns the tree containing this inode's attributes and extents.
     pub(crate) fn tree(&self) -> Tree {
         self.root.tree.clone()
@@ -415,6 +430,7 @@ impl Object {
     async fn read_inode(&self, store: &Store, data: bool) -> Result<Metadata> {
         if self.stub {
             return Ok(Metadata {
+                generation: 0,
                 kind: Kind::Directory,
                 mode: 0o40555,
                 flags: FileFlags::empty(),
@@ -613,6 +629,7 @@ impl Namespace {
             stub: false,
             orphan: false,
             verified_extents: AtomicBool::new(false),
+            lookups: AtomicU64::new(0),
         };
         object.metadata(store).await?;
         let handles = HashMap::from([(Self::ROOT, Arc::new(object))]);
@@ -673,9 +690,45 @@ impl Namespace {
                     orphan: false,
                     stub: false,
                     verified_extents: AtomicBool::new(false),
+                    lookups: AtomicU64::new(0),
                 })
             })
             .clone())
+    }
+
+    /// The mount holds a generation read lease through lookup and registration.
+    pub(crate) fn retain_lookup(&self, id: InodeId) -> Result<()> {
+        let object = self.object(id)?;
+        if object.kind != Kind::Directory {
+            object
+                .lookups
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| Error::Io)?;
+        }
+        Ok(())
+    }
+
+    /// Called with all readers drained. Keep directories for parent resolution
+    /// and drop an alias only when every counted reference has gone away.
+    pub(crate) fn forget(&self, entries: impl IntoIterator<Item = (InodeId, u64)>) -> Result<()> {
+        let mut handles = self.handles.write().map_err(|_| Error::Io)?;
+        for (id, count) in entries {
+            let Some(object) = handles.get(&id) else {
+                continue;
+            };
+            if object.kind == Kind::Directory {
+                continue;
+            }
+            let Some(remaining) = object.lookups.load(Ordering::Relaxed).checked_sub(count) else {
+                continue;
+            };
+            if remaining == 0 {
+                handles.remove(&id);
+            } else {
+                object.lookups.store(remaining, Ordering::Relaxed);
+            }
+        }
+        Ok(())
     }
 
     /// Registers the verified ordinary links in a reachable tree. Host handles
@@ -707,6 +760,7 @@ impl Namespace {
                     stub: false,
                     orphan: false,
                     verified_extents: AtomicBool::new(false),
+                    lookups: AtomicU64::new(0),
                 })
             });
             if previous.root.id != root.id || previous.number != number {
@@ -738,6 +792,7 @@ impl Namespace {
                 stub: false,
                 orphan: true,
                 verified_extents: AtomicBool::new(false),
+                lookups: AtomicU64::new(0),
             }),
         );
         Ok(())
@@ -842,6 +897,7 @@ impl Namespace {
             stub,
             orphan: false,
             verified_extents: AtomicBool::new(false),
+            lookups: AtomicU64::new(0),
         };
         object.metadata(store).await?;
         let mut handles = self.handles.write().map_err(|_| Error::Io)?;

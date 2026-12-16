@@ -156,7 +156,13 @@ at a time. Handle reads share a lock; no guard spans a device operation.
 
 `Volume::metadata` takes an `InodeId` from the same volume. All hard links to
 a file refer to the same inode. The inode number alone does not identify a
-file across volumes.
+file across volumes. FUSE returns the on-disk inode creation generation in
+entry replies. Read-only FUSE counts lookups across aliases and discards
+non-directory handles on the last `FORGET`. Closing a directory snapshot
+also releases unreferenced listing entries. Directory identities stay live
+for parent traversal. File extent windows use the full tree ID and inode
+number rather than a reusable host handle. The complete writable catalog
+remains pinned independently of the kernel's lookup counts.
 
 ## Snapshots
 

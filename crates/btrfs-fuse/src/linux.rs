@@ -258,9 +258,9 @@ impl Image {
         self.wait(req, operation)
     }
 
-    fn entry(&self, reply: ReplyEntry, result: Result<StatxAttr, Errno>) {
+    fn entry(&self, reply: ReplyEntry, result: Result<(StatxAttr, Generation), Errno>) {
         match result {
-            Ok(attr) => reply.entry(&self.ttl(), &attr.attr, Generation(0)),
+            Ok((attr, generation)) => reply.entry(&self.ttl(), &attr.attr, generation),
             Err(error) => reply.error(error),
         }
     }
@@ -355,6 +355,11 @@ impl Image {
         reply_empty(reply, result);
     }
 
+    async fn entry_info(&self, id: InodeId) -> Result<(StatxAttr, Generation), Errno> {
+        let meta = self.volume.metadata(id).await.map_err(errno)?;
+        Ok((file_attr(self.node(id), meta)?, Generation(meta.generation)))
+    }
+
     async fn attributes(&self, id: InodeId) -> Result<StatxAttr, Errno> {
         let metadata = self.volume.metadata(id).await.map_err(errno)?;
         file_attr(self.node(id), metadata)
@@ -442,14 +447,29 @@ impl Filesystem for Image {
 
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let result = self.wait(req, async {
-            let id = self
+            let (id, meta) = self
                 .volume
-                .lookup(self.inode(parent), name.as_bytes())
+                .lookup_counted(self.inode(parent), name.as_bytes())
                 .await
                 .map_err(errno)?;
-            self.attributes(id).await
+            match file_attr(self.node(id), meta) {
+                Ok(attr) => Ok((attr, Generation(meta.generation))),
+                Err(error) => {
+                    self.volume.forget_lookups([(id, 1)]).await.map_err(errno)?;
+                    Err(error)
+                }
+            }
         });
         self.entry(reply, result);
+    }
+
+    fn forget(&self, req: &Request, ino: INodeNo, nlookup: u64) {
+        if !self.volume.is_writable() {
+            let _ = self.wait(
+                req,
+                self.volume.forget_lookups([(self.inode(ino), nlookup)]),
+            );
+        }
     }
 
     fn getattr(&self, req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -611,11 +631,20 @@ impl Filesystem for Image {
             .handles
             .lock()
             .map_err(|_| Errno::EIO)
-            .and_then(|mut dirs| dirs.release(fh, self.inode(ino)));
-        let result = result.and_then(|()| {
+            .and_then(|mut dirs| {
+                let id = self.inode(ino);
+                let snapshot = dirs.get(fh, id)?;
+                dirs.release(fh, id)?;
+                Ok(snapshot)
+            });
+        let result = result.and_then(|snapshot| {
             if self.volume.is_writable() {
                 self.wait(req, self.volume.release_directory(self.inode(ino)))
                     .map_err(write_errno)?;
+            } else if let Some(listing) = snapshot.get() {
+                let unpinned = listing.entries.iter().map(|(entry, _)| (entry.id, 0));
+                self.wait(req, self.volume.forget_lookups(unpinned))
+                    .map_err(errno)?;
             }
             Ok(())
         });
@@ -651,17 +680,17 @@ impl Filesystem for Image {
                 )
                 .await
                 .map_err(write_errno)?;
-            let attr = self.attributes(id).await;
+            let attr = self.entry_info(id).await;
             if attr.is_err() {
                 self.volume.release_file(id).await.map_err(write_errno)?;
             }
             attr
         });
         match result {
-            Ok(attr) => reply.created(
+            Ok((attr, generation)) => reply.created(
                 &self.ttl(),
                 &attr.attr,
-                Generation(0),
+                generation,
                 FileHandle(0),
                 self.writes.open_flags(),
             ),
@@ -682,7 +711,7 @@ impl Filesystem for Image {
     ) {
         let result = self.namespace(req, async {
             let id = self.new_file(parent, name, mode, umask, owner).await?;
-            self.attributes(id).await
+            self.entry_info(id).await
         });
         self.entry(reply, result);
     }
@@ -710,7 +739,7 @@ impl Filesystem for Image {
                 )
                 .await
                 .map_err(write_errno)?;
-            self.attributes(id).await
+            self.entry_info(id).await
         });
         self.entry(reply, result);
     }
@@ -736,7 +765,7 @@ impl Filesystem for Image {
                 )
                 .await
                 .map_err(write_errno)?;
-            self.attributes(id).await
+            self.entry_info(id).await
         });
         self.entry(reply, result);
     }
@@ -748,7 +777,7 @@ impl Filesystem for Image {
                 .hard_link(id, self.inode(parent), name.as_bytes())
                 .await
                 .map_err(write_errno)?;
-            self.attributes(id).await
+            self.entry_info(id).await
         });
         self.entry(reply, result);
     }
@@ -1461,6 +1490,7 @@ mod tests {
     #[test]
     fn stat_keeps_mode_bits_and_pre_epoch_time() {
         let file = Metadata {
+            generation: 1,
             kind: Kind::File,
             flags: btrfs_driver::FileFlags::empty(),
             size: 8192,
