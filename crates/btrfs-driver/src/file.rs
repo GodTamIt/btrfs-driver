@@ -252,8 +252,12 @@ impl Reader<'_> {
         while !remaining.is_empty() {
             let (sums, index) = self.sums(start).await?;
             let sums = &sums[index..];
-            let count = (sums.len() / width).min(remaining.len() / sector);
-            let (run, tail) = remaining.split_at_mut(count * sector);
+            let available = (sums.len() / width).min(remaining.len() / sector) * sector;
+            let size = self.store.storage.read_span(start, available)?;
+            if size == 0 || !size.is_multiple_of(sector) {
+                return Err(Error::Corrupt);
+            }
+            let (run, tail) = remaining.split_at_mut(size);
             let result = self
                 .store
                 .storage
@@ -261,7 +265,7 @@ impl Reader<'_> {
                     self.verified(buf, sums).then_some(())
                 })
                 .await;
-            if count > 1 && result.is_err() {
+            if size > sector && result.is_err() {
                 // A run can cross a chunk boundary, or different DUP copies
                 // can contain the only intact versions of different sectors.
                 for (buf, sum) in run.chunks_exact_mut(sector).zip(sums.chunks_exact(width)) {

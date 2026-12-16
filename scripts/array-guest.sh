@@ -28,7 +28,11 @@ start_fuse() {
     first=$1
     shift
     btrfs-fuse --write "$first" /mnt "$@" &
-    server=$!
+    await_mount "$!"
+}
+
+await_mount() {
+    server=$1
     until grep -q ' /mnt fuse' /proc/mounts; do kill -0 "$server"; sleep 0.1; done
 }
 
@@ -310,6 +314,24 @@ case $profile in
             awk '$1 == "generation" { print $2 }' /super >> /generations
         done
         [ "$(sort -u /generations | wc -l)" = 1 ]
+        if [ "$raid" != raid0 ]; then
+            # For RAID10, take opposite copies from the two mirrored pairs.
+            case $raid in
+                raid1|raid1c3|raid1c4) btrfs-fuse --degraded /dev/vda /mnt & ;;
+                raid10) btrfs-fuse --degraded /dev/vda /mnt --member /dev/vdd & ;;
+                raid5|raid6) btrfs-fuse --degraded /dev/vda /mnt --member /dev/vdb & ;;
+            esac
+            await_mount "$!"
+            cmp /expected /mnt/edited
+            if [ -f /mnt/grown ]; then
+                dd if=/mnt/grown of=/tail bs=1048576 skip="$units"
+                cmp /expected /tail
+            fi
+            if touch /mnt/forbidden; then exit 1; fi
+            umount /mnt
+            wait "$server"
+            printf 'DEGRADED %s\n' "$raid"
+        fi
         btrfs device scan "$@"
         btrfs check --readonly --check-data-csum /dev/vda
         mount -t btrfs -o ro,noatime /dev/vda /mnt

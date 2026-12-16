@@ -592,9 +592,9 @@ impl Storage {
         Ok(())
     }
 
-    /// Returns the maximal prefix contained in a single data stripe and
-    /// all its direct physical copies. Parity is checked independently.
-    pub(crate) fn data_window(&self, addr: Logical, len: u64) -> Result<(u64, Vec<Physical>)> {
+    /// Resolve a logical request to its mapping, offset and largest prefix
+    /// with one placement. A different stripe can need a different survivor.
+    fn data_span(&self, addr: Logical, len: u64) -> Result<(&Mapping, u64, u64)> {
         let (&start, mapping) = self
             .chunks
             .ranges
@@ -611,6 +611,25 @@ impl Storage {
         if layout.data != 1 || layout.parity != 0 {
             size = size.min(layout.unit - within);
         }
+        Ok((mapping, at, size))
+    }
+
+    /// Keep healthy arrays' parallel transfers, but never ask a degraded
+    /// array to recover two different stripe units with a single equation.
+    pub(crate) fn read_span(&self, addr: Logical, len: usize) -> Result<usize> {
+        if self.members.missing().len() == 0 {
+            return Ok(len);
+        }
+        let (_, _, size) = self.data_span(addr, len as u64)?;
+        Ok(size as usize)
+    }
+
+    /// Returns the maximal prefix contained in a single data stripe and
+    /// all its direct physical copies. Parity is checked independently.
+    pub(crate) fn data_window(&self, addr: Logical, len: u64) -> Result<(u64, Vec<Physical>)> {
+        let (mapping, at, size) = self.data_span(addr, len)?;
+        let layout = &mapping.layout;
+        let within = at % layout.unit;
         let copies = (0..layout.copies)
             .map(|copy| {
                 let (row, column) = layout.position(at / layout.unit, copy);

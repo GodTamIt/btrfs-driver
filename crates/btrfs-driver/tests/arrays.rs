@@ -406,9 +406,17 @@ fn degraded_assembly_checks_every_stripe_group_before_exposing_the_root() {
                     .missing_devices()
                     .fold(0u32, |bits, id| bits | (1 << (id - 1)));
                 assert_eq!(missing, mask);
+                let before = volume.recovered_reads();
                 assert!(
                     contents(&volume, volume.root(), b"payload.bin").await == expected,
                     "{profile} missing {mask:b}"
+                );
+                // The 1 MiB payload spans sixteen 64 KiB units. Allow for
+                // metadata retries, but not a fallback to one repair per sector.
+                let recovered = volume.recovered_reads() - before;
+                assert!(
+                    recovered < 32,
+                    "{profile} missing {mask:b}: {recovered} recoveries"
                 );
             }
         }

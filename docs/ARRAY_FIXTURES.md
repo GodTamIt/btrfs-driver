@@ -150,6 +150,12 @@ BTRFS_ARRAYS="$scratch/all" cargo test --locked -p btrfs-driver --test arrays --
 Run `just test-array-write NEW_DIRECTORY` with FUSE and `fusermount3` available.
 The release server uses separate virtual disks. Each test fills the initial
 data group, adds a chunk and checks the new bytes, checksums and Linux scrub.
+Before Linux reopens the set, the guest mounts each redundant profile through
+FUSE with `--degraded` and checks that the files are readable and writes fail.
+It uses one surviving mirror for RAID1, RAID1C3 and RAID1C4, opposite copies
+from the two RAID10 pairs, two of three RAID5 members and two of four RAID6
+members. Look for `DEGRADED PROFILE` followed by `VERIFIED fuse-PROFILE`.
+
 Striped and mirrored profiles use preallocation. RAID5 and RAID6 require full
 writes because parity reservations are unsupported. CI skips those two bulk
 fills; an ignored Rust test checks parity growth on disposable host images.
