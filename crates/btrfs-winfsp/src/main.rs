@@ -17,6 +17,15 @@ enum ReadCache {
     Full,
 }
 
+/// Publication policy before applying per-file and per-handle restrictions.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteMode {
+    Sync,
+    Buffered,
+    Writeback,
+}
+
 #[cfg(target_os = "windows")]
 #[derive(clap::Parser)]
 #[command(about)]
@@ -33,13 +42,13 @@ struct Args {
     /// Read a redundant array with missing members. Absent devices may contain newer data.
     #[arg(long, conflicts_with = "write")]
     degraded: bool,
-    /// Modify the selected root on exclusive member images or one lockable volume.
+    /// Modify exclusive images or one lockable volume. Windows caches eligible writes by default.
     #[arg(long, conflicts_with_all = ["act_as", "identity_map"])]
     write: bool,
     #[command(flatten)]
     creation: Creation,
-    /// Defer ordinary writes and size changes until publication or flush (default with --write).
-    #[arg(long, requires = "write")]
+    /// Buffer ordinary writes in the driver only. Bypass the Windows file cache.
+    #[arg(long, requires = "write", conflicts_with = "writeback")]
     buffered: bool,
     /// Publish each write and size change before replying.
     #[arg(long, requires = "write", conflicts_with_all = ["buffered", "writeback"])]
@@ -47,13 +56,13 @@ struct Args {
     /// Maximum MiB of staged file data per transaction (1–64, default 8).
     #[arg(long, requires = "write", value_parser=clap::value_parser!(u8).range(1..=64))]
     staging_mib: Option<u8>,
-    /// Allow Windows to cache writes in addition to driver buffering. Check flush errors.
+    /// Explicitly enable Windows writeback and driver buffering. Check flush errors.
     #[arg(long, requires = "write")]
     writeback: bool,
     /// Cache policy for unrestricted read-only mounts (default: full).
     #[arg(long, value_enum, conflicts_with_all = ["write", "act_as", "identity_map"])]
     read_cache: Option<ReadCache>,
-    /// Match unique Windows ordinal names. Excludes mapped access, link roots and writeback.
+    /// Match unique Windows ordinal names. Writable mounts default to driver buffering only.
     #[arg(long, conflicts_with_all = ["writeback", "act_as", "identity_map", "symlink_root"])]
     ignore_case: bool,
     /// Supply another member of the same filesystem. Repeat for each member.
@@ -104,6 +113,18 @@ impl Creation {
 
 #[cfg(target_os = "windows")]
 impl Args {
+    fn write_mode(&self) -> Option<WriteMode> {
+        if !self.write {
+            None
+        } else if self.sync {
+            Some(WriteMode::Sync)
+        } else if self.buffered || self.ignore_case {
+            Some(WriteMode::Buffered)
+        } else {
+            Some(WriteMode::Writeback)
+        }
+    }
+
     fn cache(&self) -> ReadCache {
         if self.write || self.act_as.is_some() || self.identity_map.is_some() {
             ReadCache::Off
@@ -135,10 +156,10 @@ fn main() -> ExitCode {
 mod tests {
     use clap::{Parser, error::ErrorKind};
 
-    use super::{Args, ReadCache};
+    use super::{Args, ReadCache, WriteMode};
 
     #[test]
-    fn only_unrestricted_read_only_mounts_allow_caching() {
+    fn only_unrestricted_read_only_mounts_allow_read_cache_options() {
         let base = ["btrfs-winfsp", "scratch.img", "X:"];
         assert_eq!(Args::try_parse_from(base).unwrap().cache(), ReadCache::Full);
         for (mode, expected) in [
@@ -165,14 +186,30 @@ mod tests {
     }
 
     #[test]
-    fn writeback_requires_an_unrestricted_writer_and_never_enables_lookup_caches() {
-        let base = ["btrfs-winfsp", "scratch.img", "X:", "--writeback"];
-        assert!(Args::try_parse_from(base).is_err());
+    fn write_modes_are_exclusive_and_never_enable_lookup_caches() {
+        let base = ["btrfs-winfsp", "scratch.img", "X:"];
+        assert_eq!(Args::try_parse_from(base).unwrap().write_mode(), None);
         let write = base.into_iter().chain(["--write"]);
-        let args = Args::try_parse_from(write.clone()).unwrap();
-        assert!(args.writeback && !args.sync);
-        assert!(Args::try_parse_from(base.into_iter().chain(["--write", "--sync"])).is_err());
-        assert_eq!(args.cache(), ReadCache::Off);
+        for (flags, mode) in [
+            (&[][..], WriteMode::Writeback),
+            (&["--writeback"], WriteMode::Writeback),
+            (&["--buffered"], WriteMode::Buffered),
+            (&["--sync"], WriteMode::Sync),
+            (&["--ignore-case"], WriteMode::Buffered),
+            (&["--ignore-case", "--sync"], WriteMode::Sync),
+        ] {
+            let args = Args::try_parse_from(write.clone().chain(flags.iter().copied())).unwrap();
+            assert_eq!(args.write_mode(), Some(mode));
+            assert_eq!(args.cache(), ReadCache::Off);
+        }
+        for option in ["--writeback", "--buffered", "--sync"] {
+            assert!(Args::try_parse_from(base.into_iter().chain([option])).is_err());
+        }
+        assert!(Args::try_parse_from(write.clone().chain(["--sync", "--buffered"])).is_err());
+        let write = write.chain(["--writeback"]);
+        for option in ["--sync", "--buffered", "--ignore-case"] {
+            assert!(Args::try_parse_from(write.clone().chain([option])).is_err());
+        }
         for conflict in [
             ["--read-cache", "full"],
             ["--act-as", "uid=0,gid=0"],

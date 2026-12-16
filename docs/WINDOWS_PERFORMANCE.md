@@ -36,13 +36,13 @@ these arms:
 | `full` | On | `u32::MAX` | Allowed |
 | `writable` | Off | Zero | Disabled; `--sync` publishes each write |
 | `buffered` | Off | Zero | Disabled; the driver batches writes |
-| `writeback` | Off | Host cache policy | Windows Cache Manager and driver batching |
+| `writeback` | Off | Infinite file, zero directory | Windows Cache Manager and driver batching |
 
 Even trials reverse the three read-only arms. Compare `lookups` with `off`
 to measure the adapter changes, and `full` with `lookups` to measure the host
 cache policy. Pair rows by trial and operation. Report the number of verified
 pairs and median rates or paired ratios. Three writable arms follow the
-read-only trials. Compare `--write --sync`, `--write` and `--write --writeback`
+read-only trials. Compare `--write --sync`, `--write --buffered` and `--write`
 at the same application flush points.
 
 Use a multiple of six trials to balance both orders. Rotate the three

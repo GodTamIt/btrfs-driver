@@ -136,19 +136,9 @@ impl Trial {
     /// Bound startup, blocked client I/O and shutdown from outside the mount.
     fn mount(self, server: &Path, image: &Path, point: &Path) -> Result<()> {
         let mut command = Command::new(server);
+        command.args(self.server_args());
         if self.writable() {
-            command.arg("--write").env("BTRFS_TRACE_PUBLICATION", "1");
-            match self.mode {
-                "writeback" => {
-                    command.arg("--writeback");
-                }
-                "writable" => {
-                    command.arg("--sync");
-                }
-                _ => (),
-            }
-        } else {
-            command.args(["--read-cache", self.mode]);
+            command.env("BTRFS_TRACE_PUBLICATION", "1");
         }
         let mut child = command
             .arg(image)

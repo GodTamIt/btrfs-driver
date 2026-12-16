@@ -51,6 +51,16 @@ impl Trial {
         matches!(self.mode, "writable" | "buffered" | "writeback")
     }
 
+    /// Measure the default writable policy against the two explicit fallbacks.
+    pub(super) fn server_args(self) -> Vec<&'static str> {
+        match self.mode {
+            "writable" => vec!["--write", "--sync"],
+            "buffered" => vec!["--write", "--buffered"],
+            "writeback" => vec!["--write"],
+            mode => vec!["--read-cache", mode],
+        }
+    }
+
     /// Label a timing record without interpreting the server's fields.
     pub(super) fn timing(self, line: &str) -> Option<String> {
         let fields = line.strip_prefix("BTRFS_TIMING ")?;
@@ -83,6 +93,17 @@ mod tests {
                 format!("BTRFS_TIMING trial=2 mode=buffered arm_order=4 {fields}")
             );
         }
+    }
+
+    #[test]
+    fn writable_arms_select_distinct_policies() {
+        let mut arms = Trial::arms(1).filter(|arm| arm.writable());
+        assert_eq!(arms.next().unwrap().server_args(), ["--write", "--sync"]);
+        assert_eq!(
+            arms.next().unwrap().server_args(),
+            ["--write", "--buffered"]
+        );
+        assert_eq!(arms.next().unwrap().server_args(), ["--write"]);
     }
 
     #[test]

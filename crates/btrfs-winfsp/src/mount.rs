@@ -45,11 +45,33 @@ use cache::Lookups;
 use link::Link;
 use namespace::{State, create_kind};
 use security::{Descriptor, Mappings};
-use write::{Access, basic_attributes, write_status};
+use write::{Access, Paging, basic_attributes, write_status};
 
-use super::ReadCache;
+use super::{ReadCache, WriteMode};
 
 const SECTOR_SIZE: u16 = 4096;
+
+/// Keep file caching enabled without making volume, directory, security and
+/// EA queries inherit the infinite FileInfoTimeout. The wrapper's setters
+/// assign the timeout values but omit the required validity bits.
+fn writable_timeouts(params: &mut VolumeParams) {
+    use winfsp_sys::FSP_FSCTL_VOLUME_PARAMS;
+    params
+        .volume_info_timeout(0)
+        .dir_info_timeout(0)
+        .security_timeout(0)
+        .extended_attribute_timeout(0);
+    // SAFETY: winfsp 0.13.2 declares VolumeParams as a transparent wrapper
+    // around this winfsp-sys type. Only the version and documented enable
+    // bits change, before the volume is handed to the dispatcher.
+    #[allow(unsafe_code)]
+    let raw = unsafe { &mut *std::ptr::from_mut(params).cast::<FSP_FSCTL_VOLUME_PARAMS>() };
+    raw.Version = size_of::<FSP_FSCTL_VOLUME_PARAMS>() as u16;
+    raw.set_VolumeInfoTimeoutValid(1);
+    raw.set_DirInfoTimeoutValid(1);
+    raw.set_SecurityTimeoutValid(1);
+    raw.set_EaTimeoutValid(1);
+}
 
 /// Keep diagnostics out of the measured device and handoff intervals.
 fn report(stats: &btrfs_driver::PublicationStats) {
@@ -81,9 +103,11 @@ fn report(stats: &btrfs_driver::PublicationStats) {
 pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let cache = args.cache();
     let host_cache = cache == ReadCache::Full;
+    let mode = args.write_mode();
+    let writeback = (mode == Some(WriteMode::Writeback)).then(|| Arc::new(RwLock::new(())));
     // FileInfoTimeout also governs security, EA and directory information
     // unless the corresponding WinFsp override is explicitly marked valid.
-    let timeout = if host_cache || args.writeback {
+    let timeout = if host_cache || writeback.is_some() {
         u32::MAX
     } else {
         0
@@ -187,8 +211,10 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .case_preseve_extended_attributes(true)
         .unicode_on_disk(true);
 
+    if writeback.is_some() {
+        writable_timeouts(&mut params);
+    }
     let mutation = Arc::new(RwLock::new(State::default()));
-    let writeback = args.writeback.then(|| Arc::new(RwLock::new(())));
     let context = Btrfs {
         volume: Arc::clone(&volume),
         mutation: Arc::clone(&mutation),
@@ -198,7 +224,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         lookups: (cache != ReadCache::Off).then(Lookups::default),
         folded: args.ignore_case.then(case::Directories::default),
         host_cache,
-        buffered: args.write && !args.sync,
+        buffered: matches!(mode, Some(WriteMode::Buffered | WriteMode::Writeback)),
         writeback: writeback.clone(),
         creation: args.creation,
     };
@@ -597,22 +623,22 @@ impl FileSystemContext for Btrfs {
         node.info.ea_size = self.runtime.block_on(self.ea_size(node.id, sizes))?;
         let lease = self.file_lease(node.kind)?;
         let buffered = self.buffer_writes(options, &access, node.kind);
-        self.configure_cache(node.kind, options, &access, node.cacheable)?;
+        let cacheable = node.cacheable && state.as_ref().is_none_or(|s| s.fresh_binding(node.id));
+        self.configure_cache(node.kind, options, &access, cacheable)?;
+        let paging = access.paging(options);
         let token = match state.as_mut() {
             Some(state)
                 if options & windows::Wdk::Storage::FileSystem::FILE_DELETE_ON_CLOSE.0 != 0 =>
             {
                 Some(
                     self.runtime
-                        .block_on(self.open_temporary(state, node.id, name, options))?,
+                        .block_on(self.open_temporary(state, node.id, name, options, paging))?,
                 )
             }
-            // A mapped write can use a different file object, even if its
-            // writer requested write-through or noncached ordinary transfers.
             Some(state) if lease.is_some() => {
-                Some(state.open_cached(node.id, name, options, access == Access::Write)?)
+                Some(state.open_cached(node.id, name, options, paging)?)
             }
-            Some(state) => Some(state.open(node.id, name, false)?),
+            Some(state) => Some(state.open(node.id, name, paging)?),
             None => None,
         };
         *info.as_mut() = node.info.clone();
@@ -641,10 +667,11 @@ impl FileSystemContext for Btrfs {
 
     fn flush(&self, handle: Option<&Handle>, info: &mut FileInfo) -> Result<()> {
         self.runtime.block_on(async {
-            let state = self.mutation.read().await;
+            let mut state = self.mutation.write().await;
             self.volume.sync().await.map_err(write_status)?;
             state.check_cleanup()?;
             if let Some(handle) = handle {
+                state.explicit_times(handle, false);
                 *info = self.current_info(handle, &state).await?;
             }
             Ok(())
@@ -759,19 +786,22 @@ impl FileSystemContext for Btrfs {
     ) -> Result<()> {
         self.check_metadata_write(handle, FILE_WRITE_ATTRIBUTES.0)?;
         self.runtime.block_on(async {
-            let state = self.mutation.write().await;
+            let mut state = self.mutation.write().await;
             let current = self.current_info(handle, &state).await?;
             let attrs =
                 basic_attributes(&current, attributes, created, accessed, modified, changed)?;
             if attrs == btrfs_driver::SetAttributes::default() {
                 *info = current;
-                return Ok(());
+            } else {
+                self.volume
+                    .set_attributes(handle.node.id, attrs)
+                    .await
+                    .map_err(write_status)?;
+                *info = self.current_info(handle, &state).await?;
             }
-            self.volume
-                .set_attributes(handle.node.id, attrs)
-                .await
-                .map_err(write_status)?;
-            *info = self.current_info(handle, &state).await?;
+            if modified != 0 || changed != 0 {
+                state.explicit_times(handle, true);
+            }
             Ok(())
         })
     }
@@ -981,31 +1011,28 @@ impl AsyncFileSystemContext for Btrfs {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
         }
         let mut state = self.mutation.write().await;
-        if constrained_io && handle.lease.is_some() {
-            let writer = handle
-                .token
-                .as_ref()
-                .is_some_and(|token| state.paging_writer(handle.node.id, token));
-            let result = async {
+        let paging = constrained_io && handle.lease.is_some();
+        let result = async {
+            let count = if paging {
+                self.write_page(handle, buffer, offset, write_to_eof, &state)
+                    .await?
+            } else {
                 let position = handle
                     .access
-                    .paging_position(offset, write_to_eof, writer)?;
-                self.write_data(handle, buffer, Some(position), &state, info)
-                    .await
-            }
-            .await;
-            // Last-handle cleanup cannot return the cache flush status. A
-            // failed page must remain visible to later flushes and shutdown.
-            if result.is_err() {
-                state.cleanup_error();
-            }
-            return result;
+                    .position(offset, write_to_eof, constrained_io)?;
+                self.write_data(handle.node.id, buffer, position, handle.buffered)
+                    .await?
+            };
+            *info = self.current_info(handle, &state).await?;
+            Ok(count as u32)
         }
-        let position = handle
-            .access
-            .position(offset, write_to_eof, constrained_io)?;
-        self.write_data(handle, buffer, position, &state, info)
-            .await
+        .await;
+        // Last-handle cleanup cannot return the cache flush status. A
+        // failed page must remain visible to later flushes and shutdown.
+        if paging && result.is_err() {
+            state.cleanup_error();
+        }
+        result
     }
 
     async fn read_async(&self, handle: &Handle, buffer: &mut [u8], offset: u64) -> Result<u32> {
@@ -1023,20 +1050,60 @@ impl AsyncFileSystemContext for Btrfs {
 }
 
 impl Btrfs {
-    async fn write_data(
+    /// The section's file object need not be the one that dirtied the page.
+    async fn write_page(
         &self,
         handle: &Handle,
         buffer: &[u8],
-        position: Option<WritePosition>,
+        offset: u64,
+        eof: bool,
         state: &State,
-        info: &mut FileInfo,
-    ) -> Result<u32> {
+    ) -> Result<usize> {
+        let token = handle.token.as_ref().ok_or(STATUS_ACCESS_DENIED)?;
+        let id = handle.node.id;
+        let (paging, explicit_times) = state.paging(id, token);
+        let position = paging.position(offset, eof)?;
+        if !explicit_times {
+            return self
+                .write_data(id, buffer, Some(position), paging == Paging::Buffered)
+                .await;
+        }
+        // The timestamp-preserving page API can extend EOF. Clip under
+        // the same mutation lock as SetFileSize, even for a final page.
+        let size = self
+            .volume
+            .staged_metadata(id)
+            .await
+            .map_err(write_status)?
+            .size;
+        let len = size.saturating_sub(offset).min(buffer.len() as u64) as usize;
+        if len == 0 {
+            return Ok(0);
+        }
+        let count = self
+            .volume
+            .writeback_page_owned(id, offset, buffer[..len].to_vec())
+            .await
+            .map_err(write_status)?;
+        if paging == Paging::Immediate {
+            self.volume.sync().await.map_err(write_status)?;
+        }
+        Ok(count)
+    }
+
+    async fn write_data(
+        &self,
+        id: InodeId,
+        buffer: &[u8],
+        position: Option<WritePosition>,
+        buffered: bool,
+    ) -> Result<usize> {
         if !buffer.is_empty() {
             let start = match position {
                 Some(WritePosition::Offset(at)) => Some(at),
                 Some(WritePosition::Append) => Some(
                     self.volume
-                        .staged_metadata(handle.node.id)
+                        .staged_metadata(id)
                         .await
                         .map_err(write_status)?
                         .size,
@@ -1051,21 +1118,12 @@ impl Btrfs {
                 )?;
             }
         }
-        let count = match position {
-            Some(position) if handle.buffered => self
-                .volume
-                .write_buffered(handle.node.id, position, buffer)
-                .await
-                .map_err(write_status)?,
-            Some(position) => self
-                .volume
-                .write(handle.node.id, position, buffer)
-                .await
-                .map_err(write_status)?,
-            None => 0,
-        };
-        *info = self.current_info(handle, state).await?;
-        Ok(count as u32)
+        match position {
+            Some(position) if buffered => self.volume.write_buffered(id, position, buffer).await,
+            Some(position) => self.volume.write(id, position, buffer).await,
+            None => Ok(0),
+        }
+        .map_err(|error| write_status(error).into())
     }
 }
 

@@ -19,7 +19,9 @@ use windows::{
 };
 use winfsp::Result;
 
-use super::{Access, Btrfs, Descriptor, Handle, Node, status, visible, write_status};
+use super::{
+    Access, Btrfs, Descriptor, Handle, Node, status, visible, write::Paging, write_status,
+};
 
 /// Hard links share data and EA sizes, but only handles opened through the
 /// same name follow its rename and share its delete disposition.
@@ -37,14 +39,18 @@ struct Binding {
     pending: bool,
     on_close: bool,
     // A dirty section can outlive its writer, but never the last file object.
-    paging_writer: bool,
+    paging: Paging,
+    // SetFileTime can arrive before the pages from a preceding cached write.
+    explicit_times: bool,
+    // A surviving alias can still have WinFsp's old EOF after the other name is gone.
+    lost_alias: bool,
     // A provisional Open precedes WinFsp's section purge and Overwrite.
     overwriting: bool,
 }
 
 impl State {
     /// Registers a writable mount's handle while the name is still locked.
-    pub(super) fn open(&mut self, id: InodeId, path: String, writer: bool) -> Result<Arc<()>> {
+    pub(super) fn open(&mut self, id: InodeId, path: String, paging: Paging) -> Result<Arc<()>> {
         if self
             .names
             .get(&id)
@@ -60,10 +66,10 @@ impl State {
             if binding.pending {
                 return Err(STATUS_DELETE_PENDING.into());
             }
-            binding.paging_writer |= writer;
+            binding.paging = binding.paging.max(paging);
             return Ok(Arc::clone(&binding.token));
         }
-        Ok(self.register(id, path, false, writer, false))
+        Ok(self.register(id, path, false, paging, false))
     }
 
     /// WinFsp purges the cache between Open and Overwrite. Keep competing
@@ -74,19 +80,19 @@ impl State {
         id: InodeId,
         path: String,
         options: u32,
-        writer: bool,
+        paging: Paging,
     ) -> Result<Arc<()>> {
         let disposition = options >> 24;
         if disposition == FILE_SUPERSEDE.0 {
             return Err(STATUS_NOT_SUPPORTED.into());
         }
         if ![FILE_OVERWRITE.0, FILE_OVERWRITE_IF.0].contains(&disposition) {
-            return self.open(id, path, writer);
+            return self.open(id, path, paging);
         }
-        if !writer || self.names.contains_key(&id) {
+        if paging == Paging::Denied || self.names.contains_key(&id) {
             return Err(STATUS_SHARING_VIOLATION.into());
         }
-        Ok(self.register(id, path, false, true, true))
+        Ok(self.register(id, path, false, paging, true))
     }
 
     /// A late callback must never release a replacement's reservation.
@@ -101,12 +107,37 @@ impl State {
     }
 
     /// Only a full data writer on this live name can authorize dirty pages.
-    pub(super) fn paging_writer(&self, id: InodeId, token: &Arc<()>) -> bool {
-        self.names.get(&id).is_some_and(|names| {
-            names
-                .iter()
-                .any(|b| b.paging_writer && Arc::ptr_eq(&b.token, token))
-        })
+    pub(super) fn paging(&self, id: InodeId, token: &Arc<()>) -> (Paging, bool) {
+        self.names
+            .get(&id)
+            .and_then(|names| {
+                names
+                    .iter()
+                    .find(|b| !b.overwriting && Arc::ptr_eq(&b.token, token))
+            })
+            .map_or((Paging::Denied, false), |b| (b.paging, b.explicit_times))
+    }
+
+    /// Keep an explicit timestamp edit through the next file flush. A driver
+    /// sync alone does not drain dirty Windows pages from this section.
+    pub(super) fn explicit_times(&mut self, handle: &Handle, preserve: bool) {
+        if handle.lease.is_some()
+            && let Some(token) = &handle.token
+            && let Some(binding) = self
+                .names
+                .get_mut(&handle.node.id)
+                .and_then(|names| names.iter_mut().find(|b| Arc::ptr_eq(&b.token, token)))
+            && binding.paging != Paging::Denied
+        {
+            binding.explicit_times = preserve;
+        }
+    }
+
+    /// Never initialize a cache section from a surviving alias's stale size.
+    pub(super) fn fresh_binding(&self, id: InodeId) -> bool {
+        self.names
+            .get(&id)
+            .is_none_or(|names| !names.iter().any(|b| b.lost_alias))
     }
 
     fn register(
@@ -114,7 +145,7 @@ impl State {
         id: InodeId,
         path: String,
         on_close: bool,
-        paging_writer: bool,
+        paging: Paging,
         overwriting: bool,
     ) -> Arc<()> {
         let token = Arc::new(());
@@ -123,7 +154,9 @@ impl State {
             path,
             pending: on_close,
             on_close,
-            paging_writer,
+            paging,
+            explicit_times: false,
+            lost_alias: false,
             overwriting,
         });
         token
@@ -173,9 +206,26 @@ impl State {
         Ok(())
     }
 
+    /// WinFsp moves descendant file objects too. A mapped view can keep one
+    /// alive after cleanup even when there are no open handles in the tree.
+    fn move_descendants(&mut self, old: &str, new: &str) {
+        for binding in self.names.values_mut().flatten() {
+            if binding
+                .path
+                .strip_prefix(old)
+                .is_some_and(|tail| tail.starts_with('\\'))
+            {
+                binding.path.replace_range(..old.len(), new);
+            }
+        }
+    }
+
     fn removed(&mut self, id: InodeId, path: &str, last: bool) {
         if let Some(names) = self.names.get_mut(&id) {
             names.retain(|binding| binding.path != path);
+            for binding in &mut *names {
+                binding.lost_alias = true;
+            }
             if names.is_empty() {
                 self.names.remove(&id);
             }
@@ -385,6 +435,7 @@ impl Btrfs {
         id: InodeId,
         path: String,
         options: u32,
+        paging: Paging,
     ) -> Result<Arc<()>> {
         if ![FILE_OPEN.0, FILE_OPEN_IF.0].contains(&(options >> 24))
             || state.names.contains_key(&id)
@@ -397,7 +448,7 @@ impl Btrfs {
             .await
             .map_err(write_status)?;
         self.volume.check_write(id).await.map_err(write_status)?;
-        Ok(state.register(id, path, true, false, false))
+        Ok(state.register(id, path, true, paging, false))
     }
 
     /// Create and register an empty object under one namespace lock.
@@ -453,8 +504,7 @@ impl Btrfs {
         let depth = path.split('\\').count();
         let mut node = self.node(id, parent, depth).await?;
         node.info.ea_size = initial.packed_size;
-        let paging_writer = lease.is_some() && access == Access::Write;
-        let token = state.register(id, path, on_close, paging_writer, false);
+        let token = state.register(id, path, on_close, access.paging(flags), false);
         Ok(Handle::new(
             node,
             access,
@@ -528,8 +578,7 @@ impl Btrfs {
         Ok(())
     }
 
-    /// WinFsp excludes open destinations and open descendants of a directory
-    /// being moved. Reject replacing another alias of the source: the driver's
+    /// Reject replacing another alias of the source: the driver's
     /// same-inode no-op would leave the old name in place.
     pub(super) async fn move_name(
         &self,
@@ -562,12 +611,18 @@ impl Btrfs {
                 if meta.kind != Kind::File || handle.node.kind != Kind::File {
                     return Err(STATUS_ACCESS_DENIED.into());
                 }
-                if state
+                if let Some(binding) = state
                     .names
                     .get(&other)
-                    .is_some_and(|names| names.iter().any(|b| b.pending && b.path == new))
+                    .and_then(|names| names.iter().find(|b| b.path == new))
                 {
-                    return Err(STATUS_DELETE_PENDING.into());
+                    if binding.pending {
+                        return Err(STATUS_DELETE_PENDING.into());
+                    }
+                    // Rename checks handles, not cleaned-up objects retained by mappings.
+                    if self.writeback.is_some() {
+                        return Err(STATUS_SHARING_VIOLATION.into());
+                    }
                 }
                 Some((other, new.clone(), meta.nlink == 1))
             }
@@ -580,6 +635,10 @@ impl Btrfs {
             .await
             .map_err(write_status)?;
         binding.path = new;
+        if handle.node.kind == Kind::Directory {
+            let new = binding.path.clone();
+            state.move_descendants(path, &new);
+        }
         if let Some((other, path, last)) = victim {
             state.removed(other, &path, last);
         }
@@ -652,19 +711,55 @@ mod tests {
     fn overwrite_excludes_new_mappings_until_success_or_close() {
         let mut state = State::default();
         let id = InodeId(7);
-        let begin = |s: &mut State| s.open_cached(id, "a".into(), FILE_OVERWRITE_IF.0 << 24, true);
+        let begin = |s: &mut State| {
+            s.open_cached(id, "a".into(), FILE_OVERWRITE_IF.0 << 24, Paging::Buffered)
+        };
         let provisional = begin(&mut state).unwrap();
+        assert_eq!(state.paging(id, &provisional).0, Paging::Denied);
         for name in ["a", "alias"] {
-            assert!(state.open(id, name.into(), true).is_err());
+            assert!(state.open(id, name.into(), Paging::Buffered).is_err());
         }
         state.close(id, provisional);
         let next = begin(&mut state).unwrap();
         state.overwritten(id, &Arc::new(()));
-        assert!(state.open(id, "a".into(), true).is_err());
+        assert!(state.open(id, "a".into(), Paging::Buffered).is_err());
         state.overwritten(id, &next);
-        let reader = state.open(id, "a".into(), false).unwrap();
-        assert!(state.paging_writer(id, &reader));
+        let reader = state.open(id, "a".into(), Paging::Denied).unwrap();
+        assert_eq!(state.paging(id, &reader).0, Paging::Buffered);
         assert!(begin(&mut state).is_err());
+    }
+
+    #[test]
+    fn mapped_section_follows_directory_rename_and_keeps_strictest_writer() {
+        let mut state = State::default();
+        let id = InodeId(7);
+        let reader = state.open(id, r"dir\file".into(), Paging::Denied).unwrap();
+        let other = state
+            .open(id, r"directory\file".into(), Paging::Denied)
+            .unwrap();
+        let direct = state
+            .open(id, r"dir\file".into(), Paging::Immediate)
+            .unwrap();
+        state.close(id, direct);
+        state.move_descendants("dir", r"new\dir");
+        let writer = state
+            .open(id, r"new\dir\file".into(), Paging::Buffered)
+            .unwrap();
+        assert!(Arc::ptr_eq(&reader, &writer));
+        assert_eq!(state.paging(id, &reader).0, Paging::Immediate);
+        assert_eq!(state.paging(id, &other).0, Paging::Denied);
+        assert!(Arc::ptr_eq(
+            &other,
+            &state
+                .open(id, r"directory\file".into(), Paging::Denied)
+                .unwrap()
+        ));
+        state.close(id, reader);
+        state.close(id, writer);
+        let next = state
+            .open(id, r"new\dir\file".into(), Paging::Denied)
+            .unwrap();
+        assert_eq!(state.paging(id, &next).0, Paging::Denied);
     }
 
     #[test]
@@ -672,42 +767,47 @@ mod tests {
         let mut state = State::default();
         let id = InodeId(42);
         state.sizes.insert(id, 27);
-        let first = state.open(id, "a".into(), false).unwrap();
-        assert!(!state.paging_writer(id, &first));
-        let second = state.open(id, "a".into(), true).unwrap();
-        assert!(state.paging_writer(id, &first));
+        let first = state.open(id, "a".into(), Paging::Denied).unwrap();
+        assert_eq!(state.paging(id, &first).0, Paging::Denied);
+        let second = state.open(id, "a".into(), Paging::Buffered).unwrap();
+        assert_eq!(state.paging(id, &first).0, Paging::Buffered);
         assert!(
             state
-                .open_cached(id, "a".into(), FILE_OVERWRITE_IF.0 << 24, true)
+                .open_cached(id, "a".into(), FILE_OVERWRITE_IF.0 << 24, Paging::Buffered)
                 .is_err()
         );
         assert!(Arc::ptr_eq(&first, &second));
         state.names.get_mut(&id).unwrap()[0].pending = true;
         state.close(id, first);
         assert_eq!(
-            state.open(id, "a".into(), false).unwrap_err().to_ntstatus(),
+            state
+                .open(id, "a".into(), Paging::Denied)
+                .unwrap_err()
+                .to_ntstatus(),
             STATUS_DELETE_PENDING.0
         );
-        let alias = state.open(id, "b".into(), false).unwrap();
-        assert!(!state.paging_writer(id, &alias));
+        let alias = state.open(id, "b".into(), Paging::Denied).unwrap();
+        assert_eq!(state.paging(id, &alias).0, Paging::Denied);
         state.removed(id, "a", false);
         assert_eq!(state.sizes[&id], 27);
-        let new = state.open(id, "a".into(), false).unwrap();
-        assert!(!state.paging_writer(id, &new));
-        assert!(!state.paging_writer(id, &second));
+        assert!(!state.fresh_binding(id));
+        let new = state.open(id, "a".into(), Paging::Denied).unwrap();
+        assert_eq!(state.paging(id, &new).0, Paging::Denied);
+        assert_eq!(state.paging(id, &second).0, Paging::Denied);
         assert!(!Arc::ptr_eq(&new, &second));
         state.close(id, second);
         assert!(Arc::ptr_eq(
             &new,
-            &state.open(id, "a".into(), false).unwrap()
+            &state.open(id, "a".into(), Paging::Denied).unwrap()
         ));
         assert!(Arc::ptr_eq(
             &alias,
-            &state.open(id, "b".into(), false).unwrap()
+            &state.open(id, "b".into(), Paging::Denied).unwrap()
         ));
         state.removed(id, "a", false);
         state.removed(id, "b", true);
         assert!(!state.sizes.contains_key(&id));
         assert!(!state.names.contains_key(&id));
+        assert!(state.fresh_binding(id));
     }
 }

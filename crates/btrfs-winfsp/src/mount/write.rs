@@ -68,19 +68,14 @@ impl Access {
         links == 1 && !flags.intersects(FileFlags::APPEND | FileFlags::IMMUTABLE | FileFlags::SYNC)
     }
 
-    /// WinFsp 2.1 sets ConstrainedIo only for paging I/O. The cache manager
-    /// can use the first file object even after the writer has closed. Never
-    /// extend EOF, reinterpret a page as an append or grant ordinary writes.
-    pub(super) fn paging_position(
-        &self,
-        offset: u64,
-        eof: bool,
-        writer: bool,
-    ) -> Result<WritePosition> {
-        if eof || (*self != Self::Write && !writer) {
-            return Err(STATUS_ACCESS_DENIED.into());
+    /// A writable mapping can use the section's original file object, even
+    /// when the writer requested direct I/O through a different handle.
+    pub(super) fn paging(&self, options: u32) -> Paging {
+        match self {
+            Self::Write if Self::direct(options) => Paging::Immediate,
+            Self::Write => Paging::Buffered,
+            _ => Paging::Denied,
         }
-        Ok(WritePosition::Within(offset))
     }
 
     /// Let the driver resolve EOF and clip constrained writes within its commit.
@@ -100,6 +95,25 @@ impl Access {
             (true, false) => Some(WritePosition::Append),
             (true, true) => None,
         })
+    }
+}
+
+/// The strongest writer requirement applies until the last file object closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Paging {
+    Denied,
+    Buffered,
+    Immediate,
+}
+
+impl Paging {
+    /// WinFsp 2.1 sets ConstrainedIo only for paging I/O. A page never
+    /// extends EOF, even when the section belongs to an append handle.
+    pub(super) fn position(self, offset: u64, eof: bool) -> Result<WritePosition> {
+        if eof || self == Self::Denied {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
+        Ok(WritePosition::Within(offset))
     }
 }
 
@@ -300,10 +314,14 @@ mod tests {
     #[test]
     fn paging_requires_a_writer_on_the_same_binding_and_never_appends() {
         for access in [Access::ReadOnly, Access::Append] {
-            assert!(access.paging_position(7, false, false).is_err());
-            assert!(access.paging_position(7, true, true).is_err());
+            assert!(access.paging(0).position(7, false).is_err());
+        }
+        for options in [0, FILE_WRITE_THROUGH.0, FILE_NO_INTERMEDIATE_BUFFERING.0] {
+            let paging = Access::Write.paging(options);
+            assert_eq!(paging == Paging::Immediate, options != 0);
+            assert!(paging.position(7, true).is_err());
             assert!(matches!(
-                access.paging_position(7, false, true).unwrap(),
+                paging.position(7, false).unwrap(),
                 WritePosition::Within(7)
             ));
         }

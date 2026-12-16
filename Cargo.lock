@@ -274,6 +274,7 @@ dependencies = [
  "widestring",
  "windows",
  "winfsp",
+ "winfsp-sys",
 ]
 
 [[package]]

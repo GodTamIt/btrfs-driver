@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
-    os::windows::fs::OpenOptionsExt,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
     process::Command,
 };
@@ -11,9 +11,90 @@ use std::{
 use btrfs_conformance::{Result, write};
 use btrfs_driver::{FileFlags, Transaction, Volume};
 use tokio::runtime::Runtime;
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH};
+use windows::Win32::{
+    Foundation::{ERROR_SHARING_VIOLATION, HANDLE},
+    Storage::FileSystem::{
+        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING,
+        FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    },
+    System::{
+        IO::DeviceIoControl,
+        Ioctl::{FAT_STATISTICS, FILESYSTEM_STATISTICS, FSCTL_FILESYSTEM_GET_STATISTICS},
+    },
+};
 
 use super::{applications, common};
+
+/// WinFsp 2.1 counts paging writes in UserFileWrites and ordinary requests
+/// in the FAT-specific NonCachedWrites counter. Sum the per-processor records.
+fn writes(file: &fs::File) -> Result<(u64, u64)> {
+    #[derive(Clone, Copy, Default)]
+    #[repr(C, align(64))]
+    struct Stats {
+        base: FILESYSTEM_STATISTICS,
+        specific: FAT_STATISTICS,
+    }
+    let mut stats = vec![Stats::default(); 64];
+    let mut len = 0;
+    // SAFETY: The synchronous query writes at most the supplied buffer size.
+    // The handle, record array and returned byte count outlive the call.
+    #[allow(unsafe_code)]
+    unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            FSCTL_FILESYSTEM_GET_STATISTICS,
+            None,
+            0,
+            Some(stats.as_mut_ptr().cast()),
+            size_of_val(&stats[..]) as u32,
+            Some(&mut len),
+            None,
+        )?;
+    }
+    assert_eq!(
+        stats[0].base.SizeOfCompleteStructure as usize,
+        size_of::<Stats>()
+    );
+    stats.truncate(len as usize / size_of::<Stats>());
+    Ok((
+        stats.iter().map(|s| u64::from(s.base.UserFileWrites)).sum(),
+        stats
+            .iter()
+            .map(|s| u64::from(s.specific.NonCachedWrites))
+            .sum(),
+    ))
+}
+
+/// Verify the actual Windows data path, not just visibility after a flush.
+pub(super) fn check_policy(root: &Path, cached: bool) -> Result<()> {
+    let path = root.join("policy");
+    let mut writer = fs::File::create_new(&path)?;
+    let before = writes(&writer)?;
+    writer.write_all(&[0x5a; 4096])?;
+    writer.sync_all()?;
+    let after = writes(&writer)?;
+    assert_eq!(after.0 > before.0, cached, "paging writes");
+    assert_eq!(after.1 > before.1, !cached, "noncached writes");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires WinFsp, NTFS temporary storage and BTRFS_FIXTURES"]
+fn explicit_write_policies() -> Result<()> {
+    for option in ["--writeback", "--sync"] {
+        write::test_mount(|image| {
+            let point = image.with_file_name("mount");
+            let mut command = Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"));
+            command.args(["--write", option]).arg(image).arg(&point);
+            common::mount(command, &point, move |root| {
+                check_policy(root, option == "--writeback")?;
+                write::check_mount(root)
+            })
+        })?;
+    }
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires WinFsp, NTFS temporary storage and BTRFS_FIXTURES"]
@@ -25,25 +106,42 @@ fn cached_writes_flush_and_reopen() -> Result<()> {
             let root = tx.base().root();
             let file = tx.lookup(root, b"hello.txt")?;
             tx.hard_link(file, root, b"alias")?;
+            let live = tx.create_file(root, b"live", 1000, 1000, 0o600).await?;
+            tx.hard_link(live, root, b"victim")?;
             let log = tx.create_file(root, b"journal", 1000, 1000, 0o600).await?;
             tx.write(log, 0, b"base").await?;
             tx.set_protection(log, FileFlags::APPEND)?;
+            let old = tx
+                .create_file(root, b"overwrite", 1000, 1000, 0o600)
+                .await?;
+            tx.write(old, 0, b"old contents").await?;
+            let synchronous = tx.create_file(root, b"sync", 1000, 1000, 0o600).await?;
+            tx.set_file_flags(synchronous, FileFlags::SYNC)?;
             tx.commit().await?;
             Result::Ok(())
         })?;
         let point = image.with_file_name("mount");
         let mut command = Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"));
-        command
-            .args(["--write", "--writeback"])
-            .arg(image)
-            .arg(&point);
+        command.arg("--write").arg(image).arg(&point);
         common::mount(command, &point, |root| {
+            check_policy(root, true)?;
             write::check_mount(root)?;
             cached_handles(root)?;
+            let path = root.join("overwrite");
+            let mut replacement = overwrite(&path)?;
+            assert_eq!(fs::File::open(&path)?.metadata()?.len(), 0);
+            replacement.write_all(b"new")?;
+            replacement.sync_all()?;
+            drop(replacement);
             uncached_handles(root)?;
             mapped_writer(root, "mapped-through", FILE_FLAG_WRITE_THROUGH.0)?;
             mapped_writer(root, "mapped-direct", FILE_FLAG_NO_BUFFERING.0)?;
             applications::safe_save(root)?;
+            let mut timed = fs::File::create_new(root.join("timed"))?;
+            timed.write_all(b"before SetFileTime")?;
+            timed.set_modified(std::time::UNIX_EPOCH)?;
+            timed.sync_all()?;
+            drop(timed);
             // No explicit flush. Leave the final extension to last-handle
             // cleanup and shutdown, with no intervening namespace mutation.
             let mut file = fs::File::create_new(root.join("last"))?;
@@ -56,9 +154,14 @@ fn cached_writes_flush_and_reopen() -> Result<()> {
             for (name, data) in [
                 ("hello.txt", b"alias, Btrfs!\n".as_slice()),
                 ("alias", b"alias, Btrfs!\n"),
+                ("live", b"survived"),
+                ("victim", b"replacement"),
                 ("journal", b"base-appended"),
                 ("document", b"saved version"),
                 ("last", b"final page"),
+                ("sync", b"synchronous"),
+                ("overwrite", b"new"),
+                ("timed", b"before SetFileTime"),
             ] {
                 let id = volume.lookup(root, name.as_bytes()).await?;
                 assert_eq!(&volume.read_bytes(id, 0, 4096).await?[..], data, "{name}");
@@ -68,6 +171,11 @@ fn cached_writes_flush_and_reopen() -> Result<()> {
                 let bytes = volume.read_bytes(id, 0, 4096).await?;
                 assert_eq!(&bytes[11..17], b"mapped");
             }
+            let timed = volume.lookup(root, b"timed").await?;
+            assert_eq!(
+                volume.metadata(timed).await?.modified,
+                btrfs_driver::Timestamp::default()
+            );
             let file = volume.lookup(root, b"cached").await?;
             assert_eq!(
                 &volume.read_bytes(file, 0, 16384).await?[..],
@@ -91,6 +199,29 @@ fn after_cleanup() -> Vec<u8> {
     bytes
 }
 
+/// Force the two-callback overwrite rather than opening and setting EOF.
+fn overwrite(path: &Path) -> windows::core::Result<fs::File> {
+    use std::os::windows::io::FromRawHandle;
+
+    use windows::core::HSTRING;
+
+    // SAFETY: The path lives through the call. On success ownership of the
+    // synchronous handle transfers to File exactly once.
+    #[allow(unsafe_code)]
+    unsafe {
+        CreateFileW(
+            &HSTRING::from(path.as_os_str()),
+            FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .map(|handle| fs::File::from_raw_handle(handle.0))
+    }
+}
+
 fn cached_handles(root: &Path) -> Result<()> {
     let path = root.join("cached");
     fs::write(&path, [0x11; 8192])?;
@@ -106,6 +237,9 @@ fn cached_handles(root: &Path) -> Result<()> {
     writer.seek(SeekFrom::End(0))?;
     writer.write_all(b"tail")?;
     assert!(reader.write_all(b"not authorized").is_err());
+    // CREATE_ALWAYS would purge the dirty section before Overwrite.
+    let err = overwrite(&path).unwrap_err();
+    assert_eq!(err.code(), ERROR_SHARING_VIOLATION.to_hresult());
     writer.sync_all()?;
     reader.rewind()?;
     let mut data = Vec::new();
@@ -122,15 +256,10 @@ fn cached_handles(root: &Path) -> Result<()> {
 }
 
 fn mapped_writer(root: &Path, name: &str, flags: u32) -> Result<()> {
-    use std::os::windows::io::AsRawHandle;
-
     use windows::{
-        Win32::{
-            Foundation::HANDLE,
-            System::Memory::{
-                CreateFileMappingW, FILE_MAP_WRITE, FlushViewOfFile, MapViewOfFile, PAGE_READWRITE,
-                UnmapViewOfFile,
-            },
+        Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, FlushViewOfFile, MapViewOfFile, PAGE_READWRITE,
+            UnmapViewOfFile,
         },
         core::Owned,
     };
@@ -176,11 +305,30 @@ fn uncached_handles(root: &Path) -> Result<()> {
     let path = root.join("hello.txt");
     let mut reader = fs::File::open(&path)?;
     let mut alias = fs::File::options().write(true).open(root.join("alias"))?;
+    let before = writes(&alias)?;
     alias.write_all(b"alias")?;
     alias.sync_all()?;
+    assert!(writes(&alias)?.1 > before.1);
     let mut bytes = [0; 5];
     reader.read_exact(&mut bytes)?;
     assert_eq!(&bytes, b"alias");
+
+    // Replacing the other name leaves one link, but WinFsp still has the
+    // original reader's file node. Do not enable caching on a new handle yet.
+    let live = root.join("live");
+    let reader = fs::File::open(&live)?;
+    fs::write(root.join("replacement"), b"replacement")?;
+    fs::rename(root.join("replacement"), root.join("victim"))?;
+    let mut survivor = fs::File::options().write(true).open(live)?;
+    let before = writes(&survivor)?;
+    survivor.write_all(b"survived")?;
+    assert!(writes(&survivor)?.1 > before.1);
+    drop(reader);
+
+    let mut synchronous = fs::File::options().write(true).open(root.join("sync"))?;
+    let before = writes(&synchronous)?;
+    synchronous.write_all(b"synchronous")?;
+    assert!(writes(&synchronous)?.1 > before.1);
 
     let path = root.join("journal");
     assert!(fs::File::options().write(true).open(&path).is_err());
@@ -198,7 +346,9 @@ fn uncached_handles(root: &Path) -> Result<()> {
             .write(true)
             .custom_flags(flag.0)
             .open(&path)?;
+        let before = writes(&direct)?;
         direct.write_all(&Sector([byte; 4096]).0)?;
+        assert!(writes(&direct)?.1 > before.1);
         direct.sync_all()?;
         assert_eq!(fs::read(&path)?, [byte; 4096]);
     }

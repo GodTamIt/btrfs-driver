@@ -24,6 +24,7 @@ winner when two names compare equal. Both names are omitted from listings
 and opening either spelling fails, even for hard links. A lookup may need a
 complete directory scan. This mode requires an unrestricted mount without
 `--symlink-root`, `--act-as`, `--identity-map` or `--writeback`.
+`--write --ignore-case` uses driver buffering only unless you select `--sync`.
 
 On a writable mount, lookup and mutation share the same namespace lock.
 Create preserves the requested leaf spelling and cannot add a second name
@@ -73,10 +74,9 @@ verified block cache is independent of these settings. Keep the backing
 storage unchanged even with caching off.
 
 `--write`, `--act-as` and `--identity-map` reject `--read-cache` and do not
-share adapter lookup results between requests. They use zero info timeouts
-and bypass the Windows file cache unless you opt into [writeback](#windows-writeback)
-on a writable mount. Mapped opens check privileges on each
-request and build the DACL from the ancestors of the actual path, including
+share adapter lookup results between requests. Credential checks use zero
+info timeouts and bypass the Windows file cache. Mapped opens check privileges
+on each request and build the DACL from the ancestors of the actual path, including
 when multiple names refer to one inode.
 
 Run the [native benchmark](../../docs/WINDOWS_PERFORMANCE.md) to compare the
@@ -107,10 +107,18 @@ including writers on other hosts. See [transaction limits](../../docs/TRANSACTIO
 Create or open a regular file to overwrite bytes, append, truncate or extend
 it. Immutable files appear read-only. For append-only files, request
 `FILE_APPEND_DATA` without `FILE_WRITE_DATA`; the driver resolves EOF under
-the writer lock. Extensions read as zeros until written. Ordinary writes
-and size changes are buffered by default. Add `--sync` to `--write` for
-publication before each write reply. WinFsp bypasses the file cache unless you use `--writeback`. File and volume flushes
-check durability. On Enter or EOF the host drains pending requests and checks
+the writer lock. Extensions read as zeros until written.
+
+| Command | Ordinary writes and size changes |
+| --- | --- |
+| `--write` | [Windows writeback](#windows-writeback) on eligible handles and driver buffering. |
+| `--write --writeback` | Explicitly select Windows writeback. Conflicts with `--ignore-case`. |
+| `--write --buffered` | [Driver buffering only](#buffered-writes), without the Windows file cache. |
+| `--write --sync` | Bypass both buffers and publish before replying. |
+
+Select at most one of `--writeback`, `--buffered` and `--sync`. **Call
+`FlushFileBuffers` on the file and check the result** before relying on
+buffered data. On Enter or EOF the host drains pending requests and checks
 for commit failures before releasing the lock. After an I/O failure, inspect a
 copy read-only before retrying: a failed publication may already be visible.
 
@@ -124,8 +132,8 @@ also sets change time. The requested times commit together at 100 ns precision.
 Zero omits a field. A real edit updates change time unless supplied explicitly.
 Writing back the reported values alone leaves the inode unchanged. Btrfs uses
 the Unix epoch (1970-01-01 00:00:00 UTC) for a missing creation time, so a
-request to set that exact birth time fails. Open handles, including other
-names of a hard-linked file, see committed timestamps and [user EAs](#extended-attributes).
+request to set that exact birth time fails. Use `--buffered` or `--sync` for
+fresh timestamps and [user EAs](#extended-attributes) across hard links.
 
 Create, overwrite and basic information requests accept `NORMAL`, `ARCHIVE`,
 `TEMPORARY` and `NOT_CONTENT_INDEXED` as hints. They do not persist as DOS
@@ -182,14 +190,13 @@ not supported.
 
 Directory enumeration retains one listing per open handle. Resuming a scan
 returns the original entries and sizes. Restart the scan or open the directory
-again to see updated sizes and timestamps.
+again for a new listing. Windows can cache directory information under writeback.
 
 ### Buffered writes
 
-`--write` lets ordinary writes and EOF changes share a driver transaction.
-`--buffered` selects this policy explicitly.
-The driver reports staged lengths to WinFsp, finalizing timestamps on commit.
-Windows file caching remains disabled. Write-through and unbuffered handles
+`--write --buffered` lets ordinary writes and EOF changes share a driver
+transaction without Windows file caching. The driver reports staged lengths
+to WinFsp, finalizing timestamps on commit. Write-through and unbuffered handles
 and synchronous inodes still commit each write. Reads and file information
 queries see staged data through any alias without forcing a commit. Other
 mutations, flushes and buffered handle cleanup drain pending changes.
@@ -199,8 +206,8 @@ no error result; a failed flush disables further I/O and fails unmount.
 
 ### Windows writeback
 
-`--write --writeback` enables the Windows Cache Manager for ordinary files
-and implies driver buffering. It requires an unrestricted writable mount.
+`--write` enables the Windows Cache Manager for eligible regular files in
+addition to driver buffering. `--write --writeback` selects this explicitly.
 Windows can acknowledge a write before the adapter receives the bytes. It
 can send an EOF extension separately from the dirty pages. A crash before
 flush can lose data or leave a zero-filled extension.
@@ -214,21 +221,31 @@ subsequent flushes and unmount report failure.
 
 Handles to the same name share a Windows cache section. WinFsp 2.1 indexes
 sections by name, not inode, so files with multiple hard links bypass the
-Windows file cache through every name. Append-only handles, append-only and
-synchronous inodes, write-through handles and unbuffered handles also bypass
-it. Do not use writable mappings through multiple hard-link names. Close all
-handles to a cached writer's file before opening it with `CREATE_ALWAYS` or
-`TRUNCATE_EXISTING`: WinFsp can purge dirty pages before the adapter can
+Windows file cache through every name. When only one name remains, close
+and reopen the surviving file objects before using the cache. Append-only
+handles, append-only and synchronous inodes, write-through handles and
+unbuffered handles also bypass it. Write-through and unbuffered handles and
+synchronous inodes bypass driver buffering too. Do not use writable mappings
+through multiple hard-link names.
+
+Close all handles and mappings before opening a file with `CREATE_ALWAYS`
+or `TRUNCATE_EXISTING`: WinFsp can purge dirty pages before the adapter can
 reject an unsupported overwrite. The adapter returns a sharing violation for
 such an overwrite while any binding remains open. Between Open and
 Overwrite, the provisional handle excludes competing opens through every
-name. A mapped page can use the section's original file object even if a
-later full-access writer requested unbuffered or write-through file I/O.
+name. Unmap views before replacing the destination of a rename. A mapped
+page can use the section's original file object even if a later writer
+requested unbuffered or write-through I/O. The stricter publication policy
+then applies to paging writes until the last file object closes.
 
-WinFsp requires an infinite file information timeout for data caching. Directory,
-EA and free-space information can be stale, and a hard-link alias may report
-old sizes and timestamps even after a flush. Use `--buffered` instead if you
-need fresh metadata across names.
+An explicit modification or change time takes precedence over delayed pages
+until the next file flush. Flush after setting times before starting another
+batch of cached writes.
+
+WinFsp requires an infinite file information timeout for data caching.
+Separate zero timeouts keep directory, EA, security and volume queries from
+inheriting it. A hard-link alias can still report old file sizes and
+timestamps even after a flush. Use `--buffered` for fresh metadata across names.
 
 Close all regular files and unmap views before pressing Enter or closing
 standard input. The host requests a Windows volume flush through the root,
@@ -325,10 +342,12 @@ all four timestamps and multi-record binary EA edits across aliases and on a
 directory, rejection of invalid batches and restricted descriptors, creation,
 rename, replacement, delete cancellation and final cleanup.
 
-`cached_writes_flush_and_reopen` exercises `--writeback` with a reader opened
-before the writer, partial pages, EOF changes, hard-link and direct I/O
-fallbacks, append protection, safe save, explicit flush and a read-only
-reopen after shutdown.
+`cached_writes_flush_and_reopen` exercises plain `--write` with a reader
+opened before the writer, partial pages, EOF changes, hard-link and direct
+I/O fallbacks, append protection, safe save, explicit flush and a read-only
+reopen after shutdown. The tests use WinFsp's paging and noncached write
+counters to check the default, each explicit mode and the `--ignore-case`
+fallback. `write_and_reopen` uses `--buffered` to check live alias metadata.
 
 `copy_and_safe_save` requires `robocopy.exe` on `PATH`. It copies files from
 NTFS with `CopyFileW` and `robocopy /COPY:DAT`, then flushes a temporary file

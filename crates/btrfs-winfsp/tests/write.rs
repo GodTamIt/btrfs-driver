@@ -79,6 +79,7 @@ fn folded_edits_preserve_spelling_and_never_choose_an_ambiguous_name() -> Result
             .arg(image)
             .arg(&point);
         common::mount(server, &point, |root| {
+            writeback::check_policy(root, false)?;
             write::check_mount(root)?;
             for name in ["Ambiguous", "ambiguous", "AMBIGUOUS"] {
                 let path = root.join(name);
@@ -135,6 +136,7 @@ fn buffered_cleanup_publishes_the_final_write() -> Result<()> {
             .arg(image)
             .arg(&point);
         common::mount(command, &point, |root| {
+            writeback::check_policy(root, false)?;
             write::check_mount(root)?;
             let path = root.join("buffered");
             let mut file = fs::File::create_new(&path)?;
@@ -272,7 +274,8 @@ fn edit_and_reopen(image: &Path) -> Result<()> {
 fn mount_and_edit(image: &Path, point: &Path) -> Result<()> {
     let mut server = Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"));
     server
-        .args(["--write", "--symlink-root", "/empty"])
+        // This contract requires fresh metadata through a second hard-link name.
+        .args(["--write", "--buffered", "--symlink-root", "/empty"])
         .arg(image)
         .arg(point);
     let copy = image.to_owned();
