@@ -51,6 +51,42 @@ fn mirrors(paths: &[PathBuf]) -> Vec<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn returning_member_must_match_the_open_generation_and_preserves_handles() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = format(dir.path(), "raid1", 2);
+    let stale = dir.path().join("stale");
+    std::fs::copy(&paths[1], &stale).unwrap();
+    let mut tx = Transaction::open_images(&paths).await.unwrap();
+    let file = tx
+        .create_file(tx.base().root(), b"live", 1, 2, 0o600)
+        .await
+        .unwrap();
+    tx.write(file, 0, &[0x5a; 8192]).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut volume = OpenOptions::new()
+        .degraded()
+        .open_image(&paths[0])
+        .await
+        .unwrap();
+    let id = volume.lookup(volume.root(), b"live").await.unwrap();
+    let missing = volume.missing_devices().next().unwrap();
+    assert_eq!(volume.attach_path(&stale).await, Err(Error::Corrupt));
+    assert!(volume.attach_path(&paths[0]).await.is_err());
+    assert_eq!(volume.device_count(), 1);
+    assert_eq!(volume.attach_path(&paths[1]).await.unwrap(), missing);
+    assert_eq!(volume.device_count(), 2);
+    assert_eq!(volume.missing_devices().len(), 0);
+    let before = volume.recovered_reads();
+    for _ in 0..2 {
+        assert_eq!(
+            &volume.read_bytes(id, 0, 8192).await.unwrap()[..],
+            &[0x5a; 8192]
+        );
+    }
+    assert_eq!(volume.recovered_reads(), before);
+}
+
+#[tokio::test]
 async fn degraded_open_rechecks_the_absent_system_stripe_against_the_device_tree() {
     use btrfs_diskformat::{Chunk, Key, Stripe, SuperBlock, constants::CSUM_SIZE};
     use crc::{CRC_32_ISCSI, Crc};

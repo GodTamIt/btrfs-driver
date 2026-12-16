@@ -18,6 +18,7 @@ pub(crate) struct DeviceId(pub(crate) u64);
 pub(crate) struct Members {
     attached: BTreeMap<DeviceId, (DevItem, Arc<dyn ReadDevice>)>,
     missing: BTreeMap<DeviceId, DevItem>,
+    degraded: Option<Arc<SuperBlock>>,
 }
 
 impl Members {
@@ -56,31 +57,7 @@ impl Members {
                 return Err(Error::Unsupported);
             }
             let common: &SuperBlock = selected.get_or_insert(sb);
-            if sb.num_devices != common.num_devices
-                || sb.fsid != common.fsid
-                || superblock::metadata_uuid(&sb) != superblock::metadata_uuid(common)
-                || sb.generation != common.generation
-                || sb.root != common.root
-                || sb.root_level != common.root_level
-                || sb.chunk_root != common.chunk_root
-                || sb.chunk_root_level != common.chunk_root_level
-                || sb.chunk_root_generation != common.chunk_root_generation
-                || sb.total_bytes != common.total_bytes
-                || sb.bytes_used != common.bytes_used
-                || sb.sectorsize != common.sectorsize
-                || sb.nodesize != common.nodesize
-                || sb.stripesize != common.stripesize
-                || { sb.csum_type } != { common.csum_type }
-                || sb.incompat_flags != common.incompat_flags
-                || crate::tree::GlobalRoots::global_roots(&sb)
-                    != crate::tree::GlobalRoots::global_roots(common)
-                || sb.compat_ro_flags != common.compat_ro_flags
-                || sb.sys_chunk_array_size != common.sys_chunk_array_size
-                || sb.sys_chunk_array != common.sys_chunk_array
-                || sb.label != common.label
-            {
-                return Err(Error::Corrupt);
-            }
+            Self::check_generation(&sb, common)?;
             if sb.log_root.get() != 0 {
                 selected = Some(sb);
             }
@@ -88,6 +65,54 @@ impl Members {
         }
         let sb = selected.ok_or(Error::NotFound)?;
         Ok((Self::attach(&sb, records)?, sb))
+    }
+
+    fn check_generation(sb: &SuperBlock, common: &SuperBlock) -> Result<()> {
+        if sb.num_devices != common.num_devices
+            || sb.fsid != common.fsid
+            || superblock::metadata_uuid(sb) != superblock::metadata_uuid(common)
+            || sb.generation != common.generation
+            || sb.root != common.root
+            || sb.root_level != common.root_level
+            || sb.chunk_root != common.chunk_root
+            || sb.chunk_root_level != common.chunk_root_level
+            || sb.chunk_root_generation != common.chunk_root_generation
+            || sb.total_bytes != common.total_bytes
+            || sb.bytes_used != common.bytes_used
+            || sb.sectorsize != common.sectorsize
+            || sb.nodesize != common.nodesize
+            || sb.stripesize != common.stripesize
+            || { sb.csum_type } != { common.csum_type }
+            || sb.incompat_flags != common.incompat_flags
+            || crate::tree::GlobalRoots::global_roots(sb)
+                != crate::tree::GlobalRoots::global_roots(common)
+            || sb.compat_ro_flags != common.compat_ro_flags
+            || sb.sys_chunk_array_size != common.sys_chunk_array_size
+            || sb.sys_chunk_array != common.sys_chunk_array
+            || sb.label != common.label
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Bind a returning lease to its previously validated chunk-tree identity.
+    pub(crate) async fn rejoin(&mut self, device: impl ReadDevice + 'static) -> Result<DeviceId> {
+        let common = self.degraded.as_deref().ok_or(Error::Unsupported)?;
+        let sb = superblock::committed(&device, false).await?.header;
+        Self::check_generation(&sb, common)?;
+        if sb.log_root != common.log_root || sb.log_root_level != common.log_root_level {
+            return Err(Error::PendingLog);
+        }
+        let id = DeviceId(sb.dev_item.devid.get());
+        let expected = self.missing.get(&id).ok_or(Error::Corrupt)?;
+        Self::check_device(expected, &sb.dev_item)?;
+        self.attached.insert(id, (sb.dev_item, Arc::new(device)));
+        self.missing.remove(&id);
+        if self.missing.is_empty() {
+            self.degraded = None;
+        }
+        Ok(id)
     }
 
     /// Attaches one validated device record per lease. The caller must first
@@ -129,6 +154,7 @@ impl Members {
         Ok(Self {
             attached: members,
             missing: BTreeMap::new(),
+            degraded: None,
         })
     }
 
@@ -167,6 +193,7 @@ impl Members {
         for id in self.attached.keys() {
             records.remove(id).ok_or(Error::Corrupt)?;
         }
+        self.degraded = Some(Arc::new(*sb));
         self.missing = records;
         Ok(())
     }
@@ -190,6 +217,7 @@ impl Members {
         Ok(Self {
             attached: members,
             missing: BTreeMap::new(),
+            degraded: None,
         })
     }
 
@@ -226,8 +254,14 @@ impl Members {
     pub(crate) fn validate(&self, key: Key, bytes: &[u8]) -> Result<()> {
         let record = DevItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
         let member = self.item(DeviceId(key.offset.get()))?;
-        if key.objectid.get() != DEV_ITEMS_OBJECTID
-            || record.devid != member.devid
+        if key.objectid.get() != DEV_ITEMS_OBJECTID {
+            return Err(Error::Corrupt);
+        }
+        Self::check_device(member, &record)
+    }
+
+    fn check_device(member: &DevItem, record: &DevItem) -> Result<()> {
+        if record.devid != member.devid
             || record.uuid != member.uuid
             || record.fsid != member.fsid
             || record.total_bytes != member.total_bytes

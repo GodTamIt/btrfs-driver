@@ -28,6 +28,7 @@ platform's userspace filesystem interface, and edits unmounted images offline.
 | Check, scrub, repair, data balance | ✅ offline, with `btrfs-admin` |
 | Send and receive | ✅ full and incremental, v1 and v2 |
 | Extent tree v2 | 🧪 |
+| Hotplug | 🟡 reattach missing members to a degraded read-only volume |
 | Device add/remove/replace, resize, degraded writes | ❌ |
 | Metadata balance, profile conversion | ❌ |
 | Encryption, fs-verity, native zoned devices | ❌ |

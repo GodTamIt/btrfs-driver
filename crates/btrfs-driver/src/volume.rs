@@ -610,6 +610,20 @@ impl Volume {
         self.data.store.storage.members.missing().map(|id| id.0)
     }
 
+    /// Attaches a missing member to an open degraded volume and returns its device ID.
+    ///
+    /// Existing inode handles and verified caches remain valid. Keep the device
+    /// stable until the volume is dropped. Failure or cancellation leaves the
+    /// volume unchanged. This never writes to a member or adds a new device ID.
+    ///
+    /// # Errors
+    /// Returns [`Error::Unsupported`] on a complete volume, [`Error::Corrupt`]
+    /// for an inconsistent identity or generation, or [`Error::PendingLog`] if
+    /// the log differs. See [`OpenOptions::open`] for device errors.
+    pub async fn attach_device(&mut self, device: impl ReadDevice + 'static) -> Result<u64> {
+        Ok(self.data.store.storage.members.rejoin(device).await?.0)
+    }
+
     /// Returns sorted, disjoint physical byte ranges in data-only chunks
     /// on a single device. Mixed groups, superblock stripes and unallocated
     /// space are excluded. Returns an empty list for a multi-device volume.

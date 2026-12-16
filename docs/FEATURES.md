@@ -106,7 +106,7 @@ disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 | Rebuild onto a new device | ❌ |
 | Add, remove or replace a device | ❌ |
 | Resize a device | ❌ |
-| Hotplug | ❌ |
+| Hotplug | 🟡 `Volume::attach_device` or `attach_path` for a returning member of a degraded read-only volume |
 
 ## Filesystem features
 

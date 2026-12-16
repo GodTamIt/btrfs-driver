@@ -684,6 +684,27 @@ impl Volume {
     pub async fn open_image(path: impl AsRef<Path>) -> Result<Self> {
         OpenOptions::new().open_image(path).await
     }
+
+    /// Opens a returning member read-only and attaches it to this volume.
+    ///
+    /// # Errors
+    /// See [`OpenOptions::open_paths`] and [`Self::attach_device`].
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # async fn rejoin() -> Result<(), btrfs_driver::Error> {
+    /// let mut volume = btrfs_driver::OpenOptions::new().degraded().open_image("raid1-a.img").await?;
+    /// volume.attach_path("raid1-b.img").await?;
+    /// assert_eq!(volume.missing_devices().len(), 0);
+    /// # Ok(()) }
+    /// ```
+    pub async fn attach_path(&mut self, path: impl AsRef<Path>) -> Result<u64> {
+        let image = Image::open_all([path], false)
+            .await?
+            .pop()
+            .ok_or(Error::NotFound)?;
+        self.attach_device(image).await
+    }
 }
 
 impl OpenOptions {
