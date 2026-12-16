@@ -746,8 +746,13 @@ sectors and any compressed frames that need rewriting.
 - Each new data run needs contiguous space.
 - New metadata must fit before old space becomes reusable.
 
-The writer holds records for all trees, including shared snapshots, plus
-planning copies. It walks every level and balances pointers above changed and
+The writer keeps records for all trees, including shared snapshots, in RAM.
+The checksum index shares packed bytes with retained leaves. For one active
+skinny extent index with inline references, layout adds temporary records to
+the existing map rather than cloning every file reference. Sharded indexes,
+legacy metadata or references that spill into separate items require a copy.
+
+The writer walks every level and balances pointers above changed and
 retained leaves. Unchanged child groups keep their node, address and
 generation, but splits and merges can affect siblings beyond the edited path.
 

@@ -21,7 +21,7 @@ pub(super) struct FileId {
 
 /// The committed free ranges and the next generation's extent references.
 /// Retired extents never enter the reservation pool of the retiring transaction.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct Allocation {
     pub(super) extents: Records,
     available: Vec<(u64, Range<u64>)>,
@@ -36,6 +36,15 @@ pub(super) struct Allocation {
 }
 
 impl Allocation {
+    /// Tree placement needs fresh cursors but neither file references nor
+    /// partially occupied parity rows. Its extent map collects trial blocks.
+    pub(super) fn tree_trial(&self) -> Self {
+        Self {
+            available: self.available.clone(),
+            ..Self::default()
+        }
+    }
+
     fn insert(
         &mut self,
         key: (u64, u8, u64),

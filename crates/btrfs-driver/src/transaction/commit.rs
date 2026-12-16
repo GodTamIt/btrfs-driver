@@ -192,7 +192,7 @@ impl Layout {
     /// Return `None` only for a metadata reservation failure. Extra space
     /// cannot fix a cycle, an oversized item or a missing SYSTEM reservation.
     fn solve(
-        base: &Allocation,
+        base: &mut Allocation,
         format: &super::metadata::MetadataFormat,
         store: &Store,
         generation: u64,
@@ -226,16 +226,27 @@ impl Layout {
                 })
                 .collect::<Vec<_>>()
         };
-        let pack = |slot: Slot, records| {
+        let pack = |slot: Slot, records: &Records| {
             let old = original.get(&slot).map_or(&[][..], Vec::as_slice);
-            TreeImage::changed(&records, node, old)
+            TreeImage::changed(records, node, old)
+        };
+        // Most extent indexes are already in their on-disk form. Don't copy
+        // every file backreference on every pass through the fixed point.
+        let direct = match store.active_indexes() {
+            &[selector]
+                if format.all_skinny()
+                    && !super::reflink::keyed::needs_encoding(&base.extents, node) =>
+            {
+                Some(Slot::root(EXTENT_TREE_OBJECTID, selector))
+            }
+            _ => None,
         };
         for _ in 0..16 {
             let shape_before = shape(trees);
             if !seen.insert(shape_before.clone()) {
                 break;
             }
-            let mut allocation = base.clone();
+            let mut allocation = base.tree_trial();
             let mut reservations = BTreeMap::new();
             for (&slot, leaves) in trees.iter() {
                 let owner = slot.owner;
@@ -277,17 +288,35 @@ impl Layout {
                 }
                 reservations.insert(slot, addresses);
             }
-            let (groups, free, used) = allocation.account(store)?;
+            // Only a failed reservation can return Ok(None) to the growth
+            // loop. After that point an error discards the whole catalog.
+            let mut trial = Vec::with_capacity(allocation.extents.len());
+            for (key, record) in allocation.extents {
+                if base.extents.insert(key, record).is_some() {
+                    return Err(Error::Corrupt.into());
+                }
+                trial.push(key);
+            }
+            let (groups, free, used) = base.account(store)?;
             let group_tree = Slot::primary(BLOCK_GROUP_TREE_OBJECTID);
             if let Some(leaves) = trees.get_mut(&group_tree) {
-                *leaves = pack(group_tree, groups)?;
+                *leaves = pack(group_tree, &groups)?;
             } else {
-                allocation.extents.extend(groups);
+                trial.extend(groups.keys().copied());
+                base.extents.extend(groups);
             }
-            super::reflink::keyed::encode(&mut allocation.extents, node)?;
-            let records = format.encode(allocation.extents, node)?;
-            for (slot, records) in partition(store, EXTENT_TREE_OBJECTID, records)? {
-                trees.insert(slot, pack(slot, records)?);
+            if let Some(slot) = direct {
+                trees.insert(slot, pack(slot, &base.extents)?);
+            } else {
+                let mut records = base.extents.clone();
+                super::reflink::keyed::encode(&mut records, node)?;
+                let records = format.encode(records, node)?;
+                for (slot, records) in partition(store, EXTENT_TREE_OBJECTID, records)? {
+                    trees.insert(slot, pack(slot, &records)?);
+                }
+            }
+            for key in trial {
+                base.extents.remove(&key).ok_or(Error::Corrupt)?;
             }
             // Only the fixed point may lend its newly freed space to the next
             // generation. Never extend the pool used for these reservations.
@@ -304,7 +333,7 @@ impl Layout {
             {
                 let space = super::space::encode(free, store.sector, None)?;
                 for (slot, records) in partition(store, FREE_SPACE_TREE_OBJECTID, space)? {
-                    trees.insert(slot, pack(slot, records)?);
+                    trees.insert(slot, pack(slot, &records)?);
                 }
             }
             if shape(trees) == shape_before {
@@ -533,7 +562,7 @@ impl Catalog {
         } else {
             prepare_roots(&mut trees)?;
             Layout::solve(
-                &self.allocation,
+                &mut self.allocation,
                 &self.metadata_format,
                 store,
                 generation,
@@ -574,7 +603,7 @@ impl Catalog {
                 );
                 prepare_roots(&mut trees)?;
                 if let Some(layout) = Layout::solve(
-                    &self.allocation,
+                    &mut self.allocation,
                     &self.metadata_format,
                     self.physical.replacement.as_deref().ok_or(Error::Corrupt)?,
                     generation,

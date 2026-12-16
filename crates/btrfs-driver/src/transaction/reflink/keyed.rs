@@ -93,6 +93,13 @@ pub(in crate::transaction) fn normalize(disk: &mut Records) -> Result<()> {
     Ok(())
 }
 
+/// Whether any data allocation must change shape before leaf packing.
+pub(in crate::transaction) fn needs_encoding(records: &Records, node: usize) -> bool {
+    records
+        .iter()
+        .any(|(key, bytes)| key.1 == KeyType::ExtentItem as u8 && bytes.len() > node / 16)
+}
+
 /// Bound the inline portion to a fraction of a leaf, keeping the extent
 /// header and any simple-quota owner prefix in the original record.
 pub(in crate::transaction) fn encode(records: &mut Records, node: usize) -> Result<()> {
