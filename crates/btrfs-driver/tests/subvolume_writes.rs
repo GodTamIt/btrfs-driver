@@ -130,7 +130,7 @@ async fn frozen_roots_supply_whole_files_ranges_and_dedup_without_inode_aliasing
 }
 
 #[tokio::test]
-async fn snapshot_depth_does_not_limit_sibling_count() {
+async fn deep_snapshot_chains_and_wide_sibling_sets_reopen_together() {
     let dir = tempfile::tempdir().unwrap();
     let image = fresh(dir.path());
     let mut tx = Transaction::open_image(&image).await.unwrap();
@@ -150,12 +150,18 @@ async fn snapshot_depth_does_not_limit_sibling_count() {
             .snapshot(last, root, format!("chain-{n}").as_bytes(), true)
             .unwrap();
     }
-    assert_eq!(
-        tx.snapshot(last, root, b"too-deep", true),
-        Err(WriteError::NoSpace)
-    );
-    assert!(tx.lookup(root, b"too-deep").is_err());
-    tx.abort();
+    let leaf = tx.snapshot(last, root, b"leaf", true).unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let view = OpenOptions::new()
+        .subvolume(leaf)
+        .open_image(&image)
+        .await
+        .unwrap();
+    assert!(view.entries(view.root()).await.unwrap().is_empty());
+    drop(view);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    assert_eq!(tx.subvolume_id(root, b"leaf").unwrap(), leaf);
 }
 
 #[tokio::test]

@@ -208,8 +208,8 @@ async fn branch(image: &std::path::Path) -> Result<u64, WriteError> {
 Commit pending data edits to linked files before taking a snapshot.
 `Mount::snapshot` publishes the driver's pending batch first. A snapshot uses
 the staged namespace, excluding removed and open-unlinked inodes. Nested roots
-become empty stubs. The live source chain can have up to 256 ancestors;
-sibling snapshots do not count.
+become empty stubs. The reader follows the chain of source UUIDs and rejects
+cycles.
 
 Snapshots copy metadata, including inline data, and add direct references to
 written extents and unwritten reservations. Overwrites preserve other roots'
@@ -424,8 +424,7 @@ Choose one accounting mode on `Transaction` or `Mount`:
   the group. Charges include filesystem metadata, reservations and stored
   compressed bytes, not extra replicas. Creating or deleting a subvolume adds
   or removes its level-zero group. Set limits in the creation transaction if
-  needed. New subvolumes do not inherit higher-level memberships. A writable
-  tree can belong to at most 256 groups including itself and all ancestors.
+  needed. New subvolumes do not inherit higher-level memberships.
 - **Simple:** `enable_simple_quotas()` sets the incompatibility bit and requires
   Linux 6.7 or newer. Allocations before the enable generation are exempt.
   Later data stays charged to its original owner until the last reference
@@ -452,8 +451,7 @@ on FUSE).
 `Transaction::defragment_range(id, start..end)` stages one run of adjacent
 written extents smaller than 128 KiB when repacking reduces the item count.
 Only complete items in the range qualify. Holes, inline prefixes and
-preallocation stay in place. Each batch is limited to the smaller of 8 MiB
-and the staging budget.
+preallocation stay in place. Each batch must fit the [staging budget](#memory-and-space).
 
 Defragmentation verifies the bytes, preserves EOF and modification time and
 applies the file's compression policy. Rewriting shared ranges can increase

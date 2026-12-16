@@ -363,9 +363,6 @@ impl Transaction {
         if self.receiving || kind == 0o120000 {
             return Ok((mode, Vec::new()));
         }
-        if xattrs.len() > 65536 {
-            return Err(WriteError::NoSpace);
-        }
         let mut records = Records::new();
         let mut total = self.catalog.attr_bytes;
         let mut append = |name: &[u8], value: &[u8]| {
@@ -474,9 +471,6 @@ impl Transaction {
         }
         if self.metadata(id)?.kind == Kind::Symlink {
             return Err(WriteError::Unsupported);
-        }
-        if edits.len() > 65536 {
-            return Err(WriteError::NoSpace);
         }
         let inode = self.catalog.changed(number, now()?)?;
         let mut grouped = BTreeMap::<u64, BTreeMap<&[u8], Option<&[u8]>>>::new();

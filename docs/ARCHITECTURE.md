@@ -176,8 +176,8 @@ Select a snapshot like any subvolume. Its root item key can include a nonzero
 creation transaction. The root must name its own tree. An inherited child can
 name a source tree only through the fork generation.
 
-- For a live source, the UUID tree links to its root item. The reader accepts
-  up to 256 live ancestors. Siblings do not count toward that depth.
+- For each live source, the UUID tree links to its root item. The reader
+  records each fork generation by source ID and rejects repeated IDs.
 - For a deleted source, a shared child needs an allocation record with matching
   generation and level and an inline or keyed reference to the snapshot or
   parent block. Skinny metadata and ordinary tree-block extent items both

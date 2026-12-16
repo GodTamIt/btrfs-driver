@@ -25,9 +25,6 @@ use crate::{
     storage::{ChunkMap, Logical, ReadMode, Storage},
 };
 
-/// Bound live source ancestry, not unrelated subvolumes or sibling snapshots.
-pub(crate) const MAX_ANCESTORS: usize = 256;
-
 /// The comparison order of a Btrfs key, independent of its byte encoding.
 pub(crate) type Order = (u64, u8, u64);
 
@@ -120,7 +117,7 @@ impl Written {
 struct Expected {
     owner: u64,
     /// Source tree IDs paired with the latest generation a snapshot can inherit.
-    ancestors: Arc<[(u64, u64)]>,
+    ancestors: Arc<BTreeMap<u64, u64>>,
     /// A deleted source has no UUID index entry. Its descendants require
     /// independent proof of a live reference from the extent tree.
     deleted_through: Option<u64>,
@@ -230,8 +227,8 @@ impl Expected {
         let shared = self.first.is_some()
             && self
                 .ancestors
-                .iter()
-                .any(|&(id, through)| id == owner && self.generation <= through);
+                .get(&owner)
+                .is_some_and(|&through| self.generation <= through);
         if owner != self.owner
             && !shared
             && !(referenced && (FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&owner))
@@ -1019,7 +1016,7 @@ impl Tree {
                 || (FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&owner))
         {
             let uuids = Self(self.root_item(store, UUID_TREE_OBJECTID).await?.0);
-            let mut ancestors = Vec::new();
+            let mut ancestors = BTreeMap::new();
             let mut current = item;
             while current.parent_uuid != [0; 16] {
                 let uuid = current.parent_uuid;
@@ -1031,19 +1028,15 @@ impl Tree {
                 if source != FS_TREE_OBJECTID
                     && !(FIRST_FREE_OBJECTID..=LAST_FREE_OBJECTID).contains(&source)
                     || source == owner
-                    || ancestors.iter().any(|&(id, _)| id == source)
+                    || ancestors.insert(source, current.otransid.get()).is_some()
                 {
                     return Err(Error::Corrupt);
-                }
-                if ancestors.len() >= MAX_ANCESTORS {
-                    return Err(Error::Unsupported);
                 }
                 let fork = current.otransid.get();
                 current = self.root_item(store, source).await?.1;
                 if current.uuid != uuid || current.otransid.get() > fork {
                     return Err(Error::Corrupt);
                 }
-                ancestors.push((source, fork));
             }
             root.ancestors = ancestors.into();
         }
@@ -1366,12 +1359,12 @@ mod tests {
         let mut child = Expected {
             owner: FIRST_FREE_OBJECTID,
             first: Some(order(items[0].key)),
-            ancestors: Arc::from([(FS_TREE_OBJECTID, generation)]),
+            ancestors: Arc::new(BTreeMap::from([(FS_TREE_OBJECTID, generation)])),
             ..source.0
         };
         let inherited = store.block(child.clone()).await.unwrap();
         assert!(Arc::ptr_eq(&original, &inherited));
-        child.ancestors = Arc::from([(FS_TREE_OBJECTID, generation - 1)]);
+        child.ancestors = Arc::new(BTreeMap::from([(FS_TREE_OBJECTID, generation - 1)]));
         assert!(matches!(store.block(child).await, Err(Error::Corrupt)));
     }
 

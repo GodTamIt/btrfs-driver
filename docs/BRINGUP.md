@@ -68,8 +68,9 @@ without projecting growth or estimating which bytes can be reused.
 
 ## Extent tree v2
 
-The experimental `EXTENT_TREE_V2` reader accepts 1 to 4,096 global roots
-per index, with separate block group and free space trees. Each global ID
+The experimental `EXTENT_TREE_V2` format requires separate block group and
+free space trees. The declared root count must fit the space charged for
+tree blocks. Each global ID
 must have an extent, checksum and free space root. The group map must agree
 with the verified chunks and total usage. The group selector determines
 which checksum tree supplies a data digest and which extent tree can prove a

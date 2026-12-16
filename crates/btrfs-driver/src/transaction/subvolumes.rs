@@ -53,16 +53,16 @@ impl Subvolumes {
             .map_err(|_| Error::Corrupt.into())
     }
 
-    /// A sibling does not add to the ancestry walk. Count only the source
-    /// and its live ancestors, stopping at a deleted source as the reader does.
+    /// Only live roots can participate in a cycle. A deleted source ends
+    /// the walk just as it does for the reader.
     fn check_fork(&self, roots: &Records, mut item: RootItem) -> Result<()> {
         let mut depth = 1;
         while item.parent_uuid != [0; 16] {
             let Some(id) = self.uuids.get(&uuid_key(item.parent_uuid)) else {
                 break;
             };
-            if depth >= crate::tree::MAX_ANCESTORS {
-                return Err(WriteError::NoSpace);
+            if depth >= self.keys.len() {
+                return Err(Error::Corrupt.into());
             }
             let id = u64::from_le_bytes(id.as_slice().try_into().map_err(|_| Error::Corrupt)?);
             item = self.item(roots, id)?;
@@ -237,7 +237,7 @@ impl Transaction {
     ///
     /// # Errors
     /// Rejects pending data edits to linked files in the source, unsupported
-    /// references and exhausted metadata or ancestry budgets. Removed and
+    /// references and exhausted metadata space. Removed and
     /// open-unlinked files are not part of the snapshot.
     pub fn snapshot(
         &mut self,

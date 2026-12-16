@@ -1070,9 +1070,9 @@ impl Transaction {
         if self.edits.contains_key(&number) {
             return Err(WriteError::Unsupported);
         }
-        let Some(span) =
-            self.catalog
-                .fragmented(number, meta.size, range, self.staging.min(LIMIT) as u64)?
+        let Some(span) = self
+            .catalog
+            .fragmented(number, meta.size, range, self.staging as u64)?
         else {
             return Ok(None);
         };

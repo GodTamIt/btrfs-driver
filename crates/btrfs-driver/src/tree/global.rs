@@ -57,11 +57,10 @@ impl Global {
     /// Validate the complete set of root descriptors, even unused siblings.
     /// The selected trees still verify every block on demand.
     pub(super) async fn load(store: &Store, sb: &SuperBlock, count: u64) -> Result<Self> {
-        if count == 0 {
+        // Even an empty sibling needs its own block in all three indexes.
+        // Grow descriptor vectors only as verified root items arrive.
+        if count == 0 || count > sb.bytes_used.get() / u64::from(store.node_size) / 3 {
             return Err(Error::Corrupt);
-        }
-        if count > 4096 {
-            return Err(Error::Unsupported);
         }
         let required = CompatRoFlags::BLOCK_GROUP_TREE | CompatRoFlags::FREE_SPACE_TREE;
         if sb.compat_ro_flags.get() & required.bits() != required.bits() {
@@ -69,7 +68,7 @@ impl Global {
         }
         let mut seen = BTreeSet::new();
         let mut indexes = async |owner: u64, count: u64| {
-            let mut trees = Vec::with_capacity(count as usize);
+            let mut trees = Vec::new();
             let key = |id| (owner, KeyType::RootItem as u8, id);
             store
                 .roots
