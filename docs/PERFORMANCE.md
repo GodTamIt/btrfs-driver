@@ -83,20 +83,21 @@ allow the default to fall back to driver buffering.
 
 ### Results
 
-Median MiB/s over four verified pairs per policy, release build `ddbcc2b`.
-Each kernel column is the control for the FUSE column immediately to its
-right. After each run the guest checks the log is empty, runs `btrfs check
---readonly --check-data-csum` and compares the three files on a read-only
-Linux remount. Require `VERIFIED` in each log.
+Median MiB/s over four verified pairs per policy, release build `0ddd6cb`
+on Linux `7.3.6-xanmod1`. Policy order varied between rounds. Other test
+VMs ran on the same host. Each kernel column is the control for the FUSE
+column immediately to its right. After each run the guest checks the log
+is empty, runs `btrfs check --readonly --check-data-csum` and compares the
+three files on a read-only Linux remount. Require `VERIFIED` in each log.
 
 | Operation | Kernel | Default | Kernel | `--buffered` | Kernel | `--sync` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| First read | 616.10 | 1,203.41 | 695.56 | 993.99 | 555.27 | 980.18 |
-| Repeat read | 13,208.97 | 10,449.14 | 13,778.71 | 1,263.11 | 14,714.99 | 1,242.94 |
-| Batch overwrite | 267.72 | 193.81 | 275.25 | 279.34 | 257.78 | 50.38 |
-| Synced overwrite | 68.98 | 47.32 | 75.35 | 53.83 | 72.75 | 48.60 |
+| First read | 688 | 1,258 | 692 | 1,051 | 609 | 1,020 |
+| Repeat read | 13,849 | 12,163 | 14,337 | 1,235 | 14,402 | 1,243 |
+| Batch overwrite | 291 | 242 | 275 | 268 | 253 | 53 |
+| Synced overwrite | 82 | 57 | 82 | 54 | 81 | 55 |
 
-The default can serve repeated reads from the kernel page cache. Driver-only
-buffering has the highest median batch rate here, but its range (198–298 MiB/s)
-overlaps the default's (137–219 MiB/s). Neither policy makes a successful
-write a durability guarantee. Check `fsync` for delayed errors.
+The default serves repeated reads from the kernel page cache. Driver-only
+buffering was faster for batched overwrites (249–291 MiB/s versus 225–243
+MiB/s). With a sync after every block, all three FUSE policies delivered
+50–62 MiB/s. Check `fsync` for delayed errors under either buffering policy.
