@@ -218,7 +218,8 @@ A second private VHD contains a partition. The writable test checks disk and
 partition identity and geometry, uses the attached volume GUID, writes through
 WinFsp, restores the original payload, then verifies the reopened filesystem.
 The Intel and Apple silicon Mac jobs build the unsigned Xcode project and run the Rust callback tests
-including data, compound attributes, user attributes, namespace changes,
+including data, sparse creation, temporary and persistent preallocation,
+compound attributes, user attributes, namespace changes,
 directory verifiers, delayed metadata writes, flush and reopen on private
 images. The option tests check multi-stage merging independently of the
 kernel's mount-option forwarding.
@@ -227,6 +228,14 @@ does not mount either image. The separate [signed workflow](../.github/workflows
 requires a [provisioned Mac](../crates/btrfs-fskit/README.md) and explicit
 dispatch on protected `main`. See [native mounts](../README.md#native-mounts)
 for verification status.
+
+The Linux job validates [extent tree v2](BRINGUP.md#extent-tree-v2) with
+experimental userspace tools. A separate guest formats a conventional 4 GiB
+virtual disk for zoned emulation, creates a hard link and a read-only snapshot,
+then changes the live file across a 64 KiB boundary. The host reads and
+compares both views through the emulation-specific reader. The other zoned
+tests require a sparse-file backend supporting lengths above 4 TiB. None
+uses a physical zoned device.
 
 The separate Linux guest job runs the complete array suite, writable FUSE
 block tests, bidirectional replication and seven seeded workloads with a

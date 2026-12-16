@@ -80,6 +80,34 @@ cover the whole server lifetime, including work outside timed operations.
 Their position relative to `BENCH` rows does not identify the operation
 that triggered a publication.
 
+## Default Windows writeback
+
+[Six verified trials](https://github.com/GodTamIt/btrfs-driver/actions/runs/49758448077)
+at `ddbcc2b` used WinFsp 2.1 on a hosted Windows VM. The default arm passed
+`--write` with no cache override. These are median rates on independent,
+synchronized copies. Compare columns within this run, not absolute rates
+across different hosted VMs.
+
+| Operation | Unit | `--sync` | `--buffered` | Default |
+| --- | --- | ---: | ---: | ---: |
+| First read | MiB/s | 664.81 | 666.42 | 560.73 |
+| Repeated reads | MiB/s | 674.47 | 671.34 | 8,340.19 |
+| Reads after reopen | MiB/s | 680.03 | 668.02 | 8,370.79 |
+| Handle metadata | operations/s | 22,705 | 22,457 | 42,699 |
+| Open and close | operations/s | 5,028 | 4,995 | 7,248 |
+| Enumeration | operations/s | 1,633 | 1,637 | 1,758 |
+| Batched overwrite | MiB/s | 2.50 | 39.34 | 37.87 |
+| Synced overwrite | MiB/s | 2.49 | 2.60 | 2.33 |
+
+The default wins on repeated reads, including after reopening, but not on
+first reads or batch throughput. Its batch rates ranged from 13.54 to
+59.81 MiB/s. Both buffered policies published one 4 MiB generation per batch
+in every trial. For the default's 192 individually synchronized writes,
+median planning, publication and handoff times were 0.22, 42.47 and 0.24 ms.
+Barriers took 98.8% of the combined time. Directory, security, EA and volume
+queries use separate zero timeouts; only file information needs the infinite
+timeout for caching.
+
 ## Cache Manager writeback
 
 [Six verified trials](https://github.com/GodTamIt/btrfs-driver/actions/runs/49714527816)
@@ -217,4 +245,5 @@ client pass, not cold storage. The driver's verified block cache remains
 active in every mode. A timing difference alone does not identify a cache
 hit or a WinFsp callback count. A single application transfer can span several
 requests. The `writable` arm requests immediate publication. The `buffered`
-arm measures the default, where ordinary writes can share a transaction. A successful buffered write alone does not establish durability.
+arm uses driver-only buffering and `writeback` measures the default. A
+successful buffered write alone does not establish durability.

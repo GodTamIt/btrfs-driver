@@ -46,7 +46,8 @@ positional I/O fallback. See [asynchronous I/O](docs/ARCHITECTURE.md#asynchronou
 for concurrency, buffer ownership, and cancellation.
 
 Use [btrfs-admin](docs/ADMIN.md) on Linux, Windows or macOS to manage
-subvolumes and snapshots or finish a verified interrupted superblock
+subvolumes and snapshots, restore a file by reflink, deduplicate files,
+discard verified free space or finish a verified interrupted superblock
 publication on unmounted image copies. No native mount runtime is required.
 
 ## Native mounts
@@ -125,7 +126,7 @@ hotplug. System, metadata and data chunks can use different profiles. See [array
 | Files and directories          | ✅      | Raw byte names, lookup, `.` and `..`, enumeration, stable inode handles, partial reads and EOF.                                             |
 | Inodes and timestamps          | ✅      | Edit access and modification times on all adapters, birth and change times via Rust, WinFsp and FSKit. Host precision varies.                                    |
 | Inline and regular extents     | ✅      | Read inline prefixes and slices of shared extents. Verify the full stored sector before returning a partial read.                           |
-| Sparse files and preallocation | ✅      | Seek data and holes, punch holes and edit shared or sliced reservations. Preallocate or zero ranges with optional `KEEP_SIZE` on non-parity data. |
+| Sparse files and preallocation | ✅      | Seek data and holes, punch holes and edit shared or sliced reservations. Preallocate or zero ranges with optional `KEEP_SIZE` on non-parity data. FSKit supports temporary and persistent noncontiguous reservations at physical EOF. |
 | Compression                    | ✅      | Read and write zlib, Zstandard and Btrfs-framed LZO. [Inherit directory compression properties](docs/TRANSACTIONS.md#compression). |
 | Hard links and symbolic links  | 🟡     | Shared identity, extended inode references, raw inline targets and confined Windows reparse points. Create links offline, via FUSE or via FSKit.                    |
 | Extended attributes            | 🟡     | Read, set and remove binary `user.*` values, including [Windows EAs](crates/btrfs-winfsp/README.md#extended-attributes).            |
@@ -175,7 +176,7 @@ of checksum and compression settings. [Array fixtures](docs/ARRAY_FIXTURES.md)
 exercise populated RAID sets and snapshots, including a deleted source.
 [Differential fuzzing](docs/FUZZING.md) compares seeded read, write and
 namespace workloads against Linux Btrfs in a disposable guest. CI runs the
-array, snapshot and writable FUSE block tests plus all seven differential profiles.
+array, snapshot, emulated zoned and writable FUSE block tests plus all seven differential profiles.
 
 ## Development
 

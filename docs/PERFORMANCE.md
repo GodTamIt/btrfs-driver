@@ -69,6 +69,26 @@ application transfer can span multiple requests. Compare
 on-disk transactions. A successful check after clean unmount does not test
 power loss.
 
+## Default FUSE policy
+
+At `ddbcc2b`, twelve verified KVM trials rotated the default, driver-only
+and immediate policies with the same release binaries. Each trial ran a
+paired kernel control and checked both filesystems after unmount. Medians
+in MiB/s, four pairs per policy:
+
+| Operation | Kernel | Default | Kernel | `--buffered` | Kernel | `--sync` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `read-first` | 616.10 | 1,203.41 | 695.56 | 993.99 | 555.27 | 980.18 |
+| `read-repeat` | 13,208.97 | 10,449.14 | 13,778.71 | 1,263.11 | 14,714.99 | 1,242.94 |
+| `overwrite-batch` | 267.72 | 193.81 | 275.25 | 279.34 | 257.78 | 50.38 |
+| `overwrite-sync` | 68.98 | 47.32 | 75.35 | 53.83 | 72.75 | 48.60 |
+
+The default benefits repeated reads, but driver buffering alone performed
+better for this batch write pattern. The default batch ranged from 136.94
+to 218.59 MiB/s. The driver-only range was 197.65 to 297.91 MiB/s. For the
+Windows version of the same application workload, see the
+[WinFsp trial results](WINDOWS_PERFORMANCE.md#default-windows-writeback).
+
 ## Kernel writeback
 
 Run `just bench-mount NEW_DIRECTORY bench-writeback` for FUSE `--write
