@@ -585,6 +585,42 @@ impl Transaction {
             shrink,
             punched.then_some(at.start..requested_end),
         )?;
+        if let Some(prior) = previous
+            && input.is_some()
+            && prior.range.end == at.start
+            && edit.range == (prior.range.start..at.end)
+            && regions.as_slice() == std::slice::from_ref(&edit.range)
+            && edit.unwritten.is_empty()
+            && prior.full_runs()
+            && let Some(remaining) =
+                available.checked_sub(prior.runs.values().map(Vec::capacity).sum())
+            && at.end - at.start <= remaining as u64
+        {
+            let bytes = input.take().ok_or(Error::Corrupt)?;
+            let charge = edit.range.end - edit.range.start;
+            let expected = meta.size.saturating_sub(at.start).min(bytes.len() as u64) as usize;
+            if overwrites_data && expected != 0 {
+                self.catalog
+                    .verify_range(&self.base.data, number, at.start, expected)
+                    .await?;
+            }
+            let bytes = match bytes {
+                Cow::Owned(bytes) if bytes.capacity() <= remaining => bytes,
+                bytes => bytes.as_ref().to_vec(),
+            };
+            edit.allocated = edit
+                .allocated
+                .checked_add(charge)
+                .ok_or(WriteError::NoSpace)?;
+            self.check_items(bytes.len().div_ceil(files::RUN))?;
+            // Do not take ownership of any staged buffer until every
+            // fallible check and the last cancellation point have passed.
+            let prior = self.edits.get_mut(&number).ok_or(Error::Corrupt)?;
+            edit.runs = std::mem::take(&mut prior.runs);
+            edit.runs.insert(at.start, bytes);
+            *prior = edit;
+            return Ok(());
+        }
         for range in regions {
             let len = usize::try_from(range.end - range.start).map_err(|_| WriteError::NoSpace)?;
             if len > available {

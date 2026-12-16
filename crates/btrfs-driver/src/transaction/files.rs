@@ -61,7 +61,7 @@ impl Reservations {
 }
 
 /// Keep a later small overwrite from having to stage a large file in full.
-const RUN: usize = 128 << 10;
+pub(super) const RUN: usize = 128 << 10;
 
 impl Edit {
     /// A new inode has no extents to read or retire. Prepare KEEP_SIZE
@@ -99,6 +99,23 @@ impl Edit {
             let limit = super::trees::MAX_ITEMS + 1;
             (count + items.min(limit as u64) as usize).min(limit)
         })
+    }
+
+    /// A sequence of whole encoder runs can grow without copying its prefix.
+    /// Keep the ordinary merge path for holes, reservations and partial runs.
+    pub(super) fn full_runs(&self) -> bool {
+        !self.runs.is_empty()
+            && self.unwritten.is_empty()
+            && self
+                .runs
+                .values()
+                .all(|bytes| bytes.len().is_multiple_of(RUN))
+            && self
+                .runs
+                .values()
+                .map(|bytes| bytes.len() as u64)
+                .sum::<u64>()
+                == self.range.end - self.range.start
     }
 
     /// Data wins over reservations. Coalesce requested space and subtract
