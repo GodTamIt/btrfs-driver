@@ -294,7 +294,7 @@ impl Mount {
     pub async fn open_device(
         device: impl WriteDevice + 'static,
     ) -> std::result::Result<Self, WriteError> {
-        Self::writable(OpenOptions::new(), vec![ExclusiveDevice::callback(device)?]).await
+        OpenOptions::new().open_writable_device(device).await
     }
 
     /// Takes exclusive ownership of every member of one writable filesystem.

@@ -110,6 +110,23 @@ impl OpenOptions {
         .await
     }
 
+    /// Opens the selected tree on an exclusive host device. The adapter must
+    /// uphold the [`crate::WriteDevice`] contract through the final barrier.
+    ///
+    /// # Errors
+    /// See [`crate::Mount::open_device`]. Rejects fixed credentials, read-only
+    /// selections and pending logs, including with [`Self::ignore_log`].
+    pub async fn open_writable_device(
+        self,
+        device: impl crate::WriteDevice + 'static,
+    ) -> std::result::Result<crate::Mount, crate::WriteError> {
+        if self.credential.is_some() {
+            return Err(crate::WriteError::Unsupported);
+        }
+        let device = crate::device::ExclusiveDevice::callback(device)?;
+        crate::Mount::writable(self, vec![device]).await
+    }
+
     /// Exclusively leases regular images for a writable mount of the selected
     /// root. Use this instead of [`Self::open_writable_paths`] when a host
     /// cannot establish disjointness between raw volumes and image files.
