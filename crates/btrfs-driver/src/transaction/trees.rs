@@ -157,7 +157,12 @@ impl Catalog {
     ) -> Result<Self> {
         let node = u64::from(sb.nodesize.get());
         let root = Tree::roots(sb);
-        let (roots, inventory) = items(&root, store, false).await?;
+        // Repack legacy root paths together. Partial retention can force
+        // btrfstune -x to split an extent leaf after it records bytes_used,
+        // leaving that tree one node larger than its recorded size.
+        let skinny = sb.incompat_flags.get() & IncompatFlags::SKINNY_METADATA.bits() != 0;
+        let (roots, inventory) = items(&root, store, skinny).await?;
+        let mut original = BTreeMap::from([(ROOT_TREE_OBJECTID, inventory.leaves)]);
         if sb.root_dir_objectid.get() != ROOT_TREE_DIR_OBJECTID
             || sb.incompat_flags.get() & IncompatFlags::DEFAULT_SUBVOL.bits() == 0
                 && super::subvolumes::default_root(&roots)? != FS_TREE_OBJECTID
@@ -187,7 +192,6 @@ impl Catalog {
             physical_blocks.push(block.extent_key());
         }
         let mut trees = BTreeMap::new();
-        let mut original = BTreeMap::new();
         let mut filesystems = BTreeMap::new();
         let mut keys = BTreeMap::new();
         let mut pinned = BTreeMap::<u64, Vec<Order>>::new();
@@ -301,7 +305,6 @@ impl Catalog {
         let mut take = |id| trees.remove(&id).ok_or(Error::Corrupt);
         let uuids = take(UUID_TREE_OBJECTID)?;
         let mut extents = take(EXTENT_TREE_OBJECTID)?;
-        let skinny = sb.incompat_flags.get() & IncompatFlags::SKINNY_METADATA.bits() != 0;
         let metadata_format =
             super::metadata::MetadataFormat::normalize(&live.extents, &mut extents, node, skinny)?;
         let sums = take(CSUM_TREE_OBJECTID)?;

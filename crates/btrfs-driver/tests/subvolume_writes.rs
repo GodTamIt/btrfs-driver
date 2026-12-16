@@ -41,6 +41,52 @@ fn fresh(dir: &Path) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+async fn editing_one_branch_preserves_unrelated_root_index_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let mut selected = 0;
+    for index in 0..96 {
+        selected = tx
+            .create_subvolume(root, format!("tree-{index}").as_bytes(), 10, 20, 0o755)
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let leaves = || {
+        let output = Command::new("btrfs")
+            .args(["inspect-internal", "dump-tree", "-t", "root"])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("leaf ")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = leaves();
+    assert!(before.len() > 2);
+    let options = OpenOptions::new().subvolume(selected);
+    let mut tx = options.clone().open_transaction(&image).await.unwrap();
+    tx.create_file(root, b"local", 10, 20, 0o600).await.unwrap();
+    tx.commit().await.unwrap();
+    let after = leaves();
+    assert!(!before.is_disjoint(&after));
+    assert_ne!(before, after);
+    check(&image);
+    let volume = options.open_image(&image).await.unwrap();
+    assert!(volume.lookup(root, b"local").await.is_ok());
+}
+
+#[tokio::test]
 async fn keyed_data_references_survive_snapshot_deletion_and_collapse_to_one_owner() {
     use btrfs_driver::QgroupId;
     let dir = tempfile::tempdir().unwrap();

@@ -278,10 +278,6 @@ impl Catalog {
                 TreeImage::changed(sums, node, &self.original[&CSUM_TREE_OBJECTID])?,
             ),
             (EXTENT_TREE_OBJECTID, Vec::new()),
-            (
-                ROOT_TREE_OBJECTID,
-                TreeImage::pack(self.roots.clone(), node)?,
-            ),
         ]);
         if self.separate_groups {
             trees.insert(BLOCK_GROUP_TREE_OBJECTID, Vec::new());
@@ -331,9 +327,28 @@ impl Catalog {
                 TreeImage::changed(records, node, original)?,
             );
         }
+        // Root items are fixed width. Mark each changed root's generation
+        // before reserving blocks, so the later address fixups cannot dirty
+        // a retained leaf. Growth adds a device root to this set.
+        let original_roots = &self.original[&ROOT_TREE_OBJECTID];
+        let mut prepare_roots = |trees: &mut BTreeMap<u64, Vec<Leaf>>| -> Result<()> {
+            for (&(owner, kind, _), bytes) in &mut self.roots {
+                if kind == KeyType::RootItem as u8 && trees.contains_key(&owner) {
+                    let root = RootItem::mut_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+                    root.generation = generation.into();
+                    root.generation_v2 = generation.into();
+                }
+            }
+            trees.insert(
+                ROOT_TREE_OBJECTID,
+                TreeImage::changed(self.roots.clone(), node, original_roots)?,
+            );
+            Ok(())
+        };
         let layout = if self.physical.expanded.is_some() {
             None
         } else {
+            prepare_roots(&mut trees)?;
             Layout::solve(
                 &self.allocation,
                 &self.metadata_format,
@@ -366,6 +381,7 @@ impl Catalog {
                 DEV_TREE_OBJECTID,
                 TreeImage::pack(self.physical.devices, node)?,
             );
+            prepare_roots(&mut trees)?;
             Layout::solve(
                 &self.allocation,
                 &self.metadata_format,
@@ -385,7 +401,7 @@ impl Catalog {
         if fs_blocks > super::subvolumes::MAX_FS_BLOCKS {
             return Err(WriteError::NoSpace);
         }
-        trees.remove(&ROOT_TREE_OBJECTID);
+        let planned_roots = trees.remove(&ROOT_TREE_OBJECTID).ok_or(Error::Corrupt)?;
         for (owner, leaves) in trees {
             let tree = TreeImage::encode(owner, &reservations[&owner], leaves, generation, store)?;
             if owner == CHUNK_TREE_OBJECTID {
@@ -403,8 +419,6 @@ impl Catalog {
             let item = self.roots.get_mut(&key).ok_or(Error::Corrupt)?;
             let root = RootItem::mut_from_bytes(item).map_err(|_| Error::Corrupt)?;
             root.bytenr = tree.root.0.into();
-            root.generation = generation.into();
-            root.generation_v2 = generation.into();
             root.level = tree.level;
             root.bytes_used = ((reservations[&owner].len() * node) as u64).into();
             // Privatizing an unchanged snapshot is not a content change.
@@ -418,10 +432,22 @@ impl Catalog {
                 plan.add(store, addr, AllocationType::METADATA, bytes)?;
             }
         }
+        let roots = TreeImage::changed(self.roots.clone(), node, original_roots)?;
+        let retained = |leaf: &Leaf| match leaf {
+            Leaf::Retained(child) => Some(child.pointer.block_pointer.get()),
+            Leaf::New(_) => None,
+        };
+        if !planned_roots
+            .iter()
+            .map(retained)
+            .eq(roots.iter().map(retained))
+        {
+            return Err(Error::Corrupt.into());
+        }
         let root = TreeImage::encode(
             ROOT_TREE_OBJECTID,
             &reservations[&ROOT_TREE_OBJECTID],
-            TreeImage::pack(self.roots.clone(), node)?,
+            roots,
             generation,
             store,
         )?;

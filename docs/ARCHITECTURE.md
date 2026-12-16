@@ -272,7 +272,11 @@ references stay in place. Filesystem, checksum, quota and allocation trees
 retain verified leaves whose complete key and payload sequences are unchanged. An internal node stays in place if the balanced groups preserve its complete
 sequence of children in order, recursively up to but excluding the root.
 The incoming pointers keep their original generations. The new root and
-changed paths are written elsewhere.
+changed paths are written elsewhere. On skinny-metadata volumes the root
+index also retains unchanged branches. The planner stamps the new generation
+on every root item that needs an address fixup, then checks that replacing
+the fixed-width addresses leaves exactly the planned child blocks in place.
+On legacy volumes the root index is repacked in full.
 
 For shared data, the writer reconstructs each direct backreference from the
 file extent records. It verifies each keyed reference's hash separately and
