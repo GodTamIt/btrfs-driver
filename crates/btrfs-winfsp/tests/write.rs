@@ -79,6 +79,7 @@ fn folded_edits_preserve_spelling_and_never_choose_an_ambiguous_name() -> Result
             .arg(image)
             .arg(&point);
         common::mount(server, &point, |root| {
+            write::check_mount(root)?;
             for name in ["Ambiguous", "ambiguous", "AMBIGUOUS"] {
                 let path = root.join(name);
                 assert!(fs::File::open(&path).is_err());
