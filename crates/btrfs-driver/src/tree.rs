@@ -363,6 +363,40 @@ impl Store {
         })
     }
 
+    /// Read just the device records through surviving SYSTEM stripes. Drop
+    /// this provisional store before repeating the complete bootstrap with
+    /// independently checked identities, geometry and coverage for every chunk.
+    pub(crate) async fn discover_missing(members: &mut Members, sb: &SuperBlock) -> Result<()> {
+        let store = Self::bootstrap(
+            members.clone(),
+            sb,
+            0,
+            ReadMode::Recover,
+            Default::default(),
+        )?;
+        let key = |id| {
+            (
+                btrfs_diskformat::constants::DEV_ITEMS_OBJECTID,
+                KeyType::DevItem as u8,
+                id,
+            )
+        };
+        let mut records = BTreeMap::new();
+        Tree::chunks(sb)
+            .range(&store, key(0)..=key(u64::MAX), |key, bytes| {
+                let item = btrfs_diskformat::DevItem::read_from_bytes(bytes)
+                    .map_err(|_| Error::Corrupt)?;
+                if records.len() as u64 >= sb.num_devices.get()
+                    || records.insert(DeviceId(key.offset.get()), item).is_some()
+                {
+                    return Err(Error::Corrupt);
+                }
+                Ok(())
+            })
+            .await?;
+        members.complete(sb, records)
+    }
+
     /// During growth some members may have no remaining superblock for this
     /// generation. Read their counters from its verified system tree. The
     /// recovery caller must still prove every observed counter, both physical
@@ -1202,7 +1236,9 @@ mod tests {
                 .success()
         );
         let device = Disk(File::open(image).unwrap());
-        let (members, sb) = Members::assemble(vec![Box::new(device)]).await.unwrap();
+        let (members, sb) = Members::assemble(vec![Box::new(device)], false)
+            .await
+            .unwrap();
         Store::open(members, &sb, 1 << 20, ReadMode::Recover, Default::default())
             .await
             .unwrap()

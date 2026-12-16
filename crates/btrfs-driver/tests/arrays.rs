@@ -365,6 +365,81 @@ fn redundant_members_return_bad_data_after_superblock_selection() {
 
 #[test]
 #[ignore = "requires BTRFS_ARRAYS from scripts/array-fixtures.sh"]
+fn degraded_assembly_checks_every_stripe_group_before_exposing_the_root() {
+    block_on(async {
+        let expected = payload();
+        for (profile, count) in [
+            ("raid0", 2),
+            ("raid1", 2),
+            ("raid1c3", 3),
+            ("raid1c4", 4),
+            ("raid10", 4),
+            ("raid5", 3),
+            ("raid6", 4),
+        ] {
+            for mask in 1u32..(1 << count) - 1 {
+                let paths = (1..=count)
+                    .rev()
+                    .filter(|i| mask & (1 << (i - 1)) == 0)
+                    .map(|i| image(&format!("{profile}-{i}")))
+                    .collect::<Vec<_>>();
+                let result = OpenOptions::new().degraded().open_paths(&paths).await;
+                let covered = match profile {
+                    "raid0" => false,
+                    "raid5" => mask.count_ones() <= 1,
+                    "raid6" => mask.count_ones() <= 2,
+                    // The guest's RAID10 pairs are (1,2) and (3,4).
+                    "raid10" => mask & 3 != 3 && mask & 12 != 12,
+                    _ => true,
+                };
+                if !covered {
+                    assert!(
+                        matches!(result, Err(Error::UnavailableChunk(_))),
+                        "{profile} missing {mask:b}: {:?}",
+                        result.err()
+                    );
+                    continue;
+                }
+                let volume = result.unwrap_or_else(|e| panic!("{profile} missing {mask:b}: {e}"));
+                assert_eq!(volume.device_count(), paths.len());
+                let missing = volume
+                    .missing_devices()
+                    .fold(0u32, |bits, id| bits | (1 << (id - 1)));
+                assert_eq!(missing, mask);
+                assert!(
+                    contents(&volume, volume.root(), b"payload.bin").await == expected,
+                    "{profile} missing {mask:b}"
+                );
+            }
+        }
+        let first = image("raid1-1");
+        let second = image("raid1-2");
+        assert!(
+            OpenOptions::new()
+                .degraded()
+                .open_writable_images([&first, &second])
+                .await
+                .is_err()
+        );
+        assert!(
+            OpenOptions::new()
+                .degraded()
+                .open_paths([&first, &first])
+                .await
+                .is_err()
+        );
+        assert!(
+            OpenOptions::new()
+                .degraded()
+                .open_paths([first, image("raid0-2")])
+                .await
+                .is_err()
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires BTRFS_ARRAYS from scripts/array-fixtures.sh"]
 fn assembly_rejects_missing_duplicate_and_unrelated_members() {
     block_on(async {
         // Recovering stripes after assembly does not permit a missing member.

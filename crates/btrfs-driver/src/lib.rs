@@ -84,6 +84,8 @@ pub enum Error {
         /// Host-specific OS error number if available.
         code: Option<i32>,
     },
+    /// Degraded assembly lacks enough stripes to read the chunk at this logical byte.
+    UnavailableChunk(u64),
     /// The selected generation requires tree log replay.
     PendingLog,
     /// Unsupported incompatibility bits in the selected superblock.
@@ -139,6 +141,12 @@ impl core::fmt::Display for Error {
                     Some(code) => std::io::Error::from_raw_os_error(*code).fmt(f),
                     None => kind.fmt(f),
                 };
+            }
+            Self::UnavailableChunk(start) => {
+                return write!(
+                    f,
+                    "not enough surviving stripes for chunk at logical byte {start}"
+                );
             }
             Self::PendingLog => "Btrfs tree log needs replay",
             Self::Incompatible(bits) => {

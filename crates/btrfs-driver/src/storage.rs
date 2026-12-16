@@ -197,12 +197,26 @@ impl ChunkMap {
             let (stripe, rest) = Stripe::read_from_prefix(tail).map_err(|_| Error::Corrupt)?;
             tail = rest;
             let id = DeviceId(stripe.devid.get());
-            let member = members.item(id)?;
+            // Only the provisional SYSTEM walk can encounter an unidentified
+            // stripe. It has no device to read, and the full bootstrap must
+            // validate it again against its actual device record.
+            let provisional = !members.attached(id)
+                && (members.len() as u64) < sb.num_devices.get()
+                && allocation == AllocationType::SYSTEM.bits();
+            let capacity = if provisional {
+                sb.total_bytes.get()
+            } else {
+                let member = members.item(id)?;
+                if stripe.dev_uuid != member.uuid {
+                    return Err(Error::Corrupt);
+                }
+                member.total_bytes.get()
+            };
             let offset = stripe.offset.get();
             let limit = offset.checked_add(span).ok_or(Error::Corrupt)?;
-            if stripe.dev_uuid != member.uuid
+            if id.0 == 0
                 || !offset.is_multiple_of(sector)
-                || limit > member.total_bytes.get()
+                || limit > capacity
                 || self
                     .physical
                     .range((id, 0)..(id, limit))
@@ -218,6 +232,19 @@ impl ChunkMap {
         let dup = flags & ReplicationPolicy::DUP.bits() != 0;
         if devices.len() != if dup { 1 } else { stripes.len() } {
             return Err(Error::Corrupt);
+        }
+        if members.missing().len() != 0 || (members.len() as u64) < sb.num_devices.get() {
+            let absent = |stripe: &Physical| !members.attached(stripe.device);
+            let unavailable = if layout.parity == 0 {
+                stripes
+                    .chunks_exact(layout.copies)
+                    .any(|column| column.iter().all(absent))
+            } else {
+                stripes.iter().filter(|stripe| absent(stripe)).count() > layout.parity
+            };
+            if unavailable {
+                return Err(Error::UnavailableChunk(start.0));
+            }
         }
         self.ranges.insert(
             start,
@@ -244,7 +271,7 @@ pub(crate) enum ReadMode {
 
 /// A logical block reader that verifies each physical copy before use.
 pub(crate) struct Storage {
-    /// All members are present, including those without allocated stripes.
+    /// Identified members, including unallocated or explicitly absent devices.
     pub(crate) members: Members,
     chunks: Arc<ChunkMap>,
     /// Metadata admission policy, fixed for the lifetime of this generation.

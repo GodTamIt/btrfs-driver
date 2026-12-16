@@ -44,6 +44,7 @@ enum Selection {
 pub struct OpenOptions {
     root: Option<Selection>,
     ignore_log: bool,
+    degraded: bool,
     credential: Option<Credentials>,
     capacity: u64,
     codecs: crate::compression::Codecs,
@@ -54,6 +55,7 @@ impl Default for OpenOptions {
         Self {
             root: None,
             ignore_log: false,
+            degraded: false,
             credential: None,
             capacity: 32 << 20,
             codecs: Default::default(),
@@ -85,7 +87,7 @@ impl OpenOptions {
         self,
         path: impl AsRef<std::path::Path>,
     ) -> std::result::Result<crate::Transaction, crate::WriteError> {
-        if self.credential.is_some() {
+        if self.degraded || self.credential.is_some() {
             return Err(crate::WriteError::Unsupported);
         }
         crate::Transaction::open_with(self, path.as_ref()).await
@@ -100,7 +102,7 @@ impl OpenOptions {
         self,
         paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
     ) -> std::result::Result<crate::Transaction, crate::WriteError> {
-        if self.credential.is_some() {
+        if self.degraded || self.credential.is_some() {
             return Err(crate::WriteError::Unsupported);
         }
         crate::Transaction::begin(
@@ -120,7 +122,7 @@ impl OpenOptions {
         self,
         device: impl crate::WriteDevice + 'static,
     ) -> std::result::Result<crate::Mount, crate::WriteError> {
-        if self.credential.is_some() {
+        if self.degraded || self.credential.is_some() {
             return Err(crate::WriteError::Unsupported);
         }
         let device = crate::device::ExclusiveDevice::callback(device)?;
@@ -138,7 +140,7 @@ impl OpenOptions {
         self,
         paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
     ) -> std::result::Result<crate::Mount, crate::WriteError> {
-        if self.credential.is_some() {
+        if self.degraded || self.credential.is_some() {
             return Err(crate::WriteError::Unsupported);
         }
         let devices = crate::device::ExclusiveDevice::open_images(paths).await?;
@@ -154,7 +156,7 @@ impl OpenOptions {
         self,
         paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
     ) -> std::result::Result<crate::Mount, crate::MountError> {
-        if self.credential.is_some() {
+        if self.degraded || self.credential.is_some() {
             return Err(crate::MountError::Filesystem(
                 crate::WriteError::Unsupported,
             ));
@@ -168,6 +170,28 @@ impl OpenOptions {
     /// Selects the default subvolume and a 32 MiB metadata cache.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Allows read-only assembly with missing devices if every chunk retains
+    /// a readable copy of each data column or enough parity to recover it.
+    /// Missing devices can contain a newer history. This neither discovers
+    /// devices nor repairs them. Inspect [`Volume::missing_devices`] after open.
+    /// Never use the result to decide which history to publish.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn inspect() -> Result<(), btrfs_driver::Error> {
+    /// let volume = btrfs_driver::OpenOptions::new().degraded().open_image("raid1-1.img").await?;
+    /// for device in volume.missing_devices() {
+    ///     eprintln!("Missing member {device}");
+    /// }
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn degraded(mut self) -> Self {
+        self.degraded = true;
+        self
     }
 
     /// Allows a read-only view of the last committed roots without replaying
@@ -250,17 +274,22 @@ impl OpenOptions {
     /// Opens all members of one filesystem in any order.
     ///
     /// Supply each member exactly once and keep its contents stable until the
-    /// volume is dropped. A partial or mixed-generation set cannot be mounted.
+    /// volume is dropped. Mixed-generation sets are rejected. Missing members
+    /// require [`Self::degraded`] and coverage of every chunk.
     ///
     /// # Errors
     ///
     /// Returns [`Error::NotFound`] for an empty set, [`Error::Unsupported`] for
-    /// an incomplete set, and [`Error::Corrupt`] for inconsistent identities,
-    /// roots or stripe geometry. See [`Self::open`] for device errors.
+    /// an incomplete set without [`Self::degraded`], [`Error::UnavailableChunk`]
+    /// for insufficient stripe coverage and [`Error::Corrupt`] for inconsistent
+    /// identities, roots or stripe geometry. See [`Self::open`] for device errors.
     pub async fn open_devices(self, devices: Vec<Box<dyn ReadDevice>>) -> Result<Volume> {
-        let (members, sb) = Members::assemble(devices).await?;
+        let (mut members, sb) = Members::assemble(devices, self.degraded).await?;
         if sb.log_root.get() != 0 && !self.ignore_log {
             return Err(Error::PendingLog);
+        }
+        if (members.len() as u64) < sb.num_devices.get() {
+            Box::pin(Store::discover_missing(&mut members, &sb)).await?;
         }
         Box::pin(self.assemble(members, sb, ReadMode::Recover, None)).await
     }
@@ -434,9 +463,15 @@ impl Volume {
         self.uuid
     }
 
-    /// Returns the number of assembled physical members, including unallocated devices.
+    /// Returns the number of attached physical members, including unallocated devices.
     pub fn device_count(&self) -> usize {
-        self.data.store.storage.members.len()
+        self.data.store.storage.members.len() - self.missing_devices().len()
+    }
+
+    /// Returns absent on-disk device IDs in ascending order. Only a read-only
+    /// volume opened with [`OpenOptions::degraded`] can have missing members.
+    pub fn missing_devices(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.data.store.storage.members.missing().map(|id| id.0)
     }
 
     /// Returns sorted, disjoint physical byte ranges in data-only chunks

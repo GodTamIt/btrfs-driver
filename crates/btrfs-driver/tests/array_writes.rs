@@ -51,6 +51,54 @@ fn mirrors(paths: &[PathBuf]) -> Vec<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn degraded_open_rechecks_the_absent_system_stripe_against_the_device_tree() {
+    use btrfs_diskformat::{Chunk, Key, Stripe, SuperBlock, constants::CSUM_SIZE};
+    use crc::{CRC_32_ISCSI, Crc};
+    use zerocopy::{FromBytes, TryFromBytes};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = format(dir.path(), "raid1", 2);
+    let present = &paths[0];
+    let degraded = OpenOptions::new().degraded();
+    assert!(matches!(
+        Volume::open_image(present).await,
+        Err(Error::Unsupported)
+    ));
+    let volume = degraded.clone().open_image(present).await.unwrap();
+    assert_eq!(volume.device_count(), 1);
+    let missing = volume.missing_devices().next().unwrap();
+    drop(volume);
+    let disk = File::options()
+        .read(true)
+        .write(true)
+        .open(present)
+        .unwrap();
+    for at in SuperblockLocation::candidates(disk.metadata().unwrap().len()) {
+        let mut bytes = [0; SuperblockLocation::BYTE_LEN];
+        disk.read_exact_at(&mut bytes, at.byte_offset()).unwrap();
+        let sb = SuperBlock::try_mut_from_bytes(&mut bytes).unwrap();
+        let (chunk, mut stripes) =
+            Chunk::mut_from_prefix(&mut sb.sys_chunk_array[size_of::<Key>()..]).unwrap();
+        let mut found = false;
+        for _ in 0..chunk.num_stripes.get() {
+            let (stripe, rest) = Stripe::mut_from_prefix(stripes).unwrap();
+            if stripe.devid.get() == missing {
+                stripe.dev_uuid[0] ^= 1;
+                found = true;
+            }
+            stripes = rest;
+        }
+        assert!(found);
+        let checksum = Crc::<u32>::new(&CRC_32_ISCSI).checksum(&bytes[CSUM_SIZE..]);
+        bytes[..4].copy_from_slice(&checksum.to_le_bytes());
+        disk.write_all_at(&bytes, at.byte_offset()).unwrap();
+    }
+    assert!(matches!(
+        degraded.open_image(present).await,
+        Err(Error::Corrupt)
+    ));
+}
+
+#[tokio::test]
 async fn recovery_requires_the_public_uuid_even_when_metadata_identity_matches() {
     use btrfs_diskformat::{IncompatFlags, SuperBlock, constants::CSUM_SIZE};
     use crc::{CRC_32_ISCSI, Crc};

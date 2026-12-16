@@ -12,24 +12,35 @@ use crate::{Error, ReadDevice, Result, superblock};
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct DeviceId(pub(crate) u64);
 
-/// A complete set of devices at one committed generation. Neither a matching
-/// filesystem UUID nor a valid superblock alone is sufficient to join the set.
+/// Attached devices agree on one committed generation. A degraded reader
+/// knows the other member identities without holding their read leases.
 #[derive(Clone)]
-pub(crate) struct Members(BTreeMap<DeviceId, (DevItem, Arc<dyn ReadDevice>)>);
+pub(crate) struct Members {
+    attached: BTreeMap<DeviceId, (DevItem, Arc<dyn ReadDevice>)>,
+    missing: BTreeMap<DeviceId, DevItem>,
+}
 
 impl Members {
     /// Selects mirrors independently, then reconciles their common roots and geometry.
-    pub(crate) async fn assemble(devices: Vec<Box<dyn ReadDevice>>) -> Result<(Self, SuperBlock)> {
+    pub(crate) async fn assemble(
+        devices: Vec<Box<dyn ReadDevice>>,
+        degraded: bool,
+    ) -> Result<(Self, SuperBlock)> {
         let count = devices.len() as u64;
         let mut selected = None;
         let mut records = Vec::with_capacity(devices.len());
         for device in devices {
             let sb = superblock::committed(&*device).await?.header;
-            if sb.num_devices.get() != count {
+            if sb.num_devices.get() != count
+                && (!degraded
+                    || sb.num_devices.get() < count
+                    || sb.num_devices.get() - count > 4096)
+            {
                 return Err(Error::Unsupported);
             }
             let common: &SuperBlock = selected.get_or_insert(sb);
-            if sb.fsid != common.fsid
+            if sb.num_devices != common.num_devices
+                || sb.fsid != common.fsid
                 || superblock::metadata_uuid(&sb) != superblock::metadata_uuid(common)
                 || sb.generation != common.generation
                 || sb.root != common.root
@@ -57,7 +68,7 @@ impl Members {
             records.push((sb.dev_item, device));
         }
         let sb = selected.ok_or(Error::NotFound)?;
-        Ok((Self::from_items(&sb, records)?, sb))
+        Ok((Self::attach(&sb, records)?, sb))
     }
 
     /// Attaches one validated device record per lease. The caller must first
@@ -69,6 +80,10 @@ impl Members {
         if records.len() as u64 != sb.num_devices.get() {
             return Err(Error::Unsupported);
         }
+        Self::attach(sb, records)
+    }
+
+    fn attach(sb: &SuperBlock, records: Vec<(DevItem, Box<dyn ReadDevice>)>) -> Result<Self> {
         let mut members = BTreeMap::new();
         let mut uuids = HashSet::new();
         let mut total = 0_u64;
@@ -87,20 +102,64 @@ impl Members {
                 return Err(Error::Corrupt);
             }
         }
-        if sb.total_bytes.get() != total {
+        if total > sb.total_bytes.get()
+            || (members.len() as u64 == sb.num_devices.get()) != (total == sb.total_bytes.get())
+        {
             return Err(Error::Corrupt);
         }
-        Ok(Self(members))
+        Ok(Self {
+            attached: members,
+            missing: BTreeMap::new(),
+        })
+    }
+
+    /// Only a verified chunk tree can supply records for absent devices.
+    /// Attached records are compared with the real leases during the normal
+    /// bootstrap, never replaced with values from the provisional walk.
+    pub(crate) fn complete(
+        &mut self,
+        sb: &SuperBlock,
+        mut records: BTreeMap<DeviceId, DevItem>,
+    ) -> Result<()> {
+        if records.len() as u64 != sb.num_devices.get() {
+            return Err(Error::Corrupt);
+        }
+        let mut total = 0u64;
+        let mut uuids = HashSet::new();
+        for (&id, item) in &records {
+            if id.0 == 0
+                || item.devid.get() != id.0
+                || item.fsid != superblock::metadata_uuid(sb)
+                || item.uuid == [0; 16]
+                || !uuids.insert(item.uuid)
+                || item.total_bytes.get() == 0
+                || item.bytes_used > item.total_bytes
+                || item.start_offset.get() != 0
+            {
+                return Err(Error::Corrupt);
+            }
+            total = total
+                .checked_add(item.total_bytes.get())
+                .ok_or(Error::Corrupt)?;
+        }
+        if total != sb.total_bytes.get() {
+            return Err(Error::Corrupt);
+        }
+        for id in self.attached.keys() {
+            records.remove(id).ok_or(Error::Corrupt)?;
+        }
+        self.missing = records;
+        Ok(())
     }
 
     /// A private view over the same leases. Planning and recovery both check
     /// these counters against the complete physical extent map before use.
     pub(crate) fn with_usage(&self, usage: &BTreeMap<DeviceId, u64>) -> Result<Self> {
-        if usage.len() != self.len() {
+        if !self.missing.is_empty() || usage.len() != self.len() {
             return Err(Error::Corrupt);
         }
         let mut members = BTreeMap::new();
-        for (&id, (original, device)) in &self.0 {
+        for (&id, (original, device)) in &self.attached {
             let mut item = *original;
             let used = *usage.get(&id).ok_or(Error::Corrupt)?;
             if used > item.total_bytes.get() {
@@ -109,22 +168,39 @@ impl Members {
             item.bytes_used = used.into();
             members.insert(id, (item, device.clone()));
         }
-        Ok(Self(members))
+        Ok(Self {
+            attached: members,
+            missing: BTreeMap::new(),
+        })
     }
 
-    /// Returns the number of independently identified members.
+    /// Whether this device has a real read lease.
+    pub(crate) fn attached(&self, id: DeviceId) -> bool {
+        self.attached.contains_key(&id)
+    }
+
+    /// Device records supplied entirely by the chunk tree.
+    pub(crate) fn missing(&self) -> impl ExactSizeIterator<Item = DeviceId> + '_ {
+        self.missing.keys().copied()
+    }
+
+    /// Number of independently identified members, including absent devices.
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.attached.len() + self.missing.len()
     }
 
     /// Iterates the device-specific superblock records by ascending device ID.
     pub(crate) fn items(&self) -> impl Iterator<Item = (DeviceId, &DevItem)> {
-        self.0.iter().map(|(&id, (item, _))| (id, item))
+        self.attached.iter().map(|(&id, (item, _))| (id, item))
     }
 
     /// Returns the validated device geometry for a physical stripe.
     pub(crate) fn item(&self, id: DeviceId) -> Result<&DevItem> {
-        self.0.get(&id).map(|(item, _)| item).ok_or(Error::Corrupt)
+        self.attached
+            .get(&id)
+            .map(|(item, _)| item)
+            .or_else(|| self.missing.get(&id))
+            .ok_or(Error::Corrupt)
     }
 
     /// Checks the chunk tree's device record against the member's own superblock.
@@ -146,9 +222,9 @@ impl Members {
 
     /// Reads at a physical offset on a previously validated member.
     pub(crate) async fn read(&self, id: DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
-        self.0
+        self.attached
             .get(&id)
-            .ok_or(Error::Corrupt)?
+            .ok_or(Error::Io)?
             .1
             .read_exact_at(offset, buf)
             .await
@@ -162,9 +238,9 @@ impl Members {
         len: usize,
     ) -> Result<bytes::Bytes> {
         let bytes = self
-            .0
+            .attached
             .get(&id)
-            .ok_or(Error::Corrupt)?
+            .ok_or(Error::Io)?
             .1
             .read_bytes_at(offset, len)
             .await?;
