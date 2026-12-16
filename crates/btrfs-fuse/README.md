@@ -39,8 +39,11 @@ Read-only mounts report zero available space. Writable mounts report [free
 data space](../../docs/TRANSACTIONS.md#mounted-writes) in existing chunks.
 
 Each mount runs file transfers on its own Tokio runtime. Up to 16 reads and
-writes in total, each at most 1 MiB, can be in flight. The server waits for
-outstanding replies before exiting.
+writes in total, each at most 1 MiB, can be in flight. If all slots are busy,
+up to 4096 reads wait in arrival order without holding file data or blocking
+metadata dispatch. Further reads return `EAGAIN`. An interrupted queued read
+returns `EINTR`. Admitted transfers finish normally. The server drains the
+queue and waits for outstanding replies before exiting.
 
 ## Mount an image
 
@@ -128,6 +131,11 @@ or replacing an open directory returns `EBUSY`. A directory
 stream retains the names and types from its first read.
 
 All file handles use FUSE direct I/O and attributes expire immediately.
+Shared writable mappings are unavailable. Even without kernel write-back
+caching, a shared mapping could dirty a page visible through another hard
+link before the driver can check or publish the write. Caching only read-only
+handles could still expose staged bytes after a failed flush disables I/O.
+
 By default each successful mutation is durable before the reply. A single
 system call can span several FUSE requests. `fsync`, `fdatasync` and flush
 report synchronization errors. After an I/O error, unmount and inspect the
@@ -149,10 +157,12 @@ copy rather than retrying a possibly committed append.
 ## Mount tests
 
 The tests require `mkfs.btrfs` and `btrfs` from `btrfs-progs` and `setfacl`
-and `getfacl` from `acl`, plus `setfattr` and `getfattr` from `attr`. They exercise both [shared images](../../docs/VALIDATION.md),
-concurrent reads at different offsets, non-UTF-8 names and link targets, and
-Linux error codes. The write test modifies a private copy of `populated.img`,
-remounts it read-only and runs `btrfs check --readonly --check-data-csum`.
+and `getfacl` from `acl`, plus `setfattr` and `getfattr` from `attr`. They
+exercise both [shared images](../../docs/VALIDATION.md), metadata queries
+under concurrent reads, range changes through hard links, non-UTF-8 names
+and link targets, and Linux error codes. The write test modifies a private
+copy of `populated.img`, remounts it read-only and runs
+`btrfs check --readonly --check-data-csum`.
 If `BTRFS_FIXTURES` is unset, the tests generate the images locally:
 
 ```sh

@@ -1,4 +1,5 @@
 mod ioctl;
+mod reads;
 
 use std::{
     collections::HashMap,
@@ -19,8 +20,9 @@ use fuser::{
     Filesystem, FopenFlags, Generation, INodeNo, InitFlags, IoctlFlags, KernelConfig, LockOwner,
     MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
     ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyLseek, ReplyOpen, ReplyStatfs, ReplyStatx, ReplyWrite,
-    ReplyXattr, Request, StatxAttr, StatxMask, TimeOrNow, WriteFlags,
+    ReplyXattr, Request, RequestId, StatxAttr, StatxMask, TimeOrNow, WriteFlags,
 };
+use reads::ReadQueue;
 use tokio::{
     runtime::{Handle, Runtime},
     sync::{OnceCell, OwnedSemaphorePermit, Semaphore},
@@ -61,12 +63,15 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     .map_err(|e| format!("{}: {e}", args.image.display()))?;
     let slots = Arc::new(Semaphore::new(MAX_TRANSFERS as usize));
     let volume = Arc::new(volume);
+    let reads = Arc::new(ReadQueue::new(slots.clone()));
+    let admission = runtime.spawn(Read::dispatch(reads.clone(), volume.clone()));
     let filesystem = Image {
         permissions: args.permissions,
         buffered: args.buffered,
         volume: volume.clone(),
         runtime: runtime.handle().clone(),
         slots: slots.clone(),
+        reads: reads.clone(),
         handles: Mutex::default(),
     };
     let mut config = Config::default();
@@ -90,11 +95,15 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
         config.mount_options.push(MountOption::DefaultPermissions);
     }
     let result = fuser::mount(filesystem, mountpoint, &config);
-    // Dispatch has stopped, but deferred replies can still own the FUSE channel.
+    // Queued reads don't hold slots yet. Hand them off before waiting for
+    // all slots, or the drain itself can get ahead of outstanding replies.
+    reads.close();
+    let admitted = runtime.block_on(admission);
     let _drained = runtime.block_on(slots.acquire_many(MAX_TRANSFERS));
     runtime
         .block_on(volume.sync())
         .map_err(|e| format!("final sync: {e}"))?;
+    admitted.map_err(|e| format!("read admission: {e}"))?;
     result.map_err(|e| format!("{}: {e}", mountpoint.display()))
 }
 
@@ -104,7 +113,35 @@ struct Image {
     volume: Arc<Mount>,
     runtime: Handle,
     slots: Arc<Semaphore>,
+    reads: Arc<ReadQueue<Read>>,
     handles: Mutex<Handles>,
+}
+
+struct Read {
+    id: InodeId,
+    offset: u64,
+    size: usize,
+    priority: Priority,
+    reply: ReplyData,
+}
+
+impl Read {
+    async fn dispatch(queue: Arc<ReadQueue<Self>>, volume: Arc<Mount>) {
+        let runtime = Handle::current();
+        while let Some((read, slot)) = queue.next().await {
+            read.start(&runtime, volume.clone(), slot);
+        }
+    }
+
+    fn start(self, runtime: &Handle, volume: Arc<Mount>, slot: OwnedSemaphorePermit) {
+        runtime.spawn(priority::scope(self.priority, async move {
+            let _slot = slot;
+            match volume.read_bytes(self.id, self.offset, self.size).await {
+                Ok(bytes) => self.reply.data(&bytes),
+                Err(error) => self.reply.error(errno(error)),
+            }
+        }));
+    }
 }
 
 /// Only directory cookies and snapshots are local to FUSE. The mount
@@ -146,8 +183,8 @@ impl Image {
         ))
     }
 
-    // Reserve before copying request data or spawning a task, including under load.
-    fn reserve(&self, req: &Request) -> Option<(Priority, OwnedSemaphorePermit)> {
+    // Unlike reads, writes borrow their payload from the dispatcher's buffer.
+    fn reserve_write(&self, req: &Request) -> Option<(Priority, OwnedSemaphorePermit)> {
         let priority = Priority::for_thread(req.pid());
         let slot = self
             .runtime
@@ -878,7 +915,8 @@ impl Filesystem for Image {
         };
         match result {
             Err(error) => reply.error(error),
-            // Readers must bypass the page cache too, even across a second open.
+            // Even a read-only alias could serve staged bytes from the page
+            // cache after a failed flush has fenced the mount.
             Ok(()) if writable => reply.opened(FileHandle(0), FopenFlags::FOPEN_DIRECT_IO),
             Ok(()) => reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE),
         }
@@ -923,18 +961,27 @@ impl Filesystem for Image {
         if size > MAX_TRANSFER {
             return reply.error(Errno::EIO);
         }
-        let Some((priority, slot)) = self.reserve(req) else {
-            return reply.error(Errno::EIO);
+        let read = Read {
+            id: self.inode(ino),
+            offset,
+            size: size as usize,
+            priority: Priority::for_thread(req.pid()),
+            reply,
         };
-        let id = self.inode(ino);
-        let volume = self.volume.clone();
-        self.runtime.spawn(priority::scope(priority, async move {
-            let _slot = slot;
-            match volume.read_bytes(id, offset, size as usize).await {
-                Ok(bytes) => reply.data(&bytes),
-                Err(error) => reply.error(errno(error)),
-            }
-        }));
+        match self.reads.admit(req.unique(), read) {
+            Ok(Some((read, slot))) => read.start(&self.runtime, self.volume.clone(), slot),
+            Ok(None) => {}
+            Err(read) => read.reply.error(Errno::EAGAIN),
+        }
+    }
+
+    fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<(), Errno> {
+        // Admitted transfers finish normally. In particular, never cancel a
+        // write that may already have started publication.
+        if let Some(read) = self.reads.cancel(unique) {
+            read.reply.error(Errno::EINTR);
+        }
+        Ok(())
     }
 
     fn write(
@@ -964,7 +1011,7 @@ impl Filesystem for Image {
         } else {
             WritePosition::Offset(offset)
         };
-        let Some((priority, slot)) = self.reserve(req) else {
+        let Some((priority, slot)) = self.reserve_write(req) else {
             return reply.error(Errno::EIO);
         };
         let id = self.inode(ino);

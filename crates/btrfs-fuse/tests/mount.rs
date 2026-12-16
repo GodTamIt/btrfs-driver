@@ -12,6 +12,7 @@ use std::{
     },
     path::Path,
     process::{Child, Command},
+    sync::Barrier,
     thread,
     time::{Duration, Instant},
 };
@@ -108,6 +109,110 @@ fn buffered_writes_roll_over_and_survive_flush_and_close() -> Result<()> {
             Ok(())
         })
     })
+}
+
+fn empty_image(image: &Path) -> Result<()> {
+    File::create_new(image)?.set_len(256 << 20)?;
+    let status = Command::new("mkfs.btrfs").arg("-q").arg(image).status()?;
+    assert!(status.success(), "mkfs.btrfs: {status}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires mkfs.btrfs, /dev/fuse and fusermount3"]
+fn metadata_progresses_during_concurrent_direct_reads() -> Result<()> {
+    const READERS: usize = 48;
+    const CHUNK: usize = 128 << 10;
+    let temp = tempfile::tempdir()?;
+    let image = temp.path().join("reads.img");
+    empty_image(&image)?;
+    // Writable opens bypass Linux's page cache even for repeated reads.
+    with_options(&image, ["--write", "--buffered"], |root| {
+        let path = root.join("file");
+        let file = File::create_new(&path)?;
+        let alias = root.join("alias");
+        fs::hard_link(&path, &alias)?;
+        for index in 0..READERS {
+            file.write_all_at(&vec![index as u8; CHUNK], (index * CHUNK) as u64)?;
+        }
+        file.sync_all()?;
+        let start = Barrier::new(READERS + 1);
+        thread::scope(|scope| {
+            for index in 0..READERS {
+                let file = &file;
+                let start = &start;
+                scope.spawn(move || {
+                    let mut buffer = vec![0; CHUNK];
+                    start.wait();
+                    for _ in 0..8 {
+                        file.read_exact_at(&mut buffer, (index * CHUNK) as u64)
+                            .unwrap();
+                        assert!(buffer.iter().all(|&b| b == index as u8));
+                    }
+                });
+            }
+            start.wait();
+            for _ in 0..32 {
+                let attr = file.metadata()?;
+                assert_eq!(attr.ino(), alias.metadata()?.ino());
+                assert_eq!(attr.len(), (CHUNK * READERS) as u64);
+                assert!(!root.join("missing").try_exists()?);
+            }
+            Ok(())
+        })
+    })
+}
+
+#[test]
+#[ignore = "requires mkfs.btrfs, /dev/fuse and fusermount3"]
+fn open_alias_observes_range_changes_and_truncation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    for options in [&["--write"][..], &["--write", "--buffered"]] {
+        let image = temp.path().join(format!("alias-{}.img", options.len()));
+        empty_image(&image)?;
+        with_options(&image, options, |root| {
+            let path = root.join("file");
+            let file = File::create_new(&path)?;
+            let alias = root.join("alias");
+            fs::hard_link(&path, &alias)?;
+            let reader = File::open(&alias)?;
+            let source = File::create_new(root.join("source"))?;
+            let mut actual = [0; 8192];
+            let mut check = |expected: &[u8]| -> Result<()> {
+                reader.read_exact_at(&mut actual, 0)?;
+                assert!(actual == expected);
+                Ok(())
+            };
+            file.write_all_at(&[1; 8192], 0)?;
+            check(&[1; 8192])?;
+            source.write_all_at(&[2; 8192], 0)?;
+            assert_eq!(copy_file_range(&source, None, &file, None, 8192)?, 8192);
+            let mut expected = [2; 8192];
+            check(&expected)?;
+            fallocate(
+                &file,
+                FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+                0,
+                4096,
+            )?;
+            expected[..4096].fill(0);
+            check(&expected)?;
+            fallocate(&file, FallocateFlags::ZERO_RANGE, 4096, 4096)?;
+            check(&[0; 8192])?;
+            file.write_all_at(&[3; 8192], 0)?;
+            check(&[3; 8192])?;
+            file.set_len(4095)?;
+            assert_eq!(reader.metadata()?.len(), 4095);
+            file.set_len(8192)?;
+            expected[..4095].fill(3);
+            expected[4095..].fill(0);
+            check(&expected)?;
+            File::create(&path)?;
+            assert_eq!(reader.read_at(&mut actual, 0)?, 0);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 fn edit_and_remount(image: &Path) -> Result<()> {
