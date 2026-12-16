@@ -311,6 +311,21 @@ fn incompatible_modes_fail_before_device_io() {
         read_only(image.path(), buffered(), |_, _| unreachable!()),
         Status::InvalidOption
     );
+    for request in [
+        Options {
+            degraded: true,
+            ..Options::default()
+        },
+        Options {
+            staging_mib: 65,
+            ..Options::default()
+        },
+    ] {
+        assert_eq!(
+            writable(&image, request, || false, |_, _| unreachable!()),
+            Err(Status::InvalidOption)
+        );
+    }
     let ignore = Options {
         ignore_log: true,
         ..Options::default()
@@ -318,6 +333,31 @@ fn incompatible_modes_fail_before_device_io() {
     assert_eq!(
         writable(&image, ignore, || false, |_, _| unreachable!()),
         Err(Status::InvalidOption)
+    );
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_RAID1 naming one disposable RAID1 member"]
+fn degraded_single_resource_never_acquires_a_write_lease() {
+    let image = std::env::var_os("BTRFS_FSKIT_RAID1").unwrap();
+    let path = Path::new(&image);
+    assert_eq!(
+        read_only(path, Options::default(), |_, _| unreachable!()),
+        Status::Unsupported
+    );
+    let options = Options {
+        degraded: true,
+        ..Options::default()
+    };
+    assert_eq!(
+        read_only(path, options, |session, _| {
+            assert!(!session.mount.is_writable());
+            let view = block_on(session.mount.pin()).unwrap();
+            assert_eq!(view.device_count(), 1);
+            assert_eq!(view.missing_devices().len(), 1);
+            assert!(block_on(view.entries(view.root())).is_ok());
+        }),
+        Status::Ok
     );
 }
 

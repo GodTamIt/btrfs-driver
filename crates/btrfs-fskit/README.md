@@ -228,7 +228,9 @@ into `target/fixtures/`. From the workspace root:
 export BTRFS_FIXTURES="$PWD/target/fixtures"
 # Callback tests on private copies: data, attributes, namespace, cookies and reopen.
 # No disk attachment.
-BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" cargo test -p btrfs-fskit --lib -- --ignored
+BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" cargo test -p btrfs-fskit --lib -- --ignored --skip degraded_single_resource
+# Supply one regular image from a disposable two-device RAID1 array.
+BTRFS_FSKIT_RAID1=/path/to/raid1-1.img cargo test -p btrfs-fskit --lib degraded_single_resource -- --ignored
 # Requires the signed, enabled extension above. Read-only attachments only.
 cargo test --locked -p btrfs-fskit --test mount -- --ignored --nocapture
 # Separate opt-in: allow writes to a fresh private copy of populated.img.
@@ -379,7 +381,7 @@ stat `file` but cannot open it for reading, read its contents or list xattrs.
 ```sh
 export BTRFS_FSKIT_LINKS=/absolute/path/to/links.img
 BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" BTRFS_FSKIT_PRIVATE="$BTRFS_FSKIT_LINKS" \
-  cargo test -p btrfs-fskit --lib -- --ignored
+  cargo test -p btrfs-fskit --lib -- --ignored --skip degraded_single_resource
 ```
 
 From the new image directory, follow the manual mount steps with `links.img`

@@ -166,7 +166,9 @@ First check the Rust side of the block-device callback, with no disk attachment:
 ```sh
 export BTRFS_FIXTURES="$PWD/target/fixtures"
 BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" \
-  cargo test --locked -p btrfs-fskit --lib -- --ignored
+  cargo test --locked -p btrfs-fskit --lib -- --ignored --skip degraded_single_resource
+BTRFS_FSKIT_RAID1=/path/to/raid1-1.img \
+  cargo test --locked -p btrfs-fskit --lib degraded_single_resource -- --ignored
 ```
 
 Then [build, sign, install and enable the FSKit extension](../crates/btrfs-fskit/README.md#build-and-enable)

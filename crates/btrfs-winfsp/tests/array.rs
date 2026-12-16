@@ -59,6 +59,23 @@ fn selected_array_writes_survive_reassembly() -> Result<()> {
         Ok(())
     })
     .map_err(|err| format!("{err}; retained {}", temp.path().display()))?;
+    // Each surviving member must cover the selected root on its own. Do not
+    // let the adapter discover the sibling or fall back to a writable mount.
+    for (index, path) in paths.iter().enumerate() {
+        let point = temp.path().join(format!("degraded-{index}"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"));
+        command
+            .arg("--degraded")
+            .arg(path)
+            .arg(&point)
+            .arg(tree.to_string());
+        common::mount(command, &point, |root| {
+            assert_eq!(fs::read(root.join("test.bin"))?, [0xa5; 8192]);
+            assert!(File::create_new(root.join("not-writable")).is_err());
+            Ok(())
+        })
+        .map_err(|err| format!("{err}; retained {}", temp.path().display()))?;
+    }
     temp.disable_cleanup(false);
     rt.block_on(async {
         // Writable assembly verifies agreement of both data and metadata replicas.
