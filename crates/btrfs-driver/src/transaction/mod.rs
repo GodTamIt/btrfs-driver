@@ -603,6 +603,13 @@ impl Transaction {
         if size > i64::MAX as u64 {
             return Err(WriteError::NoSpace);
         }
+        if let Change::Write(bytes) = &change
+            && size == meta.size
+            && let Some(prior) = self.edits.get_mut(&number)
+            && prior.patch(at.clone(), bytes)
+        {
+            return Ok(());
+        }
         let previous = self.edits.get(&number);
         let writeback = previous.and_then(|edit| edit.writeback);
         // A timestamp-only edit owns no part of the file. Including its empty
@@ -716,20 +723,27 @@ impl Transaction {
         )?;
         if let Some(prior) = previous
             && input.is_some()
-            && at.end.is_multiple_of(sector)
+            && (at.end == size || at.end.is_multiple_of(sector))
             && edit.range.start == prior.range.start
-            && edit.range.end == prior.range.end.max(at.end)
+            && edit.range.end == prior.range.end.max(at.end.next_multiple_of(sector))
             && matches!(regions.as_slice(), [run] if run.start == edit.range.start && run.end == at.end)
             && edit.unwritten.is_empty()
             && prior.packed_through(at.start, sector as usize)
+            && let Some((_, last)) = prior.runs.last_key_value()
             && let Some(remaining) =
-                available.checked_sub(prior.runs.values().map(Vec::capacity).sum())
-            && at.end - at.start <= remaining as u64
+                available.checked_sub(prior.runs.values().map(Vec::capacity).sum::<usize>())
+            && (at.end - at.start <= remaining as u64
+                || at.end - at.start
+                    <= last.capacity().min(files::RUN).saturating_sub(last.len()) as u64)
         {
             let bytes = input.take().ok_or(Error::Corrupt)?;
             // A cached writer can extend EOF before sending the dirty pages.
             // The unwritten tail of that extension is still a hole.
-            let charge = at.end - edit.range.start;
+            let charge = if edit.inline() {
+                at.end
+            } else {
+                at.end.next_multiple_of(sector)
+            } - edit.range.start;
             let expected = meta.size.saturating_sub(at.start).min(bytes.len() as u64) as usize;
             if overwrites_data && expected != 0 {
                 self.catalog
@@ -740,29 +754,36 @@ impl Transaction {
                 .allocated
                 .checked_add(charge)
                 .ok_or(WriteError::NoSpace)?;
-            let last = prior.runs.last_key_value().ok_or(Error::Corrupt)?.1;
-            let join = last.len() + bytes.len() <= files::RUN;
-            if !join {
-                self.check_items(bytes.len().div_ceil(files::RUN))?;
-            }
-            // Hosts can write back individual pages. Grow only the last
-            // encoder run, without copying the complete staged prefix.
+            // Fill a partial encoder run before starting the next one. A
+            // sector-aligned large transfer can instead move in whole.
+            let join = if last.len() + bytes.len() <= files::RUN {
+                bytes.len()
+            } else if at.start.is_multiple_of(sector) {
+                0
+            } else {
+                (last.len().next_multiple_of(files::RUN) - last.len()).min(bytes.len())
+            };
+            let separate = bytes.len() - join;
+            self.check_items(separate.div_ceil(files::RUN))?;
             let prior = self.edits.get_mut(&number).ok_or(Error::Corrupt)?;
-            if join {
+            if join != 0 {
                 let mut entry = prior.runs.last_entry().ok_or(Error::Corrupt)?;
                 let tail = entry.get_mut();
-                let target = (tail.len() + bytes.len())
+                let required = tail.len() + join;
+                let target = required
                     .next_power_of_two()
-                    .min(tail.capacity() + remaining);
+                    .min(required.next_multiple_of(files::RUN))
+                    .min(tail.capacity() + remaining - separate);
                 tail.try_reserve_exact(target - tail.len())
                     .map_err(|_| WriteError::NoSpace)?;
-                tail.extend_from_slice(&bytes);
-            } else {
+                tail.extend_from_slice(&bytes[..join]);
+            }
+            if separate != 0 {
                 let bytes = match bytes {
-                    Cow::Owned(bytes) if bytes.capacity() <= remaining => bytes,
-                    bytes => bytes.as_ref().to_vec(),
+                    Cow::Owned(bytes) if join == 0 && bytes.capacity() <= remaining => bytes,
+                    bytes => bytes[join..].to_vec(),
                 };
-                prior.runs.insert(at.start, bytes);
+                prior.runs.insert(at.start + join as u64, bytes);
             }
             edit.runs = std::mem::take(&mut prior.runs);
             *prior = edit;

@@ -1199,6 +1199,42 @@ async fn mounted_reads_retry_a_bad_copy_but_overwriting_it_requires_agreement() 
 }
 
 #[tokio::test]
+async fn short_appends_and_overlapping_patches_keep_exact_eof_and_sparse_edges() {
+    let (_dir, image) = fixture(&["-s", "4096", "-O", "no-holes"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"log", 1, 2, 0o600).await.unwrap();
+    let mut expected = Vec::new();
+    for i in 0..1031 {
+        let data = [(i % 251) as u8; 513];
+        tx.append(file, &data).await.unwrap();
+        expected.extend_from_slice(&data);
+    }
+    let meta = tx.metadata(file).unwrap();
+    assert_eq!(meta.size, expected.len() as u64);
+    assert_eq!(meta.allocated, meta.size.next_multiple_of(4096));
+    for at in [0, 131071, 262140, 393201, expected.len() - 32] {
+        tx.write(file, at as u64, &[0x88; 32]).await.unwrap();
+        expected[at..at + 32].fill(0x88);
+    }
+    tx.punch_hole(file, 8192, 8192).await.unwrap();
+    expected[8192..16384].fill(0);
+    tx.write(file, 8190, b"edge").await.unwrap();
+    expected[8190..8194].copy_from_slice(b"edge");
+    let mut staged = vec![0; expected.len()];
+    assert_eq!(tx.read(file, 0, &mut staged).await.unwrap(), expected.len());
+    assert_eq!(staged, expected);
+    tx.commit().await.unwrap();
+    check(&image);
+    let volume = Volume::open_image(&image).await.unwrap();
+    let log = volume.lookup(root, b"log").await.unwrap();
+    assert_eq!(
+        &volume.read_bytes(log, 0, expected.len() + 1).await.unwrap()[..],
+        expected
+    );
+}
+
+#[tokio::test]
 async fn sparse_runs_survive_partial_punch_truncate_and_reextension() {
     let (_dir, image) = fixture(&["-O", "no-holes", "-s", "4096"]);
     let mut tx = Transaction::open_image(&image).await.unwrap();

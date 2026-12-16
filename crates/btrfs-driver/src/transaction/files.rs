@@ -115,17 +115,46 @@ impl Edit {
         })
     }
 
-    /// Every retained buffer must end on a sector boundary. Otherwise padding
-    /// its final sector during publication could overwrite the following run.
+    /// Overwrite only bytes already owned by this edit. Check coverage
+    /// before touching the first byte: a gap needs ordinary staging, which
+    /// can still fail while verifying an untouched sector.
+    pub(super) fn patch(&mut self, at: Range<u64>, input: &[u8]) -> bool {
+        let Some((&first, _)) = self.runs.range(..=at.start).next_back() else {
+            return false;
+        };
+        let mut covered = first;
+        for (&offset, bytes) in self.runs.range(first..at.end) {
+            if covered != offset {
+                return false;
+            }
+            covered += bytes.len() as u64;
+        }
+        if covered < at.end {
+            return false;
+        }
+        for (&offset, bytes) in self.runs.range_mut(first..at.end) {
+            let from = at.start.max(offset);
+            let to = at.end.min(offset + bytes.len() as u64);
+            bytes[(from - offset) as usize..(to - offset) as usize]
+                .copy_from_slice(&input[(from - at.start) as usize..(to - at.start) as usize]);
+        }
+        self.modified = None;
+        self.preserve_ctime = false;
+        true
+    }
+
+    /// Only the tail can be short. Before adding another buffer it must
+    /// reach a sector boundary so padding cannot cover the new bytes.
     pub(super) fn packed_through(&self, end: u64, sector: usize) -> bool {
-        self.runs
-            .last_key_value()
-            .is_some_and(|(&at, run)| at + run.len() as u64 == end)
+        let Some((&last, tail)) = self.runs.last_key_value() else {
+            return false;
+        };
+        last + tail.len() as u64 == end
             && self.unwritten.is_empty()
             && self
                 .runs
-                .values()
-                .all(|bytes| bytes.len().is_multiple_of(sector))
+                .range(..last)
+                .all(|(_, bytes)| bytes.len().is_multiple_of(sector))
             && self
                 .runs
                 .values()
@@ -192,7 +221,12 @@ impl Edit {
     pub(super) fn read(&self, offset: u64, out: &mut [u8]) {
         let end = offset + out.len() as u64;
         let mut filled = 0;
-        for (&start, bytes) in self.runs.range(..end) {
+        let first = self
+            .runs
+            .range(..=offset)
+            .next_back()
+            .map_or(offset, |(&start, _)| start);
+        for (&start, bytes) in self.runs.range(first..end) {
             let stop = (start + bytes.len() as u64).min(end);
             if stop <= offset {
                 continue;
