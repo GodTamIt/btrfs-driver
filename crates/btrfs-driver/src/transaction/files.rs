@@ -104,21 +104,23 @@ impl Edit {
         })
     }
 
-    /// A sequence of whole encoder runs can grow without copying its prefix.
-    /// Keep the ordinary merge path for holes, reservations and partial runs.
-    pub(super) fn full_runs(&self) -> bool {
-        !self.runs.is_empty()
+    /// Every retained buffer must end on a sector boundary. Otherwise padding
+    /// its final sector during publication could overwrite the following run.
+    pub(super) fn packed_through(&self, end: u64, sector: usize) -> bool {
+        self.runs
+            .last_key_value()
+            .is_some_and(|(&at, run)| at + run.len() as u64 == end)
             && self.unwritten.is_empty()
             && self
                 .runs
                 .values()
-                .all(|bytes| bytes.len().is_multiple_of(RUN))
+                .all(|bytes| bytes.len().is_multiple_of(sector))
             && self
                 .runs
                 .values()
                 .map(|bytes| bytes.len() as u64)
                 .sum::<u64>()
-                == self.range.end - self.range.start
+                == end - self.range.start
     }
 
     /// Data wins over reservations. Coalesce requested space and subtract

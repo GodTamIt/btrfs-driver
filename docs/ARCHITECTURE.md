@@ -368,7 +368,9 @@ including striped fragments and every mirrored copy. Only the final run needs se
 copies its borrowed request once before deferred dispatch. `Mount::write_owned`
 can move that buffer through staging and publication for a full replacement
 window. A partial edit merges into verified old bytes; inline encoding, padding
-growth or raw-device alignment can require another allocation. `CommitTarget`
+growth or raw-device alignment can require another allocation. Adjacent dirty
+pages can fill the final 128 KiB encoder run without copying earlier runs,
+even when the host has already extended EOF. `CommitTarget`
 accepts positional writes and durability barriers. `PublicationTarget` routes
 them by the same on-disk device numbers used for reads. The planner maps
 superblock exclusions from every physical stripe back into logical space.

@@ -626,17 +626,28 @@ impl Mount {
             Self::place(tx, id, position, bytes).await?
         };
         if count != 0 {
-            if sync {
-                self.publish(writer, &mut state).await?;
-            } else {
-                let tx = state.as_ref().ok_or(WriteError::Indeterminate)?;
-                writer
-                    .free_data
-                    .store(tx.remaining_data(), Ordering::Release);
-                writer.pending.store(true, Ordering::Release);
-            }
+            self.accept(writer, &mut state, sync).await?;
         }
         Ok(count)
+    }
+
+    /// Acknowledge the new file view only after the final cancellation point
+    /// in staging. An immediate operation also makes any earlier batch durable.
+    async fn accept(
+        &self,
+        writer: &Writer,
+        state: &mut Option<Box<Transaction>>,
+        sync: bool,
+    ) -> std::result::Result<(), WriteError> {
+        if sync {
+            return self.publish(writer, state).await;
+        }
+        let tx = state.as_ref().ok_or(WriteError::Indeterminate)?;
+        writer
+            .free_data
+            .store(tx.remaining_data(), Ordering::Release);
+        writer.pending.store(true, Ordering::Release);
+        Ok(())
     }
 
     async fn write_input(
@@ -685,7 +696,46 @@ impl Mount {
     /// # Errors
     /// See [`Self::write`] and [`Transaction::set_len`].
     pub async fn set_len(&self, id: InodeId, len: u64) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.set_len(id, len).await).await
+        self.resize(id, len, true).await
+    }
+
+    /// Changes the staged EOF under the same visibility and durability contract
+    /// as [`Self::write_buffered`]. A shrink discards pending bytes beyond EOF;
+    /// extending the same file again does not resurrect them.
+    ///
+    /// # Errors
+    /// See [`Self::set_len`] and [`Self::write_buffered_owned`].
+    pub async fn set_len_buffered(
+        &self,
+        id: InodeId,
+        len: u64,
+    ) -> std::result::Result<(), WriteError> {
+        self.resize(id, len, false).await
+    }
+
+    async fn resize(
+        &self,
+        id: InodeId,
+        len: u64,
+        immediate: bool,
+    ) -> std::result::Result<(), WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let mut state = writer.transaction.write().await;
+        let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
+        let sync = immediate || tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
+        let retry = tx.is_dirty();
+        match tx.set_len(id, len).await {
+            Err(WriteError::NoSpace) if retry => {
+                self.publish(writer, &mut state).await?;
+                state
+                    .as_mut()
+                    .ok_or(WriteError::Indeterminate)?
+                    .set_len(id, len)
+                    .await?;
+            }
+            result => result?,
+        }
+        self.accept(writer, &mut state, sync).await
     }
 
     /// Reserves unwritten space for holes, preserving EOF when `keep_size` is true.

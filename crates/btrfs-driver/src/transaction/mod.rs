@@ -680,37 +680,55 @@ impl Transaction {
         )?;
         if let Some(prior) = previous
             && input.is_some()
-            && prior.range.end == at.start
-            && edit.range == (prior.range.start..at.end)
-            && regions.as_slice() == std::slice::from_ref(&edit.range)
+            && at.end.is_multiple_of(sector)
+            && edit.range.start == prior.range.start
+            && edit.range.end == prior.range.end.max(at.end)
+            && matches!(regions.as_slice(), [run] if run.start == edit.range.start && run.end == at.end)
             && edit.unwritten.is_empty()
-            && prior.full_runs()
+            && prior.packed_through(at.start, sector as usize)
             && let Some(remaining) =
                 available.checked_sub(prior.runs.values().map(Vec::capacity).sum())
             && at.end - at.start <= remaining as u64
         {
             let bytes = input.take().ok_or(Error::Corrupt)?;
-            let charge = edit.range.end - edit.range.start;
+            // A cached writer can extend EOF before sending the dirty pages.
+            // The unwritten tail of that extension is still a hole.
+            let charge = at.end - edit.range.start;
             let expected = meta.size.saturating_sub(at.start).min(bytes.len() as u64) as usize;
             if overwrites_data && expected != 0 {
                 self.catalog
                     .verify_range(&self.base.data, number, at.start, expected)
                     .await?;
             }
-            let bytes = match bytes {
-                Cow::Owned(bytes) if bytes.capacity() <= remaining => bytes,
-                bytes => bytes.as_ref().to_vec(),
-            };
             edit.allocated = edit
                 .allocated
                 .checked_add(charge)
                 .ok_or(WriteError::NoSpace)?;
-            self.check_items(bytes.len().div_ceil(files::RUN))?;
-            // Do not take ownership of any staged buffer until every
-            // fallible check and the last cancellation point have passed.
+            let last = prior.runs.last_key_value().ok_or(Error::Corrupt)?.1;
+            let join = last.len() + bytes.len() <= files::RUN;
+            if !join {
+                self.check_items(bytes.len().div_ceil(files::RUN))?;
+            }
+            // Hosts can write back individual pages. Grow only the last
+            // encoder run, without copying the complete staged prefix.
             let prior = self.edits.get_mut(&number).ok_or(Error::Corrupt)?;
+            if join {
+                let mut entry = prior.runs.last_entry().ok_or(Error::Corrupt)?;
+                let tail = entry.get_mut();
+                let target = (tail.len() + bytes.len())
+                    .next_power_of_two()
+                    .min(tail.capacity() + remaining);
+                tail.try_reserve_exact(target - tail.len())
+                    .map_err(|_| WriteError::NoSpace)?;
+                tail.extend_from_slice(&bytes);
+            } else {
+                let bytes = match bytes {
+                    Cow::Owned(bytes) if bytes.capacity() <= remaining => bytes,
+                    bytes => bytes.as_ref().to_vec(),
+                };
+                prior.runs.insert(at.start, bytes);
+            }
             edit.runs = std::mem::take(&mut prior.runs);
-            edit.runs.insert(at.start, bytes);
             *prior = edit;
             return Ok(());
         }

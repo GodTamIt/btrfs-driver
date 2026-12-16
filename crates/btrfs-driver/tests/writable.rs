@@ -650,8 +650,17 @@ async fn buffered_writes_survive_reads_alias_opens_and_space_queries_until_sync(
     drop(view);
     assert_eq!(flushes(), 6);
     append(b"discard").await.unwrap();
+    mount.set_len_buffered(file, 18).await.unwrap();
+    mount.set_len_buffered(alias, 16_400).await.unwrap();
+    assert_eq!(mount.metadata(file).await.unwrap().size, 16_400);
+    assert_eq!(
+        mount.read_bytes(alias, 16_384, 32).await.unwrap()[..],
+        [0; 16]
+    );
+    assert_eq!(mount.seek(alias, 4096, SeekKind::Data).await.unwrap(), None);
+    assert_eq!(flushes(), 6);
     mount.set_len(file, 18).await.unwrap();
-    assert_eq!(flushes(), 12);
+    assert_eq!(flushes(), 9);
     mount
         .set_file_flags(file, btrfs_driver::FileFlags::SYNC, None)
         .await
@@ -665,6 +674,50 @@ async fn buffered_writes_survive_reads_alias_opens_and_space_queries_until_sync(
     assert_eq!(
         &volume.read_bytes(id, 0, 32).await.unwrap()[..],
         b"oldfirstsecon!tailsync"
+    );
+}
+
+#[tokio::test]
+async fn page_writeback_into_a_staged_extension_preserves_the_sparse_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let mount = Mount::open_path(&path).await.unwrap();
+    let file = mount.lookup(mount.root(), b"log").await.unwrap();
+    let size = 2 << 20;
+    mount.set_len_buffered(file, size).await.unwrap();
+    let mut expected = vec![0; size as usize];
+    for (index, page) in expected
+        .as_chunks_mut::<4096>()
+        .0
+        .iter_mut()
+        .take(99)
+        .enumerate()
+    {
+        page.fill((index + 1) as u8);
+        let at = index as u64 * 4096;
+        mount
+            .write_buffered(file, WritePosition::Offset(at), page)
+            .await
+            .unwrap();
+    }
+    let tail = 99 * 4096;
+    let meta = mount.metadata(file).await.unwrap();
+    assert_eq!((meta.size, meta.allocated), (size, tail));
+    assert_eq!(
+        mount
+            .seek(file, 0, btrfs_driver::SeekKind::Hole)
+            .await
+            .unwrap(),
+        Some(tail)
+    );
+    mount.sync().await.unwrap();
+    drop(mount);
+    let volume = Volume::open_image(&path).await.unwrap();
+    let alias = volume.lookup(volume.root(), b"other").await.unwrap();
+    assert_eq!(volume.metadata(alias).await.unwrap().allocated, tail);
+    assert_eq!(
+        volume.read_bytes(alias, 0, expected.len()).await.unwrap()[..],
+        expected
     );
 }
 
