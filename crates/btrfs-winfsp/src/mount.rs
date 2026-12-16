@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ffi::c_void, io, sync::Arc};
+use std::{ffi::c_void, io, sync::Arc};
 
 use btrfs_driver::{
     Error, FileFlags, InodeId, Kind, Metadata, Mount, OpenOptions, Timestamp, WritePosition,
@@ -503,7 +503,7 @@ impl Btrfs {
         if dir.id != self.volume.root() {
             let parent = self.volume.lookup(dir.id, b"..").await.map_err(status)?;
             let mut info = file_info(parent, self.volume.metadata(parent).await.map_err(status)?)?;
-            info.ea_size = self.ea_size(parent, &state.sizes).await?;
+            info.ea_size = self.ea_size(parent, Some(&state)).await?;
             listing.push((".", self.current_info(handle, &state).await?));
             listing.push(("..", info));
         }
@@ -523,16 +523,19 @@ impl Btrfs {
                     Err(e) if e.to_ntstatus() == STATUS_ACCESS_DENIED.0 => continue,
                     Err(e) => return Err(e),
                 };
-                info.ea_size = self.ea_size(entry.id, &state.sizes).await?;
+                info.ea_size = self.ea_size(entry.id, Some(&state)).await?;
                 listing.push((name, info));
             }
         }
         drop(state);
         // WinFsp's directory lock must not span a suspension or a change of worker.
         let lock = handle.directory.acquire(true, None)?;
+        let mut wide = Vec::with_capacity(255);
         for (name, info) in listing {
             let mut entry = DirInfo::<255>::new();
-            entry.set_name(name)?;
+            wide.clear();
+            wide.extend(name.encode_utf16());
+            entry.set_name_raw(wide.as_slice())?;
             *entry.file_info_mut() = info;
             lock.write(&mut entry)?;
         }
@@ -549,11 +552,11 @@ impl FileSystemContext for Btrfs {
         descriptor: Option<&mut [c_void]>,
         resolve_reparse_points: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
-        let resolved = {
-            let _guard = self.mutation.blocking_read();
-            self.runtime
-                .block_on(self.resolve_open(&self.lookup_name(path)?))
-        };
+        let name = self.lookup_name(path)?;
+        let resolved = self.runtime.block_on(async {
+            let _guard = self.mutation.read().await;
+            self.resolve_open(&name).await
+        });
         let (node, acl) = match resolved {
             Err(e) if e.to_ntstatus() == STATUS_NOT_A_DIRECTORY.0 => {
                 return resolve_reparse_points(path).ok_or(e);
@@ -594,106 +597,35 @@ impl FileSystemContext for Btrfs {
         if self.mappings.is_some() {
             self.check_mapped_open(options)?;
         }
-        let mut name = self.lookup_name(path)?;
-        let mut state = self
-            .volume
-            .is_writable()
-            .then(|| self.mutation.blocking_write());
-        let (mut node, descriptor) = self.runtime.block_on(self.resolve_open(&name))?;
-        if !node.canonical.is_empty() {
-            case::normalized(info, &node.canonical)?;
-            if state.is_some() {
-                name = node.spelling()?;
-            }
-        }
-        let access = Access::open(
-            self.volume.is_writable(),
-            node.kind,
-            options,
-            granted_access,
-        )?;
-        match access {
-            Access::ReadOnly => (),
-            Access::Write => self
-                .runtime
-                .block_on(self.volume.check_write(node.id))
-                .map_err(write_status)?,
-            Access::Append => self
-                .runtime
-                .block_on(self.volume.check_append(node.id))
-                .map_err(write_status)?,
-        }
-        if granted_access & (FILE_READ_DATA | FILE_READ_EA).0 != 0 {
-            self.runtime
-                .block_on(self.volume.check_read(node.id))
-                .map_err(status)?;
-        }
-        if granted_access & FILE_EXECUTE.0 != 0 {
-            self.runtime
-                .block_on(self.volume.check_search(node.id))
-                .map_err(status)?;
-        }
-        let empty = HashMap::new();
-        let sizes = state.as_ref().map_or(&empty, |state| &state.sizes);
-        node.info.ea_size = self.runtime.block_on(self.ea_size(node.id, sizes))?;
-        let lease = self.file_lease(node.kind)?;
-        let buffered = self.buffer_writes(options, &access, node.kind);
-        let cacheable = node.cacheable && state.as_ref().is_none_or(|s| s.fresh_binding(node.id));
-        self.configure_cache(node.kind, options, &access, cacheable)?;
-        let paging = access.paging(options);
-        let token = match state.as_mut() {
-            Some(state)
-                if options & windows::Wdk::Storage::FileSystem::FILE_DELETE_ON_CLOSE.0 != 0 =>
-            {
-                Some(
-                    self.runtime
-                        .block_on(self.open_temporary(state, node.id, name, options, paging))?,
-                )
-            }
-            Some(state) if lease.is_some() => {
-                Some(state.open_cached(node.id, name, options, paging)?)
-            }
-            Some(state) => Some(state.open(node.id, name, paging)?),
-            None => None,
-        };
-        if lease.is_some()
-            && let Err(error) = self.runtime.block_on(self.volume.retain_file(node.id))
-        {
-            if let (Some(state), Some(token)) = (state.as_mut(), token) {
-                state.close(node.id, token);
-            }
-            return Err(write_status(error).into());
-        }
-        *info.as_mut() = node.info.clone();
-        Ok(Handle::new(
-            node,
-            access,
-            granted_access,
-            descriptor,
-            token,
-            buffered,
-            lease,
-        ))
+        let name = self.lookup_name(path)?;
+        self.runtime
+            .block_on(self.open_handle(name, options, granted_access, info))
     }
 
     fn close(&self, handle: Handle) {
         if let Some(token) = handle.token {
-            let mut state = self.mutation.blocking_write();
-            state.close(handle.node.id, token);
-            if handle.lease.is_some()
-                && let Err(error) = self
-                    .runtime
-                    .block_on(self.volume.release_file(handle.node.id))
-            {
-                eprintln!("btrfs-winfsp: close: {error}");
-                state.cleanup_error();
-            }
+            self.runtime.block_on(async {
+                let mut state = self.mutation.write().await;
+                state.close(handle.node.id, token);
+                if handle.lease.is_some()
+                    && let Err(error) = self.volume.release_file(handle.node.id).await
+                {
+                    eprintln!("btrfs-winfsp: close: {error}");
+                    state.cleanup_error();
+                }
+            });
         }
     }
 
     fn get_file_info(&self, handle: &Handle, info: &mut FileInfo) -> Result<()> {
-        let state = self.mutation.blocking_read();
-        *info = self.runtime.block_on(self.current_info(handle, &state))?;
+        *info = if self.volume.is_writable() {
+            self.runtime.block_on(async {
+                let state = self.mutation.read().await;
+                self.current_info(handle, &state).await
+            })?
+        } else {
+            handle.node.info.clone()
+        };
         Ok(())
     }
 
@@ -1009,6 +941,95 @@ impl FileSystemContext for Btrfs {
     }
 }
 
+impl Btrfs {
+    /// Drive the entire open on the dispatcher thread so cache policy can
+    /// update this request's WinFsp response, even after a volume read.
+    async fn open_handle(
+        &self,
+        mut name: String,
+        options: u32,
+        granted_access: u32,
+        info: &mut OpenFileInfo,
+    ) -> Result<Handle> {
+        let mut state = if self.volume.is_writable() {
+            Some(self.mutation.write().await)
+        } else {
+            None
+        };
+        let (mut node, descriptor) = self.resolve_open(&name).await?;
+        if !node.canonical.is_empty() {
+            case::normalized(info, &node.canonical)?;
+            if state.is_some() {
+                name = node.spelling()?;
+            }
+        }
+        let access = Access::open(
+            self.volume.is_writable(),
+            node.kind,
+            options,
+            granted_access,
+        )?;
+        match access {
+            Access::ReadOnly => (),
+            Access::Write => self
+                .volume
+                .check_write(node.id)
+                .await
+                .map_err(write_status)?,
+            Access::Append => self
+                .volume
+                .check_append(node.id)
+                .await
+                .map_err(write_status)?,
+        }
+        if granted_access & (FILE_READ_DATA | FILE_READ_EA).0 != 0 {
+            self.volume.check_read(node.id).await.map_err(status)?;
+        }
+        if granted_access & FILE_EXECUTE.0 != 0 {
+            self.volume.check_search(node.id).await.map_err(status)?;
+        }
+        node.info.ea_size = self.ea_size(node.id, state.as_deref()).await?;
+        let lease = self.file_lease(node.kind)?;
+        let buffered = self.buffer_writes(options, &access, node.kind);
+        let cacheable = node.cacheable && state.as_ref().is_none_or(|s| s.fresh_binding(node.id));
+        self.configure_cache(node.kind, options, &access, cacheable)?;
+        let paging = access.paging(options);
+        let token = match state.as_mut() {
+            Some(state)
+                if options & windows::Wdk::Storage::FileSystem::FILE_DELETE_ON_CLOSE.0 != 0 =>
+            {
+                Some(
+                    self.open_temporary(state, node.id, name, options, paging)
+                        .await?,
+                )
+            }
+            Some(state) if lease.is_some() => {
+                Some(state.open_cached(node.id, name, options, paging)?)
+            }
+            Some(state) => Some(state.open(node.id, name, paging)?),
+            None => None,
+        };
+        if lease.is_some()
+            && let Err(error) = self.volume.retain_file(node.id).await
+        {
+            if let (Some(state), Some(token)) = (state.as_mut(), token) {
+                state.close(node.id, token);
+            }
+            return Err(write_status(error).into());
+        }
+        *info.as_mut() = node.info.clone();
+        Ok(Handle::new(
+            node,
+            access,
+            granted_access,
+            descriptor,
+            token,
+            buffered,
+            lease,
+        ))
+    }
+}
+
 impl AsyncFileSystemContext for Btrfs {
     fn spawn_task(&self, future: impl Future<Output = ()> + Send + 'static) {
         self.runtime
@@ -1173,22 +1194,26 @@ fn volume_serial(uuid: [u8; 16], subvolume: u64) -> u32 {
 fn visible(name: &str) -> bool {
     !name.is_empty()
         && !name.ends_with(['.', ' '])
-        && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
-        && !name.bytes().any(|b| b < 32)
+        && !name.bytes().any(|b| {
+            matches!(
+                b,
+                0..=31 | b'\\' | b'/' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'
+            )
+        })
         && !device_name(name)
 }
 
 /// Win32 recognizes DOS devices even with extensions or spaces before a dot.
 fn device_name(name: &str) -> bool {
     let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
-    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
-    ) || stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']) || matches!(n, "¹" | "²" | "³"))
+    let stem = stem.trim_end_matches(' ');
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"]
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(name))
+        || stem.split_at_checked(3).is_some_and(|(prefix, digit)| {
+            (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                && (matches!(digit.as_bytes(), [b'0'..=b'9']) || matches!(digit, "¹" | "²" | "³"))
+        })
 }
 
 /// Converts Unix time to 100 ns ticks since 1601, clamped to signed FILETIME range.
@@ -1355,6 +1380,19 @@ mod tests {
     }
 
     #[test]
+    fn dos_device_names_fold_only_ascii_and_match_whole_stems() {
+        for name in [
+            "cOn", "PrN .txt", "aUx", "NUL", "CoNiN$", "conout$", "clock$", "cOm0", "lpT9.txt",
+            "com¹", "LPT²", "lpt³",
+        ] {
+            assert!(!visible(name), "{name}");
+        }
+        for name in ["COM", "LPT10", "lpt４", "com²x", "ab🌲", "x.y.con"] {
+            assert!(visible(name), "{name}");
+        }
+    }
+
+    #[test]
     fn excludes_path_and_stream_aliases_from_listings() {
         assert!(visible("Ångström.txt"));
         for name in [
@@ -1367,6 +1405,13 @@ mod tests {
             r"a\b",
             "a?b",
             "a\nb",
+            "a/b",
+            "a*b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "a\u{1f}b",
         ] {
             assert!(!visible(name), "{name:?}");
         }

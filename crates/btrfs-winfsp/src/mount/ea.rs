@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use btrfs_driver::{Error, InodeId, XattrEdit};
 use windows::Win32::Foundation::{
@@ -11,7 +11,7 @@ use winfsp::{
     constants::{FSP_FSCTL_TRANSACT_REQ_BUFFER_SIZEMAX, FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX},
 };
 
-use super::{Btrfs, status, write_status};
+use super::{Btrfs, State, status, write_status};
 
 /// Windows compares names without case. Keep ambiguous keys so a write cannot
 /// create a third spelling or silently edit just one of the hidden attributes.
@@ -151,9 +151,9 @@ impl<'a> Initial<'a> {
 
 impl Btrfs {
     /// Measure without packing a second copy of every value for file information.
-    pub(super) async fn ea_size(&self, id: InodeId, sizes: &HashMap<InodeId, u32>) -> Result<u32> {
-        if let Some(size) = sizes
-            .get(&id)
+    pub(super) async fn ea_size(&self, id: InodeId, state: Option<&State>) -> Result<u32> {
+        if let Some(size) = state
+            .and_then(|state| state.sizes.get(&id))
             .copied()
             .or_else(|| self.lookups.as_ref()?.sizes.get(&id))
         {
@@ -162,9 +162,9 @@ impl Btrfs {
         let names = match self.volume.user_xattrs(id).await {
             // A directory may be readable even when a child's attributes aren't.
             Err(Error::PermissionDenied) => return Ok(0),
-            result => unique_names(result.map_err(status)?),
+            result => result.map_err(status)?,
         };
-        let size = Eas::collect(&names, None).packed_size;
+        let size = Eas::measure(names);
         if let Some(cache) = &self.lookups {
             cache.sizes.insert(id, size);
         }
@@ -209,6 +209,29 @@ struct Eas {
 }
 
 impl Eas {
+    /// Distinct lowercase names cannot collide under Windows ASCII folding.
+    /// Avoid building a second tree just to report their packed length.
+    fn measure(names: BTreeMap<Vec<u8>, Vec<u8>>) -> u32 {
+        if names.len() > 1
+            && names
+                .keys()
+                .any(|name| name.iter().any(u8::is_ascii_uppercase))
+        {
+            return Self::collect(&unique_names(names), None).packed_size;
+        }
+        names
+            .iter()
+            .filter(|(name, _)| visible(name))
+            .fold(0u32, |size, (name, value)| {
+                size.saturating_add(Self::packed_len(name, value) as u32)
+            })
+    }
+
+    // FspFileSystemGetEaPackedSize excludes NextEntryOffset and alignment.
+    fn packed_len(name: &[u8], value: &[u8]) -> usize {
+        5 + name.len() + value.len()
+    }
+
     fn collect(names: &Names<'_>, mut output: Option<&mut [u8]>) -> Self {
         let mut eas = Eas::default();
         let mut names = names.values();
@@ -228,8 +251,7 @@ impl Eas {
     }
 
     fn push(&mut self, name: &[u8], value: &[u8], last: bool, output: Option<&mut [u8]>) {
-        // FspFileSystemGetEaPackedSize excludes NextEntryOffset and alignment.
-        let packed = 5 + name.len() + value.len();
+        let packed = Self::packed_len(name, value);
         self.packed_size = self.packed_size.saturating_add(packed as u32);
         let size = 4 + packed;
         let length = if last { size } else { size.next_multiple_of(4) };
@@ -254,6 +276,26 @@ impl Eas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_sizes_match_the_full_projection() {
+        for names in [
+            &[][..],
+            &["user.DOSATTRIB"],
+            &["user.invalid?"],
+            &["user.a", "user.binary", "user.bad:name", "user.å"],
+            &["user.A", "user.B", "user.a", "user.c"],
+            &["user.Mixed", "user.MIXED", "user.mixed"],
+        ] {
+            let attrs: BTreeMap<_, _> = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (name.as_bytes().to_vec(), vec![0xff; i]))
+                .collect();
+            let expected = Eas::collect(&unique_names(attrs.clone()), None).packed_size;
+            assert_eq!(Eas::measure(attrs), expected, "{names:?}");
+        }
+    }
 
     #[test]
     fn skips_all_case_collisions_and_invalid_names() {

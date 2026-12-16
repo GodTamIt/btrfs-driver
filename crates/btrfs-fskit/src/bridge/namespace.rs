@@ -87,6 +87,19 @@ pub(super) struct Directory {
     entries: Vec<(btrfs_driver::Entry, Kind)>,
 }
 
+impl Directory {
+    /// Directories may cross subvolumes and need both root references checked
+    /// on each lookup. Only reuse exact non-directory matches.
+    fn file(&self, name: &[u8]) -> Option<InodeId> {
+        let index = self
+            .entries
+            .binary_search_by(|(entry, _)| entry.name.as_slice().cmp(name))
+            .ok()?;
+        let (entry, kind) = &self.entries[index];
+        (*kind != Kind::Directory).then_some(entry.id)
+    }
+}
+
 impl Namespace {
     fn remember(&mut self, id: InodeId, parent: InodeId, name: &[u8]) {
         self.names
@@ -200,7 +213,21 @@ impl Session {
     }
 
     pub(super) fn lookup(&self, parent: InodeId, name: &[u8]) -> Result<InodeId> {
-        if !self.mount.is_writable() || matches!(name, b"." | b"..") {
+        if matches!(name, b"." | b"..") {
+            return Ok(block_on(self.mount.lookup(parent, name))?);
+        }
+        if !self.mount.is_writable() {
+            // Only an immutable mount can reuse the listing's verified indexes
+            // and inode references without racing a publication.
+            let listing = self
+                .namespace
+                .try_lock()
+                .ok()
+                .and_then(|state| state.current.get(&parent).cloned());
+            if let Some(id) = listing.and_then(|dir| dir.file(name)) {
+                block_on(self.mount.check_search(parent))?;
+                return Ok(id);
+            }
             return Ok(block_on(self.mount.lookup(parent, name))?);
         }
         // Remember the edge before a rename or unlink can retire this view.
@@ -694,6 +721,55 @@ mod tests {
 
     #[test]
     #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+    fn read_only_lookup_reuses_verified_file_names_until_reclaim() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        struct Image(File, Arc<AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl ReadDevice for Image {
+            fn len_bytes(&self) -> u64 {
+                self.0.metadata().unwrap().len()
+            }
+
+            async fn read_exact_at(
+                &self,
+                offset: u64,
+                buf: &mut [u8],
+            ) -> std::result::Result<(), Error> {
+                self.1.fetch_add(1, Relaxed);
+                self.0.read_exact_at(buf, offset).map_err(|_| Error::Io)
+            }
+        }
+
+        let file = File::open(std::env::var_os("BTRFS_FSKIT_IMAGE").unwrap()).unwrap();
+        assert!(file.metadata().unwrap().is_file());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let options = btrfs_driver::OpenOptions::new().cache_bytes(0);
+        let volume = block_on(options.open(Image(file, reads.clone()))).unwrap();
+        let session = Session::new(Mount::from(volume), false);
+        let root = session.mount.root();
+        session.listing(root, 0).unwrap();
+        reads.store(0, Relaxed);
+        let docs = session.lookup(root, b"docs").unwrap();
+        assert!(reads.load(Relaxed) > 0);
+        let hello = session.lookup(docs, b"hello").unwrap();
+        let listing = session.listing(docs, 0).unwrap();
+        reads.store(0, Relaxed);
+        assert_eq!(session.lookup(docs, b"hello"), Ok(hello));
+        assert_eq!(reads.load(Relaxed), 0);
+        assert_eq!(session.lookup(docs, b"Hello"), Err(Status::NotFound));
+        assert_eq!(session.lookup(docs, b".."), Ok(root));
+
+        btrfs_fskit_reclaim(&session, docs.0);
+        reads.store(0, Relaxed);
+        assert_eq!(session.lookup(docs, b"hello"), Ok(hello));
+        assert!(reads.load(Relaxed) > 0);
+        assert!(listing.entries.iter().any(|(entry, _)| entry.id == hello));
+    }
+
+    #[test]
+    #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
     fn reads_progress_during_rename_without_resurrecting_the_old_parent() {
         const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -802,6 +878,8 @@ mod tests {
             parent: InodeId(256),
             verifier: 1,
         };
+        assert_eq!(directory.file(b"\xffchild"), Some(InodeId(300)));
+        assert_eq!(directory.file(b"\xffChild"), None);
         let mut child = Entry::default();
         assert_eq!(btrfs_fskit_entry(&directory, 2, &mut child), Status::Ok);
         assert_eq!(child.inode, 300);
