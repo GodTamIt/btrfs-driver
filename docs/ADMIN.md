@@ -130,11 +130,12 @@ separate copy before deciding whether to retry.
 ## Subvolumes and snapshots
 
 Use `btrfs-admin [--root ID] COMMAND -- IMAGE [IMAGE ...]`. Each invocation
-performs one operation. Names refer to direct children of the selected tree,
-which defaults to the top level (ID `5`) regardless of the filesystem default.
-Select a writable root for edits. Supply a single UTF-8 name of
-at most 255 bytes, not `.` or `..`, a path, or a name starting with `-`.
-Neither `/` nor `\` is accepted in a name. Changes require an
+performs one operation. Paths start at the selected tree, which defaults to
+the top level (ID `5`) regardless of the filesystem default. Select a writable
+root for edits. Separate UTF-8 components with `/`. A component must be 1–255
+bytes, not `.` or `..`, and cannot start with `-` or contain `\`. Parent
+directories must already exist in the same tree. Select a nested tree by
+ID rather than traversing its entry. Changes require an
 [editable layout](TRANSACTIONS.md#eligibility-and-limits). `list` uses
 verified read-only root handles without building the editing catalog.
 Empty snapshot stubs do not identify live subvolumes.
@@ -142,9 +143,10 @@ Empty snapshot stubs do not identify live subvolumes.
 | Command | Effect |
 | --- | --- |
 | `list` | Print each direct subvolume's decimal ID, kind and quoted name, separated by tabs. Non-UTF-8 names appear as escaped byte strings. |
+| `list --recursive` | Print the selection and all reachable descendants, including roots inside ordinary directories. Show containing tree, `ro` or `rw`, generation, local, source and received UUIDs and the quoted relative path. The selection has an empty path. |
 | `--write create NAME` | Create an empty subvolume with UID and GID 0 and mode 0755 subject to the parent's default ACL. |
 | `--write snapshot [--writable] SOURCE_ID NAME` | Snapshot a tree by ID. The new snapshot is read-only unless requested otherwise. Nested subvolumes become empty stubs. |
-| `--write move NAME NEW_NAME --confirm-id ID` | Rename a subvolume or snapshot only if its ID matches and the destination does not exist. |
+| `--write move NAME NEW_NAME --confirm-id ID` | Move a subvolume or snapshot within its containing tree only if its ID matches and the destination does not exist. |
 | `--write set-default ID` | Select a tree for subsequent default opens. Use `5` to restore the top level. |
 | `--write set-read-only ID` or `--write set-writable ID` | Change the tree's read-only flag. The top level cannot be changed. |
 | `--write delete NAME --confirm-id ID` | Delete the named tree **and all its files** only if the ID matches under the exclusive lock. The default and trees containing live subvolumes cannot be deleted. |

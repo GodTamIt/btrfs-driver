@@ -155,6 +155,14 @@ borrow its bytes. A label change does not rename a subvolume or mount point.
 
 ## Subvolumes and snapshots
 
+`Volume::subvolumes` and `Mount::subvolumes` list the selected root and its
+live descendants in raw path order. The walk follows the root index rather
+than enumerating every file in each snapshot. For a nested entry, it traces
+its containing directories back to the parent root and verifies each name
+by forward lookup. The result distinguishes the containing tree ID from the
+snapshot source UUID. An absent source tree does not erase that UUID. The
+[offline commands](ADMIN.md#subvolumes-and-snapshots) use the same identities.
+
 `Transaction` and `Mount` can create, move and delete nested roots and
 change the default root. `Mount` publishes each operation separately. A
 change to the default affects future opens, not the current mount. Select

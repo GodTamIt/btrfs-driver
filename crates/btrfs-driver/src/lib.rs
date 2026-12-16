@@ -41,6 +41,7 @@ pub mod priority;
 mod quota;
 mod send;
 mod storage;
+mod subvolumes;
 mod superblock;
 mod transaction;
 mod tree;
@@ -56,6 +57,7 @@ pub use namespace::{
 };
 pub use quota::{Qgroup, QgroupId, Quotas};
 pub use send::SendError;
+pub use subvolumes::Subvolume;
 pub use superblock::SuperblockLocation;
 pub use transaction::{
     CreateOptions, MetadataReport, PublicationStats, ReceiveError, ScrubReport, SetAttributes,

@@ -19,6 +19,7 @@ Commands:
   --write repair-data    Repair verified data and parity sectors (8 MiB limit)
   --write repair-mirrors Finish verified interrupted superblock publication
   list                   List direct subvolume names and IDs read-only
+  list --recursive       Show nested paths, flags and snapshot ancestry
   --write clone SOURCE_ID SOURCE_PATH NEW_PATH
   --write dedup SOURCE_PATH DEST_PATH
   --write create NAME
@@ -33,7 +34,7 @@ Supply every member once. Use only private, unmounted, disposable regular files.
 List, check and scrub open read-only. Scrub exits nonzero even for recoverable errors.
 Repairs are not atomic. No other command attempts repair.
 List and edits use the top level (ID 5) unless --root selects another tree.
-Use relative paths with / for files, single names for roots. Snapshots default to read-only.
+Use relative paths with / within one tree. Snapshots default to read-only.
 Delete removes the entire named tree.";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -43,6 +44,7 @@ enum Command<'a> {
     Check,
     Allocation,
     List,
+    Inventory,
     Scrub,
     RepairData,
     RepairMirrors,
@@ -86,8 +88,12 @@ fn id(text: &str) -> Result<u64> {
 }
 
 fn name(text: &str) -> Result<&[u8]> {
-    if text.starts_with('-') || text.contains(['/', '\\']) || matches!(text, "" | "." | "..") {
-        return Err("expected a single name, not a path or option".into());
+    if text.starts_with('-')
+        || text.contains(['/', '\\'])
+        || matches!(text, "" | "." | "..")
+        || text.len() > 255
+    {
+        return Err("invalid path component or option".into());
     }
     Ok(text.as_bytes())
 }
@@ -126,26 +132,26 @@ impl<'a> Operation<'a> {
                 destination: path(dest)?,
             },
             ["--write", "move", source, dest, "--confirm-id", tree] => Self::Move {
-                source: name(source)?,
-                destination: name(dest)?,
+                source: path(source)?,
+                destination: path(dest)?,
                 expected: id(tree)?,
             },
-            ["--write", "create", dest] => Self::Create(name(dest)?),
+            ["--write", "create", dest] => Self::Create(path(dest)?),
             ["--write", "snapshot", source, dest] => Self::Snapshot {
                 source: id(source)?,
-                name: name(dest)?,
+                name: path(dest)?,
                 read_only: true,
             },
             ["--write", "snapshot", "--writable", source, dest] => Self::Snapshot {
                 source: id(source)?,
-                name: name(dest)?,
+                name: path(dest)?,
                 read_only: false,
             },
             ["--write", "set-default", tree] => Self::SetDefault(id(tree)?),
             ["--write", "set-read-only", tree] => Self::SetReadOnly(id(tree)?, true),
             ["--write", "set-writable", tree] => Self::SetReadOnly(id(tree)?, false),
             ["--write", "delete", dest, "--confirm-id", tree] => Self::Delete {
-                name: name(dest)?,
+                name: path(dest)?,
                 expected: id(tree)?,
             },
             _ => return Err(USAGE.into()),
@@ -155,7 +161,6 @@ impl<'a> Operation<'a> {
     /// Check the deletion guard under the same leases as the commit. Report
     /// new IDs only after publication succeeds.
     async fn execute(self, mut tx: Transaction) -> Result<String> {
-        let root = tx.base().root();
         let mut output = String::new();
         match self {
             Self::Clone {
@@ -193,17 +198,20 @@ impl<'a> Operation<'a> {
                 destination,
                 expected,
             } => {
-                if tx.subvolume_id(root, source)? != expected {
+                let (from, source) = parent(&tx, source)?;
+                let (to, destination) = parent(&tx, destination)?;
+                if tx.subvolume_id(from, source)? != expected {
                     return Err("subvolume ID mismatch; refusing to move".into());
                 }
-                match tx.lookup(root, destination) {
+                match tx.lookup(to, destination) {
                     Ok(_) => return Err("move destination already exists".into()),
                     Err(btrfs_driver::WriteError::Base(btrfs_driver::Error::NotFound)) => (),
                     Err(error) => return Err(error.into()),
                 }
-                tx.rename(root, source, root, destination)?;
+                tx.rename(from, source, to, destination)?;
             }
             Self::Create(name) => {
+                let (root, name) = parent(&tx, name)?;
                 let tree = tx.create_subvolume(root, name, 0, 0, 0o755)?;
                 writeln!(output, "subvolume {tree}")?;
             }
@@ -212,12 +220,14 @@ impl<'a> Operation<'a> {
                 name,
                 read_only,
             } => {
+                let (root, name) = parent(&tx, name)?;
                 let tree = tx.snapshot(source, root, name, read_only)?;
                 writeln!(output, "snapshot {tree}")?;
             }
             Self::SetDefault(tree) => tx.set_default_subvolume(tree)?,
             Self::SetReadOnly(tree, value) => tx.set_subvolume_read_only(tree, value)?,
             Self::Delete { name, expected } => {
+                let (root, name) = parent(&tx, name)?;
                 if tx.subvolume_id(root, name)? != expected {
                     return Err("subvolume ID mismatch; refusing to delete".into());
                 }
@@ -244,6 +254,36 @@ async fn list(volume: &Volume) -> Result<String> {
         match str::from_utf8(&entry.name) {
             Ok(name) => writeln!(output, "{tree}\t{kind}\t{name:?}")?,
             Err(_) => writeln!(output, "{tree}\t{kind}\tb\"{}\"", entry.name.escape_ascii())?,
+        }
+    }
+    Ok(output)
+}
+
+async fn inventory(volume: &Volume) -> Result<String> {
+    let mut output = String::from("ID\tPARENT\tMODE\tGENERATION\tUUID\tSOURCE\tRECEIVED\tPATH\n");
+    let uuid = |value: Option<[u8; 16]>| {
+        value.map_or_else(
+            || "-".to_owned(),
+            |id| format!("{:032x}", u128::from_be_bytes(id)),
+        )
+    };
+    for tree in volume.subvolumes().await? {
+        let parent = tree
+            .parent
+            .map_or_else(|| "-".to_owned(), |id| id.to_string());
+        let mode = if tree.read_only { "ro" } else { "rw" };
+        write!(
+            output,
+            "{}\t{parent}\t{mode}\t{}\t{}\t{}\t{}\t",
+            tree.id,
+            tree.generation,
+            uuid(Some(tree.uuid)),
+            uuid(tree.source),
+            uuid(tree.received)
+        )?;
+        match str::from_utf8(&tree.path) {
+            Ok(path) => writeln!(output, "{path:?}")?,
+            Err(_) => writeln!(output, "b\"{}\"", tree.path.escape_ascii())?,
         }
     }
     Ok(output)
@@ -397,6 +437,7 @@ async fn run(args: &[OsString]) -> Result<String> {
     };
     let command = match args {
         ["list"] => Command::List,
+        ["list", "--recursive"] => Command::Inventory,
         ["check"] => Command::Check,
         ["check", "--allocation"] => Command::Allocation,
         ["scrub"] => Command::Scrub,
@@ -405,7 +446,12 @@ async fn run(args: &[OsString]) -> Result<String> {
         ["--write", "repair-mirrors"] => Command::RepairMirrors,
         args => Command::Edit(Operation::parse(args)?),
     };
-    if selected.is_some() && !matches!(command, Command::List | Command::Edit(_)) {
+    if selected.is_some()
+        && !matches!(
+            command,
+            Command::List | Command::Inventory | Command::Edit(_)
+        )
+    {
         return Err(USAGE.into());
     }
     for path in paths {
@@ -414,6 +460,7 @@ async fn run(args: &[OsString]) -> Result<String> {
     let top = OpenOptions::new().subvolume(selected.unwrap_or(FS_TREE_OBJECTID));
     match command {
         Command::List => list(&top.open_paths(paths).await?).await,
+        Command::Inventory => inventory(&top.open_paths(paths).await?).await,
         Command::Check => check(&top.open_paths(paths).await?).await,
         Command::Allocation => {
             let report = Volume::check_metadata_paths(paths).await?;

@@ -480,6 +480,7 @@ impl Mount {
 
     readers! {
         quotas() -> Option<crate::Quotas>;
+        subvolumes() -> Vec<crate::Subvolume>;
         lookup(parent: InodeId, name: &[u8]) -> InodeId;
         entries(parent: InodeId) -> Vec<Entry>;
         read_link(id: InodeId) -> Vec<u8>;

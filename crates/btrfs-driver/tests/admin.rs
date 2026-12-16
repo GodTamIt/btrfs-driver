@@ -72,14 +72,25 @@ fn restore_a_snapshot_file_to_another_branch() {
         tx.write(existing, 0, &data).await.unwrap();
         tx.commit().await.unwrap();
         let snapshot = number(run(
-            &["--root", &branch, "--write", "snapshot", "5", "archive"],
+            &[
+                "--root",
+                &branch,
+                "--write",
+                "snapshot",
+                "5",
+                "docs/archive",
+            ],
             true,
         ));
         let edit =
             |args: &[&str], ok| run(&[&["--root", &branch, "--write"][..], args].concat(), ok);
-        edit(&["move", "archive", "frozen", "--confirm-id", "5"], false);
+        assert!(run(&["list", "--recursive"], true).contains("\"work/docs/archive\""));
         edit(
-            &["move", "archive", "frozen", "--confirm-id", &snapshot],
+            &["move", "docs/archive", "frozen", "--confirm-id", "5"],
+            false,
+        );
+        edit(
+            &["move", "docs/archive", "frozen", "--confirm-id", &snapshot],
             true,
         );
         assert!(run(&["--root", &branch, "list"], true).contains("\"frozen\""));
@@ -175,6 +186,64 @@ mod images {
             return error;
         }
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[tokio::test]
+    async fn recursive_inventory_tracks_nested_paths_without_following_snapshot_stubs() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = format(dir.path(), 1, "single");
+        let mut tx = Transaction::open_images(&paths).await.unwrap();
+        let root = tx.base().root();
+        let outer = tx.create_dir(root, b"roots", 1, 1, 0o700).unwrap();
+        tx.create_dir(outer, b"inner", 1, 1, 0o700).unwrap();
+        tx.symlink(root, b"link", b"roots", 1, 1).unwrap();
+        tx.commit().await.unwrap();
+        let run = |args: &[&str]| admin(args, &paths, true);
+        let tree = run(&["--write", "create", "roots/inner/source"]);
+        let source = tree.split_whitespace().nth(1).unwrap();
+        run(&["--root", source, "--write", "create", "inside"]);
+        run(&["--write", "snapshot", source, "roots/archive"]);
+        run(&[
+            "--write",
+            "move",
+            "roots/inner/source",
+            "renamed",
+            "--confirm-id",
+            source,
+        ]);
+        admin(&["--write", "create", "link/escape"], &paths, false);
+        admin(&["--write", "create", "renamed/escape"], &paths, false);
+        let view = Volume::open_image(&paths[0]).await.unwrap();
+        let list = view.subvolumes().await.unwrap();
+        assert_eq!(
+            list.iter().map(|s| s.path.as_slice()).collect::<Vec<_>>(),
+            [
+                b"".as_slice(),
+                b"renamed",
+                b"renamed/inside",
+                b"roots/archive"
+            ]
+        );
+        assert_eq!(list[2].parent, Some(list[1].id));
+        assert_eq!(list[3].source, Some(list[1].uuid));
+        assert!(list[3].read_only);
+        let stub = view.lookup(list[3].root, b"inside").await.unwrap();
+        assert_eq!(view.subvolume_root_id(stub).unwrap(), None);
+        drop(view);
+        let report = run(&["list", "--recursive"]);
+        assert!(report.contains("\"roots/archive\""));
+        assert!(report.contains("\"renamed/inside\""));
+        let branch = run(&["--root", source, "list", "--recursive"]);
+        assert!(branch.contains("\"inside\""));
+        assert!(!branch.contains("archive"));
+        run(&[
+            "--write",
+            "delete",
+            "roots/archive",
+            "--confirm-id",
+            &list[3].id.to_string(),
+        ]);
+        assert!(!run(&["list", "--recursive"]).contains("archive"));
     }
 
     #[tokio::test]
