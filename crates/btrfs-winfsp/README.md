@@ -275,9 +275,9 @@ doesn't disarm it. Existing handles keep the previous inode until `Close`,
 even after the name is reused.
 
 With Windows writeback, POSIX rename can replace a file with dirty mappings.
-POSIX unlink works with open readers, but returns a sharing violation if a
-handle on that name has had `FILE_WRITE_DATA` since the last file object
-closed. Even a direct writer can leave a dirty mapping on a reader's file
+POSIX unlink works with open readers, but can report access denied or a
+sharing violation if a handle on that name has had `FILE_WRITE_DATA`
+since the last file object closed. Even a direct writer can leave a dirty mapping on a reader's file
 object. WinFsp 2.1 purges delete-pending files without first flushing those
 pages. Close the handles and mappings and reopen for deletion, or use
 `--buffered` or `--sync` for POSIX unlink with open writers.

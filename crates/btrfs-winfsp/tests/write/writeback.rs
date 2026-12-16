@@ -12,7 +12,7 @@ use btrfs_conformance::{Result, write};
 use btrfs_driver::{FileFlags, Transaction, Volume};
 use tokio::runtime::Runtime;
 use windows::Win32::{
-    Foundation::{ERROR_SHARING_VIOLATION, HANDLE},
+    Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, HANDLE},
     Storage::FileSystem::{
         CREATE_ALWAYS, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING,
         FILE_FLAG_WRITE_THROUGH, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -398,6 +398,17 @@ impl Drop for Page {
     }
 }
 
+fn check_mapped_unlink(deleter: &fs::File) {
+    // WinFsp can reject a mapped section with STATUS_CANNOT_DELETE
+    // before the adapter gets to return STATUS_SHARING_VIOLATION.
+    let err = posix_delete(deleter).unwrap_err();
+    assert!(
+        err.code() == ERROR_ACCESS_DENIED.to_hresult()
+            || err.code() == ERROR_SHARING_VIOLATION.to_hresult(),
+        "unexpected disposition error: {err}"
+    );
+}
+
 fn replace_mapped(root: &Path, name: &str) -> Result<()> {
     let path = root.join(name);
     let source = root.join("incoming");
@@ -409,9 +420,9 @@ fn replace_mapped(root: &Path, name: &str) -> Result<()> {
     page.write(11, b"before");
     drop(writer);
     let deleter = fs::File::options().access_mode(DELETE.0).open(&path)?;
-    let err = posix_delete(&deleter).unwrap_err();
-    assert_eq!(err.code(), ERROR_SHARING_VIOLATION.to_hresult());
+    check_mapped_unlink(&deleter);
     drop(deleter);
+    assert!(path.try_exists()?);
     // The open reader requires POSIX replacement. Last Cleanup must flush
     // the old section, and a later page must not reach the replacement.
     fs::rename(&source, &path)?;
@@ -440,8 +451,9 @@ fn mapped_writer(root: &Path, name: &str, flags: u32) -> Result<()> {
     let deleter = fs::File::options().access_mode(DELETE.0).open(&path)?;
     let mut page = Page::map(&writer)?;
     page.write(11, b"mapped");
-    let err = posix_delete(&deleter).unwrap_err();
-    assert_eq!(err.code(), ERROR_SHARING_VIOLATION.to_hresult());
+    check_mapped_unlink(&deleter);
+    drop(deleter);
+    assert!(path.try_exists()?);
     page.flush()?;
     drop(page);
     writer.sync_all()?;
