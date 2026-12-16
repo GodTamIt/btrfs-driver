@@ -2,8 +2,7 @@ use std::ops::Range;
 
 use btrfs_diskformat::{
     AllocationType, BlockGroupItem, ExtentDataRef, ExtentFlags, ExtentInlineRefHeader,
-    ExtentInlineRefType, ExtentItem, FreeSpaceInfo, KeyType,
-    constants::{CHUNK_TREE_OBJECTID, FIRST_CHUNK_TREE_OBJECTID},
+    ExtentInlineRefType, ExtentItem, FreeSpaceInfo, KeyType, constants::CHUNK_TREE_OBJECTID,
 };
 use zerocopy::{IntoBytes, TryFromBytes};
 
@@ -170,7 +169,7 @@ impl Allocation {
             }
             let group = BlockGroupItem {
                 used: used.into(),
-                chunk_objectid: FIRST_CHUNK_TREE_OBJECTID.into(),
+                chunk_objectid: storage.editable_group_owner()?.into(),
                 flags: flags.into(),
             };
             groups.insert(

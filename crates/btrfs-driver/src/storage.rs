@@ -274,6 +274,7 @@ pub(crate) struct Storage {
     /// Identified members, including unallocated or explicitly absent devices.
     pub(crate) members: Members,
     chunks: Arc<ChunkMap>,
+    global_roots: Option<u64>,
     /// Metadata admission policy, fixed for the lifetime of this generation.
     pub(crate) mode: ReadMode,
     next_mirror: AtomicUsize,
@@ -287,6 +288,7 @@ impl Storage {
         Ok(Self {
             members,
             chunks: Arc::new(chunks),
+            global_roots: crate::tree::GlobalRoots::global_roots(sb),
             mode,
             next_mirror: AtomicUsize::new(0),
             recovered: AtomicU64::new(0),
@@ -345,6 +347,7 @@ impl Storage {
         Self {
             members: self.members.clone(),
             chunks: self.chunks.clone(),
+            global_roots: self.global_roots,
             mode: self.mode,
             next_mirror: AtomicUsize::new(0),
             recovered: AtomicU64::new(0),
@@ -383,6 +386,16 @@ impl Storage {
         }
         regions.sort_unstable_by_key(|r| r.start);
         regions
+    }
+
+    /// Group field for existing and appended chunks. Multiple global roots
+    /// would require choosing a selector and partitioning every output index.
+    pub(crate) fn editable_group_owner(&self) -> Result<u64> {
+        match self.global_roots {
+            None => Ok(FIRST_CHUNK_TREE_OBJECTID),
+            Some(1) => Ok(0),
+            Some(_) => Err(Error::Unsupported),
+        }
     }
 
     /// Enumerates logical groups with the original allocation and profile bits.

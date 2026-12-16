@@ -488,6 +488,15 @@ their own children. Symlinks, hard links and renames do not inherit ACLs.
 Removing the template with `None` leaves existing children unchanged. FUSE
 applies the caller's umask only when there is no template.
 
+## Extent tree v2
+
+For [extent tree v2](BRINGUP.md#extent-tree-v2) with one global root per
+index the writer preserves selector zero in both existing and appended
+block groups. Device extent records still point into the original chunk
+tree. Backup slots leave the legacy extent and checksum pointers empty.
+The editor rebuilds routing on every mounted publication. Multiple global
+roots require read-only access, even if only one holds records.
+
 ## Eligibility and limits
 
 - Supply a device or image exactly the size of the formatted member, with at

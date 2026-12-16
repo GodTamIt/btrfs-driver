@@ -262,7 +262,10 @@ impl Catalog {
     ) -> Result<Plan> {
         let generation = next_generation(self.generation())?;
         let local = !edits.is_empty() || !self.attribute_keys.is_empty();
-        let carry = written.enabled() && local && self.can_continue();
+        let carry = written.enabled()
+            && local
+            && store.global_root_count().is_none()
+            && self.can_continue();
         let mut plan = Plan {
             generation,
             written,
@@ -650,9 +653,14 @@ fn backup(sb: &SuperBlock, roots: &Records) -> Result<RootBackup> {
         RootItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)
     };
     let fs = item(FS_TREE_OBJECTID)?;
-    let extent = item(EXTENT_TREE_OBJECTID)?;
     let dev = item(DEV_TREE_OBJECTID)?;
-    let csum = item(CSUM_TREE_OBJECTID)?;
+    // A v2 backup points to the root directory of global indexes, not a
+    // particular extent/checksum pair, even with just one selector.
+    let (extent, csum) = if crate::tree::GlobalRoots::global_roots(sb).is_some() {
+        (RootItem::new_zeroed(), RootItem::new_zeroed())
+    } else {
+        (item(EXTENT_TREE_OBJECTID)?, item(CSUM_TREE_OBJECTID)?)
+    };
     Ok(RootBackup {
         tree_root: sb.root,
         tree_root_gen: sb.generation,

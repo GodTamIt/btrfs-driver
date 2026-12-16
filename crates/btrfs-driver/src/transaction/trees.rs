@@ -80,7 +80,8 @@ impl Catalog {
 
     /// Geometry and feature requirements common to edits and mirror recovery.
     pub(super) fn eligible(device: &dyn ReadDevice, sb: &SuperBlock) -> Result<()> {
-        if sb.incompat_flags.get() & IncompatFlags::EXTENT_TREE_V2.bits() != 0 {
+        use crate::tree::GlobalRoots;
+        if sb.global_roots().is_some_and(|count| count != 1) {
             return Err(WriteError::Unsupported);
         }
         let required = CompatRoFlags::FREE_SPACE_TREE | CompatRoFlags::FREE_SPACE_TREE_VALID;

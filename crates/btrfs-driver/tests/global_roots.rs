@@ -60,6 +60,76 @@ async fn check_payload(path: &Path, count: usize) {
 }
 
 #[tokio::test]
+#[ignore = "requires experimental mkfs.btrfs and btrfs check"]
+async fn single_index_commits_preserve_routing_through_growth_and_recovery() {
+    use btrfs_driver::{Mount, WritePosition};
+    let dir = tempfile::tempdir().unwrap();
+    let image = format(dir.path(), 1);
+    let mount = Mount::open_path(&image).await.unwrap();
+    let root = mount.root();
+    let frozen = mount.snapshot(5, root, b"archive", true).await.unwrap();
+    let source = mount.lookup(root, b"payload").await.unwrap();
+    let copy = mount.create_file(root, b"copy", 1, 2, 0o600).await.unwrap();
+    mount.clone_file(source, copy, u64::MAX).await.unwrap();
+    mount
+        .write(copy, WritePosition::Offset((8 << 20) - 9), b"private bytes")
+        .await
+        .unwrap();
+    mount
+        .preallocate(copy, 16 << 20, 42 << 20, true)
+        .await
+        .unwrap();
+    drop(mount);
+    let mirror = SuperblockLocation::candidates(image.metadata().unwrap().len())
+        .nth(1)
+        .unwrap()
+        .byte_offset();
+    let mut old = [0; SuperblockLocation::BYTE_LEN];
+    File::open(&image)
+        .unwrap()
+        .read_exact_at(&mut old, mirror)
+        .unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.set_label("one index").unwrap();
+    tx.commit().await.unwrap();
+    File::options()
+        .write(true)
+        .open(&image)
+        .unwrap()
+        .write_all_at(&old, mirror)
+        .unwrap();
+    assert!(Transaction::open_image(&image).await.is_err());
+    Transaction::repair_images([&image]).await.unwrap();
+    check_payload(&image, 1).await;
+    let view = OpenOptions::new()
+        .subvolume(frozen)
+        .open_image(&image)
+        .await
+        .unwrap();
+    assert_eq!(view.label(), "one index");
+    assert!(matches!(
+        view.lookup(root, b"copy").await,
+        Err(Error::NotFound)
+    ));
+    drop(view);
+    let view = Volume::open_image(&image).await.unwrap();
+    let copy = view.lookup(root, b"copy").await.unwrap();
+    assert_eq!(
+        &view.read_bytes(copy, (8 << 20) - 9, 13).await.unwrap()[..],
+        b"private bytes"
+    );
+    drop(view);
+    for mode in ["original", "lowmem"] {
+        let output = Command::new("btrfs")
+            .args(["check", "--readonly", "--check-data-csum", "--mode", mode])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires experimental mkfs.btrfs with --num-global-roots"]
 async fn global_root_offsets_are_not_snapshot_generations() {
     let dir = tempfile::tempdir().unwrap();
