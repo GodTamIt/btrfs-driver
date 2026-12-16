@@ -54,6 +54,23 @@ struct BlockKey {
 
 type Blocks = Cache<BlockKey, Arc<Block>>;
 
+/// An extent reference can name either the snapshot or its physical parent.
+/// The extent tree itself is fixed by the store, not by the child's generation.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct Reference {
+    block: BlockKey,
+    owner: u64,
+    parent: Logical,
+    fork: u64,
+}
+
+/// Retain up to one positive proof per node of cache capacity, capped at
+/// 8192 edges. Unlike parsed blocks, proofs never cross a publication.
+struct Proofs {
+    cache: Cache<Reference, ()>,
+    loads: crate::priority::Loads<Reference>,
+}
+
 /// Encoded metadata still owned by a publication. These bytes cannot serve a
 /// read until all barriers succeed, and still need normal edge verification.
 #[derive(Default)]
@@ -302,6 +319,7 @@ pub(crate) struct Store {
     /// Size of each complete leaf or internal node, in bytes.
     pub(crate) node_size: u32,
     cache: Option<Blocks>,
+    proofs: OnceLock<Proofs>,
     previous: Option<Blocks>,
     written: Written,
     loads: crate::priority::Loads<BlockKey>,
@@ -327,6 +345,7 @@ impl Store {
             metadata_uuid: crate::superblock::metadata_uuid(sb),
             roots: Tree::roots(sb),
             node_size,
+            proofs: OnceLock::new(),
             previous: None,
             written: Written::default(),
             loads: crate::priority::Loads::new(),
@@ -485,6 +504,7 @@ impl Store {
             roots: self.roots.clone(),
             node_size: self.node_size,
             cache: None,
+            proofs: OnceLock::new(),
             previous: None,
             written: Written::default(),
             loads: crate::priority::Loads::new(),
@@ -517,6 +537,56 @@ impl Store {
         if expected.generation > fork {
             return Ok(false);
         }
+        let key = Reference {
+            block: expected.key(),
+            owner: expected.owner,
+            parent,
+            fork,
+        };
+        let Some(blocks) = &self.cache else {
+            return Box::pin(self.lookup_reference(key)).await;
+        };
+        let proofs = self.proofs.get_or_init(|| {
+            let nodes = blocks.policy().max_capacity().unwrap_or(0) / u64::from(self.node_size);
+            Proofs {
+                cache: Cache::new(nodes.min(8192)),
+                loads: crate::priority::Loads::new(),
+            }
+        });
+        if proofs.cache.get(&key).await.is_some() {
+            return Ok(true);
+        }
+        // Only a miss needs space for the recursive extent-tree walk.
+        Box::pin(async {
+            let mut interest = proofs.loads.join(&key);
+            let load = async {
+                // A missing reference proves nothing, but the block may still
+                // belong to the snapshot itself or one of its live ancestors.
+                match interest.load(self.lookup_reference(key)).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(None),
+                    Err(e) => Err(Some(e)),
+                }
+            };
+            match proofs.cache.try_get_with(key, load).await {
+                Ok(()) => {
+                    interest.published();
+                    Ok(true)
+                }
+                Err(e) => e.map_or(Ok(false), Err),
+            }
+        })
+        .await
+    }
+
+    /// Check the allocation and inline or keyed backreference in this store.
+    async fn lookup_reference(&self, reference: Reference) -> Result<bool> {
+        let Reference {
+            block: expected,
+            owner,
+            parent,
+            ..
+        } = reference;
         let extents = Tree(self.roots.root_item(self, EXTENT_TREE_OBJECTID).await?.0);
         let key = (
             expected.addr.0,
@@ -561,7 +631,7 @@ impl Store {
             let (backref, rest) =
                 ExtentInlineRefHeader::try_read_from_prefix(tail).map_err(|_| Error::Corrupt)?;
             found |= match backref.ref_type {
-                ExtentInlineRefType::TreeBlockRef => backref.offset.get() == expected.owner,
+                ExtentInlineRefType::TreeBlockRef => backref.offset.get() == owner,
                 ExtentInlineRefType::SharedBlockRef => backref.offset.get() == parent.0,
                 _ => return Err(Error::Corrupt),
             };
@@ -573,7 +643,7 @@ impl Store {
         // Keyed tree references carry the owner or parent in the offset
         // and have no payload. Never accept a reference to another root.
         for (kind, offset) in [
-            (KeyType::TreeBlockRef, expected.owner),
+            (KeyType::TreeBlockRef, owner),
             (KeyType::SharedBlockRef, parent.0),
         ] {
             if let Some(payload) = extents
@@ -646,11 +716,7 @@ impl Store {
     async fn block(&self, expected: Expected) -> Result<Arc<Block>> {
         // A deleted ancestor's proof belongs to this generation's extent
         // tree. Resolve it outside the single-flight load for the target.
-        let referenced = if expected.deleted_through.is_some() {
-            Box::pin(self.referenced(&expected)).await?
-        } else {
-            false
-        };
+        let referenced = self.referenced(&expected).await?;
         let Some(cache) = &self.cache else {
             return Box::pin(self.load(&expected, referenced)).await;
         };
@@ -1117,6 +1183,50 @@ mod tests {
         assert!(Arc::ptr_eq(&original, &inherited));
         child.ancestors = Arc::from([(FS_TREE_OBJECTID, generation - 1)]);
         assert!(matches!(store.block(child).await, Err(Error::Corrupt)));
+    }
+
+    #[tokio::test]
+    async fn a_proven_edge_survives_eviction_of_the_extent_tree() {
+        let store = cached_store().await;
+        let (source, _) = store.roots.resolve(&store, FS_TREE_OBJECTID).await.unwrap();
+        let (extents, _) = store
+            .roots
+            .resolve(&store, EXTENT_TREE_OBJECTID)
+            .await
+            .unwrap();
+        let original = store.block(source.0.clone()).await.unwrap();
+        let Block::Leaf { items, .. } = &*original else {
+            panic!("expected a small filesystem tree")
+        };
+        // Exercise the direct reference on the format-time allocation as if
+        // it were a child reached through a deleted source.
+        let mut edge = Expected {
+            first: Some(order(items[0].key)),
+            parent: Some(store.roots.0.addr),
+            deleted_through: Some(source.0.generation),
+            ..source.0
+        };
+        assert!(store.referenced(&edge).await.unwrap());
+        let cache = store.cache.as_ref().unwrap();
+        let extent_key = extents.0.key();
+        cache.invalidate(&extent_key).await;
+        let inherited = store.block(edge.clone()).await.unwrap();
+        assert!(Arc::ptr_eq(&original, &inherited));
+        let bad_bounds = Expected {
+            upper: edge.first,
+            ..edge.clone()
+        };
+        assert!(matches!(store.block(bad_bounds).await, Err(Error::Corrupt)));
+        assert!(!cache.contains_key(&extent_key));
+
+        edge.parent = Some(extent_key.addr);
+        assert!(store.referenced(&edge).await.unwrap());
+        assert!(cache.contains_key(&extent_key));
+        edge.owner = FIRST_FREE_OBJECTID;
+        assert!(!store.referenced(&edge).await.unwrap());
+        edge.owner = FS_TREE_OBJECTID;
+        edge.generation -= 1;
+        assert_eq!(store.referenced(&edge).await, Err(Error::Corrupt));
     }
 
     #[tokio::test]
