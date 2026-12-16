@@ -96,12 +96,10 @@ impl Allocation {
 
     /// Derives both space indexes from the referenced blocks. At open the
     /// on-disk indexes must agree exactly; at commit these are the new indexes.
-    pub(super) fn account(
-        &self,
-        storage: &Storage,
-        node: u64,
-        sector: u64,
-    ) -> Result<(Records, Records, u64)> {
+    pub(super) fn account(&self, store: &crate::tree::Store) -> Result<(Records, Records, u64)> {
+        let storage = &store.storage;
+        let node = u64::from(store.node_size);
+        let sector = store.sector;
         let mut groups = Records::new();
         let mut free = Records::new();
         let mut total = 0_u64;
@@ -169,7 +167,7 @@ impl Allocation {
             }
             let group = BlockGroupItem {
                 used: used.into(),
-                chunk_objectid: storage.editable_group_owner()?.into(),
+                chunk_objectid: store.group_owner(start)?.into(),
                 flags: flags.into(),
             };
             groups.insert(

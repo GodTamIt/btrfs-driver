@@ -1,6 +1,9 @@
 //! Experimental extent-tree-v2 fixtures require a matching btrfs-progs build.
 #![cfg(target_os = "linux")]
 
+#[path = "global_roots/routing.rs"]
+mod routing;
+
 use std::{
     fs::{self, File},
     os::unix::fs::FileExt,
@@ -61,11 +64,17 @@ async fn check_payload(path: &Path, count: usize) {
 
 #[tokio::test]
 #[ignore = "requires experimental mkfs.btrfs and btrfs check"]
-async fn single_index_commits_preserve_routing_through_growth_and_recovery() {
+async fn commits_preserve_routing_through_growth_and_recovery() {
+    for count in [1, 17] {
+        let dir = tempfile::tempdir().unwrap();
+        let image = format(dir.path(), count);
+        edit(&image, count, true).await;
+    }
+}
+
+async fn edit(image: &Path, count: usize, grow: bool) {
     use btrfs_driver::{Mount, WritePosition};
-    let dir = tempfile::tempdir().unwrap();
-    let image = format(dir.path(), 1);
-    let mount = Mount::open_path(&image).await.unwrap();
+    let mount = Mount::open_path(image).await.unwrap();
     let root = mount.root();
     let frozen = mount.snapshot(5, root, b"archive", true).await.unwrap();
     let source = mount.lookup(root, b"payload").await.unwrap();
@@ -75,57 +84,99 @@ async fn single_index_commits_preserve_routing_through_growth_and_recovery() {
         .write(copy, WritePosition::Offset((8 << 20) - 9), b"private bytes")
         .await
         .unwrap();
-    mount
-        .preallocate(copy, 16 << 20, 42 << 20, true)
-        .await
-        .unwrap();
+    if grow {
+        mount
+            .preallocate(copy, 16 << 20, 42 << 20, true)
+            .await
+            .unwrap();
+    }
     drop(mount);
     let mirror = SuperblockLocation::candidates(image.metadata().unwrap().len())
         .nth(1)
         .unwrap()
         .byte_offset();
     let mut old = [0; SuperblockLocation::BYTE_LEN];
-    File::open(&image)
+    File::open(image)
         .unwrap()
         .read_exact_at(&mut old, mirror)
         .unwrap();
-    let mut tx = Transaction::open_image(&image).await.unwrap();
-    tx.set_label("one index").unwrap();
+    let mut tx = Transaction::open_image(image).await.unwrap();
+    tx.set_label("routed").unwrap();
     tx.commit().await.unwrap();
     File::options()
         .write(true)
-        .open(&image)
+        .open(image)
         .unwrap()
         .write_all_at(&old, mirror)
         .unwrap();
-    assert!(Transaction::open_image(&image).await.is_err());
-    Transaction::repair_images([&image]).await.unwrap();
-    check_payload(&image, 1).await;
+    assert!(Transaction::open_image(image).await.is_err());
+    Transaction::repair_images([image]).await.unwrap();
+    check_payload(image, count).await;
     let view = OpenOptions::new()
         .subvolume(frozen)
-        .open_image(&image)
+        .open_image(image)
         .await
         .unwrap();
-    assert_eq!(view.label(), "one index");
+    assert_eq!(view.label(), "routed");
     assert!(matches!(
         view.lookup(root, b"copy").await,
         Err(Error::NotFound)
     ));
     drop(view);
-    let view = Volume::open_image(&image).await.unwrap();
+    let view = Volume::open_image(image).await.unwrap();
     let copy = view.lookup(root, b"copy").await.unwrap();
     assert_eq!(
         &view.read_bytes(copy, (8 << 20) - 9, 13).await.unwrap()[..],
         b"private bytes"
     );
     drop(view);
+    check(image);
+}
+
+fn check(image: &Path) {
     for mode in ["original", "lowmem"] {
         let output = Command::new("btrfs")
             .args(["check", "--readonly", "--check-data-csum", "--mode", mode])
-            .arg(&image)
+            .arg(image)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires experimental mkfs.btrfs and btrfs check"]
+async fn writes_split_checksums_and_recompute_each_active_sibling() {
+    use btrfs_diskformat::constants::{
+        CSUM_TREE_OBJECTID, EXTENT_TREE_OBJECTID, FREE_SPACE_TREE_OBJECTID,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let image = format(dir.path(), 2);
+    routing::split(&image, None);
+    check(&image);
+    check_payload(&image, 2).await;
+    edit(&image, 2, false).await;
+    for owner in [
+        CSUM_TREE_OBJECTID,
+        EXTENT_TREE_OBJECTID,
+        FREE_SPACE_TREE_OBJECTID,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let image = format(dir.path(), 2);
+        routing::split(&image, Some(owner));
+        assert!(
+            Transaction::open_image(&image).await.is_err(),
+            "accepted misplaced index {owner}"
+        );
+        assert!(Transaction::discard_images([&image]).await.is_err());
+        if owner == CSUM_TREE_OBJECTID {
+            let view = Volume::open_image(&image).await.unwrap();
+            let file = view.lookup(view.root(), b"payload").await.unwrap();
+            assert_eq!(
+                view.read_bytes(file, 8 << 20, 4096).await,
+                Err(Error::Corrupt)
+            );
+        }
     }
 }
 
@@ -135,8 +186,6 @@ async fn global_root_offsets_are_not_snapshot_generations() {
     let dir = tempfile::tempdir().unwrap();
     let image = format(dir.path(), 17);
     check_payload(&image, 17).await;
-    assert!(Transaction::open_image(&image).await.is_err());
-    assert!(Transaction::discard_images([&image]).await.is_err());
     let disk = File::options().read(true).write(true).open(&image).unwrap();
     for count in [0, 1, 16, 18] {
         for location in SuperblockLocation::candidates(disk.metadata().unwrap().len()) {

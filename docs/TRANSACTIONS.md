@@ -490,12 +490,15 @@ applies the caller's umask only when there is no template.
 
 ## Extent tree v2
 
-For [extent tree v2](BRINGUP.md#extent-tree-v2) with one global root per
-index the writer preserves selector zero in both existing and appended
-block groups. Device extent records still point into the original chunk
-tree. Backup slots leave the legacy extent and checksum pointers empty.
-The editor rebuilds routing on every mounted publication. Multiple global
-roots require read-only access, even if only one holds records.
+The [extent tree v2](BRINGUP.md#extent-tree-v2) editor verifies the
+placement of each extent, checksum and free-space item before combining
+the indexes. It preserves unused sibling roots and reserves blocks for
+each active sibling independently. The planner splits packed checksum runs
+at selector boundaries. The aggregate per-index block and item limits apply
+across all siblings. Appending chunks requires a single active selector,
+which the new groups inherit. Device extent records still point into the
+original chunk tree. Backup slots leave the legacy extent and checksum
+pointers empty. Mounted publication rebuilds routing before the next edit.
 
 ## Eligibility and limits
 

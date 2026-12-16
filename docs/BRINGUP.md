@@ -52,10 +52,16 @@ deleted-source metadata reference. No lookup retries another selector. A
 checksum run can span adjacent groups only when the selector is unchanged.
 `Volume::global_root_count()` reports the declared count for this format.
 
-To test on disposable images, place a build of btrfs-progs 7.3 configured
-with `--enable-experimental` first on `PATH` and run
-`cargo test --locked -p btrfs-driver --test global_roots -- --ignored`.
-The ordinary tools can reject these images. This is not a kernel mount test.
+For [experimental writes](TRANSACTIONS.md#extent-tree-v2), test on
+disposable images with the pinned btrfs-progs build:
+
+```sh
+nix shell path:./nix#experimental-progs -c cargo test --locked -p btrfs-driver --test global_roots -- --ignored
+```
+
+The ordinary tools can reject these images. The tests include a synthetic
+split of two active global indexes, accepted by both experimental checker
+modes before editing. This is not a kernel mount test.
 
 ## Reading files
 

@@ -9,6 +9,7 @@ use zerocopy::{FromBytes, FromZeros, TryFromBytes};
 use super::{
     Result, WriteError,
     allocation::Allocation,
+    global::{Slot, global, partition},
     now,
     trees::{Catalog, Leaf, Records, TreeImage},
 };
@@ -95,7 +96,7 @@ impl Plan {
 /// A stable assignment of metadata blocks, including those that describe
 /// the assignment itself.
 struct Layout {
-    reservations: BTreeMap<u64, Vec<Logical>>,
+    reservations: BTreeMap<Slot, Vec<Logical>>,
     used: u64,
     next: Option<Allocation>,
 }
@@ -110,7 +111,7 @@ impl Layout {
         format: &super::metadata::MetadataFormat,
         store: &Store,
         generation: u64,
-        trees: &mut BTreeMap<u64, Vec<Leaf>>,
+        trees: &mut BTreeMap<Slot, Vec<Leaf>>,
         original: &BTreeMap<u64, Vec<OriginalLeaf>>,
         carry: bool,
     ) -> Result<Option<Self>> {
@@ -123,26 +124,29 @@ impl Layout {
         ];
         // Equal counts alone do not imply a fixed point: changing which
         // leaves survive changes both the backrefs and the free intervals.
-        let shape = |trees: &BTreeMap<u64, Vec<Leaf>>| {
-            indexes.map(|owner| {
-                let leaves = trees.get(&owner).map_or(&[][..], Vec::as_slice);
-                let retained = leaves
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, leaf)| match leaf {
-                        Leaf::Retained(child) => Some((i, child.pointer.block_pointer.get())),
-                        Leaf::New(_) => None,
-                    })
-                    .collect::<Vec<_>>();
-                (leaves.len().max(1), retained)
-            })
+        let shape = |trees: &BTreeMap<Slot, Vec<Leaf>>| {
+            trees
+                .iter()
+                .filter(|(slot, _)| indexes.contains(&slot.owner))
+                .map(|(&slot, leaves)| {
+                    let retained = leaves
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, leaf)| match leaf {
+                            Leaf::Retained(child) => Some((i, child.pointer.block_pointer.get())),
+                            Leaf::New(_) => None,
+                        })
+                        .collect::<Vec<_>>();
+                    (slot, leaves.len().max(1), retained)
+                })
+                .collect::<Vec<_>>()
         };
-        let pack = |owner, records| {
-            TreeImage::changed(
-                records,
-                node,
-                original.get(&owner).map_or(&[], Vec::as_slice),
-            )
+        let pack = |slot: Slot, records| {
+            let old = original
+                .get(&slot.owner)
+                .filter(|_| slot.selector == 0)
+                .map_or(&[][..], Vec::as_slice);
+            TreeImage::changed(records, node, old)
         };
         for _ in 0..16 {
             let shape_before = shape(trees);
@@ -151,13 +155,24 @@ impl Layout {
             }
             let mut allocation = base.clone();
             let mut reservations = BTreeMap::new();
-            for (&owner, leaves) in trees.iter() {
+            let mut index_blocks = BTreeMap::<u64, usize>::new();
+            for (&slot, leaves) in trees.iter() {
+                let owner = slot.owner;
                 let class = if owner == CHUNK_TREE_OBJECTID {
                     AllocationType::SYSTEM.bits()
                 } else {
                     AllocationType::METADATA.bits()
                 };
                 let levels = TreeImage::levels(leaves.len(), node)?;
+                if global(owner) {
+                    let inactive =
+                        store.global_root_count().unwrap_or(1) - store.active_indexes().len();
+                    let blocks = index_blocks.entry(owner).or_insert(inactive);
+                    *blocks += levels.iter().sum::<usize>();
+                    if *blocks > super::trees::block_limit(node) {
+                        return Err(WriteError::NoSpace);
+                    }
+                }
                 let parents = TreeImage::parents(leaves, &levels);
                 let mut addresses = Vec::with_capacity(levels.iter().sum());
                 for (level, &count) in levels.iter().enumerate() {
@@ -188,23 +203,20 @@ impl Layout {
                         addresses.push(addr);
                     }
                 }
-                reservations.insert(owner, addresses);
+                reservations.insert(slot, addresses);
             }
-            let (groups, free, used) =
-                allocation.account(&store.storage, node as u64, store.sector)?;
-            if let Some(leaves) = trees.get_mut(&BLOCK_GROUP_TREE_OBJECTID) {
-                *leaves = pack(BLOCK_GROUP_TREE_OBJECTID, groups)?;
+            let (groups, free, used) = allocation.account(store)?;
+            let group_tree = Slot::primary(BLOCK_GROUP_TREE_OBJECTID);
+            if let Some(leaves) = trees.get_mut(&group_tree) {
+                *leaves = pack(group_tree, groups)?;
             } else {
                 allocation.extents.extend(groups);
             }
             super::reflink::keyed::encode(&mut allocation.extents, node)?;
-            trees.insert(
-                EXTENT_TREE_OBJECTID,
-                pack(
-                    EXTENT_TREE_OBJECTID,
-                    format.encode(allocation.extents, node)?,
-                )?,
-            );
+            let records = format.encode(allocation.extents, node)?;
+            for (slot, records) in partition(store, EXTENT_TREE_OBJECTID, records)? {
+                trees.insert(slot, pack(slot, records)?);
+            }
             // Only the fixed point may lend its newly freed space to the next
             // generation. Never extend the pool used for these reservations.
             let next = if carry {
@@ -214,9 +226,11 @@ impl Layout {
             } else {
                 None
             };
-            if let Some(leaves) = trees.get_mut(&FREE_SPACE_TREE_OBJECTID) {
+            if index_blocks.contains_key(&FREE_SPACE_TREE_OBJECTID) {
                 let space = super::space::encode(free, store.sector, None)?;
-                *leaves = pack(FREE_SPACE_TREE_OBJECTID, space)?;
+                for (slot, records) in partition(store, FREE_SPACE_TREE_OBJECTID, space)? {
+                    trees.insert(slot, pack(slot, records)?);
+                }
             }
             if shape(trees) == shape_before {
                 format.finish(trees, &reservations, node)?;
@@ -233,8 +247,8 @@ impl Layout {
             .iter()
             .any(|id| original.get(id).is_some_and(|v| !v.is_empty()))
         {
-            for owner in indexes {
-                if let Some(leaves) = trees.get_mut(&owner) {
+            for (slot, leaves) in trees.iter_mut() {
+                if indexes.contains(&slot.owner) {
                     leaves.clear();
                 }
             }
@@ -345,23 +359,7 @@ impl Catalog {
                 &self.original[&selected],
             )?
         };
-        let mut trees = BTreeMap::from([
-            (selected, files),
-            (
-                CSUM_TREE_OBJECTID,
-                TreeImage::changed(sums, node, &self.original[&CSUM_TREE_OBJECTID])?,
-            ),
-            (EXTENT_TREE_OBJECTID, Vec::new()),
-        ]);
-        if self.separate_groups {
-            trees.insert(BLOCK_GROUP_TREE_OBJECTID, Vec::new());
-        }
-        if self
-            .roots
-            .contains_key(&(FREE_SPACE_TREE_OBJECTID, KeyType::RootItem as u8, 0))
-        {
-            trees.insert(FREE_SPACE_TREE_OBJECTID, Vec::new());
-        }
+        let mut trees = BTreeMap::from([(selected, files)]);
         if self.subvolumes.uuid_dirty {
             for key in std::mem::take(&mut self.subvolumes.uuid_blocks) {
                 self.allocation.extents.remove(&key).ok_or(Error::Corrupt)?;
@@ -401,20 +399,47 @@ impl Catalog {
                 TreeImage::changed(records, node, original)?,
             );
         }
+        let mut trees: BTreeMap<_, _> = trees
+            .into_iter()
+            .map(|(owner, leaves)| (Slot::primary(owner), leaves))
+            .collect();
+        if self.separate_groups {
+            trees.insert(Slot::primary(BLOCK_GROUP_TREE_OBJECTID), Vec::new());
+        }
+        let space =
+            self.roots
+                .contains_key(&(FREE_SPACE_TREE_OBJECTID, KeyType::RootItem as u8, 0));
+        let placement = self.physical.expanded.as_deref().unwrap_or(store);
+        for (slot, records) in partition(placement, CSUM_TREE_OBJECTID, sums)? {
+            let old = self
+                .original
+                .get(&slot.owner)
+                .filter(|_| slot.selector == 0)
+                .map_or(&[][..], Vec::as_slice);
+            trees.insert(slot, TreeImage::changed(records, node, old)?);
+            trees.insert(Slot::root(EXTENT_TREE_OBJECTID, slot.selector), Vec::new());
+            if space {
+                trees.insert(
+                    Slot::root(FREE_SPACE_TREE_OBJECTID, slot.selector),
+                    Vec::new(),
+                );
+            }
+        }
         // Root items are fixed width. Mark each changed root's generation
         // before reserving blocks, so the later address fixups cannot dirty
         // a retained leaf. Growth adds a device root to this set.
         let original_roots = &self.original[&ROOT_TREE_OBJECTID];
-        let mut prepare_roots = |trees: &mut BTreeMap<u64, Vec<Leaf>>| -> Result<()> {
-            for (&(owner, kind, _), bytes) in &mut self.roots {
-                if kind == KeyType::RootItem as u8 && trees.contains_key(&owner) {
+        let mut prepare_roots = |trees: &mut BTreeMap<Slot, Vec<Leaf>>| -> Result<()> {
+            for (&(owner, kind, offset), bytes) in &mut self.roots {
+                if kind == KeyType::RootItem as u8 && trees.contains_key(&Slot::root(owner, offset))
+                {
                     let root = RootItem::mut_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
                     root.generation = generation.into();
                     root.generation_v2 = generation.into();
                 }
             }
             trees.insert(
-                ROOT_TREE_OBJECTID,
+                Slot::primary(ROOT_TREE_OBJECTID),
                 TreeImage::changed(self.roots.clone(), node, original_roots)?,
             );
             Ok(())
@@ -456,11 +481,11 @@ impl Catalog {
                     )?;
                 }
                 trees.insert(
-                    CHUNK_TREE_OBJECTID,
+                    Slot::primary(CHUNK_TREE_OBJECTID),
                     TreeImage::pack(self.physical.chunks.clone(), node)?,
                 );
                 trees.insert(
-                    DEV_TREE_OBJECTID,
+                    Slot::primary(DEV_TREE_OBJECTID),
                     TreeImage::pack(self.physical.devices.clone(), node)?,
                 );
                 prepare_roots(&mut trees)?;
@@ -480,17 +505,20 @@ impl Catalog {
         };
         let store = self.physical.expanded.as_deref().unwrap_or(store);
         let parity_space = &self.allocation.parity_space;
-        for (owner, blocks) in &reservations {
-            if super::subvolumes::filesystem(*owner) {
+        for (slot, blocks) in &reservations {
+            if super::subvolumes::filesystem(slot.owner) {
                 fs_blocks += blocks.len();
             }
         }
         if fs_blocks > super::trees::block_limit(node) {
             return Err(WriteError::NoSpace);
         }
-        let planned_roots = trees.remove(&ROOT_TREE_OBJECTID).ok_or(Error::Corrupt)?;
-        for (owner, leaves) in trees {
-            let tree = TreeImage::encode(owner, &reservations[&owner], leaves, generation, store)?;
+        let planned_roots = trees
+            .remove(&Slot::primary(ROOT_TREE_OBJECTID))
+            .ok_or(Error::Corrupt)?;
+        for (slot, leaves) in trees {
+            let owner = slot.owner;
+            let tree = TreeImage::encode(owner, &reservations[&slot], leaves, generation, store)?;
             if owner == CHUNK_TREE_OBJECTID {
                 super::growth::publish(&mut self.primary, tree.root, tree.level)?;
                 for (addr, bytes) in tree.blocks {
@@ -501,13 +529,13 @@ impl Catalog {
             let key = self.subvolumes.keys.get(&owner).copied().unwrap_or((
                 owner,
                 KeyType::RootItem as u8,
-                0,
+                slot.selector,
             ));
             let item = self.roots.get_mut(&key).ok_or(Error::Corrupt)?;
             let root = RootItem::mut_from_bytes(item).map_err(|_| Error::Corrupt)?;
             root.bytenr = tree.root.0.into();
             root.level = tree.level;
-            root.bytes_used = ((reservations[&owner].len() * node) as u64).into();
+            root.bytes_used = ((reservations[&slot].len() * node) as u64).into();
             // Privatizing an unchanged snapshot is not a content change.
             if owner == selected
                 || super::subvolumes::filesystem(owner) && root.otransid.get() == generation
@@ -533,7 +561,7 @@ impl Catalog {
         }
         let root = TreeImage::encode(
             ROOT_TREE_OBJECTID,
-            &reservations[&ROOT_TREE_OBJECTID],
+            &reservations[&Slot::primary(ROOT_TREE_OBJECTID)],
             roots,
             generation,
             store,
@@ -894,6 +922,11 @@ impl super::Transaction {
             None,
         ))
         .await?;
+        for (start, _, _) in old_volume.data.store.storage.groups() {
+            if old_volume.data.store.group_owner(start)? != store.group_owner(start)? {
+                return Err(Error::Corrupt.into());
+            }
+        }
         let mut prior = Box::pin(Catalog::load(
             previous,
             &old,
@@ -905,6 +938,12 @@ impl super::Transaction {
             prior
                 .physical
                 .verify_append(&old_volume.data.store, &old, &catalog.physical)?;
+            let expanded = prior.physical.expanded.as_ref().ok_or(Error::Corrupt)?;
+            for (start, _, _) in store.storage.groups() {
+                if expanded.group_owner(start)? != store.group_owner(start)? {
+                    return Err(Error::Corrupt.into());
+                }
+            }
         }
         drop(prior);
         drop(old_volume);

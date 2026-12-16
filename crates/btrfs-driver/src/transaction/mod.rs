@@ -6,6 +6,7 @@ mod checksums;
 mod commit;
 mod directory;
 mod files;
+mod global;
 mod growth;
 mod handoff;
 mod holes;

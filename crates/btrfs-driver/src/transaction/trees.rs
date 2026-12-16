@@ -9,6 +9,7 @@ use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 use super::{
     Result, WriteError,
     allocation::Allocation,
+    global::{Slot, global},
     names::Names,
     subvolumes::{Branch, Subvolumes, filesystem},
 };
@@ -80,10 +81,6 @@ impl Catalog {
 
     /// Geometry and feature requirements common to edits and mirror recovery.
     pub(super) fn eligible(device: &dyn ReadDevice, sb: &SuperBlock) -> Result<()> {
-        use crate::tree::GlobalRoots;
-        if sb.global_roots().is_some_and(|count| count != 1) {
-            return Err(WriteError::Unsupported);
-        }
         let required = CompatRoFlags::FREE_SPACE_TREE | CompatRoFlags::FREE_SPACE_TREE_VALID;
         let flags = CompatRoFlags::from_bits_retain(sb.compat_ro_flags.get());
         // A disabled space cache has neither a v2 tree nor a live v1
@@ -221,6 +218,7 @@ impl Catalog {
         let mut keys = BTreeMap::new();
         let mut pinned = BTreeMap::<u64, Vec<Order>>::new();
         let mut fs_blocks = 0usize;
+        let mut index_blocks = BTreeMap::<u64, usize>::new();
         let mut uses = super::shared::Blocks::default();
         for &(owner, kind, offset) in roots.keys() {
             if kind != KeyType::RootItem as u8 {
@@ -251,7 +249,17 @@ impl Catalog {
                 DEV_TREE_OBJECTID | UUID_TREE_OBJECTID | DATA_RELOC_TREE_OBJECTID => false,
                 _ => return Err(LayoutError::UnknownTree(owner).into()),
             };
-            let (tree, item) = root.resolve(store, owner).await?;
+            let sharded = global(owner) && store.global_root_count().is_some();
+            let active = !sharded || store.active_indexes().binary_search(&offset).is_ok();
+            let mutable = mutable && active;
+            let (tree, item) = if sharded {
+                let item =
+                    btrfs_diskformat::RootItem::read_from_bytes(&roots[&(owner, kind, offset)])
+                        .map_err(|_| Error::Corrupt)?;
+                (store.global_tree(owner, offset, &item)?, item)
+            } else {
+                root.resolve(store, owner).await?
+            };
             if filesystem(owner) {
                 if keys.insert(owner, (owner, kind, offset)).is_some()
                     || item.root_dirid.get() != FIRST_FREE_OBJECTID
@@ -266,7 +274,7 @@ impl Catalog {
                 {
                     return Err(LayoutError::RootItem(owner).into());
                 }
-            } else if offset != 0
+            } else if offset != 0 && !sharded
                 || item.flags.get() != 0
                 || item.parent_uuid != [0; 16]
                 || item.last_snapshot.get() != 0
@@ -284,8 +292,18 @@ impl Catalog {
             {
                 return Err(LayoutError::RootRemoval(owner).into());
             }
-            let retain = mutable;
+            let retain = mutable && (!sharded || offset == 0);
             let (records, Inventory { blocks, leaves }) = items(&tree, store, retain).await?;
+            if sharded {
+                let total = index_blocks.entry(owner).or_default();
+                *total += blocks.len();
+                if *total > block_limit(node as usize) {
+                    return Err(WriteError::Unsupported);
+                }
+                if !active && (!records.is_empty() || blocks.len() != 1) {
+                    return Err(Error::Corrupt.into());
+                }
+            }
             let occupied = node * blocks.len() as u64;
             // A Linux extent-tree leaf split can leave its own root charge
             // one node short. Use the walk, never this advisory count, for
@@ -336,6 +354,8 @@ impl Catalog {
             }
             if filesystem(owner) {
                 filesystems.insert(owner, records);
+            } else if sharded {
+                Slot::root(owner, offset).merge(store, trees.entry(owner).or_default(), records)?;
             } else {
                 trees.insert(owner, records);
             }
@@ -442,7 +462,7 @@ impl Catalog {
             uuid_dirty: false,
         };
         subvolumes.validate(&roots, &names)?;
-        let (groups, free, used) = live.account(&store.storage, node, store.sector)?;
+        let (groups, free, used) = live.account(store)?;
         if let Some(records) = group_records {
             if groups != records {
                 return Err(Error::Corrupt.into());

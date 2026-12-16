@@ -19,6 +19,12 @@
       ];
     in
     {
+      packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system: {
+        experimental-progs = nixpkgs.legacyPackages.${system}.btrfs-progs.overrideAttrs (old: {
+          configureFlags = (old.configureFlags or [ ]) ++ [ "--enable-experimental" ];
+        });
+      });
+
       devShells = forAllSystems (
         system:
         let

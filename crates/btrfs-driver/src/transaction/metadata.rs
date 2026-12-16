@@ -12,6 +12,7 @@ use zerocopy::{FromBytes, FromZeros, IntoBytes, TryFromBytes};
 
 use super::{
     Result,
+    global::Slot,
     trees::{Leaf, Records, TreeImage},
 };
 use crate::{Error, storage::Logical};
@@ -99,8 +100,8 @@ impl MetadataFormat {
     /// fixed-width first key cannot change packing or any separator.
     pub(super) fn finish(
         &self,
-        trees: &mut BTreeMap<u64, Vec<Leaf>>,
-        addresses: &BTreeMap<u64, Vec<Logical>>,
+        trees: &mut BTreeMap<Slot, Vec<Leaf>>,
+        addresses: &BTreeMap<Slot, Vec<Logical>>,
         node: usize,
     ) -> Result<()> {
         if self.skinny {
@@ -139,7 +140,11 @@ impl MetadataFormat {
                 keys.truncate(count);
             }
         }
-        for leaf in trees.get_mut(&EXTENT_TREE_OBJECTID).ok_or(Error::Corrupt)? {
+        for leaf in trees
+            .iter_mut()
+            .filter(|(slot, _)| slot.owner == EXTENT_TREE_OBJECTID)
+            .flat_map(|(_, leaves)| leaves)
+        {
             // A new allocation was free in the previous generation. Its
             // record cannot be in a byte-identical retained leaf.
             let Leaf::New(bytes) = leaf else { continue };

@@ -589,13 +589,17 @@ impl Store {
         let mut storage = Storage::new(members, sb, ReadMode::RequireAgreement)?;
         storage.install(chunks)?;
         Ok(Self {
+            global: self
+                .global
+                .as_ref()
+                .map(|global| global.expanded(&storage))
+                .transpose()?,
             storage,
             codecs: self.codecs.clone(),
             checksum: self.checksum,
             sector: self.sector,
             metadata_uuid: self.metadata_uuid,
             roots: self.roots.clone(),
-            global: None,
             node_size: self.node_size,
             cache: None,
             inodes: crate::namespace::Inodes::new(0),

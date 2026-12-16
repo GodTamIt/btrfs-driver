@@ -30,13 +30,16 @@ impl GlobalRoots for SuperBlock {
 }
 
 /// Adjacent groups can share a checksum item only with the same selector.
+#[derive(Clone)]
 struct Region {
     end: u64,
     selector: usize,
 }
 
 /// Global roots and the block-group selector map for one generation.
+#[derive(Clone)]
 pub(super) struct Global {
+    active: Vec<u64>,
     extents: Vec<Tree>,
     checksums: Vec<Tree>,
     regions: BTreeMap<Logical, Region>,
@@ -133,11 +136,41 @@ impl Global {
         if chunks.next().is_some() || usage != sb.bytes_used.get() {
             return Err(Error::Corrupt);
         }
+        let mut active: Vec<_> = regions.values().map(|r| r.selector as u64).collect();
+        active.sort_unstable();
+        active.dedup();
         Ok(Self {
+            active,
             extents,
             checksums,
             regions,
         })
+    }
+
+    /// A prospective map can only append chunks after every existing group.
+    /// Preserve the uniform selector. Do not infer a distribution policy for
+    /// devices containing groups assigned to different global roots.
+    pub(super) fn expanded(&self, storage: &crate::storage::Storage) -> Result<Box<Self>> {
+        let [selector] = self.active.as_slice() else {
+            return Err(Error::Unsupported);
+        };
+        let mut next = Box::new(self.clone());
+        let (start, len, _) = storage.groups().last().ok_or(Error::Corrupt)?;
+        if next
+            .regions
+            .last_key_value()
+            .is_none_or(|(_, r)| r.end > start.0)
+        {
+            return Err(Error::Corrupt);
+        }
+        next.regions.insert(
+            start,
+            Region {
+                end: start.0 + len,
+                selector: *selector as usize,
+            },
+        );
+        Ok(next)
     }
 
     fn region(&self, at: Logical) -> Result<(&Logical, &Region)> {
@@ -178,6 +211,38 @@ impl Store {
             Some(global) => Ok(global.region(start)?.1.selector as u64),
             None => Ok(btrfs_diskformat::constants::FIRST_CHUNK_TREE_OBJECTID),
         }
+    }
+
+    /// Ordered selectors in use by at least one group. A legacy tree uses
+    /// the original zero-offset root item regardless of chunk object ID.
+    pub(crate) fn active_indexes(&self) -> &[u64] {
+        self.global.as_deref().map_or(&[0], |g| g.active.as_slice())
+    }
+
+    /// Global root offset and exclusive upper bound for an allocation item.
+    pub(crate) fn index_range(&self, at: Logical) -> Result<(u64, u64)> {
+        let Some(global) = &self.global else {
+            return Ok((0, u64::MAX));
+        };
+        let (_, region) = global.region(at)?;
+        Ok((region.selector as u64, region.end))
+    }
+
+    /// Build an inventory walk from a descriptor already checked by the
+    /// global root scan. The offset selects a shard, not an ancestor.
+    pub(crate) fn global_tree(&self, owner: u64, selector: u64, item: &RootItem) -> Result<Tree> {
+        if self
+            .global_root_count()
+            .is_none_or(|n| selector >= n as u64)
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(Tree(Expected::root(
+            owner,
+            item.bytenr.get(),
+            item.generation.get(),
+            item.level,
+        )))
     }
 
     /// Number of global indexes per kind on an extent-tree-v2 filesystem.
