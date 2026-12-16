@@ -1,9 +1,8 @@
-# 📊 Feature status
+# Feature status
 
-This page tracks how much of Btrfs btrfs-driver supports. It covers what works,
-what works with caveats, and what's missing, on each platform. Each row links to
-the page with the full rules. When support changes, update this page in the same
-commit.
+Supported Btrfs features by interface, RAID profile and on-disk format. Linked
+rows point to the page with the full rules. Update this page in the same commit
+that changes support.
 
 | | Meaning |
 | :---: | --- |
@@ -13,35 +12,24 @@ commit.
 | ❌ | Not supported |
 | ➖ | Doesn't apply |
 
-## At a glance
+## Not supported
 
-- 📖 **Reading is broad.** Every RAID profile, all four checksums and all three
-  compression codecs are supported. Every byte is verified before it's returned,
-  and a bad copy falls back to a good mirror or parity.
-- ✍️ **Writing works on disposable storage.** You can create, edit, link, rename
-  and delete files, with real copy-on-write transactions, on every profile.
-  RAID5/6 can only write whole free rows.
-- 🛠️ **Offline administration is solid.** `btrfs-admin` checks, scrubs, repairs,
-  snapshots, balances data, discards free space, restores and deduplicates
-  unmounted images.
-- 🔁 **Send and receive** handle full and incremental v1/v2 streams that
-  interoperate with Linux.
-- 🚧 **The big gaps:**
-  - Device management: no adding, removing or replacing devices, and no resize.
-  - Degraded writes and rebuilds.
-  - Metadata balance and profile conversion.
-  - Encryption and fs-verity.
-  - Native zoned devices.
-  - A verified signed macOS mount.
+- Adding, removing or replacing devices, resizing, and rebuilding onto a new
+  device
+- Writes to a degraded array
+- Metadata and system balance, and profile conversion
+- Encryption, fs-verity, and security labels
+- Native zoned devices, the RAID stripe tree, and seed devices
+- Creating snapshots or subvolumes from a mount (use `btrfs-admin`)
 
 ## Mounts by platform
 
-The 🦀 column is the Rust library itself. The others are the native mount
-adapters. The macOS column describes what the FSKit extension implements.
-**Signed native mounts on macOS haven't been verified yet**, so treat that whole
-column as 🧪 for now.
+The Rust API column is the library itself; the others are the native mount
+adapters. The FSKit column describes what the extension implements. Signed
+native mounts on macOS have not been verified, so treat that column as
+experimental.
 
-| Capability | 🦀 Rust API | 🐧 Linux FUSE | 🪟 Windows WinFsp | 🍎 macOS FSKit 🧪 |
+| Capability | Rust API | FUSE (Linux) | WinFsp (Windows) | FSKit (macOS) |
 | --- | :---: | :---: | :---: | :---: |
 | **Opening** | | | | |
 | Read-only access | ✅ | ✅ | ✅ | ✅ |
@@ -74,15 +62,15 @@ column as 🧪 for now.
 | Case-insensitive names | ➖ | ➖ | ✅ `--ignore-case` | ➖ |
 | **Verified natively** | [suite](VALIDATION.md) | ✅ | ✅ | 🧪 |
 
-What the native tests actually cover, per adapter:
+Native mount tests cover:
 
-- 🐧 **[FUSE](../crates/btrfs-fuse/README.md):** mounts of images and virtual
+- **[FUSE](../crates/btrfs-fuse/README.md):** mounts of images and virtual
   block devices, arrays, snapshots and ACLs. Linux Btrfs then remounts and checks
   the result.
-- 🪟 **[WinFsp](../crates/btrfs-winfsp/README.md):** image mounts, reparse
+- **[WinFsp](../crates/btrfs-winfsp/README.md):** image mounts, reparse
   points, EAs, ACLs, a selected RAID1 root, and writes to a disposable VHD
   partition.
-- 🍎 **[FSKit](../crates/btrfs-fskit/README.md):** callbacks and unsigned builds
+- **[FSKit](../crates/btrfs-fskit/README.md):** callbacks and unsigned builds
   on Intel and Apple silicon. A signed mount hasn't run yet.
 
 ## Device profiles and recovery
@@ -122,7 +110,7 @@ disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 
 ## Filesystem features
 
-### 📖 Reading and integrity
+### Reading and integrity
 
 | Feature | Status | Notes |
 | --- | :---: | --- |
@@ -134,7 +122,7 @@ disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 | [Compression](TRANSACTIONS.md#compression) | ✅ | Reads and writes zlib, Zstandard and Btrfs-framed LZO. New files inherit a directory's property. |
 | Asynchronous I/O | ✅ | Request [priority](ARCHITECTURE.md#request-priority) is carried down to the device queues. Linux uses [`io_uring`](ARCHITECTURE.md#file-transfers) when it's available. |
 
-### ✍️ Writing
+### Writing
 
 | Feature | Status | Notes |
 | --- | :---: | --- |
@@ -151,7 +139,7 @@ disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 | [Chunk growth](TRANSACTIONS.md#chunk-growth) | 🟡 | Grows data, metadata and mixed groups into unused space at member tails. It doesn't fill gaps between chunks or resize. |
 | Large filesystems | 🟡 | Writable opens index every editable tree in memory, so RAM has to fit that index and a commit plan. The [staging budget](TRANSACTIONS.md#memory-and-space) defaults to 8 MiB per transaction. It limits batching, not file size. |
 
-### 🗂️ Subvolumes, snapshots and replication
+### Subvolumes, snapshots and replication
 
 | Feature | Status | Notes |
 | --- | :---: | --- |
@@ -159,7 +147,7 @@ disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 | [Create, snapshot, move, delete, set default](ADMIN.md#subvolumes-and-snapshots) | 🟡 | Offline only, through `btrfs-admin` or Rust. Nested subvolumes become stubs in snapshots, and nothing moves across roots. |
 | [Send and receive](REPLICATION.md) | ✅ | Full and incremental v1/v2 streams, including encoded writes, preallocation and selected flags. Rust API. |
 
-### 🧹 Maintenance
+### Maintenance
 
 Most of these are [`btrfs-admin`](ADMIN.md) commands that run on unmounted
 images.
@@ -177,7 +165,7 @@ images.
 | Label | ✅ | Through the Rust API, FUSE or WinFsp. There's no `btrfs-admin` command for it. |
 | [Discard and TRIM](ADMIN.md#device-trim-and-continuous-discard) | ✅ | Offline image discard on every host. Device TRIM and continuous discard on FUSE and WinFsp. |
 
-### 🧬 On-disk formats
+### On-disk formats
 
 | Format | Status | Notes |
 | --- | :---: | --- |
@@ -199,12 +187,12 @@ images.
 
 A ✅ here means a test covers it. The kind of test matters, though.
 
-- 🔬 **Cross-checks** read images that Linux tools created, through the Rust
+- **Cross-checks** read images that Linux tools created, through the Rust
   library, on any host. The [compatibility matrix](READ_COMPATIBILITY.md) and
   [array fixtures](ARRAY_FIXTURES.md) work this way.
-- 🖥️ **Native mount tests** go through the real FUSE, WinFsp or FSKit stack. See
+- **Native mount tests** go through the real FUSE, WinFsp or FSKit stack. See
   [native validation](VALIDATION.md).
-- 🐧 **Linux round trips** write through the driver, then let Linux Btrfs remount
+- **Linux round trips** write through the driver, then let Linux Btrfs remount
   and `btrfs check` the result in a disposable guest.
   [Differential fuzzing](FUZZING.md) compares whole workloads the same way.
 
