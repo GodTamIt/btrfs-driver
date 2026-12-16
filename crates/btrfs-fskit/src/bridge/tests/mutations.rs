@@ -417,6 +417,14 @@ fn creation_requires_representable_attributes_and_inherits_the_parent_acl() {
                     ..base()
                 },
                 Changes {
+                    has_created: true,
+                    ..base()
+                },
+                Changes {
+                    has_changed: true,
+                    ..base()
+                },
+                Changes {
                     has_size: true,
                     size: 1,
                     ..base()

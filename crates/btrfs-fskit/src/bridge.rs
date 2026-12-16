@@ -348,6 +348,30 @@ struct Info {
     uuid: [u8; 16],
     label: *const u8,
     label_len: usize,
+    pending_log: bool,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Options {
+    subvolume: u64,
+    ignore_log: bool,
+    buffered: bool,
+}
+
+impl Options {
+    fn apply(&self, mut options: OpenOptions, writable: bool) -> Result<OpenOptions, Status> {
+        if (self.buffered && !writable) || (self.ignore_log && writable) {
+            return Err(Status::InvalidOption);
+        }
+        if self.subvolume != 0 {
+            options = options.subvolume(self.subvolume);
+        }
+        if self.ignore_log {
+            options = options.ignore_log();
+        }
+        Ok(options)
+    }
 }
 
 #[repr(C)]
@@ -400,12 +424,16 @@ struct Changes {
     size: u64,
     accessed: Timestamp,
     modified: Timestamp,
+    changed: Timestamp,
+    created: Timestamp,
     mode: u32,
     uid: u32,
     gid: u32,
     has_size: bool,
     has_accessed: bool,
     has_modified: bool,
+    has_changed: bool,
+    has_created: bool,
     has_mode: bool,
     has_uid: bool,
     has_gid: bool,
@@ -420,7 +448,8 @@ impl From<&Changes> for SetAttributes {
             mode: changes.has_mode.then_some(changes.mode),
             uid: changes.has_uid.then_some(changes.uid),
             gid: changes.has_gid.then_some(changes.gid),
-            ..SetAttributes::default()
+            changed: changes.has_changed.then(|| changes.changed.into()),
+            created: changes.has_created.then(|| changes.created.into()),
         }
     }
 }
@@ -429,6 +458,7 @@ impl From<&Changes> for SetAttributes {
 #[derive(Debug, Default, PartialEq)]
 struct Metadata {
     size: u64,
+    allocated: u64,
     parent: u64,
     accessed: Timestamp,
     modified: Timestamp,
@@ -446,6 +476,7 @@ impl From<btrfs_driver::Metadata> for Metadata {
     fn from(metadata: btrfs_driver::Metadata) -> Self {
         Self {
             size: metadata.size,
+            allocated: metadata.allocated,
             parent: 0,
             accessed: metadata.accessed.into(),
             modified: metadata.modified.into(),
@@ -509,6 +540,7 @@ unsafe extern "C" fn btrfs_fskit_open(
             read,
             bytes,
             c"permissive".as_ptr(),
+            &Options::default(),
             &TransferRanges::default(),
             out,
         )
@@ -528,6 +560,7 @@ unsafe extern "C" fn btrfs_fskit_open_with_policy(
     read: Read,
     bytes: u64,
     policy: *const c_char,
+    request: &Options,
     ranges: &TransferRanges,
     out: &mut Info,
 ) -> Status {
@@ -548,6 +581,10 @@ unsafe extern "C" fn btrfs_fskit_open_with_policy(
         }
         Err(_) => return Status::InvalidOption,
     };
+    let options = match request.apply(options, false) {
+        Ok(options) => options,
+        Err(status) => return status,
+    };
     // SAFETY: Swift retains the context through failed open or close, both
     // of which drop the device before returning.
     let device = match unsafe {
@@ -567,7 +604,7 @@ unsafe extern "C" fn btrfs_fskit_open_with_policy(
     };
     let callback = device.callback.clone();
     match block_on(options.open(device)) {
-        Ok(volume) => install(Mount::from(volume), &callback, ranges, out),
+        Ok(volume) => install(Mount::from(volume), &callback, ranges, false, out),
         Err(error) => error.into(),
     }
 }
@@ -587,6 +624,7 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
     release: Release,
     bytes: u64,
     sector: u32,
+    request: &Options,
     ranges: &TransferRanges,
     out: &mut Info,
 ) -> Status {
@@ -600,6 +638,11 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
             release,
         }),
     };
+    // Validate after taking ownership so even a rejected request releases its retain.
+    let options = match request.apply(OpenOptions::new(), true) {
+        Ok(options) => options,
+        Err(status) => return status,
+    };
     // SAFETY: The caller transferred the context and guarantees the worker contract.
     let device = match unsafe { Device::new(callback, bytes, sector) } {
         Ok(device) => device,
@@ -610,8 +653,8 @@ unsafe extern "C" fn btrfs_fskit_open_writable(
         return Status::Io;
     }
     let callback = device.callback.clone();
-    match block_on(Mount::open_device(device)) {
-        Ok(volume) => install(volume, &callback, ranges, out),
+    match block_on(options.open_writable_device(device)) {
+        Ok(volume) => install(volume, &callback, ranges, request.buffered, out),
         Err(error) => error.into(),
     }
 }
@@ -622,43 +665,48 @@ fn install(
     volume: Mount,
     callback: &RwLock<Callback>,
     ranges: &TransferRanges,
+    buffered: bool,
     out: &mut Info,
 ) -> Status {
-    let data =
-        match block_on(volume.pin()).and_then(|view| ranges.select(view.dedicated_data_ranges())) {
-            Ok(data) => data,
-            Err(error) => return error.into(),
-        };
+    let (data, pending_log) = match block_on(volume.pin()).and_then(|view| {
+        Ok((
+            ranges.select(view.dedicated_data_ranges())?,
+            view.has_pending_log(),
+        ))
+    }) {
+        Ok(info) => info,
+        Err(error) => return error.into(),
+    };
     let Ok(mut device) = callback.write() else {
         return Status::Io;
     };
     device.data = data;
     drop(device);
-    *out = volume.into();
+    let session = Box::new(Session::new(volume, buffered));
+    let volume = &session.mount;
+    *out = Info {
+        root: volume.root().0,
+        total_bytes: volume.total_bytes(),
+        uuid: volume.uuid(),
+        label: volume.label().as_ptr(),
+        label_len: volume.label().len(),
+        pending_log,
+        handle: Box::into_raw(session),
+    };
     Status::Ok
-}
-
-impl From<Mount> for Info {
-    fn from(volume: Mount) -> Self {
-        let session = Box::new(Session::new(volume));
-        let volume = &session.mount;
-        Self {
-            root: volume.root().0,
-            total_bytes: volume.total_bytes(),
-            uuid: volume.uuid(),
-            label: volume.label().as_ptr(),
-            label_len: volume.label().len(),
-            handle: Box::into_raw(session),
-        }
-    }
 }
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h close symbol.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn btrfs_fskit_close(handle: *mut Session) {
-    // SAFETY: Swift returns the Box::into_raw handle once from deinit, after
-    // its last operation and all uses of the borrowed label.
-    drop(unsafe { Box::from_raw(handle) });
+unsafe extern "C" fn btrfs_fskit_close(handle: *mut Session) -> Status {
+    // SAFETY: Swift returns the Box::into_raw handle once after its last
+    // operation and all uses of the borrowed label.
+    let session = unsafe { Box::from_raw(handle) };
+    if session.buffered {
+        btrfs_fskit_sync(&session)
+    } else {
+        Status::Ok
+    }
 }
 
 // SAFETY: This is the sole definition of the namespaced Bridge.h metadata symbol.
@@ -816,15 +864,22 @@ unsafe extern "C" fn btrfs_fskit_free_bytes(bytes: Bytes) {
     drop(unsafe { Box::from_raw(data) });
 }
 
-/// Copy verified windows into FSKit's buffer without assembling another
-/// request-sized allocation. Pin once so a publication cannot split a read.
+/// A read sees either one staged range or windows from one pinned generation.
+/// The pinned path avoids a second request-sized allocation.
 async fn read_file(
-    mount: &Mount,
+    session: &Session,
     id: InodeId,
     offset: u64,
     output: &mut [MaybeUninit<u8>],
 ) -> Result<usize, Error> {
     const WINDOW: usize = 128 << 10;
+    let mount = &session.mount;
+    if session.buffered {
+        // A pin would publish pending writes. One call observes one staged EOF.
+        let bytes = mount.read_bytes(id, offset, output.len()).await?;
+        output[..bytes.len()].write_copy_of_slice(&bytes);
+        return Ok(bytes.len());
+    }
     let view = mount.pin().await?;
     let mut filled = 0;
     loop {
@@ -866,7 +921,7 @@ unsafe extern "C" fn btrfs_fskit_read(
     // SAFETY: Swift lends exclusive, possibly uninitialized storage through
     // this synchronous call. Only the reported prefix is initialized on success.
     let output = unsafe { slice::from_raw_parts_mut(buffer.cast(), length) };
-    match block_on(read_file(&volume.mount, InodeId(inode), offset, output)) {
+    match block_on(read_file(volume, InodeId(inode), offset, output)) {
         Ok(count) => {
             *out = count;
             Status::Ok
@@ -890,11 +945,14 @@ unsafe extern "C" fn btrfs_fskit_write(
     }
     // SAFETY: Swift lends length initialized bytes, separate from out, until return.
     let bytes = unsafe { slice::from_raw_parts(buffer, length) };
-    match block_on(
-        volume
-            .mount
-            .write(InodeId(inode), WritePosition::Offset(offset), bytes),
-    ) {
+    let id = InodeId(inode);
+    let position = WritePosition::Offset(offset);
+    let result = if volume.buffered {
+        block_on(volume.mount.write_buffered(id, position, bytes))
+    } else {
+        block_on(volume.mount.write(id, position, bytes))
+    };
+    match result {
         Ok(count) => {
             *out = count;
             Status::Ok
@@ -1021,6 +1079,7 @@ mod tests {
         };
         let attrs = Metadata::from(source);
         assert_eq!(attrs.kind, ItemKind::Symlink);
+        assert_eq!(attrs.allocated, source.allocated);
         assert_eq!((attrs.mode, attrs.uid, attrs.gid), (0o120777, 1234, 5678));
         assert_eq!(
             (attrs.accessed.seconds, attrs.accessed.nanos),
@@ -1152,6 +1211,7 @@ mod tests {
                     fail_read,
                     128 << 20,
                     policy.as_ptr(),
+                    &Options::default(),
                     &TransferRanges::default(),
                     &mut out,
                 )
@@ -1371,6 +1431,7 @@ mod tests {
                 release,
                 128 << 20,
                 512,
+                &Options::default(),
                 &TransferRanges::default(),
                 &mut info,
             )
@@ -1573,12 +1634,22 @@ mod tests {
             seconds: 123,
             nanos: 456,
         },
+        changed: Timestamp {
+            seconds: 0,
+            nanos: 0,
+        },
+        created: Timestamp {
+            seconds: -1,
+            nanos: 123,
+        },
         mode: 0o640,
         uid: 101,
         gid: 102,
         has_size: true,
         has_accessed: true,
         has_modified: true,
+        has_changed: true,
+        has_created: true,
         has_mode: true,
         has_uid: true,
         has_gid: true,
@@ -1594,6 +1665,13 @@ mod tests {
             assert_eq!(metadata(volume, inode), before);
         };
         reject(Changes::default(), Status::Unsupported);
+        reject(
+            Changes {
+                created: Timestamp::default(),
+                ..ATTRS
+            },
+            Status::InvalidOption,
+        );
         let mut invalid = ATTRS;
         invalid.modified.nanos = 1_000_000_000;
         reject(invalid, Status::InvalidOption);
@@ -1625,6 +1703,7 @@ mod tests {
     }
 
     mod mutations;
+    mod options;
 
     fn edit_image(edit: fn(&Session, u64), reopened: fn(&Session, u64)) {
         let mut source = File::open(std::env::var_os("BTRFS_FSKIT_IMAGE").unwrap()).unwrap();
@@ -1646,6 +1725,7 @@ mod tests {
                 release_image,
                 bytes,
                 4096,
+                &Options::default(),
                 &TransferRanges::default(),
                 &mut info,
             )
@@ -1656,7 +1736,7 @@ mod tests {
         edit(volume, info.root);
         assert_eq!(btrfs_fskit_sync(volume), Status::Ok);
         // SAFETY: No call or borrow remains in progress.
-        unsafe { btrfs_fskit_close(info.handle) };
+        assert_eq!(unsafe { btrfs_fskit_close(info.handle) }, Status::Ok);
         check_image(path.into_os_string(), c"permissive", reopened);
     }
 
@@ -1760,6 +1840,9 @@ mod tests {
         assert_eq!((attrs.uid, attrs.gid), (ATTRS.uid, ATTRS.gid));
         assert_eq!(attrs.accessed, ATTRS.accessed);
         assert_eq!(attrs.modified, ATTRS.modified);
+        assert_eq!(attrs.changed, ATTRS.changed);
+        assert!(attrs.has_created);
+        assert_eq!(attrs.created, ATTRS.created);
         check_xattr(volume, inode, b"user.\xff", b"\xff\0\x80");
         assert_eq!(
             btrfs_fskit_set_attributes(volume, inode, &ATTRS),
@@ -1820,6 +1903,7 @@ mod tests {
                 read_image,
                 metadata.len(),
                 policy.as_ptr(),
+                &Options::default(),
                 &TransferRanges::default(),
                 &mut info,
             )
@@ -1829,7 +1913,7 @@ mod tests {
         // are taken, and none are used after close.
         check(unsafe { &*info.handle }, info.root);
         // SAFETY: This is the only close; no operations remain in progress.
-        unsafe { btrfs_fskit_close(info.handle) };
+        assert_eq!(unsafe { btrfs_fskit_close(info.handle) }, Status::Ok);
     }
 
     fn check_populated(volume: &Session, root: u64) {

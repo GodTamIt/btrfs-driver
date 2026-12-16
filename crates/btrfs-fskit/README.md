@@ -55,6 +55,30 @@ Extensions → File System Extensions. The container app can exit after
 registration. If registration fails, check the extension's signing profile
 and entitlement separately from those of the app.
 
+## Selecting a view
+
+With no selection the extension mounts the filesystem's default subvolume.
+To select a tree by its positive decimal ID, use `subvolid=N`, numeric
+`subvol=N` or the FSKit short option `-S=N`. The top-level ID is 5. For
+example, to read the top-level tree of a private test image:
+
+```sh
+mount -t btrfs -o 'rdonly,nosuid,nodev,noexec,-S=5' "$disk" "$mp"
+```
+
+The selection applies to read-only and writable mounts. A path, an unknown
+tree, a conflicting selection at another stage or a writable request for a
+read-only tree fails rather than falling back to the default.
+
+A pending tree log normally prevents a mount. To inspect only the committed
+generation, use `nologreplay` (`-L`) on a read-only mount. **Recent changes,
+including fsynced data, may be missing.** The extension logs a warning when
+it omits a pending log. It neither replays nor clears the log. A probe may
+identify such a volume without granting permission to mount it.
+
+`FSActivateOptionSyntax` declares the short forms for `mount(8)`. Use those
+forms if the system won't forward a longer option to FSKit.
+
 ## Writable mounts
 
 Use `-W` only when **no other reader or writer** can access the resource
@@ -71,9 +95,10 @@ mount -t btrfs -o 'nosuid,nodev,noexec,-W' "$disk" "$mp"
 ```
 
 `rw` alone never opts in. `-W` conflicts with an explicit read-only request
-(including FSKit's load-time `--rdonly`), `act-as`, `mapped` and unrecognized
-options. The extension never changes the resource's `isWritable` setting. A
-read-only resource, incompatible geometry, failed synchronous buffer flush or
+(including FSKit's load-time `--rdonly`), `nologreplay`, `act-as`, `mapped`
+and unrecognized options. The extension never changes the resource's
+`isWritable` setting. A read-only resource, incompatible geometry, failed
+synchronous buffer flush or
 unsupported [transaction layout](../../docs/TRANSACTIONS.md#eligibility-and-limits)
 prevents a writable mount. Physical and logical block sizes must divide 4096.
 
@@ -85,15 +110,16 @@ enforce Linux access rules on a writable mount.
 
 Overwrite, extend or truncate existing regular files. A single
 [attribute request](https://developer.apple.com/documentation/fskit/fsvolume/operations/setattributes(_:on:replyhandler:))
-can change mode (permission and sticky bits), UID, GID, access time,
-modification time and file size together. An explicit modification time wins
-over a simultaneous resize. A mode change also updates the permission classes
-of an existing Linux access ACL. The extension reports only applied fields in
+can change mode (permission and sticky bits), UID, GID, access, modification,
+birth and change times and file size together. Explicit modification and
+change times win over a simultaneous resize. A mode change also updates the
+permission classes of an existing Linux access ACL. The extension reports
+only applied fields in
 [`consumedAttributes`](https://developer.apple.com/documentation/fskit/fsitem/setattributesrequest/consumedattributes).
-It skips flags, birth, change, backup and added times, symlink modes and
-sizes on directories and symlinks. For example, setting modification and
-birth times together changes only the modification time. Invalid values
-such as set-ID bits on regular files still fail before publication.
+It skips flags, backup and added times, symlink modes and sizes on directories
+and symlinks. A birth time of exactly zero is also skipped: Btrfs uses that
+value for an absent timestamp. Invalid values such as set-ID bits on regular
+files still fail before publication.
 
 Files and directories support binary `user.*` attributes and selected
 [macOS attribute names](#macos-attribute-names). Create empty
@@ -119,11 +145,21 @@ and `RENAME_EXCL` before calling the macOS 26.4
 require the macOS 27.3 `FSVolume.Handler` interface, which the extension does
 not implement.
 
-Each successful change has passed the driver's publication barriers.
-Synchronization waits for outstanding publication and reports an uncertain
-commit as an I/O error. On an I/O error, stop writing and inspect a copy
-read-only before retrying. The FSKit buffer-cache flush is not a guarantee
-against power loss or a device that fails to persist acknowledged writes.
+By default, each successful change has passed the driver's publication
+barriers. To batch ordinary file writes, add `-B` (`--buffered`) alongside
+`-W`. Buffered writes can return before publication. Reads and attributes
+see staged data and length; data timestamps are finalized at publication.
+A conflicting mutation, a synchronous inode or the staging limit can force
+earlier publication.
+
+**Check the result of synchronization before unmounting.** A crash can lose
+unsynchronized writes. Space, quota and I/O errors can surface at sync or
+final file close instead of at write. The extension also drains active calls
+and synchronizes at unmount. The FSKit `unmount` reply has no error parameter;
+a failed final sync is logged and reported on deactivation and unload. On an
+I/O error, stop writing and inspect a copy read-only before retrying. The
+FSKit buffer-cache flush is not a guarantee against power loss or a device
+that fails to persist acknowledged writes.
 
 ## Read permissions
 
@@ -167,6 +203,15 @@ neither publishes Linux ACL xattrs nor translates them into macOS ACLs.
 
 ## Mount test
 
+Run the option parser tests without signing or a device:
+
+```sh
+mkdir -p target
+swiftc crates/btrfs-fskit/Extension/MountRequest.swift crates/btrfs-fskit/tests/MountOptions.swift \
+  -o target/fskit-options
+target/fskit-options
+```
+
 [Download the shared images](../../docs/VALIDATION.md#1-get-the-fixture-set)
 into `target/fixtures/`. From the workspace root:
 
@@ -180,6 +225,10 @@ cargo test --locked -p btrfs-fskit --test mount -- --ignored --nocapture
 # Separate opt-in: allow writes to a fresh private copy of populated.img.
 cargo test --locked -p btrfs-fskit --test write -- --ignored --nocapture
 ```
+
+For the optional pending-log callback check, also set `BTRFS_FSKIT_LOGGED`
+to a disposable regular image with a pending tree log and a readable committed
+generation. The check opens this image read-only, never as a mounted device.
 
 Use a trusted fixture set and an ordinary account with permission to mount and
 unmount its own disk images. Never run Cargo as root or supply a disk or an
@@ -358,8 +407,10 @@ at first open and reuses it across remounts of the same resource. Dedicated
 data chunks present at first open use direct `read` and `write`. A device
 read crossing range boundaries fills successive slices of one allocation,
 using the assigned transfer class for each slice. A short transfer fails
-without a cached retry. File reads pin one generation and copy verified
-windows of up to 128 KiB into FSKit's output buffer. A contiguous range can
+without a cached retry. Ordinary file reads pin one generation and copy
+verified windows of up to 128 KiB into FSKit's output buffer. Buffered mounts
+read a single owned range instead, so a read doesn't force publication or
+combine bytes from different stages of a write. A contiguous range can
 use the worker's allocation through verification; fragmented or compressed
 data can require assembly or decoding.
 
@@ -413,13 +464,16 @@ fails with `EEXIST` for an existing name. Reading, replacing or deleting a
 missing name returns `ENOATTR`. An empty value is distinct from deletion.
 Other namespaces, including ACL and security attributes, cannot be written.
 
-Access, modification and change times retain nanosecond precision. The
-extension reports birth time only if recorded. It does not report physical
-allocation. Writable mounts report free logical data bytes in existing chunks.
+Timestamps retain nanosecond precision. The extension reports birth time
+only if recorded. The volume advertises sparse files. `allocSize` reports
+bytes charged to the inode, excluding holes and extra physical replicas,
+not compressed physical storage. Writable mounts report free logical data
+bytes in existing chunks.
 
 Cargo builds the bridge and its tests only on macOS. The callback tests use
 memory and private files, not FSKit or physical media. They cover overlapping
-reads, cancellation, direct and cached boundaries, large reads through EOF
-and the Apple attribute mappings. They do not exercise Swift's handling of
+reads, cancellation, direct and cached boundaries, large reads through EOF,
+subvolume selection, staged visibility, final-sync failures and the Apple
+attribute mappings. They do not exercise Swift's handling of
 `consumedAttributes`. Both native mount tests require a signed, registered
 extension.

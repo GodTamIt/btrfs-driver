@@ -145,7 +145,11 @@ jobs:
         if: runner.os == 'macOS'
         env:
           BTRFS_FSKIT_IMAGE: ${{ github.workspace }}/fixtures/populated.img
-        run: cargo test --locked -p btrfs-fskit --lib -- --ignored
+        run: |
+          cargo test --locked -p btrfs-fskit --lib -- --ignored
+          swiftc -warnings-as-errors crates/btrfs-fskit/Extension/MountRequest.swift \
+            crates/btrfs-fskit/tests/MountOptions.swift -o target/mount-options
+          target/mount-options
       - name: Build unsigned FSKit extension and container
         if: runner.os == 'macOS'
         run: |

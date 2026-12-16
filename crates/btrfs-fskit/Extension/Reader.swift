@@ -170,13 +170,15 @@ final class DirectorySnapshot {
 final class Reader {
     private let device: Device
     private let handle: OpaquePointer
+    private var closed = false
     let writable: Bool
+    let pendingLog: Bool
     let root: UInt64
     let totalBytes: UInt64
     let uuid: UUID
     let label: String
 
-    init(_ resource: FSBlockDeviceResource, ranges: TransferRanges, request: MountRequest = MountRequest()) throws {
+    init(_ resource: FSBlockDeviceResource, ranges: TransferRanges, request: MountRequest) throws {
         defer { withExtendedLifetime(ranges) {} }
         let policy = request.policy ?? "permissive"
         guard !policy.utf8.contains(0) else { throw POSIXError(.EINVAL) }
@@ -185,6 +187,8 @@ final class Reader {
         guard !overflow, size > 0, size <= Int64.max else { throw POSIXError(.EINVAL) }
         let device = Device(resource)
         var info = BtrfsInfo()
+        var options = BtrfsOptions(subvolume: request.subvolume ?? 0, ignore_log: request.ignoreLog,
+                                   buffered: request.buffered)
         let status: BtrfsStatus
         if request.writable {
             guard resource.isWritable else { throw POSIXError(.EROFS) }
@@ -195,12 +199,14 @@ final class Reader {
             device.released.enter()
             let context = Unmanaged.passRetained(device).toOpaque()
             status = btrfs_fskit_open_writable(context, readDevice, writeDevice, flushDevice,
-                                                releaseDevice, size, sector, ranges.handle, &info)
+                                                releaseDevice, size, sector, &options, ranges.handle, &info)
             if status != BTRFS_OK { device.released.wait() }
         } else {
             status = withExtendedLifetime(device) {
                 let context = Unmanaged.passUnretained(device).toOpaque()
-                return policy.withCString { btrfs_fskit_open_with_policy(context, readDevice, size, $0, ranges.handle, &info) }
+                return policy.withCString {
+                    btrfs_fskit_open_with_policy(context, readDevice, size, $0, &options, ranges.handle, &info)
+                }
             }
         }
         // An unrecognized format is distinct from a device I/O error during probing.
@@ -210,17 +216,27 @@ final class Reader {
         self.device = device
         self.handle = handle
         root = info.root
+        pendingLog = info.pending_log
         totalBytes = info.total_bytes
         uuid = UUID(uuid: info.uuid)
         let bytes = UnsafeRawBufferPointer(start: info.label, count: info.label_len)
         label = bytes.isEmpty ? "Btrfs" : String(decoding: bytes, as: UTF8.self)
     }
 
-    deinit {
-        btrfs_fskit_close(handle)
+    // Called with admission stopped and all active requests drained.
+    func finish() throws {
+        guard !closed else { return }
+        closed = true
+        let status = btrfs_fskit_close(handle)
         // A cancelled publication can outlive the handle. Don't admit a new
         // mount until all callbacks have stopped using this resource.
         device.released.wait()
+        try check(status)
+    }
+
+    deinit {
+        // A probe or rejected mount never reaches the volume's normal teardown.
+        do { try finish() } catch { NSLog("btrfs: failed to close resource: %@", error.localizedDescription) }
     }
 
     var availableBytes: UInt64 {

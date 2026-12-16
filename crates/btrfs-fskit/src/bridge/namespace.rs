@@ -27,6 +27,8 @@ impl From<Result<()>> for Status {
 /// holding it: a reader publishing a lookup can still pin the old generation.
 pub(super) struct Session {
     pub(super) mount: Mount,
+    /// File data can remain staged until sync or final close.
+    pub(super) buffered: bool,
     namespace: Mutex<Namespace>,
     available: Condvar,
 }
@@ -120,9 +122,10 @@ struct Victim {
 }
 
 impl Session {
-    pub(super) fn new(mount: Mount) -> Self {
+    pub(super) fn new(mount: Mount, buffered: bool) -> Self {
         Self {
             mount,
+            buffered,
             namespace: Mutex::default(),
             available: Condvar::new(),
         }
@@ -157,17 +160,30 @@ impl Session {
         if !self.mount.is_writable() {
             return Ok(block_on(self.mount.metadata(id))?.into());
         }
-        let view = block_on(self.mount.pin())?;
-        let mut attrs = Metadata::from(block_on(view.metadata(id))?);
+        // A generation pin would force a buffered commit. Keep the parent
+        // stable across staged metadata and the optional `..` lookup instead.
+        let (view, _names) = if self.buffered {
+            (None, Some(self.reserve([Names(id)])?))
+        } else {
+            (Some(block_on(self.mount.pin())?), None)
+        };
+        let mut attrs = Metadata::from(match &view {
+            Some(view) => block_on(view.metadata(id))?,
+            None => block_on(self.mount.metadata(id))?,
+        });
         if attrs.kind == ItemKind::Directory {
-            if id != view.root() {
-                attrs.parent = block_on(view.lookup(id, b".."))?.0;
+            if id != self.mount.root() {
+                attrs.parent = match &view {
+                    Some(view) => block_on(view.lookup(id, b".."))?,
+                    None => block_on(self.mount.lookup(id, b".."))?,
+                }
+                .0;
             }
         } else if attrs.nlink == 1 {
             let namespace = self.lock()?;
             // Publication can precede the cache update. Omit the optional
             // hint rather than pair a new link count with an old parent.
-            if !namespace.busy.contains(&Names(id))
+            if (self.buffered || !namespace.busy.contains(&Names(id)))
                 && let Some(names) = namespace.names.get(&id)
                 && let Some((parent, _)) = names.iter().next()
             {
@@ -182,6 +198,12 @@ impl Session {
             return Ok(block_on(self.mount.lookup(parent, name))?);
         }
         // Remember the edge before a rename or unlink can retire this view.
+        if self.buffered {
+            let _names = self.reserve([Names(parent)])?;
+            let id = block_on(self.mount.lookup(parent, name))?;
+            self.lock()?.remember(id, parent, name);
+            return Ok(id);
+        }
         let view = block_on(self.mount.pin())?;
         let id = block_on(view.lookup(parent, name))?;
         self.lock()?.remember(id, parent, name);
@@ -194,15 +216,12 @@ impl Session {
             return Err(Status::ReadOnly);
         }
         let _access = writable.then(|| self.reserve([Access(id)])).transpose()?;
-        let kind = {
-            let view = block_on(self.mount.pin())?;
-            // check_read alone doesn't resolve handles on a permissive mount.
-            let metadata = block_on(view.metadata(id))?;
-            if read {
-                block_on(view.check_read(id))?;
-            }
-            metadata.kind
-        };
+        // Access excludes removal; checking the immutable kind doesn't need
+        // a generation pin. check_read alone need not resolve a permissive handle.
+        let kind = block_on(self.mount.metadata(id))?.kind;
+        if read {
+            block_on(self.mount.check_read(id))?;
+        }
         if write {
             if kind == Kind::Directory {
                 block_on(self.mount.check_directory_write(id))?;
@@ -229,7 +248,15 @@ impl Session {
         let _access = self.reserve([Access(id)])?;
         let opened = self.lock()?.open.remove(&id);
         match opened {
-            Some(Kind::File) => block_on(self.mount.release_file(id))?,
+            Some(Kind::File) => {
+                // A failed flush still consumes this last open reference.
+                let sync = if self.buffered {
+                    block_on(self.mount.sync())
+                } else {
+                    Ok(())
+                };
+                sync.and(block_on(self.mount.release_file(id)))?;
+            }
             Some(Kind::Directory) => block_on(self.mount.release_directory(id))?,
             _ => (),
         }
@@ -284,6 +311,8 @@ impl Session {
             || !attrs.has_gid
             || attrs.has_accessed
             || attrs.has_modified
+            || attrs.has_created
+            || attrs.has_changed
             || (attrs.has_size && (kind != ItemKind::File || attrs.size != 0))
         {
             return Err(Status::Unsupported);
@@ -658,7 +687,7 @@ mod tests {
             size,
             first_flush: Mutex::new(Some(started)),
         };
-        let volume = Session::new(block_on(Mount::open_device(image)).unwrap());
+        let volume = Session::new(block_on(Mount::open_device(image)).unwrap(), false);
         let root = volume.mount.root();
         let docs = volume.lookup(root, b"docs").unwrap();
         let hello = volume.lookup(docs, b"hello").unwrap();

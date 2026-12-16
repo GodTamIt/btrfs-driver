@@ -27,7 +27,15 @@ typedef struct {
     uint8_t uuid[16];
     const void *_Nullable label;
     size_t label_len;
+    bool pending_log; // True only when opening the committed view omitted a log.
 } BtrfsInfo;
+
+// Zero selects the default subvolume. Only read-only opens can ignore a log;
+// only writable opens can defer file data publication until sync.
+typedef struct {
+    uint64_t subvolume;
+    bool ignore_log, buffered;
+} BtrfsOptions;
 
 typedef enum { BTRFS_FILE, BTRFS_DIRECTORY, BTRFS_SYMLINK } BtrfsKind;
 
@@ -37,7 +45,7 @@ typedef struct {
 } BtrfsTimestamp;
 
 typedef struct {
-    uint64_t size, parent; // Zero when no unique known parent is available.
+    uint64_t size, allocated, parent; // Parent is zero when unknown or ambiguous.
     BtrfsTimestamp accessed, modified, changed, created;
     uint32_t mode, uid, gid, nlink;
     BtrfsKind kind;
@@ -48,9 +56,9 @@ typedef struct {
 // Mode contains permission and sticky bits only. Times are relative to the Unix epoch.
 typedef struct {
     uint64_t size;
-    BtrfsTimestamp accessed, modified;
+    BtrfsTimestamp accessed, modified, changed, created;
     uint32_t mode, uid, gid;
-    bool has_size, has_accessed, has_modified, has_mode, has_uid, has_gid;
+    bool has_size, has_accessed, has_modified, has_changed, has_created, has_mode, has_uid, has_gid;
 } BtrfsSetAttributes;
 
 typedef struct {
@@ -81,6 +89,7 @@ BtrfsStatus btrfs_fskit_open(void *_Nonnull context, BtrfsRead _Nonnull read,
 // FSKit -P argument for this call only. The policy is immutable until close.
 BtrfsStatus btrfs_fskit_open_with_policy(void *_Nonnull context, BtrfsRead _Nonnull read,
                                          uint64_t bytes, const char *_Nonnull policy,
+                                         const BtrfsOptions *_Nonnull options,
                                          const BtrfsRanges *_Nonnull ranges, BtrfsInfo *_Nonnull out);
 
 // Write exactly length bytes without retaining the buffer. Flush synchronously
@@ -96,9 +105,10 @@ typedef void (*BtrfsRelease)(void *_Nonnull context);
 BtrfsStatus btrfs_fskit_open_writable(void *_Nonnull context, BtrfsRead _Nonnull read,
                                       BtrfsWrite _Nonnull write, BtrfsFlush _Nonnull flush,
                                       BtrfsRelease _Nonnull release, uint64_t bytes,
-                                      uint32_t sector, const BtrfsRanges *_Nonnull ranges,
-                                      BtrfsInfo *_Nonnull out);
-void btrfs_fskit_close(BtrfsVolume *_Nonnull volume);
+                                      uint32_t sector, const BtrfsOptions *_Nonnull options,
+                                      const BtrfsRanges *_Nonnull ranges, BtrfsInfo *_Nonnull out);
+// Flush buffered writes before release. Close consumes the handle even on error.
+BtrfsStatus btrfs_fskit_close(BtrfsVolume *_Nonnull volume);
 BtrfsStatus btrfs_fskit_check_write(const BtrfsVolume *_Nonnull volume, uint64_t inode);
 // Metadata always contains on-disk Unix ownership and mode, not FSKit attributes.
 BtrfsStatus btrfs_fskit_metadata(const BtrfsVolume *_Nonnull volume, uint64_t inode,
@@ -138,8 +148,8 @@ BtrfsStatus btrfs_fskit_read(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                               uint64_t offset, void *_Nonnull buffer, size_t length,
                               size_t *_Nonnull out);
 
-// Mutations borrow their inputs only until return, publish synchronously and
-// reject handles from read-only opens. Attribute changes publish together.
+// Mutations borrow their inputs only until return and reject read-only handles.
+// Only buffered file writes can defer publication. Attribute changes publish together.
 // Names are raw components. Only symlinks take a target. Removal and rename
 // check the expected inode of each named object. A null over forbids replacement.
 BtrfsStatus btrfs_fskit_create(const BtrfsVolume *_Nonnull volume, uint64_t parent,

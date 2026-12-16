@@ -35,16 +35,25 @@ private extension BtrfsSetAttributes {
         has_size = request.isValid(.size) && (type == nil || type == .file)
         has_accessed = type == nil && request.isValid(.accessTime)
         has_modified = type == nil && request.isValid(.modifyTime)
+        has_changed = type == nil && request.isValid(.changeTime)
+        has_created = type == nil && request.isValid(.birthTime)
         if has_mode { mode = request.mode }
         if has_uid { uid = request.uid }
         if has_gid { gid = request.gid }
         if has_size { size = request.size }
         if has_accessed { accessed = try BtrfsTimestamp(request.accessTime) }
         if has_modified { modified = try BtrfsTimestamp(request.modifyTime) }
+        if has_changed { changed = try BtrfsTimestamp(request.changeTime) }
+        if has_created {
+            created = try BtrfsTimestamp(request.birthTime)
+            // Btrfs reserves an all-zero birth time for an absent timestamp.
+            has_created = created.seconds != 0 || created.nanos != 0
+        }
     }
 
     var isEmpty: Bool {
-        !has_mode && !has_uid && !has_gid && !has_size && !has_accessed && !has_modified
+        !has_mode && !has_uid && !has_gid && !has_size &&
+            !has_accessed && !has_modified && !has_changed && !has_created
     }
 
     // The driver commits the requested values exactly. Avoid a fallible read after publication.
@@ -74,6 +83,14 @@ private extension BtrfsSetAttributes {
         if has_modified {
             result.modifyTime = modified.time
             consumed.insert(.modifyTime)
+        }
+        if has_changed {
+            result.changeTime = changed.time
+            consumed.insert(.changeTime)
+        }
+        if has_created {
+            result.birthTime = created.time
+            consumed.insert(.birthTime)
         }
         request.consumedAttributes = consumed
         return result
@@ -107,12 +124,13 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
     private var activation: MountRequest?
     private var reader: Reader?
     private var unloaded = false
+    private var teardownError: Error?
     private let lock = NSLock()
     private let items = NSMapTable<NSNumber, Item>.strongToWeakObjects()
 
     init(device: FSBlockDeviceResource, ranges: TransferRanges, request: MountRequest) throws {
         // Probe read-only until all three stages have supplied their options.
-        let probe = try Reader(device, ranges: ranges)
+        let probe = try Reader(device, ranges: ranges, request: .probe)
         self.device = device
         self.ranges = ranges
         loadRequest = request
@@ -145,6 +163,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         capabilities.supports64BitObjectIDs = true
         capabilities.supportsHardLinks = true
         capabilities.supportsSymbolicLinks = true
+        capabilities.supportsSparseFiles = true
         capabilities.doesNotSupportSettingFilePermissions = lifecycle.withLock { reader?.writable != true }
         return capabilities
     }
@@ -183,6 +202,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         do {
             let request = try loadRequest.applying(options)
             try lifecycle.withLock {
+                if let teardownError { throw teardownError }
                 guard !unloaded, activation == nil, reader == nil else { throw POSIXError(.EBUSY) }
                 activation = request
             }
@@ -193,21 +213,24 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
     }
 
     func deactivate(options: FSDeactivateOptions, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
-        lifecycle.withLock {
+        let error = lifecycle.withLock {
             activation = nil
-            drain()
+            return drain()
         }
-        reply(nil)
+        reply(error)
     }
 
     func mount(options: FSTaskOptions, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
         do {
             try lifecycle.withLock {
                 guard let activation, !unloaded, reader == nil else { throw POSIXError(.EBUSY) }
-                let request = try activation.applying(options)
+                let request = try activation.applying(options, final: true)
                 if request.writable && requiredOptions.contains(.readOnly) { throw POSIXError(.EROFS) }
                 let mount = try Reader(device, ranges: ranges, request: request)
                 guard mount.uuid == uuid, mount.root == root else { throw POSIXError(.EIO) }
+                if mount.pendingLog {
+                    NSLog("btrfs: ignoring pending tree log; recent changes, including fsynced data, may be missing")
+                }
                 reader = mount
                 self.activation = nil
             }
@@ -230,23 +253,31 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         return try body(mount)
     }
 
-    private func drain() {
+    // unmount has no error parameter. Report a failed barrier at the next
+    // fallible lifecycle callback and never reactivate this session.
+    private func drain() -> Error? {
         requests.wait()
+        do {
+            try reader?.finish()
+        } catch {
+            teardownError = error
+            NSLog("btrfs: final synchronization failed: %@", error.localizedDescription)
+        }
         reader = nil
         lock.withLock { items.removeAllObjects() }
+        return teardownError
     }
 
-    func shutdown() {
+    func shutdown() -> Error? {
         lifecycle.withLock {
             unloaded = true
             activation = nil
-            drain()
+            return drain()
         }
     }
 
     func unmount(replyHandler reply: @escaping @Sendable () -> Void) {
-        // Successful mutations already include their durability barriers.
-        lifecycle.withLock { drain() }
+        lifecycle.withLock { _ = drain() }
         reply()
     }
 
@@ -290,6 +321,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         if request.isAttributeWanted(.fileID) { attrs.fileID = try identifier(inode) }
         if request.isAttributeWanted(.type) { attrs.type = metadata.kind.itemType }
         if request.isAttributeWanted(.size) { attrs.size = metadata.size }
+        if request.isAttributeWanted(.allocSize) { attrs.allocSize = metadata.allocated }
         // Only writable mounts expose Unix ownership. Never enable set-ID execution.
         if request.isAttributeWanted(.mode) {
             attrs.mode = reader.writable ? metadata.mode & 0o1777 : (metadata.kind == BTRFS_FILE ? 0o444 : 0o555)
