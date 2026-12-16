@@ -131,6 +131,29 @@ async fn independent_compressed_extents_overlap_and_cancel_together() {
 }
 
 #[tokio::test]
+async fn contiguous_runs_share_one_large_transfer_and_retry_the_complete_verified_range() {
+    let data: Vec<_> = (0..8)
+        .flat_map(|i| std::iter::repeat_n(i, WINDOW))
+        .collect();
+    let (volume, id, trace) = array("raid1", false, &data).await;
+    let read = async || {
+        let result = volume.read_bytes(id, 17, data.len() - 40).await.unwrap();
+        assert_eq!(result[..], data[17..data.len() - 23]);
+    };
+    read().await;
+    let calls = trace.take();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, data.len());
+    // The damaged byte is outside the requested slice but in its final sector.
+    trace.damage_next.store(true, Relaxed);
+    read().await;
+    let calls = trace.take();
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0].0, calls[1].0);
+    assert!(calls.iter().all(|call| call.1 == data.len()));
+}
+
+#[tokio::test]
 async fn one_raid0_window_reads_two_members_concurrently() {
     let data: Vec<_> = (0..WINDOW).map(|i| (i % 251) as u8).collect();
     let (volume, id, trace) = array("raid0", false, &data).await;

@@ -30,7 +30,7 @@ lookup, enumeration, inode reads, link targets, and extended attributes can
 all require device I/O. Volume properties and the selected root are resident.
 
 `Volume::read_bytes` and `Mount::read_bytes` return an immutable owned range.
-For a contiguous physical range and checksum run within a 128 KiB window,
+For a contiguous physical range and checksum run within a 1 MiB window,
 the file backend transfers its allocation through `ReadDevice::read_bytes_at`.
 The driver checks the returned length and verifies full sectors before slicing
 out the requested bytes. FUSE lends this buffer to the reply. Ordinary reads on both read-only and writable mounts can return a verified
@@ -99,7 +99,8 @@ capacity and alignment. No device enumeration or partition scan takes place.
 
 All paths in one open share four positional I/O workers and 12 queue slots.
 Workers round raw requests to logical sectors and align their own buffers.
-Each pool retains at most 16 idle read allocations of at most 256 KiB each.
+Each pool retains up to 16 idle read allocations of at most 1 MiB each,
+with a 4 MiB aggregate limit.
 They are reusable only after the last slice is dropped. A worker fills the
 entire transfer before exposing any bytes; an incomplete read exposes none.
 The worker owns the handle and buffer until the system call returns, even if
@@ -239,7 +240,9 @@ sector padding, limits its window to 128 KiB, and splits Btrfs LZO records into
 individual LZO1X segments. Backends verify stream checksums and must reject
 truncation. A decoder error never selects a different codec.
 
-A request overlaps up to two extents. For each stored extent, `Data` reads
+An owned read can combine adjacent uncompressed file items if their logical
+addresses are contiguous and a single transfer and checksum run cover them.
+Otherwise a request overlaps up to two extents. For each stored extent, `Data` reads
 up to two 128 KiB ranges concurrently. Each range covers complete sectors.
 Adjacent sectors in one checksum item can share a device request. Up to 64
 checksum items remain pinned after checking their lengths and neighboring runs. They are valid only in the same

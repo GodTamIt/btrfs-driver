@@ -222,7 +222,18 @@ impl Extents {
             .as_ref()
             .is_none_or(|r| start < r.end && end > r.start)
         {
-            self.items.push(Extent { start, end, source });
+            // The writer limits each encoded run independently. Adjacent
+            // plain slices can still share one verified device buffer.
+            if let Source::Disk(addr) = &source
+                && let Some(last) = self.items.last_mut()
+                && let Source::Disk(previous) = &last.source
+                && last.end == start
+                && previous.0.checked_add(start - last.start) == Some(addr.0)
+            {
+                last.end = end;
+            } else {
+                self.items.push(Extent { start, end, source });
+            }
         }
         Ok(written.then_some(start..end.min(size)))
     }

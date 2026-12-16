@@ -147,12 +147,14 @@ impl AsRef<[u8]> for Transfer {
 
 impl Drop for Transfer {
     fn drop(&mut self) {
-        if self.bytes.capacity() <= 256 << 10
+        if self.bytes.capacity() <= 1 << 20
             && let Some(pool) = self.pool.upgrade()
             && let Ok(mut idle) = pool.0.lock()
         {
-            if idle.len() == 16 {
-                idle.remove(0);
+            let mut retained =
+                idle.iter().map(Vec::capacity).sum::<usize>() + self.bytes.capacity();
+            while idle.len() == 16 || retained > 4 << 20 {
+                retained -= idle.remove(0).capacity();
             }
             idle.push(std::mem::take(&mut self.bytes));
         }

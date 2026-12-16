@@ -213,7 +213,9 @@ impl Reader<'_> {
     ) -> Result<Option<bytes::Bytes>> {
         let sector = self.store.sector as usize;
         let skip = (addr.0 % self.store.sector) as usize;
-        if len == 0 || len > Self::WINDOW - skip {
+        // Larger contiguous reads can take ownership of the transfer. Keep
+        // the smaller windows for assembly, stripe splits and mirror fallback.
+        if len == 0 || len > (1 << 20) - skip {
             return Ok(None);
         }
         let start = Logical(addr.0 - skip as u64);
