@@ -27,6 +27,8 @@ pub(super) struct Index {
     pub(super) devices: Records,
     pub(super) blocks: Vec<Order>,
     pub(super) expanded: Option<Box<Store>>,
+    /// Bound repeated placement failures and the corresponding recovery proof.
+    pub(super) appended: u8,
 }
 
 impl Index {
@@ -39,9 +41,13 @@ impl Index {
         class: AllocationType,
     ) -> Result<(Logical, u64)> {
         const MIB: u64 = 1 << 20;
-        if self.expanded.is_some() {
+        if self.appended >= 8 {
             return Err(WriteError::NoSpace);
         }
+        // Every new placement starts at the updated member tails. No reader
+        // can see this intermediate map and any failure discards the plan.
+        let previous = self.expanded.take();
+        let store = previous.as_deref().unwrap_or(store);
         let mut logical = 0;
         let mut tails = BTreeMap::<DeviceId, u64>::new();
         let mut source = None;
@@ -144,6 +150,7 @@ impl Index {
         )?;
         verify_devices(&next, &self.devices)?;
         self.expanded = Some(Box::new(next));
+        self.appended += 1;
         Ok((Logical(start), len))
     }
 
@@ -155,15 +162,30 @@ impl Index {
         sb: &SuperBlock,
         new: &Index,
     ) -> Result<()> {
-        let (_, bytes) = new.chunks.last_key_value().ok_or(Error::Corrupt)?;
-        let (chunk, _) = Chunk::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
-        let class = if chunk.chunk_type.get() & AllocationType::DATA.bits() != 0 {
-            AllocationType::DATA
-        } else {
-            AllocationType::METADATA
-        };
-        self.append(store, sb, class)?;
-        if self.chunks != new.chunks || self.devices != new.devices {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let (&last, _) = self.chunks.last_key_value().ok_or(Error::Corrupt)?;
+        let mut metadata = false;
+        for (&(owner, kind, offset), bytes) in new.chunks.range((Excluded(last), Unbounded)) {
+            if owner != FIRST_CHUNK_TREE_OBJECTID || kind != KeyType::ChunkItem as u8 {
+                return Err(Error::Corrupt.into());
+            }
+            let (chunk, _) = Chunk::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+            let class = if chunk.chunk_type.get() & AllocationType::DATA.bits() != 0 {
+                // The planner places all file data before reserving tree blocks.
+                if metadata {
+                    return Err(Error::Corrupt.into());
+                }
+                AllocationType::DATA
+            } else {
+                metadata = true;
+                AllocationType::METADATA
+            };
+            let (start, _) = self.append(store, sb, class)?;
+            if start.0 != offset {
+                return Err(Error::Corrupt.into());
+            }
+        }
+        if self.appended == 0 || self.chunks != new.chunks || self.devices != new.devices {
             return Err(Error::Corrupt.into());
         }
         Ok(())

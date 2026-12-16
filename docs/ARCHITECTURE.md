@@ -348,8 +348,8 @@ A failed data or metadata reservation can trigger [chunk growth](TRANSACTIONS.md
 The planner attaches new device usage counters and a chunk map to the
 same exclusive leases, without
 changing the committed reader. It places the new chunk tree only in SYSTEM
-space covered by the bootstrap array. Recovery reconstructs the expected
-append from the previous physical indexes and requires exact agreement with
+space covered by the bootstrap array. Recovery reconstructs the sequence of
+up to eight appends from the previous physical indexes and requires agreement with
 the new device and chunk records.
 
 `StripeWrites` groups RAID5/6 payload slices by logical row. It checks each

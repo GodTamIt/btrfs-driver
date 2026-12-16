@@ -1375,17 +1375,28 @@ async fn data_growth_publishes_the_new_mapping_and_recovers_an_interrupted_mirro
         if profile == "dup" {
             continue;
         }
-        tx.preallocate(file, 8 << 20, 34 << 20, false)
+        disk.read_exact_at(&mut before, mirror).unwrap();
+        // This reservation cannot fit in the remaining data group and a
+        // single new chunk. Recovery must replay each append in order.
+        tx.preallocate(file, 8 << 20, 90 << 20, false)
             .await
             .unwrap();
         tx.commit().await.unwrap();
         check(&image);
         let tx = Transaction::open_image(&image).await.unwrap();
-        assert_eq!(tx.metadata(file).unwrap().allocated, 42 << 20);
+        assert_eq!(tx.metadata(file).unwrap().allocated, 98 << 20);
         assert_eq!(
-            tx.base().read_bytes(file, (42 << 20) - 2, 2).await.unwrap()[..],
+            tx.base().read_bytes(file, (98 << 20) - 2, 2).await.unwrap()[..],
             [0; 2]
         );
+        drop(tx);
+        disk.read_exact_at(&mut after, mirror).unwrap();
+        disk.write_all_at(&before, mirror).unwrap();
+        assert!(Mount::open_path(&image).await.is_err());
+        Mount::repair_mirrors(&image).await.unwrap();
+        disk.read_exact_at(&mut restored, mirror).unwrap();
+        assert_eq!(after, restored);
+        check(&image);
     }
 }
 

@@ -330,7 +330,8 @@ async fn recovery_accepts_only_complete_prefixes_in_device_and_mirror_order() {
     let dir = tempfile::tempdir().unwrap();
     let paths = format(dir.path(), "raid1c3", 3);
     let mount = Mount::open_paths(&paths).await.unwrap();
-    let reserve = mount.available_data_bytes() + (1 << 20);
+    // Cross two new RAID1C3 groups, including a cut between member primaries.
+    let reserve = mount.available_data_bytes() + (40 << 20);
     drop(mount);
     let before = mirrors(&paths);
     let mut tx = Transaction::open_images(paths.iter().rev()).await.unwrap();

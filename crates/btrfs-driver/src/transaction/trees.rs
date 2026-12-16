@@ -344,6 +344,7 @@ impl Catalog {
             devices,
             blocks: physical_blocks,
             expanded: None,
+            appended: 0,
         };
         if trees.contains_key(&BLOCK_GROUP_TREE_OBJECTID)
             || trees.contains_key(&FREE_SPACE_TREE_OBJECTID)

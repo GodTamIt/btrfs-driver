@@ -511,7 +511,7 @@ applies the caller's umask only when there is no template.
 ## Chunk growth
 
 When a data or metadata reservation cannot fit in an existing group, the
-writer can append one new chunk in the same transaction. This requires a
+writer can append up to eight new chunks in the same transaction. This requires a
 uniform profile for the requested allocation class. Mixed groups can grow
 for either class. The new chunk uses the stripe order, width and redundancy
 of the highest-addressed group of that class. Each stripe
@@ -519,15 +519,17 @@ uses a whole number of MiB after the last allocated extent on its member.
 The target is at most 32 MiB of logical space, or 1 MiB per data column for
 wider arrays. The smallest participating tail limits growth. This does not resize
 the filesystem, reuse gaps between chunks or change the system chunk array.
-The new chunk tree must fit in the existing system groups. If the data
-and metadata classes both need separate new groups, the transaction fails.
+The new chunk tree must fit in the existing system groups. Data growth
+precedes metadata growth. The planner retries metadata placement from the
+same reservation pool plus each additional group.
 
 The planner verifies the expanded map and the device extent index before
 placing data. Each reader keeps the old map until publication. A failure to
 fit all writes, including reservations, aborts planning before any transfer.
 During recovery a member may lack a copy from one of the generations.
 The driver checks every surviving allocation counter against its generation's
-chunk tree and reproduces the exact append from the previous maps.
+chunk tree and reproduces each append in order from the previous maps.
+The final chunk and device records must match exactly.
 The free-space report includes the new group only after commit. Unallocated
 device space is not a promise that growth will succeed.
 

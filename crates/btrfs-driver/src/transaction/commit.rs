@@ -425,15 +425,6 @@ impl Catalog {
                 carry,
             )?
         };
-        if layout.is_none() && self.physical.expanded.is_none() {
-            self.physical.grow(
-                store,
-                &self.primary,
-                &mut self.allocation,
-                AllocationType::METADATA,
-            )?;
-        }
-        let store = self.physical.expanded.as_deref().unwrap_or(store);
         let Layout {
             reservations,
             used,
@@ -444,26 +435,42 @@ impl Catalog {
             for key in std::mem::take(&mut self.physical.blocks) {
                 self.allocation.extents.remove(&key).ok_or(Error::Corrupt)?;
             }
-            trees.insert(
-                CHUNK_TREE_OBJECTID,
-                TreeImage::pack(std::mem::take(&mut self.physical.chunks), node)?,
-            );
-            trees.insert(
-                DEV_TREE_OBJECTID,
-                TreeImage::pack(std::mem::take(&mut self.physical.devices), node)?,
-            );
-            prepare_roots(&mut trees)?;
-            Layout::solve(
-                &self.allocation,
-                &self.metadata_format,
-                store,
-                generation,
-                &mut trees,
-                &self.original,
-                false,
-            )?
-            .ok_or(WriteError::NoSpace)?
+            let mut grow = self.physical.expanded.is_none();
+            loop {
+                // A data append can itself require a larger metadata index.
+                // Re-solve from the original reservation cursors on every retry.
+                if grow {
+                    self.physical.grow(
+                        store,
+                        &self.primary,
+                        &mut self.allocation,
+                        AllocationType::METADATA,
+                    )?;
+                }
+                trees.insert(
+                    CHUNK_TREE_OBJECTID,
+                    TreeImage::pack(self.physical.chunks.clone(), node)?,
+                );
+                trees.insert(
+                    DEV_TREE_OBJECTID,
+                    TreeImage::pack(self.physical.devices.clone(), node)?,
+                );
+                prepare_roots(&mut trees)?;
+                if let Some(layout) = Layout::solve(
+                    &self.allocation,
+                    &self.metadata_format,
+                    self.physical.expanded.as_deref().ok_or(Error::Corrupt)?,
+                    generation,
+                    &mut trees,
+                    &self.original,
+                    false,
+                )? {
+                    break layout;
+                }
+                grow = true;
+            }
         };
+        let store = self.physical.expanded.as_deref().unwrap_or(store);
         let parity_space = &self.allocation.parity_space;
         for (owner, blocks) in &reservations {
             if super::subvolumes::filesystem(*owner) {
