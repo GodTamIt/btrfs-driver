@@ -6,7 +6,7 @@ use btrfs_diskformat::{
 use zerocopy::{FromZeros, IntoBytes};
 
 use super::{
-    Result, Transaction, WriteError,
+    Result, SetAttributes, Transaction, WriteError,
     files::{inode_key, touch},
     names::{self, Link},
     now,
@@ -45,6 +45,13 @@ impl CreateOptions<'_> {
 
 const HINTS: u64 = InodeFlags::COMPRESS.bits() | InodeFlags::NO_COMPRESS.bits();
 const PROTECTED: u64 = InodeFlags::APPEND.bits() | InodeFlags::IMMUTABLE.bits();
+
+enum NewItem<'a> {
+    File,
+    Directory,
+    Symlink(&'a [u8]),
+    Special(u32, u32),
+}
 
 enum Intent {
     Modify,
@@ -319,12 +326,53 @@ impl Transaction {
         kind: Kind,
         options: CreateOptions<'_>,
     ) -> Result<InodeId> {
-        let file_type = match kind {
-            Kind::File => 0o100000,
-            Kind::Directory if options.allocation_size == 0 => 0o040000,
+        let item = match kind {
+            Kind::File => NewItem::File,
+            Kind::Directory if options.allocation_size == 0 => NewItem::Directory,
             _ => return Err(WriteError::InvalidInput),
         };
-        self.create(parent, name, options, file_type, 0, None)
+        self.create(parent, name, options, item, SetAttributes::default())
+    }
+
+    /// Creates a file, directory or symbolic link with initial Unix attributes.
+    /// Supply an owner, group and low nine mode bits. Symlinks require a
+    /// target and mode `0777` (the default for links). Only regular files
+    /// accept a size. Nonzero sizes are sparse and read as zeros. Missing
+    /// timestamps use the creation time; a default ACL can restrict the mode.
+    ///
+    /// # Errors
+    /// Rejects mismatched types, incomplete ownership, an unrepresentable
+    /// timestamp or a size above `i64::MAX` before installing the name.
+    pub fn create_with_attributes(
+        &mut self,
+        parent: InodeId,
+        name: &[u8],
+        kind: Kind,
+        target: Option<&[u8]>,
+        attrs: SetAttributes,
+    ) -> Result<InodeId> {
+        let (Some(uid), Some(gid)) = (attrs.uid, attrs.gid) else {
+            return Err(WriteError::InvalidInput);
+        };
+        let (item, mode) = match (kind, target, attrs.mode) {
+            (Kind::File, None, Some(mode)) => (NewItem::File, mode),
+            (Kind::Directory, None, Some(mode)) => (NewItem::Directory, mode),
+            (Kind::Symlink, Some(target), None | Some(0o777)) => (NewItem::Symlink(target), 0o777),
+            _ => return Err(WriteError::InvalidInput),
+        };
+        if attrs
+            .size
+            .is_some_and(|size| kind != Kind::File || size > i64::MAX as u64)
+        {
+            return Err(WriteError::InvalidInput);
+        }
+        self.create(
+            parent,
+            name,
+            CreateOptions::new(uid, gid, mode),
+            item,
+            attrs,
+        )
     }
 
     /// Creates an inert Unix special inode. `mode` includes the file type and
@@ -356,9 +404,8 @@ impl Transaction {
             parent,
             name,
             CreateOptions::new(uid, gid, mode & 0o777),
-            mode & 0o170000,
-            rdev,
-            None,
+            NewItem::Special(mode & 0o170000, rdev),
+            SetAttributes::default(),
         )
     }
 
@@ -376,16 +423,12 @@ impl Transaction {
         uid: u32,
         gid: u32,
     ) -> Result<InodeId> {
-        if target.is_empty() || target.contains(&0) || target.len() > super::INLINE {
-            return Err(WriteError::InvalidInput);
-        }
         self.create(
             parent,
             name,
             CreateOptions::new(uid, gid, 0o777),
-            0o120000,
-            0,
-            Some(target),
+            NewItem::Symlink(target),
+            SetAttributes::default(),
         )
     }
 
@@ -418,10 +461,20 @@ impl Transaction {
         parent: InodeId,
         name: &[u8],
         options: CreateOptions<'_>,
-        file_type: u32,
-        rdev: u32,
-        target: Option<&[u8]>,
+        item: NewItem<'_>,
+        attrs: SetAttributes,
     ) -> Result<InodeId> {
+        let (file_type, rdev, target) = match item {
+            NewItem::File => (0o100000, 0, None),
+            NewItem::Directory => (0o040000, 0, None),
+            NewItem::Special(mode, rdev) => (mode, rdev, None),
+            NewItem::Symlink(target) => {
+                if target.is_empty() || target.contains(&0) || target.len() > super::INLINE {
+                    return Err(WriteError::InvalidInput);
+                }
+                (0o120000, 0, Some(target))
+            }
+        };
         let CreateOptions {
             uid,
             gid,
@@ -476,6 +529,8 @@ impl Transaction {
         inode.otime = time;
         inode.atime = time;
         touch(&mut inode, time, generation)?;
+        attrs.apply_times(&mut inode)?;
+        inode.size = attrs.size.unwrap_or(0).into();
         let kind = Metadata::decode(inode.as_bytes())?.kind;
         if let Some(target) = target {
             inode.size = (target.len() as u64).into();

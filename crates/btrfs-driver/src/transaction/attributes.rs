@@ -48,6 +48,28 @@ pub struct SetAttributes {
     pub changed: Option<Timestamp>,
 }
 
+impl SetAttributes {
+    /// Apply requested times to a private inode before publishing any part of the edit.
+    pub(super) fn apply_times(&self, inode: &mut btrfs_diskformat::InodeItem) -> Result<()> {
+        if self.created == Some(Timestamp::default()) {
+            return Err(WriteError::InvalidInput);
+        }
+        if let Some(stamp) = self.accessed {
+            inode.atime = disk_time(stamp)?;
+        }
+        if let Some(stamp) = self.created {
+            inode.otime = disk_time(stamp)?;
+        }
+        if let Some(stamp) = self.changed {
+            inode.ctime = disk_time(stamp)?;
+        }
+        if let Some(stamp) = self.modified {
+            inode.mtime = disk_time(stamp)?;
+        }
+        Ok(())
+    }
+}
+
 fn disk_time(stamp: Timestamp) -> Result<Time> {
     if stamp.nanos >= 1_000_000_000 {
         return Err(WriteError::InvalidInput);
@@ -191,8 +213,7 @@ impl Transaction {
         if attrs == SetAttributes::default() {
             return Ok(());
         }
-        if attrs.created == Some(Timestamp::default())
-            || attrs.uid == Some(u32::MAX)
+        if attrs.uid == Some(u32::MAX)
             || attrs.gid == Some(u32::MAX)
             || attrs.mode.is_some_and(|mode| mode > 0o1777)
         {
@@ -220,25 +241,13 @@ impl Transaction {
         if let Some(gid) = attrs.gid {
             inode.gid = gid.into();
         }
-        if let Some(stamp) = attrs.accessed {
-            inode.atime = disk_time(stamp)?;
-        }
-        if let Some(stamp) = attrs.created {
-            inode.otime = disk_time(stamp)?;
-        }
-        if let Some(stamp) = attrs.changed {
-            inode.ctime = disk_time(stamp)?;
-        }
-        let modified = attrs.modified.map(disk_time).transpose()?;
-        if let Some(stamp) = modified {
-            inode.mtime = stamp;
-        }
+        attrs.apply_times(&mut inode)?;
         if let Some(size) = attrs.size {
             self.set_len(id, size).await?;
         }
         if let Some(edit) = self.edits.get_mut(&number) {
-            if modified.is_some() {
-                edit.modified = modified;
+            if attrs.modified.is_some() {
+                edit.modified = Some(inode.mtime);
             }
             edit.preserve_ctime = attrs.changed.is_some();
         }

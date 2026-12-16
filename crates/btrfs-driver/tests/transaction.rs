@@ -1586,6 +1586,82 @@ async fn moves_replacements_and_last_unlink_preserve_the_live_graph() {
 }
 
 #[tokio::test]
+async fn compound_creation_applies_sparse_eof_and_times_before_a_snapshot() {
+    use btrfs_driver::{Kind, SetAttributes, Timestamp};
+    let (_dir, image) = fixture(&["-O", "^no-holes"]);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    let attrs = SetAttributes {
+        uid: Some(12),
+        gid: Some(34),
+        mode: Some(0o755),
+        created: Some(Timestamp {
+            seconds: -7,
+            nanos: 31,
+        }),
+        modified: Some(Timestamp::default()),
+        ..Default::default()
+    };
+    let folder = tx
+        .create_with_attributes(root, b"restored", Kind::Directory, None, attrs)
+        .unwrap();
+    let link = SetAttributes {
+        mode: None,
+        ..attrs
+    };
+    assert!(
+        tx.create_with_attributes(
+            folder,
+            b"link",
+            Kind::Symlink,
+            Some(b"value"),
+            SetAttributes {
+                created: Some(Timestamp::default()),
+                ..link
+            }
+        )
+        .is_err()
+    );
+    tx.create_with_attributes(folder, b"link", Kind::Symlink, Some(b"value"), link)
+        .unwrap();
+    let size = (1 << 32) + 511;
+    tx.create_with_attributes(
+        folder,
+        b"value",
+        Kind::File,
+        None,
+        SetAttributes {
+            size: Some(size),
+            ..attrs
+        },
+    )
+    .unwrap();
+    let id = tx.snapshot(5, root, b"snapshot", true).unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let view = btrfs_driver::OpenOptions::new()
+        .subvolume(id)
+        .open_image(&image)
+        .await
+        .unwrap();
+    let folder = view.lookup(root, b"restored").await.unwrap();
+    let link = view.lookup(folder, b"link").await.unwrap();
+    assert_eq!(view.read_link(link).await.unwrap(), b"value");
+    let file = view.lookup(folder, b"value").await.unwrap();
+    for child in [link, file] {
+        let meta = view.metadata(child).await.unwrap();
+        assert_eq!(meta.created, attrs.created);
+        assert_eq!(meta.modified, attrs.modified.unwrap());
+        assert_eq!((meta.uid, meta.gid), (12, 34));
+    }
+    assert_eq!(view.metadata(file).await.unwrap().allocated, 0);
+    assert_eq!(
+        &view.read_bytes(file, size - 2, 4).await.unwrap()[..],
+        &[0; 2]
+    );
+}
+
+#[tokio::test]
 async fn compound_create_publishes_both_colliding_attributes_and_the_reservation_or_neither() {
     use btrfs_driver::{CreateOptions, Kind, XattrEdit};
     let (_dir, image) = fixture(&["-s", "4096"]);

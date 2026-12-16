@@ -247,6 +247,12 @@ async fn edit(path: &Path) -> Result<u64, WriteError> {
 }
 ```
 
+`Transaction::create_with_attributes` and `Mount::create_with_attributes`
+install a file, directory or symlink with initial Unix ownership, permissions
+and timestamps in one operation. A nonzero initial file length represents
+sparse zeros, not a request for preallocation. The parent default ACL can
+restrict the requested permissions.
+
 Use `tx.lookup(parent, name)` and `tx.entries(parent)` for the staged directory.
 `tx.base()` observes the original generation. `tx.read` sees staged data,
 including changes made through another hard link. An inode handle survives a

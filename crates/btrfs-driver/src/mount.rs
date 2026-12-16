@@ -970,6 +970,23 @@ impl Mount {
             .await
     }
 
+    /// Publishes a new file, directory or symlink together with its initial
+    /// attributes. A nonempty regular file starts entirely sparse.
+    ///
+    /// # Errors
+    /// See [`Transaction::create_with_attributes`] and [`Transaction::commit`].
+    pub async fn create_with_attributes(
+        &self,
+        parent: InodeId,
+        name: &[u8],
+        kind: Kind,
+        target: Option<&[u8]>,
+        attrs: SetAttributes,
+    ) -> std::result::Result<InodeId, WriteError> {
+        self.change(async |tx| tx.create_with_attributes(parent, name, kind, target, attrs))
+            .await
+    }
+
     /// Creates and commits an empty directory with the low nine permission bits.
     ///
     /// # Errors
