@@ -79,7 +79,36 @@ cover the whole server lifetime, including work outside timed operations.
 Their position relative to `BENCH` rows does not identify the operation
 that triggered a publication.
 
-## Hosted measurements
+## Synchronized copies and server measurements
+
+[Four verified pairs](https://github.com/GodTamIt/btrfs-driver/actions/runs/49704117991)
+at `ae8e081` used `windows-2025` image `20261213.340.1` and WinFsp 2.1.25156.
+The image copy was synchronized and both target orders ran in both arm orders.
+Median throughput in MiB/s:
+
+| Operation | Immediate | Buffered |
+| --- | ---: | ---: |
+| `overwrite-batch` | 2.49 | 37.64 |
+| `overwrite-sync` | 2.21 | 2.50 |
+
+Every immediate arm published 64 generations of 128 KiB. Every buffered arm
+published one generation of 4 MiB and 32 of 128 KiB. The batch survived all
+32 writes in every trial. This workload does not interleave Explorer queries,
+namespace edits or other clients with the writes.
+
+| Staged bytes | Samples | Planning (ms) | Publication (ms) | Data barrier (ms) | Primary barrier (ms) | Secondary barrier (ms) | Handoff (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 KiB | 384 | 0.32 | 46.56 | 37.44 | 4.16 | 4.11 | 2.18 |
+| 4 MiB | 4 | 0.88 | 93.51 | 83.78 | 4.12 | 4.23 | 2.31 |
+
+Each column is a separate median. Across the 384 small commits, barriers
+accounted for 99.7% of total publication time and 94.9% of planning,
+publication and handoff combined. This excludes staging, queueing and the
+client round trip. The high barrier cost is specific to this storage stack.
+The gap from earlier trials is consistent with an expensive first flush of
+a dirty copy, but those runs used different VMs and did not time barriers.
+
+## Earlier hosted measurements
 
 The runs below used unsynced image copies and always timed `overwrite-batch`
 first. They do not isolate the cost of the first image flush.
