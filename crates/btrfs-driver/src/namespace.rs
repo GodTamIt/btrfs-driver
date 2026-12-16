@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        Arc, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -133,6 +133,8 @@ bitflags::bitflags! {
         const DIR_SYNC = InodeFlags::DIR_SYNC.bits();
         /// Prefer compression for new writes or new children.
         const COMPRESS = InodeFlags::COMPRESS.bits();
+        /// File contents are authenticated by fs-verity. Not settable via file flags.
+        const VERITY = 1 << 32;
     }
 }
 
@@ -176,7 +178,8 @@ impl Metadata {
         Self::from_item(InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?)
     }
 
-    fn from_item(item: InodeItem) -> Result<Self> {
+    /// Validates the public fields of an already decoded inode item.
+    pub(crate) fn from_item(item: InodeItem) -> Result<Self> {
         let mode = item.mode.get();
         let kind = match mode & 0o170000 {
             0o040000 => Kind::Directory,
@@ -188,6 +191,10 @@ impl Metadata {
             0o140000 => Kind::Special(Special::Socket),
             _ => return Err(Error::Unsupported),
         };
+        let flags = FileFlags::from_bits_truncate(item.flags.get());
+        if flags.contains(FileFlags::VERITY) && kind != Kind::File {
+            return Err(Error::Corrupt);
+        }
         let origin = Timestamp::try_from(item.otime)?;
         Ok(Self {
             generation: item.generation.get(),
@@ -195,7 +202,7 @@ impl Metadata {
             mode,
             size: item.size.get(),
             allocated: item.nbytes.get(),
-            flags: FileFlags::from_bits_truncate(item.flags.get()),
+            flags,
             uid: item.uid.get(),
             gid: item.gid.get(),
             nlink: item.nlink.get(),
@@ -480,6 +487,8 @@ pub(crate) struct Object {
     pub(crate) orphan: bool,
     /// Whether the complete, immutable extent list agrees with the inode.
     pub(crate) verified_extents: AtomicBool,
+    /// Measurements and reads share one root even after cache eviction.
+    pub(crate) verity: OnceLock<Option<Arc<crate::verity::Verity>>>,
     /// References granted to a counted read-only mount client, across all names.
     lookups: AtomicU64,
 }
@@ -705,6 +714,7 @@ impl Namespace {
             parent: Self::ROOT,
             stub: false,
             orphan: false,
+            verity: OnceLock::new(),
             verified_extents: AtomicBool::new(false),
             lookups: AtomicU64::new(0),
         };
@@ -766,6 +776,7 @@ impl Namespace {
                     kind: prior.kind,
                     orphan: false,
                     stub: false,
+                    verity: OnceLock::new(),
                     verified_extents: AtomicBool::new(false),
                     lookups: AtomicU64::new(0),
                 })
@@ -852,6 +863,7 @@ impl Namespace {
                     parent,
                     stub: false,
                     orphan: false,
+                    verity: OnceLock::new(),
                     verified_extents: AtomicBool::new(false),
                     lookups: AtomicU64::new(0),
                 })
@@ -887,6 +899,7 @@ impl Namespace {
                 parent: Self::ROOT,
                 stub: false,
                 orphan: true,
+                verity: OnceLock::new(),
                 verified_extents: AtomicBool::new(false),
                 lookups: AtomicU64::new(0),
             }),
@@ -992,6 +1005,7 @@ impl Namespace {
             parent,
             stub,
             orphan: false,
+            verity: OnceLock::new(),
             verified_extents: AtomicBool::new(false),
             lookups: AtomicU64::new(0),
         };

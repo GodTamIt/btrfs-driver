@@ -705,6 +705,7 @@ impl Transaction {
                 if flags.intersects(
                     crate::FileFlags::IMMUTABLE
                         | crate::FileFlags::APPEND
+                        | crate::FileFlags::VERITY
                         | crate::FileFlags::NO_COW,
                 ) {
                     return Err(Unsupported);

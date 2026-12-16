@@ -47,6 +47,8 @@ use windows::{
 #[path = "write/applications.rs"]
 mod applications;
 mod common;
+#[path = "write/metadata.rs"]
+mod metadata;
 #[path = "write/writeback.rs"]
 mod writeback;
 
@@ -153,7 +155,7 @@ fn buffered_cleanup_publishes_the_final_write() -> Result<()> {
 }
 
 fn edit_and_reopen(image: &Path) -> Result<()> {
-    // WinFsp cannot create hard links or reparse points.
+    // Prepare protected files and aliases that cannot be created via WinFsp.
     let runtime = Runtime::new()?;
     runtime.block_on(async {
         let mut tx = Transaction::open_image(image).await?;
@@ -169,6 +171,10 @@ fn edit_and_reopen(image: &Path) -> Result<()> {
         tx.create_file(root, b"scratch", 1000, 1000, 0o600).await?;
         let existing = tx.create_file(root, b"existing", 1000, 1000, 0o600).await?;
         tx.write(existing, 0, b"old contents").await?;
+        let old = tx.create_file(root, b"superseded", 1, 2, 0o644).await?;
+        tx.write(old, 0, b"old inode").await?;
+        tx.set_xattr(old, b"user.old", b"untouched")?;
+        tx.hard_link(old, root, b"other-name")?;
         tx.commit().await?;
         let mount = Mount::open_path(image).await?;
         let file = mount.lookup(mount.root(), b"hello.txt").await?;
@@ -183,7 +189,16 @@ fn edit_and_reopen(image: &Path) -> Result<()> {
 
     runtime.block_on(async {
         let volume = Volume::open_image(image).await?;
-        for name in [b"initial".as_slice(), b"existing"] {
+        let old = volume.lookup(volume.root(), b"other-name").await?;
+        let new = volume.lookup(volume.root(), b"superseded").await?;
+        assert_ne!(old, new);
+        assert_eq!(&volume.read_bytes(old, 0, 16).await?[..], b"old inode");
+        assert_eq!(
+            volume.get_xattr(old, b"user.old").await?,
+            Some(b"untouched".to_vec())
+        );
+        assert_eq!(volume.get_xattr(new, b"user.old").await?, None);
+        for name in [b"initial".as_slice(), b"existing", b"superseded"] {
             let id = volume.lookup(volume.root(), name).await?;
             assert_eq!(
                 volume.get_xattr(id, b"user.seed").await?.as_deref(),
@@ -366,8 +381,9 @@ fn edit(root: &Path) -> Result<()> {
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
         .open(root)?;
-    create_reserved(&directory, false)?;
-    create_reserved(&directory, true)?;
+    for name in ["initial", "existing", "superseded"] {
+        create_reserved(&directory, name)?;
+    }
     assert_ne!(next_entry(&directory, true)?.0, "zero");
 
     #[repr(align(4096))]
@@ -395,26 +411,29 @@ fn namespace(root: &Path) -> Result<()> {
     create_security(&secured, "D:AI(D;;FW;;;WD)(A;ID;FA;;;WD)", false)?;
     create_security(&secured, "D:AI(A;ID;FA;;;WD)", true)?;
     fs::remove_dir(&secured)?;
-    // A pending cleanup must not make unsupported creation attributes safe.
+    // A pending cleanup cannot safely target a newly read-only file.
     assert!(
         fs::File::options()
             .write(true)
             .create_new(true)
-            .attributes(FILE_ATTRIBUTE_HIDDEN.0)
+            .attributes(windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY.0)
             .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
             .open(&secured)
             .is_err()
     );
     assert!(!secured.try_exists()?);
-    assert!(
+    drop(
         fs::File::options()
             .write(true)
             .create_new(true)
             .attributes(FILE_ATTRIBUTE_HIDDEN.0)
-            .open(&secured)
-            .is_err()
+            .open(&secured)?,
     );
-    assert!(!secured.try_exists()?);
+    assert_ne!(
+        secured.metadata()?.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0,
+        0
+    );
+    fs::remove_file(&secured)?;
     assert!(fs::File::create_new(root.join("hello.txt:stream")).is_err());
     assert!(fs::remove_file(root.join("link")).is_err());
     assert_eq!(fs::read_link(root.join("link"))?, Path::new("hello.txt"));
@@ -674,6 +693,7 @@ fn check_basic_info(writer: &fs::File, reader: &fs::File) -> Result<()> {
     assert!(
         set(FILE_BASIC_INFO {
             FileAttributes: FILE_ATTRIBUTE_HIDDEN.0,
+            CreationTime: 116_444_736_000_000_000,
             LastWriteTime: before.LastWriteTime + 1,
             ..before
         })
@@ -703,7 +723,7 @@ fn check_basic_info(writer: &fs::File, reader: &fs::File) -> Result<()> {
 }
 
 /// Exercise the original NT create, not separate create, set-EA and resize calls.
-fn create_reserved(directory: &fs::File, overwrite: bool) -> Result<()> {
+fn create_reserved(directory: &fs::File, name: &str) -> Result<()> {
     use std::os::windows::io::FromRawHandle;
 
     use windows::{
@@ -723,10 +743,10 @@ fn create_reserved(directory: &fs::File, overwrite: bool) -> Result<()> {
         },
         core::PWSTR,
     };
-    let (name, disposition) = if overwrite {
-        ("existing", FILE_OVERWRITE)
-    } else {
-        ("initial", FILE_CREATE)
+    let disposition = match name {
+        "existing" => FILE_OVERWRITE,
+        "superseded" => windows::Wdk::Storage::FileSystem::FILE_SUPERSEDE,
+        _ => FILE_CREATE,
     };
     let mut name: Vec<_> = name.encode_utf16().collect();
     let len = (name.len() * 2) as u16;
@@ -751,7 +771,7 @@ fn create_reserved(directory: &fs::File, overwrite: bool) -> Result<()> {
     let status = unsafe {
         NtCreateFile(
             &mut handle,
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
             &object,
             &mut IO_STATUS_BLOCK::default(),
             Some(&16384),

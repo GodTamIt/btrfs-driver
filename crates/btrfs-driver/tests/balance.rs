@@ -4,7 +4,7 @@
 use std::{fs::File, os::unix::fs::FileExt, path::Path, process::Command};
 
 use btrfs_diskformat::{SuperBlock, constants::SUPERBLOCK_ADDRS};
-use btrfs_driver::{OpenOptions, Transaction, Volume, WriteError};
+use btrfs_driver::{GroupKind, OpenOptions, Profile, Transaction, Volume, WriteError};
 use zerocopy::TryFromBytes;
 
 fn header(disk: &File, index: usize) -> [u8; 4096] {
@@ -123,6 +123,70 @@ async fn growth_reuses_the_physical_hole_left_by_an_interior_group() {
             .dedicated_data_ranges(),
         before
     );
+    check(&path);
+}
+
+#[tokio::test]
+async fn relocate_bootstrap_and_snapshot_metadata_and_convert_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restripe.img");
+    let disk = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    disk.set_len(512 << 20).unwrap();
+    assert!(
+        Command::new("mkfs.btrfs")
+            .args(["-q", "-m", "dup", "-d", "single"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"payload", 1, 2, 0o600).await.unwrap();
+    tx.write(file, 0, &[0x6a; 65536]).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let snapshot = tx.snapshot(5, root, b"saved", true).unwrap();
+    tx.commit().await.unwrap();
+    for (kind, target) in [
+        (GroupKind::System, None),
+        (GroupKind::Metadata, None),
+        (GroupKind::Data, Some(Profile::Dup)),
+        (GroupKind::System, Some(Profile::Single)),
+        (GroupKind::Metadata, Some(Profile::Single)),
+        (GroupKind::Data, Some(Profile::Single)),
+    ] {
+        let stale = header(&disk, 1);
+        let moved = OpenOptions::new()
+            .balance_group_images([&path], kind, 0, target)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!moved.is_empty());
+        if kind == GroupKind::System {
+            let before = SuperBlock::try_read_from_bytes(&stale).unwrap();
+            let after = SuperBlock::try_read_from_bytes(&header(&disk, 0)).unwrap();
+            assert_ne!(before.sys_chunk_array, after.sys_chunk_array);
+        }
+        check(&path);
+        disk.write_all_at(&stale, SUPERBLOCK_ADDRS[1]).unwrap();
+        Transaction::repair_images([&path]).await.unwrap();
+        let view = OpenOptions::new()
+            .subvolume(snapshot)
+            .open_image(&path)
+            .await
+            .unwrap();
+        let file = view.lookup(root, b"payload").await.unwrap();
+        assert_eq!(
+            &view.read_bytes(file, 0, 65536).await.unwrap()[..],
+            &[0x6a; 65536]
+        );
+    }
     check(&path);
 }
 

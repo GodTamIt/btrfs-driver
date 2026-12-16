@@ -37,6 +37,8 @@ pub(crate) enum ChunkChange {
     Release(Logical, u64),
     /// A member capacity change leaves all logical addresses in place.
     Resize(crate::members::DeviceId, u64),
+    /// Replace the physical stripes of one existing group.
+    Restripe,
 }
 
 /// Adjacent groups can share a checksum item only with the same selector.
@@ -166,7 +168,7 @@ impl Global {
         let mut next = Box::new(self.clone());
         let template = match change {
             ChunkChange::Append(template) => template,
-            ChunkChange::Resize(..) => return Ok(next),
+            ChunkChange::Resize(..) | ChunkChange::Restripe => return Ok(next),
             ChunkChange::Release(start, len) => {
                 let (&first, region) = self.region(start)?;
                 let end = start.0.checked_add(len).ok_or(Error::Corrupt)?;

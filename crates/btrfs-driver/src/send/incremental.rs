@@ -67,6 +67,9 @@ pub(super) async fn prepare<W: AsyncWrite + Unpin + ?Sized>(
             return Err(SendError::TooLarge);
         }
         let previous = parent.metadata(old).await?;
+        if previous.flags.contains(crate::FileFlags::VERITY) {
+            return Err(Error::Unsupported.into());
+        }
         let mut keep = None;
         if let Some(directory) = dir.current {
             match current.lookup(directory, &entry.name).await {

@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use btrfs_diskformat::{
     AllocationType, BlockGroupItem, ExtentDataRef, ExtentFlags, ExtentInlineRefHeader,
@@ -6,7 +6,7 @@ use btrfs_diskformat::{
 };
 use zerocopy::{IntoBytes, TryFromBytes};
 
-use super::{Result, WriteError, trees::Records};
+use super::{Result, WriteError, checksums::Checksums, trees::Records};
 use crate::{
     Error,
     storage::{Logical, Storage},
@@ -27,6 +27,12 @@ pub(super) struct Allocation {
     available: Vec<(u64, Range<u64>)>,
     /// Row-aligned original gaps, consumed by the publication proof, not by reservations.
     pub(super) parity_space: Vec<Range<u64>>,
+    /// These data-only gaps must never reach discard, balance or tree placement.
+    fragments: Vec<Range<u64>>,
+    /// Frozen before any edit can retire checksums, including a remap or unlink.
+    pub(super) partial: Option<Arc<Checksums>>,
+    /// Exact destinations drawn from fragments or private unwritten reservations.
+    pub(super) partial_writes: Vec<Range<u64>>,
 }
 
 impl Allocation {
@@ -198,10 +204,21 @@ impl Allocation {
             let row = storage.parity_row(start)?;
             let mut admit = |mut gap: Range<u64>| {
                 if let Some((origin, width)) = row {
-                    // Never change the parity protecting live data or a tree
-                    // block reachable from the previous superblocks.
-                    gap.start = origin.0 + (gap.start - origin.0).next_multiple_of(width);
-                    gap.end -= (gap.end - origin.0) % width;
+                    let first = origin.0 + (gap.start - origin.0).next_multiple_of(width);
+                    let end = gap.end - (gap.end - origin.0) % width;
+                    if class.bits() == AllocationType::DATA.bits() {
+                        if first >= end {
+                            self.fragments.push(gap);
+                            return;
+                        }
+                        if gap.start < first {
+                            self.fragments.push(gap.start..first);
+                        }
+                        if end < gap.end {
+                            self.fragments.push(end..gap.end);
+                        }
+                    }
+                    gap = first..end;
                     if gap.is_empty() {
                         return;
                     }
@@ -284,7 +301,63 @@ impl Allocation {
 
     /// Free logical bytes in existing data chunks, counting replicas only once.
     pub(super) fn free_data(&self) -> u64 {
-        self.data_gaps().map(|gap| gap.end - gap.start).sum()
+        let mut bytes = self.data_gaps().map(|gap| gap.end - gap.start).sum();
+        if self.partial.is_some() {
+            bytes += self
+                .fragments
+                .iter()
+                .map(|gap| gap.end - gap.start)
+                .sum::<u64>();
+        }
+        bytes
+    }
+
+    /// Pin the original checksum coverage across placement and retirement.
+    pub(super) fn allow_partial(&mut self, sums: &Checksums) -> Result<()> {
+        if sums.unchecked_allocations != 0 {
+            return Err(crate::LayoutError::UncheckedData.into());
+        }
+        self.partial = Some(Arc::new(sums.clone()));
+        Ok(())
+    }
+
+    /// Only file placement can fall back to a gap in an occupied row. Keep
+    /// balance deterministic for recovery, regardless of the writer's options.
+    /// Uncompressed runs can split across gaps; an encoded frame cannot.
+    pub(super) fn reserve_data(
+        &mut self,
+        size: u64,
+        sector: u64,
+        split: bool,
+    ) -> Result<(Logical, u64)> {
+        match self.reserve(AllocationType::DATA, size, sector) {
+            Err(WriteError::NoSpace) if self.partial.is_some() => (),
+            result => return result.map(|addr| (addr, size)),
+        }
+        if split {
+            let available = self
+                .data_gaps()
+                .map(|gap| gap.end - gap.start)
+                .max()
+                .unwrap_or(0);
+            if available != 0 {
+                let addr = self.reserve(AllocationType::DATA, available, sector)?;
+                return Ok((addr, available));
+            }
+        }
+        let gap = self
+            .fragments
+            .iter_mut()
+            .max_by_key(|gap| gap.end - gap.start)
+            .ok_or(WriteError::NoSpace)?;
+        let len = size.min(gap.end - gap.start);
+        if len == 0 || len < size && !split {
+            return Err(WriteError::NoSpace);
+        }
+        let addr = gap.start;
+        gap.start += len;
+        self.partial_writes.push(addr..gap.start);
+        Ok((Logical(addr), len))
     }
 
     /// No placement in this transaction may use a retiring group's stripes.
@@ -292,6 +365,7 @@ impl Allocation {
         self.available
             .retain(|(_, gap)| !group.contains(&gap.start));
         self.parity_space.retain(|gap| !group.contains(&gap.start));
+        self.fragments.retain(|gap| !group.contains(&gap.start));
     }
 
     /// A pending log owns blocks that the committed allocation trees still

@@ -11,8 +11,8 @@ use windows::{
         },
         Storage::FileSystem::{
             DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_NORMAL,
-            FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_TEMPORARY,
-            FILE_WRITE_DATA, INVALID_FILE_ATTRIBUTES,
+            FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_TEMPORARY, FILE_WRITE_DATA,
+            INVALID_FILE_ATTRIBUTES,
         },
     },
 };
@@ -134,8 +134,7 @@ pub(super) fn basic_attributes(
     changed: u64,
 ) -> Result<SetAttributes> {
     if !matches!(attributes, 0 | INVALID_FILE_ATTRIBUTES)
-        && (attributes & !(HINTS | current.file_attributes) != 0
-            || (attributes ^ current.file_attributes) & FILE_ATTRIBUTE_READONLY.0 != 0)
+        && attributes & !(HINTS | super::dos::MASK | current.file_attributes) != 0
     {
         return Err(STATUS_NOT_SUPPORTED.into());
     }
@@ -151,7 +150,11 @@ pub(super) fn basic_attributes(
     }
     // A real edit advances ctime unless the caller explicitly supplies it,
     // including a request to keep the previous value.
-    if changed != current.change_time || attrs != SetAttributes::default() {
+    if changed != current.change_time
+        || attrs != SetAttributes::default()
+        || !matches!(attributes, 0 | INVALID_FILE_ATTRIBUTES)
+            && (attributes ^ current.file_attributes) & super::dos::MASK != 0
+    {
         attrs.changed = timestamp(changed)?;
     }
     Ok(attrs)
@@ -188,7 +191,8 @@ pub(super) fn write_status(error: WriteError) -> NTSTATUS {
 #[cfg(test)]
 mod tests {
     use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_GENERIC_WRITE, FILE_READ_DATA,
+        FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+        FILE_GENERIC_WRITE, FILE_READ_DATA,
     };
 
     use super::*;
@@ -258,17 +262,13 @@ mod tests {
                 SetAttributes::default()
             );
         }
-        assert!(basic_attributes(&current, FILE_ATTRIBUTE_NORMAL.0, 0, 0, 0, 0).is_err());
+        assert!(basic_attributes(&current, FILE_ATTRIBUTE_NORMAL.0, 0, 0, 0, 0).is_ok());
     }
 
     #[test]
     fn refuses_unsupported_fields_even_alongside_valid_times() {
         let current = FileInfo::default();
-        for mask in [
-            FILE_ATTRIBUTE_READONLY,
-            FILE_ATTRIBUTE_HIDDEN,
-            FILE_ATTRIBUTE_DIRECTORY,
-        ] {
+        for mask in [FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY] {
             assert!(basic_attributes(&current, mask.0 | HINTS, 1, 2, 3, 4).is_err());
         }
         let epoch = 116_444_736_000_000_000;

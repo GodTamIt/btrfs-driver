@@ -63,7 +63,8 @@ What each adapter supports beyond the basics:
   access, last-write, creation and change times together. Writable EAs map to
   `user.*`. You can cancel a pending deletion until final cleanup removes the
   name. Whole disks, spanned volumes, forced dismounts, explicit security
-  descriptors and reparse point changes are unsupported.
+  descriptors and arbitrary reparse edits are unsupported. The adapter can
+  create relative symbolic links and WSL special files on eligible placeholders.
 - **FSKit:** compound ownership, mode, size and time changes, binary `user.*`
   edits, [selected macOS attributes](../crates/btrfs-fskit/README.md#macos-attribute-names)
   and hard and symbolic links. Retained modes keep an unlinked file alive until
@@ -74,8 +75,9 @@ What each adapter supports beyond the basics:
 By default, host mount access controls who can write. If you want Linux to
 enforce stored modes and POSIX ACLs, pass FUSE `--permissions`.
 
-Writable opens reject fixed Unix credentials and SID mappings. The privileged
-Rust editor doesn't check the caller's credentials.
+WinFsp can enforce [fixed credentials or a SID map](../crates/btrfs-winfsp/README.md#permissions)
+through Windows security descriptors. FSKit can enforce [one fixed identity](../crates/btrfs-fskit/README.md#control-access).
+The privileged Rust editor doesn't check the caller's credentials.
 
 ### Open a writable mount from Rust
 
@@ -313,10 +315,10 @@ unwritten slices. The driver checks coverage per slice, keeps the allocation
 until its last reference disappears and uses copy-on-write for shared or
 sliced reservations.
 
-Outside parity groups, a first write can reuse private reserved sectors, but
-metadata, staging and copy-on-write space for existing written bytes are still
-required. New reservations fail if any data group uses parity, because a first
-write in place could change parity protecting a live neighbor.
+A first write can reuse private reserved sectors, but metadata, staging and
+copy-on-write space for existing written bytes are still required. On RAID5/6,
+preallocation and zeroing work with either write policy. By default, a first
+write needs a fresh row. See [parity writes](#parity-writes).
 
 ## Stage namespace changes
 
@@ -401,15 +403,31 @@ Other flag edits preserve compression properties and preallocation hints.
 
 ### Immutable and append-only files
 
-Only the privileged offline `Transaction::set_protection` can replace
-`IMMUTABLE` and `APPEND`. Pass `FileFlags::empty()` to clear both. Immutable
-takes precedence.
+`Transaction::set_protection` replaces `IMMUTABLE` and `APPEND`. Pass
+`FileFlags::empty()` to clear both. Immutable takes precedence. A trusted host
+can also call `Mount::set_protection_flags` to replace both bits together with
+`NO_DUMP`. These are privileged operations, separate from `set_file_flags`.
 
 - For append-only files, use `Transaction::append` or
   `WritePosition::Append`. Explicit offsets fail, even at EOF.
 - Append-only directories allow new names but not removal, replacement or
   exchange.
 - A protected subvolume root can't be renamed or deleted through its parent.
+
+## fs-verity
+
+Commit the file's data before calling `Transaction::enable_verity`. Choose
+`VerityAlgorithm::Sha256` or `Sha512`, a block size (usually 4096 bytes) and
+up to 32 salt bytes. The unsigned descriptor, Merkle tree, inode flag and
+volume feature bit publish together. The tree must fit the staging budget.
+Protected files can't be edited, even through an alias.
+
+`Volume::measure_verity` and `Mount::measure_verity` return the descriptor
+digest, or `None` for an ordinary file. Compare the digest with a trusted value:
+verification alone doesn't authenticate who supplied the descriptor. Reads
+verify decoded blocks against the Merkle root, including holes and a padded
+last block. Embedded signatures aren't authenticated. Enablement is a Rust
+transaction operation, not a mounted ioctl.
 
 ## Subvolumes and snapshots
 
@@ -652,8 +670,7 @@ To remove one underused data group from an unmounted image set, use
 - A zero usage threshold selects only empty groups.
 - For live data, the staging budget applies to stored bytes, including sector
   padding.
-- On non-parity profiles, unwritten reservations move without consuming this
-  budget.
+- Unwritten reservations move without consuming this budget.
 
 The driver reserves space outside that group, verifies the original stored
 bytes and redirects every file extent, including snapshot references. A shared
@@ -661,8 +678,10 @@ allocation moves once. No stripe of the retiring group is reused in the same
 publication. Metadata and system groups must have room for the replacement
 indexes.
 
-An interrupted balance requires the original stripes to remain readable for
-[recovery](#interrupted-publication).
+To [relocate or convert](ADMIN.md#move-or-convert-a-group) a data, metadata,
+system or mixed group without removing its logical range, use
+`OpenOptions::balance_group_images`. An interrupted balance requires the
+original stripes to remain readable for [recovery](#interrupted-publication).
 
 ## Eligibility and limits
 
@@ -794,16 +813,22 @@ records must match exactly.
 ## Parity writes
 
 RAID5 and RAID6 writes require all members and at most 255 data stripes per
-row. Only rows that were entirely free before the transaction and clear of
-reserved superblock stripes qualify.
+row. By default, only rows that were entirely free before the transaction
+and clear of reserved superblock stripes qualify. The planner zeros unused
+sectors and computes P or P/Q before writing.
 
-The planner collects new data and tree blocks, zeros unused sectors and
-computes P or P/Q before writing. It never changes live parity in place, even
-for a first write to an unwritten reservation.
+`OpenOptions::partial_stripe_writes` or FUSE `--partial-stripe-writes` also
+allows first writes into private reservations and allocations in gaps of
+partially occupied data-only rows. The planner prefers free rows. It verifies
+live data and the old P/Q equations at each affected sector position, merges
+changes, and updates parity without rewriting unchanged live sectors.
+Metadata, mixed groups, discard and ordinary evacuation still use whole rows.
 
-Partially occupied rows trap free space, so a commit can run out of space
-before all logical sectors are allocated. Failed publication doesn't repair or
-rebuild parity.
+> [!WARNING]
+> With partial writes enabled, a crash or I/O failure can leave stale parity
+> protecting previously committed data, even if no superblock changed. Keep
+> all members and scrub after any interruption before relying on redundancy.
+> A subsequent member failure can cause data loss.
 
 ## Extent tree v2
 

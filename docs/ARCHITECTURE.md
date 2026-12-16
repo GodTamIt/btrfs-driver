@@ -320,8 +320,10 @@ protects an open device or raw image. Two options add checks:
 
 - **`OpenOptions::act_as`** checks one declared UID, primary GID and
   supplementary groups. UID 0 gains no implicit capabilities. Windows also
-  accepts an explicit [SID mapping](../crates/btrfs-winfsp/README.md). FSKit
-  rejects mapping when it can't identify the caller.
+  accepts an explicit [SID mapping](../crates/btrfs-winfsp/README.md). On
+  writable mounts WinFsp projects permissions into security descriptors and
+  FSKit checks one fixed identity under an adapter lock. FSKit rejects caller
+  mapping when it can't identify the caller.
 - **FUSE `--permissions`** delegates checks to Linux on read-only and writable
   mounts, using the caller's actual groups and capabilities. It requires
   `default_permissions` and POSIX ACL negotiation. `Mount::checked_acl`
@@ -508,7 +510,9 @@ Each edited inode has a sorted set of disjoint replacement ranges.
 - Between replacements, reads and sparse seeks use the original mappings, and
   those bytes keep their checksums and allocation references.
 
-Checksums stay packed by logical address. Validation consumes each
+Checksum runs share the verified leaf's packed bytes. Layout can compare
+or split those slices without copying every digest into the commit plan.
+Validation consumes each
 allocation's range from a private index sharing the same bytes, under these
 rules:
 
@@ -556,7 +560,8 @@ and device indexes.
 - `Allocation` reserves only previously free ranges.
 - Aborting a reservation writes nothing.
 - Retired blocks become reusable in a later generation.
-- Outside parity groups, a private reservation can take its first write at the
+- Outside parity groups, or with partial data writes enabled, a private
+  reservation can take its first write at the
   same file offset. The planner splits runs at reservation boundaries and never
   lends those sectors to another file. Old readers still see zeros.
 
@@ -577,14 +582,17 @@ records.
 ### Parity rows and balance
 
 `StripeWrites` groups non-overlapping RAID5/6 slices by logical row, and each
-row must fit the original free intervals.
+row normally must fit the original free intervals.
 
 - Unused sectors get zeros.
 - P gets the XOR of the data lanes.
 - Q uses recovery's GF(256) coefficients.
 
-Physical rotation follows logical encoding. No live parity row needs a
-read-modify-write cycle.
+Physical rotation follows logical encoding. With [partial data writes](TRANSACTIONS.md#parity-writes)
+enabled, the planner also records sector ranges in occupied rows. After the
+placement worker returns, the driver verifies the old sectors and parity,
+then recomputes affected P/Q positions before submission. Failure during a
+live parity update is indeterminate even before superblock publication.
 
 [Data balance](TRANSACTIONS.md#data-balance) removes the selected group from
 the reservation pool before placing any copies. It changes logical addresses
@@ -592,6 +600,12 @@ but preserves each allocation's reference keys. Recovery repeats placement
 against the old free pool and compares names, file extent records and stored
 checksums with the new generation, because a clean scrub alone can't show that
 a relocation preserved each alias.
+
+[Physical relocation](ADMIN.md#move-or-convert-a-group) keeps the logical
+range fixed instead. It reserves fresh stripes outside all old device extents,
+re-encodes live data and allocated metadata, and rebuilds the chunk tree.
+Moving SYSTEM space also replaces the packed bootstrap array. Recovery derives
+all destinations again from the previous map.
 
 ### Planning
 
@@ -695,7 +709,8 @@ appends at open. Mutation checks again under the lock, and for appends it
 resolves EOF there.
 
 > [!NOTE]
-> A fixed credential policy never admits a writable mount.
+> `OpenOptions::act_as` is read-only. Writable adapters enforce their own
+> policies outside the transaction API.
 
 ### Reading during writes
 
@@ -753,7 +768,7 @@ handles its host's specifics:
 
 | Adapter | Host-specific responsibilities |
 | --- | --- |
-| [FSKit](../crates/btrfs-fskit/README.md) | Retain one `FSBlockDeviceResource`, translate C callbacks and preserve `FSItem` identity. |
+| [FSKit](../crates/btrfs-fskit/README.md) | Retain a block resource or read-only emulated image URL, translate C callbacks and preserve `FSItem` identity. |
 | [WinFsp](../crates/btrfs-winfsp/README.md) | Resolve UTF-16 paths, track per-handle directory markers and return Windows attributes and status codes. |
 | [FUSE](../crates/btrfs-fuse/README.md) | Map the root to FUSE node 1, preserve filename bytes and translate errors to `errno`. |
 

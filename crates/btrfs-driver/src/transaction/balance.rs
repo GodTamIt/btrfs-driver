@@ -79,8 +79,7 @@ impl Index {
 }
 
 impl Catalog {
-    /// Prefer the least occupied group. Break ties in favor of returning a
-    /// tail to the allocator, which grows only beyond existing device extents.
+    /// Prefer the least occupied group, breaking ties by highest address.
     fn candidate(&self, store: &Store, usage: u8) -> Result<Option<(Logical, u64)>> {
         let mut profile = None;
         let mut count = 0;
@@ -156,7 +155,7 @@ impl Transaction {
     ///
     /// # Errors
     /// Rejects percentages above 100, mixed groups, nonuniform data profiles,
-    /// quotas, unchecksummed data and parity reservations.
+    /// quotas and unchecksummed data.
     /// See [`Self::open_images`] and [`Self::commit`] for lease and failure rules.
     pub async fn balance_images(
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
@@ -241,11 +240,6 @@ impl Catalog {
             let mut written = Vec::new();
             self.checksums
                 .take_written(source, size, |run| written.push(run))?;
-            if store.storage.parity_row(target)?.is_some()
-                && written.iter().map(|r| r.end - r.start).sum::<u64>() != size
-            {
-                return Err(WriteError::Unsupported);
-            }
             for run in written.into_iter().rev() {
                 let mut pos = run.start;
                 while pos < run.end {
@@ -258,7 +252,7 @@ impl Catalog {
                     let destination = Logical(target.0 + (pos - at));
                     self.checksums.add(destination, &bytes)?;
                     if budget.is_some() {
-                        payloads.push((destination, bytes.into()));
+                        payloads.push((destination, AllocationType::DATA, bytes.into()));
                     }
                     pos += count as u64;
                 }
@@ -305,6 +299,11 @@ impl Catalog {
         current: &mut Self,
     ) -> Result<()> {
         self.relocate(base, start, len, None).await?;
+        self.verify_contents(current)
+    }
+
+    /// Physical-only operations must preserve every alias and checksum run.
+    pub(super) fn verify_contents(&mut self, current: &mut Self) -> Result<()> {
         self.names.encode(&mut self.files)?;
         current.names.encode(&mut current.files)?;
         if self.files != current.files

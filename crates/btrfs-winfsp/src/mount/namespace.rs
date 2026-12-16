@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use btrfs_driver::{Error, InodeId, Kind};
+use btrfs_driver::{Credentials, Error, InodeId, Kind};
 use widestring::U16CStr;
 use windows::{
     Wdk::Storage::FileSystem::{
@@ -14,7 +14,9 @@ use windows::{
             STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_PATH_NOT_FOUND,
             STATUS_SHARING_VIOLATION,
         },
-        Storage::FileSystem::{DELETE, FILE_ATTRIBUTE_DIRECTORY},
+        Storage::FileSystem::{
+            DELETE, FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+        },
     },
 };
 use winfsp::Result;
@@ -84,16 +86,30 @@ impl State {
         paging: Paging,
     ) -> Result<Arc<()>> {
         let disposition = options >> 24;
-        if disposition == FILE_SUPERSEDE.0 {
-            return Err(STATUS_NOT_SUPPORTED.into());
-        }
-        if ![FILE_OVERWRITE.0, FILE_OVERWRITE_IF.0].contains(&disposition) {
+        if ![FILE_OVERWRITE.0, FILE_OVERWRITE_IF.0, FILE_SUPERSEDE.0].contains(&disposition) {
             return self.open(id, path, paging);
         }
-        if paging == Paging::Denied || self.names.contains_key(&id) {
+        if (paging == Paging::Denied && disposition != FILE_SUPERSEDE.0)
+            || self.names.contains_key(&id)
+        {
             return Err(STATUS_SHARING_VIOLATION.into());
         }
         Ok(self.register(id, path, false, paging, true))
+    }
+
+    /// Only the creating (or provisional supersede) file object can be
+    /// rebound. A second handle or mapping must never change identity.
+    fn exclusive(&mut self, handle: &Handle, path: &str, supersede: bool) -> Result<()> {
+        let binding = self.binding(handle, path)?;
+        if binding.pending
+            || binding.overwriting != supersede
+            || Arc::strong_count(&binding.token) != 2
+            || handle.node.replacement.get().is_some()
+            || self.names[&handle.node.id].len() != 1
+        {
+            return Err(STATUS_SHARING_VIOLATION.into());
+        }
+        Ok(())
     }
 
     /// A late callback must never release a replacement's reservation.
@@ -170,6 +186,7 @@ impl State {
             names.retain(|binding| Arc::strong_count(&binding.token) > 1);
             if names.is_empty() {
                 self.names.remove(&id);
+                self.sizes.remove(&id);
             }
         }
     }
@@ -230,7 +247,7 @@ impl State {
                 binding.lost_alias = true;
             }
         }
-        if last {
+        if last && !self.names.contains_key(&id) {
             self.sizes.remove(&id);
         }
     }
@@ -285,23 +302,45 @@ pub(super) fn create_kind(
     options: u32,
     attributes: u32,
     allocation: u64,
-    reparse: bool,
+    reparse: Option<&[u8]>,
 ) -> Result<Kind> {
     let directory = options & FILE_DIRECTORY_FILE.0 != 0;
     let allowed = super::write::HINTS
+        | if reparse.is_some() {
+            super::FILE_ATTRIBUTE_REPARSE_POINT.0
+        } else {
+            super::dos::MASK
+        }
         | if directory {
             FILE_ATTRIBUTE_DIRECTORY.0
         } else {
             0
         };
-    if ![FILE_CREATE.0, FILE_OPEN_IF.0, FILE_OVERWRITE_IF.0].contains(&(options >> 24))
+    if ![
+        FILE_CREATE.0,
+        FILE_OPEN_IF.0,
+        FILE_OVERWRITE_IF.0,
+        FILE_SUPERSEDE.0,
+    ]
+    .contains(&(options >> 24))
+        || (options >> 24 == FILE_SUPERSEDE.0
+            && (directory || options & FILE_DELETE_ON_CLOSE.0 != 0))
+        || options & FILE_DELETE_ON_CLOSE.0 != 0 && attributes & FILE_ATTRIBUTE_READONLY.0 != 0
         || options & FILE_OPEN_BY_FILE_ID.0 != 0
         || directory && options & FILE_NON_DIRECTORY_FILE.0 != 0
         || attributes & !allowed != 0
         || directory && allocation != 0
-        || reparse
     {
         return Err(STATUS_NOT_SUPPORTED.into());
+    }
+    if let Some(bytes) = reparse {
+        if directory || allocation != 0 || options & FILE_DELETE_ON_CLOSE.0 != 0 {
+            return Err(STATUS_NOT_SUPPORTED.into());
+        }
+        return match super::reparse::Point::parse(bytes)? {
+            super::reparse::Point::Special(kind) => Ok(Kind::Special(kind)),
+            super::reparse::Point::Link(_) => Err(STATUS_NOT_SUPPORTED.into()),
+        };
     }
     Ok(if directory {
         Kind::Directory
@@ -377,9 +416,43 @@ impl Btrfs {
         };
         let mut ancestors = Vec::new();
         let node = self.lookup_path(path, |id| ancestors.push(id)).await?;
-        let view = self.volume.pin().await.map_err(status)?;
-        let descriptor = mappings.descriptor(&view, &ancestors, node.id).await?;
+        let descriptor = mappings
+            .descriptor(&self.volume, &ancestors, node.id)
+            .await?;
         Ok((node, Some(descriptor)))
+    }
+
+    /// Recheck the requested rights against the live path, not the path of
+    /// an earlier security query or another hard link to the same inode.
+    pub(super) async fn check_grant(
+        &self,
+        user: Option<&Credentials>,
+        path: &str,
+        id: InodeId,
+        grant: u32,
+    ) -> Result<()> {
+        if let Some(user) = user {
+            let mut ancestors = Vec::new();
+            if !path.is_empty() {
+                self.walk_parent(path, |dir| ancestors.push(dir)).await?;
+            }
+            let allowed = super::security::rights(&self.volume, &ancestors, id, user).await?;
+            if allowed == 0 || grant & !allowed != 0 {
+                return Err(STATUS_ACCESS_DENIED.into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_add(
+        &self,
+        user: Option<&Credentials>,
+        path: &str,
+        parent: InodeId,
+    ) -> Result<()> {
+        let prefix = path.rsplit_once('\\').map_or("", |(dir, _)| dir);
+        self.check_grant(user, prefix, parent, FILE_ADD_FILE.0)
+            .await
     }
 
     /// Reuse the security callback's lookup on Open, not its access decision.
@@ -461,8 +534,17 @@ impl Btrfs {
         initial: super::ea::Initial<'_>,
         info: &mut super::OpenFileInfo,
     ) -> Result<Handle> {
-        let access = Access::open(true, kind, flags, granted)?;
-        self.configure_cache(kind, flags, &access, true)?;
+        let user = self.request_user(false)?;
+        let access = if matches!(kind, Kind::Special(_)) {
+            self.disable_cache()?;
+            Access::ReadOnly
+        } else {
+            Access::open(true, kind, flags, granted)?
+        };
+        // An empty EOF does not prove a cache section has no dirty pages.
+        // Uncached reparse placeholders must stay uncached until conversion.
+        let placeholder = flags & windows::Wdk::Storage::FileSystem::FILE_OPEN_REPARSE_POINT.0 != 0;
+        self.configure_cache(kind, flags, &access, !placeholder)?;
         let lease = self.file_lease(kind)?;
         let buffered = self.buffer_writes(flags, &access, kind);
         let on_close = flags & FILE_DELETE_ON_CLOSE.0 != 0;
@@ -476,6 +558,7 @@ impl Btrfs {
         }
         let (parent, name) = self.parent(&path).await?;
         state.check_parent(parent)?;
+        self.check_add(user.as_ref(), &path, parent).await?;
         if on_close {
             // An append-only directory permits creation but not cleanup.
             self.volume
@@ -486,8 +569,12 @@ impl Btrfs {
         let owner = self.volume.metadata(parent).await.map_err(status)?;
         let edits = initial.edits();
         let options = btrfs_driver::CreateOptions {
-            uid: self.creation.uid.unwrap_or(owner.uid),
-            gid: self.creation.gid.unwrap_or(owner.gid),
+            uid: user
+                .as_ref()
+                .map_or(self.creation.uid.unwrap_or(owner.uid), |u| u.uid),
+            gid: user
+                .as_ref()
+                .map_or(self.creation.gid.unwrap_or(owner.gid), |u| u.gid),
             mode: if kind == Kind::Directory {
                 self.creation.dir_mode.unwrap_or(0o700)
             } else {
@@ -496,49 +583,259 @@ impl Btrfs {
             allocation_size: initial.allocation,
             xattrs: &edits,
         };
-        let id = self
-            .volume
-            .create_with(parent, name, kind, options)
-            .await
-            .map_err(write_status)?;
+        let (id, size) = if let Kind::Special(special) = kind {
+            let device = super::reparse::device_number(special, user.is_none(), None)?;
+            let mode = super::reparse::special_mode(special) | options.mode;
+            let id = self
+                .volume
+                .mknod(parent, name, options.uid, options.gid, mode, device)
+                .await
+                .map_err(write_status)?;
+            (
+                id,
+                if device.is_some() {
+                    super::ea::DEVICE_SIZE
+                } else {
+                    0
+                },
+            )
+        } else {
+            let id = self
+                .volume
+                .create_with(parent, name, kind, options)
+                .await
+                .map_err(write_status)?;
+            (id, initial.packed_size)
+        };
         let depth = path.split('\\').count();
         let mut node = self.node(id, parent, depth).await?;
-        node.info.ea_size = initial.packed_size;
-        if lease.is_some() {
+        node.info.ea_size = size;
+        let descriptor = if self.mappings.is_some() {
+            self.resolve_open(&path).await?.1
+        } else {
+            None
+        };
+        if kind == Kind::File {
             self.volume.retain_file(id).await.map_err(write_status)?;
         }
         let token = state.register(id, path, on_close, access.paging(flags), false);
-        Ok(Handle::new(
+        let mut handle = Handle::new(
             node,
             access,
             granted,
-            None,
+            descriptor,
             Some(token),
             buffered,
             lease,
-        ))
+        );
+        handle.placeholder = placeholder
+            || self.writeback.is_none()
+            || kind == Kind::Directory
+            || handle.access == Access::ReadOnly;
+        handle.user = user;
+        Ok(handle)
     }
 
-    /// SetDelete is reversible. Only the final CleanupDelete removes the name.
+    /// Switch the exclusive binding after publication. A retained placeholder
+    /// may now be an orphan; its final release must not target the new name.
+    async fn rebind(
+        &self,
+        state: &mut State,
+        handle: &Handle,
+        id: InodeId,
+        kind: Kind,
+        ea_size: u32,
+    ) -> Result<()> {
+        let old = handle.node.id;
+        let mut node = handle.node.initial.clone();
+        node.id = id;
+        node.kind = kind;
+        node.info.ea_size = ea_size;
+        if kind == Kind::File {
+            self.volume.retain_file(id).await.map_err(write_status)?;
+        }
+        let bindings = state.names.remove(&old).ok_or(STATUS_FILE_DELETED)?;
+        state.sizes.remove(&old);
+        state.names.insert(id, bindings);
+        handle
+            .node
+            .replacement
+            .set(node)
+            .map_err(|_| STATUS_IO_DEVICE_ERROR)?;
+        if handle.node.initial.kind == Kind::File
+            && let Err(error) = self.volume.release_file(old).await
+        {
+            state.cleanup_error();
+            eprintln!("btrfs-winfsp: release replaced file: {error}");
+        }
+        Ok(())
+    }
+
+    /// Unlike an overwrite, supersede removes one link and creates a new inode.
+    pub(super) async fn supersede(
+        &self,
+        state: &mut State,
+        handle: &Handle,
+        initial: super::ea::Initial<'_>,
+    ) -> Result<()> {
+        self.check_metadata_write(handle, DELETE.0)?;
+        let path = state.path(handle)?.to_owned();
+        state.exclusive(handle, &path, true)?;
+        let old = handle.node.id;
+        let (parent, name) = self.source(old, &path).await?;
+        self.check_add(handle.user.as_ref(), &path, parent).await?;
+        self.check_grant(handle.user.as_ref(), &path, old, DELETE.0)
+            .await?;
+        if self.attributes(old, 0).await? & FILE_ATTRIBUTE_READONLY.0 != 0 {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
+        let owner = self.volume.metadata(parent).await.map_err(status)?;
+        let options = btrfs_driver::CreateOptions {
+            uid: handle
+                .user
+                .as_ref()
+                .map_or(self.creation.uid.unwrap_or(owner.uid), |u| u.uid),
+            gid: handle
+                .user
+                .as_ref()
+                .map_or(self.creation.gid.unwrap_or(owner.gid), |u| u.gid),
+            mode: self.creation.file_mode.unwrap_or(0o600),
+            allocation_size: initial.allocation,
+            xattrs: &initial.edits(),
+        };
+        let id = self
+            .volume
+            .replace_file(parent, name, old, options)
+            .await
+            .map_err(write_status)?;
+        self.rebind(state, handle, id, Kind::File, initial.packed_size)
+            .await
+    }
+
+    /// Never turn FSCTL_SET_REPARSE_POINT into an arbitrary unlink. Accept
+    /// only a fresh placeholder, still bound to the creating file object.
+    pub(super) async fn set_point(
+        &self,
+        handle: &Handle,
+        path: &str,
+        point: super::reparse::Point,
+    ) -> Result<()> {
+        use btrfs_driver::Special;
+
+        use super::reparse::{self, Point};
+        if !handle.placeholder || handle.node.replacement.get().is_some() {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
+        let mut state = self.mutation.write().await;
+        let spelling = self.existing(path).await?;
+        let path = spelling.as_ref();
+        state.exclusive(handle, path, false)?;
+        let old = handle.node.id;
+        let (parent, name) = self.source(old, path).await?;
+        self.check_add(handle.user.as_ref(), path, parent).await?;
+        let (id, kind, ea_size) = match point {
+            Point::Link(target) => {
+                let depth = path.matches('\\').count();
+                let link = self
+                    .expand_link(old, parent, depth, Some(target.as_bytes().to_vec()))
+                    .await?;
+                if link.directory != (handle.node.kind == Kind::Directory) {
+                    return Err(STATUS_NOT_SUPPORTED.into());
+                }
+                let id = self
+                    .volume
+                    .replace_with_symlink(parent, name, old, target.as_bytes())
+                    .await
+                    .map_err(write_status)?;
+                (id, Kind::Symlink, 0)
+            }
+            Point::Special(kind) => {
+                let number = matches!(kind, Special::Character | Special::Block);
+                let value = if number {
+                    self.volume
+                        .get_xattr(old, super::ea::DEVICE)
+                        .await
+                        .map_err(status)?
+                } else {
+                    None
+                };
+                let device = reparse::device_number(kind, handle.user.is_none(), value.as_deref())?;
+                let consume = value.as_deref().map(|v| (super::ea::DEVICE, v));
+                let id = self
+                    .volume
+                    .replace_with_special(
+                        parent,
+                        name,
+                        old,
+                        reparse::special_mode(kind),
+                        device,
+                        consume,
+                    )
+                    .await
+                    .map_err(write_status)?;
+                (
+                    id,
+                    Kind::Special(kind),
+                    if number { super::ea::DEVICE_SIZE } else { 0 },
+                )
+            }
+        };
+        self.rebind(&mut state, handle, id, kind, ea_size).await
+    }
+
+    fn posix_disposition(&self) -> bool {
+        use windows::Wdk::Storage::FileSystem::{
+            FILE_DISPOSITION_POSIX_SEMANTICS, FileDispositionInformationEx,
+        };
+        use winfsp::{constants::FspTransactKind, filesystem::FileSystemContext};
+        // SAFETY: The synchronous SetDelete callback owns the request. Both
+        // discriminants are checked before reading the corresponding union.
+        #[allow(unsafe_code)]
+        unsafe {
+            self.with_operation_request(|request| {
+                if request.Kind != FspTransactKind::FspFsctlTransactSetInformationKind as u32 {
+                    return true;
+                }
+                let info = &request.Req.SetInformation;
+                info.FileInformationClass == FileDispositionInformationEx.0 as u32
+                    && info.Info.DispositionEx.Flags & FILE_DISPOSITION_POSIX_SEMANTICS.0 != 0
+            })
+            .unwrap_or(true)
+        }
+    }
+
+    /// SetDelete is reversible. Only CleanupDelete removes the name.
     pub(super) async fn disposition(
         &self,
         handle: &Handle,
         path: &str,
         delete: bool,
     ) -> Result<()> {
-        self.check_source(handle, path)?;
         let mut state = self.mutation.write().await;
+        self.check_source(handle, path)?;
         let spelling = self.existing(path).await?;
         let path = spelling.as_ref();
         let binding = state.binding(handle, path)?;
         if delete {
             let id = handle.node.id;
+            self.check_grant(handle.user.as_ref(), path, id, DELETE.0)
+                .await?;
+            if handle.node.kind == Kind::File
+                && self.attributes(id, 0).await? & FILE_ATTRIBUTE_READONLY.0 != 0
+            {
+                return Err(STATUS_ACCESS_DENIED.into());
+            }
             let (parent, _) = self.source(id, path).await?;
             self.volume
                 .check_directory_write(parent)
                 .await
                 .map_err(write_status)?;
             if handle.node.kind == Kind::Directory {
+                // The core retains orphaned files, not directories. A POSIX
+                // cleanup could invalidate another directory stream early.
+                if Arc::strong_count(&binding.token) > 2 && self.posix_disposition() {
+                    return Err(STATUS_SHARING_VIOLATION.into());
+                }
                 self.volume
                     .check_directory_write(id)
                     .await
@@ -554,8 +851,8 @@ impl Btrfs {
         Ok(())
     }
 
-    /// Without POSIX unlink, WinFsp posts CleanupDelete only for the last
-    /// cleanup of this name. Another hard link keeps the inode alive.
+    /// A POSIX cleanup can precede the other handles' final closes. Only the
+    /// binding disappears; retained file objects keep the old inode alive.
     pub(super) async fn remove(
         &self,
         state: &mut State,
@@ -590,10 +887,13 @@ impl Btrfs {
         new: String,
         replace: bool,
     ) -> Result<()> {
-        self.check_source(handle, path)?;
+        let user = self.request_user(true)?;
         let mut state = self.mutation.write().await;
+        self.check_source(handle, path)?;
         let spelling = self.existing(path).await?;
         let path = spelling.as_ref();
+        self.check_grant(user.as_ref(), path, handle.node.id, DELETE.0)
+            .await?;
         if state.binding(handle, path)?.pending {
             return Err(STATUS_DELETE_PENDING.into());
         }
@@ -605,20 +905,26 @@ impl Btrfs {
         }
         let (to, target) = self.parent(&new).await?;
         state.check_parent(to)?;
+        self.check_add(user.as_ref(), &new, to).await?;
         let victim = match self.volume.lookup(to, target).await {
             Ok(other) => {
                 if !replace || other == id {
                     return Err(STATUS_OBJECT_NAME_COLLISION.into());
                 }
                 let meta = self.volume.metadata(other).await.map_err(status)?;
-                if meta.kind != Kind::File || handle.node.kind != Kind::File {
+                self.check_grant(user.as_ref(), &new, other, DELETE.0)
+                    .await?;
+                if meta.kind != Kind::File
+                    || handle.node.kind != Kind::File
+                    || self.attributes(other, 0).await? & FILE_ATTRIBUTE_READONLY.0 != 0
+                {
                     return Err(STATUS_ACCESS_DENIED.into());
                 }
                 if let Some(binding) = state
                     .names
                     .get(&other)
                     .and_then(|names| names.iter().find(|b| b.path.as_deref() == Some(&new)))
-                    && binding.pending
+                    && (binding.pending || binding.overwriting)
                 {
                     return Err(STATUS_DELETE_PENDING.into());
                 }
@@ -680,29 +986,47 @@ mod tests {
     }
 
     #[test]
-    fn restricts_reservations_to_files_and_refuses_reparse_creation() {
+    fn restricts_reservations_and_validates_direct_special_creates() {
         let create = FILE_CREATE.0 << 24;
         let directory = create | FILE_DIRECTORY_FILE.0;
         assert_eq!(
-            create_kind(create, FILE_ATTRIBUTE_NORMAL.0, 4096, false).unwrap(),
+            create_kind(create, FILE_ATTRIBUTE_NORMAL.0, 4096, None).unwrap(),
             Kind::File
         );
         assert_eq!(
-            create_kind(directory, FILE_ATTRIBUTE_DIRECTORY.0, 0, false).unwrap(),
+            create_kind(directory, FILE_ATTRIBUTE_DIRECTORY.0, 0, None).unwrap(),
             Kind::Directory
         );
         let hints = (FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED).0;
-        assert_eq!(create_kind(create, hints, 0, false).unwrap(), Kind::File);
+        assert_eq!(
+            create_kind(create, hints | FILE_ATTRIBUTE_HIDDEN.0, 0, None).unwrap(),
+            Kind::File
+        );
+        assert_eq!(
+            create_kind(0, FILE_ATTRIBUTE_READONLY.0, 0, None).unwrap(),
+            Kind::File
+        );
+        let socket =
+            u64::from(windows::Win32::System::SystemServices::IO_REPARSE_TAG_AF_UNIX).to_le_bytes();
+        assert_eq!(
+            create_kind(create, 0, 0, Some(&socket)).unwrap(),
+            Kind::Special(btrfs_driver::Special::Socket)
+        );
         for (options, attributes, size, extra) in [
-            (0, 0, 0, false),
-            (create, hints | FILE_ATTRIBUTE_HIDDEN.0, 0, false),
-            (create, FILE_ATTRIBUTE_READONLY.0, 0, false),
+            (FILE_OPEN.0 << 24, 0, 0, false),
+            (directory & 0xffffff, 0, 0, false),
+            (
+                create | FILE_DELETE_ON_CLOSE.0,
+                FILE_ATTRIBUTE_READONLY.0,
+                0,
+                false,
+            ),
             (create, FILE_ATTRIBUTE_DIRECTORY.0, 0, false),
             (directory | FILE_NON_DIRECTORY_FILE.0, 0, 0, false),
             (directory, 0, 4096, false),
             (create, 0, 0, true),
         ] {
-            assert!(create_kind(options, attributes, size, extra).is_err());
+            assert!(create_kind(options, attributes, size, extra.then_some(&[])).is_err());
         }
     }
 
@@ -807,9 +1131,10 @@ mod tests {
         ));
         state.removed(id, "a", false);
         state.removed(id, "b", true);
-        assert!(!state.sizes.contains_key(&id));
+        assert_eq!(state.sizes[&id], 27);
         state.close(id, new);
         state.close(id, alias);
+        assert!(!state.sizes.contains_key(&id));
         assert!(!state.names.contains_key(&id));
         assert!(state.fresh_binding(id));
     }

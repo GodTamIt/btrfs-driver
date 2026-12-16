@@ -83,8 +83,346 @@ fn rename(
             to.0,
             input(to.1),
             over.as_ref(),
+            0,
         )
     }
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn property_flags_label_and_inert_special_files_survive_reopen() {
+    fn verify(volume: &Session, root: u64) {
+        assert_eq!(block_on(volume.mount.current_label()).unwrap(), "FSKit λ");
+        let id = hello(volume, root);
+        assert_eq!(metadata(volume, id).flags, UF_NODUMP);
+        check_xattr(volume, id, b"btrfs.compression", b"zlib");
+        let mut names = Bytes::default();
+        assert_eq!(btrfs_fskit_list_xattrs(volume, id, &mut names), Status::Ok);
+        check_bytes(names, b"btrfs.compression\0");
+        for (name, kind) in [
+            (b"pipe".as_slice(), ItemKind::Fifo),
+            (b"socket", ItemKind::Socket),
+        ] {
+            let id = lookup(volume, root, name).unwrap();
+            assert_eq!(metadata(volume, id).kind, kind);
+            assert_eq!(
+                btrfs_fskit_open_item(volume, id, true, false),
+                Status::Unsupported
+            );
+        }
+    }
+    edit_image(
+        |volume, root| {
+            let id = hello(volume, root);
+            // SAFETY: The bridge only borrows the label until return.
+            let label = |name: &[u8]| unsafe { btrfs_fskit_set_label(volume, input(name)) };
+            for bad in [b"a\0b".as_slice(), &[0xff], &[b'x'; 256]] {
+                assert_eq!(label(bad), Status::InvalidOption);
+            }
+            assert_eq!(label(b""), Status::Ok);
+            assert_eq!(label("FSKit λ".as_bytes()), Status::Ok);
+            let property = |value: Option<&[u8]>, mode| {
+                set_xattr(volume, id, b"btrfs.compression", value, mode)
+            };
+            assert_eq!(property(Some(b"zlib"), XATTR_REPLACE), Status::NoAttribute);
+            assert_eq!(property(Some(b"zlib\0"), XATTR_SET), Status::InvalidOption);
+            assert_eq!(property(Some(b"none"), XATTR_CREATE), Status::Ok);
+            assert_eq!(property(Some(b"zlib"), XATTR_CREATE), Status::Exists);
+            assert_eq!(property(None, XATTR_DELETE), Status::Ok);
+            assert_eq!(property(None, XATTR_DELETE), Status::NoAttribute);
+            assert_eq!(property(Some(b"zlib"), XATTR_SET), Status::Ok);
+            let flags = |flags| chflags(volume, id, flags);
+            assert_eq!(flags(0x8000), Err(Status::Unsupported));
+            for (user, system) in [(UF_IMMUTABLE, SF_IMMUTABLE), (UF_APPEND, SF_APPEND)] {
+                let both = user | system | UF_NODUMP;
+                for alias in [user, system] {
+                    assert_eq!(flags(alias | UF_NODUMP), Ok(both));
+                    assert_eq!(metadata(volume, id).flags, both);
+                    assert_eq!(
+                        btrfs_fskit_check_write(volume, id),
+                        Status::PermissionDenied
+                    );
+                    assert_eq!(flags(both), Ok(both));
+                    assert_eq!(flags(both & !alias), Ok(UF_NODUMP));
+                    assert_eq!(metadata(volume, id).flags, UF_NODUMP);
+                    assert_eq!(btrfs_fskit_check_write(volume, id), Status::Ok);
+                }
+            }
+            assert_eq!(
+                flags(UF_IMMUTABLE | SF_APPEND),
+                Ok(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND)
+            );
+            assert_eq!(flags(UF_NODUMP), Ok(UF_NODUMP));
+            // Both requests carry one alias. The first sets it and the second
+            // clears the missing alias from the newly published pair.
+            let start = std::sync::Barrier::new(2);
+            thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    start.wait();
+                    flags(SF_APPEND | UF_NODUMP).unwrap()
+                });
+                start.wait();
+                let mut replies = [flags(UF_APPEND | UF_NODUMP).unwrap(), first.join().unwrap()];
+                replies.sort_unstable();
+                assert_eq!(replies, [UF_NODUMP, UF_NODUMP | UF_APPEND | SF_APPEND]);
+            });
+            assert_eq!(metadata(volume, id).flags, UF_NODUMP);
+            assert!(
+                block_on(volume.mount.metadata(InodeId(id)))
+                    .unwrap()
+                    .flags
+                    .contains(FileFlags::COMPRESS)
+            );
+            create(
+                volume,
+                root,
+                b"pipe",
+                ItemKind::Fifo,
+                attributes(0o600),
+                None,
+            )
+            .unwrap();
+            create(
+                volume,
+                root,
+                b"socket",
+                ItemKind::Socket,
+                attributes(0o600),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                create(
+                    volume,
+                    root,
+                    b"device",
+                    ItemKind::Character,
+                    attributes(0o600),
+                    None
+                ),
+                Err(Status::Unsupported)
+            );
+            verify(volume, root);
+        },
+        verify,
+    );
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn exchange_checks_both_handles_and_refreshes_both_parents() {
+    edit_image(
+        |volume, root| {
+            let docs = lookup(volume, root, b"docs").unwrap();
+            let left = create(
+                volume,
+                root,
+                b"left",
+                ItemKind::Directory,
+                attributes(0o700),
+                None,
+            )
+            .unwrap();
+            let right = create(
+                volume,
+                docs,
+                b"right",
+                ItemKind::Directory,
+                attributes(0o700),
+                None,
+            )
+            .unwrap();
+            let old = Listing::load(volume, right, 0).unwrap();
+            // SAFETY: Static names and the destination handle are borrowed for one call.
+            let move_item = |over: Option<u64>, flags| unsafe {
+                btrfs_fskit_rename(
+                    volume,
+                    left,
+                    root,
+                    input(b"left"),
+                    docs,
+                    input(b"right"),
+                    over.as_ref(),
+                    flags,
+                )
+            };
+            assert_eq!(move_item(None, 1), Status::Exists);
+            assert_eq!(move_item(None, 2), Status::NotFound);
+            assert_eq!(move_item(Some(left), 2), Status::NotFound);
+            assert_eq!(move_item(Some(right), 3), Status::InvalidOption);
+            assert_eq!(move_item(Some(right), 2), Status::Ok);
+            assert_eq!(lookup(volume, root, b"left"), Ok(right));
+            assert_eq!(lookup(volume, docs, b"right"), Ok(left));
+            assert_eq!(old.entry(1).unwrap().0, docs);
+            assert_eq!(
+                Listing::load(volume, right, 0).unwrap().entry(1).unwrap().0,
+                root
+            );
+            assert_eq!(metadata(volume, left).parent, docs);
+        },
+        |_, _| {},
+    );
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn fixed_identity_enforces_acl_sticky_and_ownership_even_on_cached_handles() {
+    edit_as(
+        c"act-as:uid=41;gid=42;groups=43",
+        |volume, root| {
+            let root_id = InodeId(root);
+            let file = InodeId(hello(volume, root));
+            // Prepare foreign objects and a named-user ACL that denies access despite other=rwx.
+            block_on(volume.mount.set_attributes(
+                root_id,
+                SetAttributes {
+                    uid: Some(51),
+                    mode: Some(0o1777),
+                    ..SetAttributes::default()
+                },
+            ))
+            .unwrap();
+            block_on(volume.mount.set_attributes(
+                file,
+                SetAttributes {
+                    uid: Some(51),
+                    mode: Some(0o777),
+                    ..SetAttributes::default()
+                },
+            ))
+            .unwrap();
+            let mut acl = 2_u32.to_le_bytes().to_vec();
+            for (tag, bits, id) in [
+                (1u16, 7u16, u32::MAX),
+                (2, 0, 41),
+                (4, 7, u32::MAX),
+                (16, 7, u32::MAX),
+                (32, 7, u32::MAX),
+            ] {
+                acl.extend(tag.to_le_bytes());
+                acl.extend(bits.to_le_bytes());
+                acl.extend(id.to_le_bytes());
+            }
+            block_on(
+                volume
+                    .mount
+                    .set_access_acl(file, Some(&acl), XattrMode::Set),
+            )
+            .unwrap();
+            assert_eq!(
+                btrfs_fskit_check_write(volume, file.0),
+                Status::PermissionDenied
+            );
+            assert_eq!(
+                btrfs_fskit_open_item(volume, file.0, true, false),
+                Status::PermissionDenied
+            );
+            assert_eq!(
+                set_xattr(
+                    volume,
+                    file.0,
+                    b"btrfs.compression",
+                    Some(b"none"),
+                    XATTR_SET
+                ),
+                Status::PermissionDenied
+            );
+            // SAFETY: The label and name are static.
+            unsafe {
+                assert_eq!(
+                    btrfs_fskit_set_label(volume, input(b"denied")),
+                    Status::PermissionDenied
+                );
+                assert_eq!(
+                    btrfs_fskit_link(volume, file.0, root, input(b"alias")),
+                    Status::PermissionDenied
+                );
+            }
+            let foreign = block_on(volume.mount.create_file(root_id, b"foreign", 51, 43, 0o660))
+                .unwrap()
+                .0;
+            assert_eq!(btrfs_fskit_check_write(volume, foreign), Status::Ok);
+            assert_eq!(
+                remove(volume, foreign, root, b"foreign"),
+                Status::PermissionDenied
+            );
+            let dir = create(
+                volume,
+                root,
+                b"private",
+                ItemKind::Directory,
+                attributes(0o700),
+                None,
+            )
+            .unwrap();
+            let meta = metadata(volume, dir);
+            assert_eq!((meta.uid, meta.gid), (41, 42));
+            assert_eq!(
+                rename(
+                    volume,
+                    dir,
+                    (root, b"private"),
+                    (root, b"foreign"),
+                    Some(foreign)
+                ),
+                Status::PermissionDenied
+            );
+            let version = Listing::load(volume, dir, 0).unwrap().version;
+            let change =
+                |mut changes: Changes| btrfs_fskit_set_attributes(volume, dir, &mut changes);
+            assert_eq!(chflags(volume, dir, UF_NODUMP), Ok(UF_NODUMP));
+            for alias in [UF_IMMUTABLE, SF_IMMUTABLE, UF_APPEND, SF_APPEND] {
+                assert_eq!(chflags(volume, dir, alias), Err(Status::PermissionDenied));
+            }
+            assert_eq!(metadata(volume, dir).flags, UF_NODUMP);
+            assert_eq!(
+                chflags(volume, foreign, UF_NODUMP),
+                Err(Status::PermissionDenied)
+            );
+            assert_eq!(
+                change(Changes {
+                    has_uid: true,
+                    uid: 0,
+                    ..Changes::default()
+                }),
+                Status::PermissionDenied
+            );
+            assert_eq!(
+                change(Changes {
+                    has_gid: true,
+                    gid: 1,
+                    ..Changes::default()
+                }),
+                Status::PermissionDenied
+            );
+            assert_eq!(
+                change(Changes {
+                    has_gid: true,
+                    gid: 43,
+                    ..Changes::default()
+                }),
+                Status::Ok
+            );
+            assert_eq!(
+                change(Changes {
+                    has_mode: true,
+                    mode: 0o600,
+                    ..Changes::default()
+                }),
+                Status::Ok
+            );
+            assert_eq!(lookup(volume, dir, b".."), Err(Status::PermissionDenied));
+            assert!(matches!(
+                Listing::load(volume, dir, version),
+                Err(Status::PermissionDenied)
+            ));
+            assert_eq!(
+                create(volume, dir, b"bad", ItemKind::File, attributes(0o600), None),
+                Err(Status::PermissionDenied)
+            );
+        },
+        |_, _| {},
+    );
 }
 
 struct Listing {

@@ -44,18 +44,23 @@ impl Slot {
         }
     }
 
+    /// A checksum run must end in the same region as its first sector.
+    pub(super) fn check_record(self, store: &Store, key: Order, bytes: &[u8]) -> Result<()> {
+        let (selector, end) = store.index_range(address(self.owner, key))?;
+        if selector != self.selector
+            || self.owner == CSUM_TREE_OBJECTID
+                && (bytes.len() / store.checksum.width()) as u64 > (end - key.2) / store.sector
+        {
+            return Err(Error::Corrupt.into());
+        }
+        Ok(())
+    }
+
     /// An exact, disjoint union is required. Never let a record in a wrong
     /// sibling satisfy an allocation or checksum proof in the right one.
     pub(super) fn merge(self, store: &Store, all: &mut Records, records: Records) -> Result<()> {
-        let width = store.checksum.width();
-        for (key, bytes) in &records {
-            let (selector, end) = store.index_range(address(self.owner, *key))?;
-            if selector != self.selector
-                || self.owner == CSUM_TREE_OBJECTID
-                    && (bytes.len() / width) as u64 > (end - key.2) / store.sector
-            {
-                return Err(Error::Corrupt.into());
-            }
+        for (&key, bytes) in &records {
+            self.check_record(store, key, bytes)?;
         }
         if all.is_empty() {
             *all = records;
@@ -114,11 +119,11 @@ fn address(owner: u64, key: Order) -> Logical {
 
 /// Split coalesced sums at a routing boundary, even if the corresponding
 /// data allocations happen to be physically and logically contiguous.
-pub(super) fn partition(
+pub(super) fn partition<T: AsRef<[u8]> + From<Vec<u8>>>(
     store: &Store,
     owner: u64,
-    records: Records,
-) -> Result<BTreeMap<Slot, Records>> {
+    records: Records<T>,
+) -> Result<BTreeMap<Slot, Records<T>>> {
     if let &[selector] = store.active_indexes() {
         return Ok(BTreeMap::from([(Slot { owner, selector }, records)]));
     }
@@ -135,12 +140,12 @@ pub(super) fn partition(
                 .get_mut(&Slot { owner, selector })
                 .ok_or(Error::Corrupt)?;
             if owner == CSUM_TREE_OBJECTID
-                && (bytes.len() / width) as u64 > (end - key.2) / store.sector
+                && (bytes.as_ref().len() / width) as u64 > (end - key.2) / store.sector
             {
                 let len = ((end - key.2) / store.sector) as usize * width;
-                let tail = bytes.split_off(len);
-                group.insert(key, bytes);
-                bytes = tail;
+                let (head, tail) = bytes.as_ref().split_at(len);
+                group.insert(key, head.to_vec().into());
+                bytes = tail.to_vec().into();
                 key.2 = end;
             } else {
                 group.insert(key, bytes);

@@ -23,7 +23,11 @@ const FLAGS: [(FileFlags, u32, u32); 8] = [
 ];
 
 fn encode(flags: FileFlags, extended: bool) -> u32 {
-    let mut bits = 0;
+    let mut bits = if !extended && flags.contains(FileFlags::VERITY) {
+        fs::FS_VERITY_FL
+    } else {
+        0
+    };
     for (bit, attr, xattr) in FLAGS {
         if flags.contains(bit) {
             bits |= if extended { xattr } else { attr };
@@ -153,6 +157,22 @@ impl Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verity_is_query_only() {
+        assert_eq!(encode(FileFlags::VERITY, false), fs::FS_VERITY_FL);
+        assert_eq!(encode(FileFlags::VERITY, true), 0);
+        assert_eq!(
+            decode(&fs::FS_VERITY_FL.to_ne_bytes(), false),
+            Err(Errno::EOPNOTSUPP)
+        );
+        assert!(
+            !decode(&0u32.to_ne_bytes(), false)
+                .unwrap()
+                .0
+                .contains(FileFlags::VERITY)
+        );
+    }
 
     #[test]
     fn extended_setter_cannot_clear_unrepresented_flags_or_accept_project_ids() {

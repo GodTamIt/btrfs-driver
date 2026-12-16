@@ -21,14 +21,16 @@ use crate::{
     tree::{OriginalLeaf, Store},
 };
 
-/// A complete set of checked physical writes. No allocation or tree mutation
-/// takes place after publication begins.
+/// A commit may need original parity reads after placement. No allocation
+/// or tree mutation takes place after publication begins.
 #[derive(Default)]
 pub(super) struct Plan {
     generation: u64,
     members: Vec<DeviceId>,
     blocks: Vec<(Physical, Bytes)>,
     stripes: StripeWrites,
+    pending_parity: Option<std::sync::Arc<super::checksums::Checksums>>,
+    live_parity: bool,
     pub(super) written: crate::tree::Written,
     pub(super) next: Option<Box<Catalog>>,
     superblocks: Vec<(Physical, Vec<u8>)>,
@@ -55,6 +57,38 @@ impl Plan {
             .destinations(addr, bytes.len(), &class, |at, range| {
                 self.blocks.push((at, bytes.slice(range)));
             })?;
+        Ok(())
+    }
+
+    /// Device reads use the same pool as placement, so await them only after
+    /// the planning worker has returned. Partial rows predate any chunk growth.
+    pub(super) async fn finish_partial(&mut self, store: &Store) -> Result<()> {
+        let Some(sums) = &self.pending_parity else {
+            return Ok(());
+        };
+        self.live_parity = std::mem::take(&mut self.stripes)
+            .update(
+                &store.storage,
+                store.sector as usize,
+                store.checksum,
+                |addr| sums.sector_digest(addr),
+                &mut self.blocks,
+            )
+            .await?;
+        self.check_blocks()?;
+        self.pending_parity = None;
+        Ok(())
+    }
+
+    fn check_blocks(&mut self) -> Result<()> {
+        self.blocks.sort_unstable_by_key(|(at, _)| *at);
+        for pair in self.blocks.windows(2) {
+            let (at, bytes) = &pair[0];
+            let next = pair[1].0;
+            if at.device == next.device && at.offset + bytes.len() as u64 > next.offset {
+                return Err(Error::Corrupt.into());
+            }
+        }
         Ok(())
     }
 
@@ -116,10 +150,22 @@ impl Plan {
 
     /// Flushes new blocks, then publishes each superblock independently.
     pub(super) fn publish(&self, target: &mut dyn PublicationTarget) -> Result<u64> {
-        self.write_blocks(target)?;
+        if self.pending_parity.is_some() {
+            return Err(Error::Corrupt.into());
+        }
+        // An incomplete in-place update can invalidate the old generation's
+        // redundancy even before the first superblock reaches the device.
+        let failed = |error| {
+            if self.live_parity {
+                WriteError::Indeterminate
+            } else {
+                error
+            }
+        };
+        self.write_blocks(target).map_err(failed)?;
         // The first published root can reference blocks on any member.
         for &id in &self.members {
-            target.flush(id).map_err(|_| WriteError::Io)?;
+            target.flush(id).map_err(|_| failed(WriteError::Io))?;
         }
         // Never expose two superblock copies to the same torn write.
         for (at, bytes) in &self.superblocks {
@@ -296,7 +342,7 @@ impl Layout {
 }
 
 impl Catalog {
-    /// Build a complete commit, reserving only blocks free at transaction start.
+    /// Place the commit using original free space and private reservations.
     pub(super) fn plan(
         mut self,
         store: &Store,
@@ -313,8 +359,8 @@ impl Catalog {
         };
         if let Some(relocation) = self.physical.relocation.as_mut() {
             let destination = self.physical.replacement.as_deref().ok_or(Error::Corrupt)?;
-            for (addr, data) in relocation.drain(..) {
-                plan.add(destination, addr, AllocationType::DATA, data)?;
+            for (addr, class, data) in relocation.drain(..) {
+                plan.add(destination, addr, class, data)?;
             }
         }
         let time = now()?;
@@ -599,14 +645,15 @@ impl Catalog {
         for (addr, bytes) in root.blocks {
             plan.add(store, addr, AllocationType::METADATA, bytes)?;
         }
-        std::mem::take(&mut plan.stripes).finish(&store.storage, parity_space, &mut plan.blocks)?;
-        plan.blocks.sort_unstable_by_key(|(at, _)| *at);
-        for pair in plan.blocks.windows(2) {
-            let (at, bytes) = &pair[0];
-            let next = pair[1].0;
-            if at.device == next.device && at.offset + bytes.len() as u64 > next.offset {
-                return Err(Error::Corrupt.into());
-            }
+        if plan.stripes.finish(
+            &store.storage,
+            parity_space,
+            &mut self.allocation.partial_writes,
+            &mut plan.blocks,
+        )? {
+            plan.pending_parity = Some(self.allocation.partial.clone().ok_or(Error::Corrupt)?);
+        } else {
+            plan.check_blocks()?;
         }
         let replay = sb.log_root.get() != 0;
         if replay {
@@ -649,6 +696,9 @@ impl Catalog {
         }
         if let Some(mut pool) = next {
             self.checksums = saved_sums.ok_or(Error::Corrupt)?;
+            if self.allocation.partial.is_some() {
+                pool.allow_partial(&self.checksums)?;
+            }
             pool.extents = self.allocation.extents;
             self.allocation = pool;
             self.primary = plan.superblocks.first().ok_or(Error::Corrupt)?.1.clone();
@@ -939,6 +989,9 @@ impl super::Transaction {
             return Ok(generation);
         };
         let mut predicted = previous.clone();
+        if catalog.has_verity() {
+            super::verity::set_feature(&mut predicted)?;
+        }
         if remapped {
             super::growth::publish(
                 &mut predicted,
@@ -985,6 +1038,8 @@ impl super::Transaction {
                 &catalog.physical,
             )? {
                 Box::pin(prior.verify_relocation(&old_volume, start, len, &mut catalog)).await?;
+            } else if prior.physical.relocation.is_some() {
+                prior.verify_contents(&mut catalog)?;
             }
             prior
                 .physical
@@ -1091,6 +1146,61 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_live_parity_barrier_is_indeterminate_before_the_first_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [0, 1, 2].map(|i| {
+            let path = dir.path().join(i.to_string());
+            File::create_new(&path).unwrap().set_len(256 << 20).unwrap();
+            path
+        });
+        assert!(
+            Command::new("mkfs.btrfs")
+                .args(["-q", "-d", "raid5", "-m", "raid1"])
+                .args(&paths)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let mut tx = Transaction::open_images(&paths).await.unwrap();
+        let root = tx.base().root();
+        let file = tx
+            .create_file(root, b"reserved", 1, 2, 0o600)
+            .await
+            .unwrap();
+        tx.preallocate(file, 0, 65536, false).await.unwrap();
+        tx.write(file, 65536, &[0x57; 4096]).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = crate::OpenOptions::new()
+            .partial_stripe_writes()
+            .open_transaction_images(&paths)
+            .await
+            .unwrap();
+        let file = tx.lookup(root, b"reserved").unwrap();
+        tx.write(file, 0, &[0x39; 4096]).await.unwrap();
+        let store = &tx.base.data.store;
+        let mut plan = tx
+            .catalog
+            .plan(store, tx.edits, Default::default())
+            .unwrap();
+        let mut cut = Cut {
+            file: File::open(&paths[0]).unwrap(),
+            remaining: 0,
+            tear: false,
+            pending: BTreeMap::new(),
+            durable: BTreeMap::new(),
+        };
+        assert_eq!(
+            plan.publish(&mut cut),
+            Err(WriteError::Base(Error::Corrupt))
+        );
+        assert!(cut.durable.is_empty());
+        plan.finish_partial(store).await.unwrap();
+        cut.remaining = plan.blocks.len();
+        assert_eq!(plan.publish(&mut cut), Err(WriteError::Indeterminate));
     }
 
     #[tokio::test]

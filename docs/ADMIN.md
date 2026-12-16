@@ -39,7 +39,8 @@ operation.
 | [`set-read-only`, `set-writable`](#subvolumes-and-snapshots) | Yes | Change a tree's read-only flag. |
 | [`delete`](#subvolumes-and-snapshots) | Yes | Delete a subvolume and all its files. |
 | [`resize`](#resize-a-device) | Yes | Change the formatted capacity of a member. |
-| [`balance`](#balance-data-groups) | Yes | Free one data block group. |
+| [`balance`](#balance-data-groups) | Yes | Free one data block group or [move a group to fresh stripes](#move-or-convert-a-group). |
+| [`convert`](#move-or-convert-a-group) | Yes | Change the profile of one group. |
 | [`discard`](#discard-free-image-space) | Yes | Return free image space to the host. |
 | [`clone`](#restore-and-deduplicate-files) | Yes | Restore a file from another tree without copying data. |
 | [`dedup`](#restore-and-deduplicate-files) | Yes | Share the data of two identical files. |
@@ -311,8 +312,7 @@ set `OpenOptions::staging_bytes` before calling `balance_images`.
 
 Live data must fit elsewhere in existing groups. The driver verifies and moves
 each stored allocation once, including compressed bytes and slices shared by
-snapshots. On non-parity groups, it preserves reservations without reading or
-writing their unwritten sectors.
+snapshots. Unwritten reservations move without reading their old contents.
 
 The driver updates the references, checksums and physical maps in one commit.
 If it fails to place all data and metadata, the original maps stay intact.
@@ -327,11 +327,35 @@ Balance does not support:
 - different data profiles,
 - quotas,
 - unchecksummed data,
-- parity reservations,
 - retiring a selector's last group.
 
-Balance also does not move metadata or system groups, convert profiles or
-resize members.
+## Move or convert a group
+
+Use a class instead of a percentage to move one group to unallocated physical
+space. This releases its old stripes but keeps the logical range intact. For
+example, to move metadata, relocate the system bootstrap, or mirror data:
+
+```sh
+target/debug/btrfs-admin --write balance metadata -- copy.img
+target/debug/btrfs-admin --write balance system -- copy.img
+target/debug/btrfs-admin --write convert data raid1 --budget-mib 64 -- a.img b.img
+```
+
+Choose `data`, `metadata`, `system` or `mixed`. The target can be `single`,
+`dup`, `raid0`, `raid1`, `raid1c3`, `raid1c4`, `raid10`, `raid5` or `raid6`.
+A less redundant target reduces protection immediately. Check all classes:
+mirroring data alone doesn't protect the trees that locate it.
+
+Each call to `OpenOptions::balance_group_images` moves one group. Use the
+reported end as `--from BYTE` before `--budget-mib` to continue. `convert`
+skips groups already using the target profile. Until conversion finishes,
+nonuniform profiles can prevent automatic chunk growth.
+
+The group must divide into complete rows. New stripes must fit without
+crossing a superblock stripe or reusing any outgoing space. The staging
+budget covers written data and allocated metadata in the selected group
+(default 8 MiB). System groups get a rebuilt chunk tree and bootstrap array.
+Use `scrub` and `check --allocation` after conversion.
 
 ## Discard free image space
 

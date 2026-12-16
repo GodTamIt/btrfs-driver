@@ -27,8 +27,9 @@ pub(super) struct Index {
     pub(super) devices: Records,
     pub(super) blocks: Vec<Order>,
     pub(super) replacement: Option<Box<Store>>,
-    /// Whole checksummed allocations moving out of a retiring data group.
-    pub(super) relocation: Option<Vec<(Logical, bytes::Bytes)>>,
+    /// Verified blocks copied to fresh stripes. While relocating, growth must
+    /// not reuse a stripe still reachable through the previous superblocks.
+    pub(super) relocation: Option<Vec<(Logical, AllocationType, bytes::Bytes)>>,
 }
 
 impl Index {
@@ -191,18 +192,25 @@ impl Index {
         use std::ops::Bound::{Excluded, Unbounded};
         let sb = SuperBlock::try_mut_from_bytes(predicted).map_err(|_| Error::Corrupt)?;
         if self.chunks.len() == new.chunks.len() {
-            let (id, size) = store
-                .storage
-                .members
-                .items()
-                .find_map(|(id, item)| {
-                    let key = (DEV_ITEMS_OBJECTID, KeyType::DevItem as u8, id.0);
-                    let record = DevItem::read_from_bytes(new.chunks.get(&key)?).ok()?;
-                    (item.total_bytes != record.total_bytes)
-                        .then_some((id, record.total_bytes.get()))
-                })
-                .ok_or(Error::Corrupt)?;
-            self.resize(store, sb, id, size)?;
+            let resized = store.storage.members.items().find_map(|(id, item)| {
+                let key = (DEV_ITEMS_OBJECTID, KeyType::DevItem as u8, id.0);
+                let record = DevItem::read_from_bytes(new.chunks.get(&key)?).ok()?;
+                (item.total_bytes != record.total_bytes).then_some((id, record.total_bytes.get()))
+            });
+            if let Some((id, size)) = resized {
+                self.resize(store, sb, id, size)?;
+            } else {
+                let (&(_, _, start), bytes) = new
+                    .chunks
+                    .iter()
+                    .find(|(key, value)| {
+                        key.1 == KeyType::ChunkItem as u8 && self.chunks.get(key) != Some(*value)
+                    })
+                    .ok_or(Error::Corrupt)?;
+                let (chunk, _) = Chunk::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+                let target = super::Profile::from_flags(chunk.chunk_type.get())?;
+                self.restripe(store, sb, Logical(start), target)?;
+            }
             if self.chunks != new.chunks || self.devices != new.devices {
                 return Err(Error::Corrupt.into());
             }
@@ -303,8 +311,7 @@ impl Catalog {
     }
 }
 
-/// The system mapping remains fixed. Each superblock copy receives its
-/// own updated device record immediately before checksumming.
+/// Each superblock copy receives its own updated device record before checksumming.
 pub(super) fn publish(bytes: &mut [u8], root: Logical, level: u8) -> Result<()> {
     let sb = SuperBlock::try_mut_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
     sb.chunk_root = root.0.into();

@@ -445,13 +445,12 @@ impl Storage {
         ))
     }
 
-    /// A first write to a parity reservation cannot be guaranteed without
-    /// relocating it, even when its own bytes have no previous contents.
+    /// Only data-only rows can prove live coverage from file checksums alone.
     pub(crate) fn has_parity_data(&self) -> bool {
         self.chunks
             .ranges
             .values()
-            .any(|map| map.layout.parity != 0 && map.supports(&AllocationType::DATA))
+            .any(|map| map.layout.parity != 0 && map.allocation == AllocationType::DATA.bits())
     }
 
     /// Returns the logical width of a parity row and the chunk origin, or

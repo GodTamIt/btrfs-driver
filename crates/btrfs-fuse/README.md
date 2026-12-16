@@ -123,7 +123,8 @@ target/debug/btrfs-fuse --write scratch.img mnt
 - **Arrays:** copy every member, then pass each one, as in
   `btrfs-fuse --write a.img mnt --member b.img`. An interrupted commit can
   leave members at different generations. [RAID5/6 writes](../../docs/TRANSACTIONS.md#parity-writes)
-  require entire free rows.
+  normally require free rows. `--partial-stripe-writes` allows updates to
+  occupied data rows. A crash or failed write can leave live parity stale.
 - **Pending tree log:** a pending log blocks writes unless you opt into
   [verified replay](../../docs/TRANSACTIONS.md#tree-log-replay) with
   `--write --replay-log`. To inspect the committed roots without writing, use
@@ -156,7 +157,7 @@ retrying it.
   work with or without `NO_HOLES`. Punching reclaims whole sectors without
   changing the length. `fallocate` reserves unwritten sectors, and
   `fallocate --zero-range` clears and reserves them. Both accept
-  `--keep-size` and require non-parity data groups.
+  `--keep-size`, including on parity data groups.
 - **Range clones:** use `copy_file_range` to [clone sector-aligned ranges](../../docs/TRANSACTIONS.md#reflinks)
   between distinct files, including into a nonempty destination. A partial
   last sector must end at the source EOF and reach or extend the destination

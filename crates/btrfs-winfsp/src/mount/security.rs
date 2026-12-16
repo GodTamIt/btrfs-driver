@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, ffi::c_void, fs, io, path::Path};
 
-use btrfs_driver::{Credentials, InodeId, Mount, Permissions, Volume};
+use btrfs_driver::{Credentials, InodeId, Kind, Mount, Permissions};
 use windows::{
     Wdk::Storage::FileSystem::FILE_OPEN_FOR_BACKUP_INTENT,
     Win32::{
@@ -13,6 +13,10 @@ use windows::{
             LookupAccountSidW, PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERIT_REQ,
             SE_DACL_AUTO_INHERITED, SE_SELF_RELATIVE, SID_NAME_USE, SidTypeUser,
         },
+        Storage::FileSystem::{
+            DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+            FILE_READ_ATTRIBUTES, SYNCHRONIZE,
+        },
     },
     core::{HSTRING, Owned, PWSTR},
 };
@@ -23,6 +27,8 @@ use winfsp::{
 };
 
 use super::{Btrfs, status};
+
+mod writable;
 
 // AccessCheck requires an owner and group. The Null SID gives no caller the
 // owner's implicit rights. D:P is a protected, empty DACL, not a NULL DACL.
@@ -189,20 +195,15 @@ impl Mappings {
     /// literal path. Only the selected root has no ancestors.
     pub(super) async fn descriptor(
         &self,
-        volume: &Volume,
+        volume: &Mount,
         ancestors: &[InodeId],
         id: InodeId,
     ) -> Result<Descriptor> {
         // WinFsp skips intermediate access checks for tokens with traverse privilege.
         let mut sddl = String::from(EMPTY);
-        'user: for (sid, user) in &self.0 {
-            for &dir in ancestors {
-                if !volume.permissions(dir, user).await.map_err(status)?.execute {
-                    continue 'user;
-                }
-            }
-            let permissions = volume.permissions(id, user).await.map_err(status)?;
-            allow(&mut sddl, sid, permissions);
+        for (sid, user) in &self.0 {
+            let mask = rights(volume, ancestors, id, user).await?;
+            allow(&mut sddl, sid, mask);
         }
         Ok(Descriptor::from_sddl(&sddl)?)
     }
@@ -237,15 +238,55 @@ fn is_user(text: &str) -> windows::core::Result<bool> {
     Ok(kind == SidTypeUser)
 }
 
-fn allow(sddl: &mut String, sid: &str, permissions: Permissions) {
-    // FILE_READ_DATA and FILE_EXECUTE mean list and traverse on directories.
-    let rights = match (permissions.read, permissions.execute) {
-        (true, true) => "FRFX",
-        (true, false) => "FR",
-        (false, true) => "FX",
-        (false, false) => return,
-    };
-    sddl.push_str(&format!("(A;;{rights};;;{sid})"));
+fn allow(sddl: &mut String, sid: &str, mask: u32) {
+    if mask != 0 {
+        sddl.push_str(&format!("(A;;0x{mask:x};;;{sid})"));
+    }
+}
+
+fn access_mask(permissions: Permissions, directory: bool, writable: bool) -> u32 {
+    let mut mask = 0;
+    if permissions.read {
+        mask |= FILE_GENERIC_READ.0;
+    }
+    if permissions.execute {
+        mask |= FILE_GENERIC_EXECUTE.0;
+    }
+    if writable && permissions.write && (!directory || permissions.execute) {
+        mask |= FILE_GENERIC_WRITE.0 | FILE_READ_ATTRIBUTES.0;
+    }
+    mask
+}
+
+/// Never grant FILE_DELETE_CHILD: it bypasses sticky-directory checks on
+/// individual children. A writable directory alone cannot authorize traversal.
+pub(super) async fn rights(
+    volume: &Mount,
+    ancestors: &[InodeId],
+    id: InodeId,
+    user: &Credentials,
+) -> Result<u32> {
+    let mut parent_write = false;
+    for &dir in ancestors {
+        let perms = volume.permissions(dir, user).await.map_err(status)?;
+        if !perms.execute {
+            return Ok(0);
+        }
+        parent_write = perms.write;
+    }
+    let perms = volume.permissions(id, user).await.map_err(status)?;
+    let meta = volume.metadata(id).await.map_err(status)?;
+    let mut mask = access_mask(perms, meta.kind == Kind::Directory, volume.is_writable());
+    if volume.is_writable()
+        && parent_write
+        && let Some(&parent) = ancestors.last()
+    {
+        let dir = volume.metadata(parent).await.map_err(status)?;
+        if dir.mode & 0o1000 == 0 || user.uid == dir.uid || user.uid == meta.uid {
+            mask |= DELETE.0 | SYNCHRONIZE.0 | FILE_READ_ATTRIBUTES.0;
+        }
+    }
+    Ok(mask)
 }
 
 /// A self-relative Windows security descriptor, independent of the callback buffer.
@@ -352,7 +393,7 @@ mod tests {
     async fn mapped_aliases_check_all_ancestors() -> btrfs_conformance::Result<()> {
         use std::{env, path::PathBuf, sync::Arc};
 
-        use btrfs_driver::Transaction;
+        use btrfs_driver::{Transaction, Volume};
 
         let fixtures =
             PathBuf::from(env::var_os("BTRFS_FIXTURES").ok_or("missing BTRFS_FIXTURES")?);
@@ -434,6 +475,27 @@ mod tests {
     }
 
     #[test]
+    fn directory_creation_needs_both_write_and_search_without_broad_delete_rights() {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ADD_FILE, FILE_DELETE_CHILD, FILE_WRITE_DATA, FILE_WRITE_EA,
+        };
+        let mut permissions = Permissions {
+            read: false,
+            write: true,
+            execute: false,
+        };
+        assert_eq!(access_mask(permissions, true, true), 0);
+        assert_eq!(access_mask(permissions, false, false), 0);
+        let mask = access_mask(permissions, false, true);
+        assert_ne!(mask & FILE_WRITE_DATA.0, 0);
+        assert_ne!(mask & FILE_WRITE_EA.0, 0);
+        permissions.execute = true;
+        let mask = access_mask(permissions, true, true);
+        assert_ne!(mask & FILE_ADD_FILE.0, 0);
+        assert_eq!(mask & (FILE_DELETE_CHILD | DELETE).0, 0);
+    }
+
+    #[test]
     fn native_dacl_grants_only_read_and_execute_and_never_becomes_null() {
         let read_mask = FILE_GENERIC_READ.0;
         let execute_mask = FILE_GENERIC_EXECUTE.0;
@@ -447,11 +509,15 @@ mod tests {
             allow(
                 &mut sddl,
                 SID,
-                Permissions {
-                    read,
-                    execute,
-                    write: true,
-                },
+                access_mask(
+                    Permissions {
+                        read,
+                        execute,
+                        write: true,
+                    },
+                    false,
+                    false,
+                ),
             );
             let descriptor = Descriptor::from_sddl(&sddl).unwrap();
             let bytes = &descriptor.0;

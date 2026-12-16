@@ -35,9 +35,11 @@ use winfsp::{
 
 mod cache;
 mod case;
+mod dos;
 mod ea;
 mod link;
 mod namespace;
+mod reparse;
 mod security;
 mod write;
 
@@ -114,7 +116,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
     };
     let runtime = Runtime::new()?;
     let point = args.mountpoint.as_os_str();
-    let mappings = args
+    let mut mappings = args
         .identity_map
         .as_deref()
         .map(Mappings::load)
@@ -142,7 +144,11 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         options = options.subvolume(id);
     }
     if let Some(user) = args.act_as {
-        options = options.act_as(user);
+        if args.write {
+            mappings = Some(Mappings::fixed(user));
+        } else {
+            options = options.act_as(user);
+        }
     }
     let members = std::iter::once(&args.image).chain(&args.member);
     let volume = if args.direct_image {
@@ -217,8 +223,8 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .file_info_timeout(timeout)
         .dir_info_timeout(timeout)
         .flush_and_purge_on_cleanup(volume.is_writable())
-        // Keep Windows delete disposition semantics even with retained file objects.
-        .supports_posix_unlink_rename(false)
+        .supports_posix_unlink_rename(volume.is_writable())
+        .wsl_features(true)
         .post_disposition_only_when_necessary(false)
         // Mapped opens must reach our per-request privilege check.
         .allow_open_in_kernel_mode(false)
@@ -327,9 +333,25 @@ struct Node {
     canonical: Vec<u16>,
 }
 
+/// A provisional Open or a newly created placeholder may change identity once.
+/// Publish the new inode only after the namespace commit, under the mutation lock.
+struct LiveNode {
+    initial: Node,
+    replacement: std::sync::OnceLock<Node>,
+}
+
+impl std::ops::Deref for LiveNode {
+    type Target = Node;
+    fn deref(&self) -> &Node {
+        self.replacement.get().unwrap_or(&self.initial)
+    }
+}
+
 /// WinFsp resumes directory reads by name, independently for each open handle.
 struct Handle {
-    node: Node,
+    node: LiveNode,
+    placeholder: bool,
+    user: Option<btrfs_driver::Credentials>,
     token: Option<Arc<()>>,
     access: Access,
     granted: u32,
@@ -350,7 +372,12 @@ impl Handle {
         lease: Option<OwnedRwLockReadGuard<()>>,
     ) -> Self {
         Self {
-            node,
+            node: LiveNode {
+                initial: node,
+                replacement: Default::default(),
+            },
+            placeholder: false,
+            user: None,
             access,
             granted,
             buffered,
@@ -414,13 +441,16 @@ impl Btrfs {
         Ok(())
     }
 
-    fn info(&self, id: InodeId, metadata: Metadata) -> Result<FileInfo> {
+    async fn info(&self, id: InodeId, metadata: Metadata) -> Result<FileInfo> {
         let mut info = file_info(id, metadata)?;
         if self.volume.is_writable()
             && metadata.kind == Kind::File
             && !metadata.flags.contains(FileFlags::IMMUTABLE)
         {
             info.file_attributes = FILE_ATTRIBUTE_NORMAL.0;
+        }
+        if matches!(metadata.kind, Kind::Directory | Kind::File) {
+            info.file_attributes = self.attributes(id, info.file_attributes).await?;
         }
         Ok(info)
     }
@@ -445,7 +475,7 @@ impl Btrfs {
             self.current_link(state, handle).await?.info
         } else {
             let metadata = self.volume.metadata(node.id).await.map_err(status)?;
-            self.info(node.id, metadata)?
+            self.info(node.id, metadata).await?
         };
         info.ea_size = state
             .sizes
@@ -475,7 +505,7 @@ impl Btrfs {
 
     async fn node(&self, id: InodeId, parent: InodeId, depth: usize) -> Result<Node> {
         let metadata = self.volume.metadata(id).await.map_err(status)?;
-        let mut info = self.info(id, metadata)?;
+        let mut info = self.info(id, metadata).await?;
         let link = if metadata.kind == Kind::Symlink {
             let link = self.link(id, parent, depth - 1).await?;
             if link.directory {
@@ -509,7 +539,9 @@ impl Btrfs {
         let mut listing = Vec::with_capacity(entries.len() + 2);
         if dir.id != self.volume.root() {
             let parent = self.volume.lookup(dir.id, b"..").await.map_err(status)?;
-            let mut info = file_info(parent, self.volume.metadata(parent).await.map_err(status)?)?;
+            let mut info = self
+                .info(parent, self.volume.metadata(parent).await.map_err(status)?)
+                .await?;
             info.ea_size = self.ea_size(parent, Some(&state)).await?;
             listing.push((".", self.current_info(handle, &state).await?));
             listing.push(("..", info));
@@ -579,6 +611,13 @@ impl FileSystemContext for Btrfs {
     }
 
     fn get_security(&self, handle: &Handle, descriptor: Option<&mut [c_void]>) -> Result<u64> {
+        if self.volume.is_writable() && self.mappings.is_some() {
+            let state = self.mutation.blocking_read();
+            if let Ok(path) = state.path(handle) {
+                let (_, acl) = self.runtime.block_on(self.resolve_open(path))?;
+                return acl.ok_or(STATUS_ACCESS_DENIED)?.copy(descriptor);
+            }
+        }
         handle
             .descriptor
             .as_ref()
@@ -604,6 +643,9 @@ impl FileSystemContext for Btrfs {
         if self.mappings.is_some() {
             self.check_mapped_open(options)?;
         }
+        if options >> 24 == windows::Wdk::Storage::FileSystem::FILE_SUPERSEDE.0 {
+            self.check_create_security()?;
+        }
         let name = self.lookup_name(path)?;
         self.runtime
             .block_on(self.open_handle(name, options, granted_access, info))
@@ -614,7 +656,7 @@ impl FileSystemContext for Btrfs {
             self.runtime.block_on(async {
                 let mut state = self.mutation.write().await;
                 state.close(handle.node.id, token);
-                if handle.lease.is_some()
+                if handle.node.kind == Kind::File
                     && let Err(error) = self.volume.release_file(handle.node.id).await
                 {
                     eprintln!("btrfs-winfsp: close: {error}");
@@ -659,7 +701,7 @@ impl FileSystemContext for Btrfs {
         let node = self
             .runtime
             .block_on(self.resolve(&self.lookup_name(path)?))?;
-        Link::write(node.link.as_ref(), !is_directory, buffer)
+        node.reparse(!is_directory, buffer)
     }
 
     fn get_reparse_point(
@@ -671,13 +713,16 @@ impl FileSystemContext for Btrfs {
         if self.volume.is_writable() && handle.node.kind == Kind::Symlink {
             let state = self.mutation.blocking_read();
             let node = self.runtime.block_on(self.current_link(&state, handle))?;
-            return Link::write(node.link.as_ref(), false, buffer);
+            return node.reparse(false, buffer);
         }
-        Link::write(handle.node.link.as_ref(), false, buffer)
+        handle.node.reparse(false, buffer)
     }
 
-    fn set_reparse_point(&self, _handle: &Handle, _path: &U16CStr, _buffer: &[u8]) -> Result<()> {
-        Err(self.denied().into())
+    fn set_reparse_point(&self, handle: &Handle, path: &U16CStr, buffer: &[u8]) -> Result<()> {
+        self.check_metadata_write(handle, FILE_WRITE_ATTRIBUTES.0)?;
+        let point = reparse::Point::parse(buffer)?;
+        self.runtime
+            .block_on(self.set_point(handle, &self.lookup_name(path)?, point))
     }
 
     fn delete_reparse_point(
@@ -700,9 +745,9 @@ impl FileSystemContext for Btrfs {
         buffer: &[u8],
         info: &mut FileInfo,
     ) -> Result<()> {
-        self.check_metadata_write(handle, FILE_WRITE_EA.0)?;
         self.runtime.block_on(async {
             let mut state = self.mutation.write().await;
+            self.check_metadata_write(handle, FILE_WRITE_EA.0)?;
             let id = handle.node.id;
             let size = self.edit_eas(id, buffer).await?;
             state.sizes.insert(id, size);
@@ -728,6 +773,9 @@ impl FileSystemContext for Btrfs {
     fn set_volume_label(&self, label: &U16CStr, info: &mut VolumeInfo) -> Result<()> {
         if !self.volume.is_writable() {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
+        }
+        if self.mappings.is_some() {
+            return Err(STATUS_ACCESS_DENIED.into());
         }
         if label.len() > 32 {
             return Err(STATUS_INVALID_VOLUME_LABEL.into());
@@ -755,13 +803,34 @@ impl FileSystemContext for Btrfs {
         changed: u64,
         info: &mut FileInfo,
     ) -> Result<()> {
-        self.check_metadata_write(handle, FILE_WRITE_ATTRIBUTES.0)?;
         self.runtime.block_on(async {
             let mut state = self.mutation.write().await;
+            self.check_metadata_write(handle, FILE_WRITE_ATTRIBUTES.0)?;
             let current = self.current_info(handle, &state).await?;
             let attrs =
                 basic_attributes(&current, attributes, created, accessed, modified, changed)?;
-            if attrs == btrfs_driver::SetAttributes::default() {
+            let dos = if (attributes ^ current.file_attributes) & dos::MASK == 0 {
+                dos::Change::Keep
+            } else {
+                self.attribute_change(handle.node.id, attributes, false)
+                    .await?
+            };
+            if !matches!(
+                attributes,
+                0 | windows::Win32::Storage::FileSystem::INVALID_FILE_ATTRIBUTES
+            ) && (attributes ^ current.file_attributes) & FILE_ATTRIBUTE_READONLY.0 != 0
+                && dos == dos::Change::Keep
+            {
+                // The read-only bit comes from the inode, not the DOS mask.
+                return Err(STATUS_ACCESS_DENIED.into());
+            }
+            if let Some(edit) = dos.edit() {
+                self.volume
+                    .set_times_and_xattrs(handle.node.id, attrs, &[edit])
+                    .await
+                    .map_err(write_status)?;
+                *info = self.current_info(handle, &state).await?;
+            } else if attrs == btrfs_driver::SetAttributes::default() {
                 *info = current;
             } else {
                 self.volume
@@ -794,8 +863,13 @@ impl FileSystemContext for Btrfs {
         }
         let name = self.lookup_name(path)?;
         self.check_create_security()?;
-        let kind = create_kind(options, attributes, allocation_size, is_reparse_point)?;
-        let initial = ea::Initial::new(allocation_size, extra)?;
+        if self.mappings.is_some() {
+            self.check_mapped_open(options)?;
+        }
+        let reparse = is_reparse_point.then_some(extra.unwrap_or_default());
+        let kind = create_kind(options, attributes, allocation_size, reparse)?;
+        let mut initial = ea::Initial::new(allocation_size, extra.filter(|_| !is_reparse_point))?;
+        initial.dos = dos::Change::initial(attributes);
         let handle = self.runtime.block_on(self.create_node(
             name,
             kind,
@@ -859,52 +933,56 @@ impl FileSystemContext for Btrfs {
         extra: Option<&[u8]>,
         info: &mut FileInfo,
     ) -> Result<()> {
-        if handle.access != Access::Write || replace_attributes || attributes & !write::HINTS != 0 {
+        if (!replace_attributes && handle.access != Access::Write)
+            || attributes & !(write::HINTS | dos::MASK) != 0
+        {
             return Err(self.denied().into());
         }
         let has_eas = extra.is_some_and(|ea| !ea.is_empty());
-        if allocation_size == 0 && !has_eas {
-            self.set_file_size(handle, 0, false, info)?;
-        } else {
-            if has_eas {
-                self.check_metadata_write(handle, FILE_WRITE_EA.0)?;
-            }
-            let initial = ea::Initial::new(allocation_size, extra)?;
-            self.runtime.block_on(async {
-                let mut state = self.mutation.write().await;
-                let id = handle.node.id;
-                // An initial EA list must not erase unrelated Linux attributes
-                // or introduce a second spelling of an existing Windows name.
-                if has_eas
-                    && !self
-                        .volume
-                        .user_xattrs(id)
+        if has_eas {
+            self.check_metadata_write(handle, FILE_WRITE_EA.0)?;
+        }
+        let mut initial = ea::Initial::new(allocation_size, extra)?;
+        self.runtime.block_on(async {
+            let mut state = self.mutation.write().await;
+            let id = handle.node.id;
+            if replace_attributes {
+                initial.dos = dos::Change::initial(attributes);
+                self.supersede(&mut state, handle, initial).await?;
+            } else {
+                initial.dos = self.attribute_change(id, attributes, true).await?;
+                if initial.dos.edit().is_some() {
+                    self.check_metadata_write(handle, FILE_WRITE_ATTRIBUTES.0)?;
+                }
+                if allocation_size == 0 && !has_eas && initial.dos.edit().is_none() {
+                    self.resize(handle, 0).await?;
+                } else {
+                    if has_eas
+                        && self
+                            .volume
+                            .list_xattrs(id)
+                            .await
+                            .map_err(status)?
+                            .iter()
+                            .any(|name| name != dos::NAME)
+                    {
+                        return Err(STATUS_NOT_SUPPORTED.into());
+                    }
+                    self.volume
+                        .overwrite_file(id, allocation_size, &initial.edits())
                         .await
-                        .map_err(status)?
-                        .is_empty()
-                {
-                    return Err(STATUS_NOT_SUPPORTED.into());
+                        .map_err(write_status)?;
+                    if has_eas {
+                        state.sizes.insert(id, initial.packed_size);
+                    }
                 }
-                let edits = initial.edits();
-                self.volume
-                    .overwrite_file(id, allocation_size, &edits)
-                    .await
-                    .map_err(write_status)?;
-                if has_eas {
-                    state.sizes.insert(id, initial.packed_size);
-                }
-                *info = self.current_info(handle, &state).await?;
-                Result::Ok(())
-            })?;
-        }
-        if handle.lease.is_some()
-            && let Some(token) = &handle.token
-        {
-            self.mutation
-                .blocking_write()
-                .overwritten(handle.node.id, token);
-        }
-        Ok(())
+            }
+            if let Some(token) = &handle.token {
+                state.overwritten(handle.node.id, token);
+            }
+            *info = self.current_info(handle, &state).await?;
+            Ok(())
+        })
     }
 
     fn set_file_size(
@@ -963,7 +1041,23 @@ impl Btrfs {
         } else {
             None
         };
+        use windows::{
+            Wdk::Storage::FileSystem::{FILE_DELETE_ON_CLOSE, FILE_SUPERSEDE},
+            Win32::Storage::FileSystem::DELETE,
+        };
+        let user = self.request_user(false)?;
         let (mut node, descriptor) = self.resolve_open(&name).await?;
+        self.check_grant(user.as_ref(), &name, node.id, granted_access)
+            .await?;
+        let supersede = options >> 24 == FILE_SUPERSEDE.0;
+        if supersede
+            && (node.kind != Kind::File
+                || !self.volume.is_writable()
+                || granted_access & DELETE.0 == 0
+                || options & FILE_DELETE_ON_CLOSE.0 != 0)
+        {
+            return Err(self.denied().into());
+        }
         if !node.canonical.is_empty() {
             case::normalized(info, &node.canonical)?;
             if state.is_some() {
@@ -976,6 +1070,12 @@ impl Btrfs {
             options,
             granted_access,
         )?;
+        if node.kind == Kind::File
+            && node.info.file_attributes & FILE_ATTRIBUTE_READONLY.0 != 0
+            && (supersede || options & FILE_DELETE_ON_CLOSE.0 != 0 || access != Access::ReadOnly)
+        {
+            return Err(self.denied().into());
+        }
         match access {
             Access::ReadOnly => (),
             Access::Write => self
@@ -1010,13 +1110,14 @@ impl Btrfs {
                         .await?,
                 )
             }
-            Some(state) if lease.is_some() => {
+            Some(state) if lease.is_some() || supersede => {
                 Some(state.open_cached(node.id, name, options, paging)?)
             }
             Some(state) => Some(state.open(node.id, name, paging)?),
             None => None,
         };
-        if lease.is_some()
+        if self.volume.is_writable()
+            && node.kind == Kind::File
             && let Err(error) = self.volume.retain_file(node.id).await
         {
             if let (Some(state), Some(token)) = (state.as_mut(), token) {
@@ -1025,7 +1126,7 @@ impl Btrfs {
             return Err(write_status(error).into());
         }
         *info.as_mut() = node.info.clone();
-        Ok(Handle::new(
+        let mut handle = Handle::new(
             node,
             access,
             granted_access,
@@ -1033,7 +1134,9 @@ impl Btrfs {
             token,
             buffered,
             lease,
-        ))
+        );
+        handle.user = user;
+        Ok(handle)
     }
 }
 
@@ -1071,6 +1174,9 @@ impl AsyncFileSystemContext for Btrfs {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
         }
         let mut state = self.mutation.write().await;
+        if handle.node.kind != Kind::File {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
         let paging = constrained_io && handle.lease.is_some();
         let result = async {
             let count = if paging {
@@ -1096,6 +1202,9 @@ impl AsyncFileSystemContext for Btrfs {
     }
 
     async fn read_async(&self, handle: &Handle, buffer: &mut [u8], offset: u64) -> Result<u32> {
+        if handle.node.kind != Kind::File {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
         let count = self
             .volume
             .read(handle.node.id, offset, buffer)
@@ -1241,8 +1350,8 @@ fn allocation_size(size: u64) -> Result<u64> {
 fn file_info(id: InodeId, metadata: Metadata) -> Result<FileInfo> {
     let (attributes, size) = match metadata.kind {
         Kind::Directory => (FILE_ATTRIBUTE_DIRECTORY, 0),
-        Kind::File | Kind::Special(_) => (FILE_ATTRIBUTE_READONLY, metadata.size),
-        Kind::Symlink => (FILE_ATTRIBUTE_REPARSE_POINT, 0),
+        Kind::File => (FILE_ATTRIBUTE_READONLY, metadata.size),
+        Kind::Symlink | Kind::Special(_) => (FILE_ATTRIBUTE_REPARSE_POINT, 0),
     };
     let allocation_size = allocation_size(if metadata.kind == Kind::File {
         size.max(metadata.allocated)
@@ -1251,11 +1360,7 @@ fn file_info(id: InodeId, metadata: Metadata) -> Result<FileInfo> {
     })?;
     Ok(FileInfo {
         file_attributes: attributes.0,
-        reparse_tag: if metadata.kind == Kind::Symlink {
-            IO_REPARSE_TAG_SYMLINK
-        } else {
-            0
-        },
+        reparse_tag: reparse::tag(metadata.kind),
         index_number: id.0,
         file_size: size,
         allocation_size,

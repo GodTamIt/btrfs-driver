@@ -13,6 +13,12 @@ use winfsp::{
 
 use super::{Btrfs, State, status, write_status};
 
+/// A regular placeholder can carry this device number until conversion.
+pub(super) const DEVICE: &[u8] = b"user.$LXDEV";
+const LXDEV: &[u8] = b"$LXDEV";
+/// Packed Windows EA size of a major/minor pair.
+pub(super) const DEVICE_SIZE: u32 = 5 + LXDEV.len() as u32 + 8;
+
 /// Windows compares names without case. Keep ambiguous keys so a write cannot
 /// create a third spelling or silently edit just one of the hidden attributes.
 type Names<'a> = BTreeMap<Vec<u8>, Attribute<'a>>;
@@ -41,7 +47,7 @@ impl Attribute<'_> {
             return None;
         };
         Some(XattrEdit {
-            name,
+            name: if name == LXDEV { DEVICE } else { name },
             value: (!value.is_empty()).then_some(*value),
         })
     }
@@ -49,6 +55,8 @@ impl Attribute<'_> {
 
 fn visible(name: &[u8]) -> bool {
     (1..=255).contains(&name.len())
+        && !name.eq_ignore_ascii_case(super::dos::NAME)
+        && !name.eq_ignore_ascii_case(DEVICE)
         && name
             .iter()
             .all(|b| (b' '..=b'~').contains(b) && !br#"\/:*?"<>|,+=[];"#.contains(b))
@@ -57,6 +65,7 @@ fn visible(name: &[u8]) -> bool {
 fn unique_names<'a>(names: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) -> Names<'a> {
     let mut unique = Names::new();
     for (name, value) in names {
+        let name = if name == DEVICE { LXDEV.to_vec() } else { name };
         if visible(&name) {
             unique
                 .entry(name.to_ascii_uppercase())
@@ -90,7 +99,13 @@ fn project<'a>(mut names: Names<'a>, mut buffer: &'a [u8]) -> Result<Names<'a>> 
             .split_at_checked(len)
             .ok_or(STATUS_EA_LIST_INCONSISTENT)?;
         let size = 9 + name.len() + len;
-        if !visible(name) || name.len() <= 5 || !name[..5].eq_ignore_ascii_case(b"user.") {
+        let device = name.eq_ignore_ascii_case(LXDEV);
+        if device && !value.is_empty() {
+            super::reparse::device(value)?;
+        }
+        if !visible(name)
+            || !device && (name.len() <= 5 || !name[..5].eq_ignore_ascii_case(b"user."))
+        {
             return Err(STATUS_INVALID_EA_NAME.into());
         }
         let key = name.to_ascii_uppercase();
@@ -99,6 +114,7 @@ fn project<'a>(mut names: Names<'a>, mut buffer: &'a [u8]) -> Result<Names<'a>> 
             Some(Attribute::Edited(..)) => return Err(STATUS_EA_LIST_INCONSISTENT.into()),
             Some(Attribute::Stored(existing, _)) => existing,
             None if value.is_empty() => return Err(STATUS_NONEXISTENT_EA_ENTRY.into()),
+            None if device => LXDEV.to_vec(),
             None => {
                 let mut name = name.to_vec();
                 name[..5].copy_from_slice(b"user.");
@@ -123,6 +139,7 @@ fn project<'a>(mut names: Names<'a>, mut buffer: &'a [u8]) -> Result<Names<'a>> 
 /// The create request owns EA value bytes until the driver has staged them.
 pub(super) struct Initial<'a> {
     pub(super) allocation: u64,
+    pub(super) dos: super::dos::Change,
     names: Names<'a>,
     pub(super) packed_size: u32,
 }
@@ -139,13 +156,18 @@ impl<'a> Initial<'a> {
         eas.check_size()?;
         Ok(Self {
             allocation,
+            dos: super::dos::Change::Keep,
             names,
             packed_size: eas.packed_size,
         })
     }
 
     pub(super) fn edits(&self) -> Vec<XattrEdit<'_>> {
-        self.names.values().filter_map(Attribute::edit).collect()
+        self.names
+            .values()
+            .filter_map(Attribute::edit)
+            .chain(self.dos.edit())
+            .collect()
     }
 }
 
@@ -164,7 +186,18 @@ impl Btrfs {
             Err(Error::PermissionDenied) => return Ok(0),
             result => result.map_err(status)?,
         };
-        let size = Eas::measure(names);
+        let size = if self
+            .volume
+            .metadata(id)
+            .await
+            .map_err(status)?
+            .device
+            .is_some()
+        {
+            DEVICE_SIZE
+        } else {
+            Eas::measure(names)
+        };
         if let Some(cache) = &self.lookups {
             cache.sizes.insert(id, size);
         }
@@ -173,7 +206,12 @@ impl Btrfs {
 
     /// Query the complete list from one generation, including empty values.
     pub(super) async fn query_eas(&self, id: InodeId, buffer: &mut [u8]) -> Result<u32> {
-        let names = unique_names(self.volume.user_xattrs(id).await.map_err(status)?);
+        let names = if let Some(number) = self.volume.metadata(id).await.map_err(status)?.device {
+            let value = [number.major.to_le_bytes(), number.minor.to_le_bytes()].concat();
+            unique_names([(DEVICE.to_vec(), value)])
+        } else {
+            unique_names(self.volume.user_xattrs(id).await.map_err(status)?)
+        };
         let eas = Eas::collect(&names, Some(buffer));
         eas.check_size()?;
         if eas.size > buffer.len() {
@@ -212,10 +250,11 @@ impl Eas {
     /// Distinct lowercase names cannot collide under Windows ASCII folding.
     /// Avoid building a second tree just to report their packed length.
     fn measure(names: BTreeMap<Vec<u8>, Vec<u8>>) -> u32 {
-        if names.len() > 1
-            && names
-                .keys()
-                .any(|name| name.iter().any(u8::is_ascii_uppercase))
+        if names.contains_key(DEVICE)
+            || names.len() > 1
+                && names
+                    .keys()
+                    .any(|name| name.iter().any(u8::is_ascii_uppercase))
         {
             return Self::collect(&unique_names(names), None).packed_size;
         }
@@ -276,6 +315,29 @@ impl Eas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_ea_round_trips_without_exposing_reserved_names() {
+        let bytes = b"\0\0\0\0\0\x06\x08\0$LXDEV\0\x01\0\0\0\x07\0\0\0";
+        let initial = Initial::new(0, Some(bytes)).unwrap();
+        assert_eq!(initial.packed_size, DEVICE_SIZE);
+        assert_eq!(
+            initial.edits(),
+            [XattrEdit {
+                name: DEVICE,
+                value: Some(&bytes[15..])
+            }]
+        );
+        let names = unique_names([
+            (DEVICE.to_vec(), bytes[15..].to_vec()),
+            (super::super::dos::NAME.to_vec(), b"0x7".to_vec()),
+        ]);
+        let mut result = [0u8; 23];
+        let eas = Eas::collect(&names, Some(&mut result));
+        assert_eq!(eas.packed_size, DEVICE_SIZE);
+        assert_eq!(&result, bytes);
+        assert!(Initial::new(0, Some(b"\0\0\0\0\0\x06\x01\0$LXDEV\0x")).is_err());
+    }
 
     #[test]
     fn measured_sizes_match_the_full_projection() {
@@ -417,6 +479,7 @@ mod tests {
             b"\0\0\0\0\0\x06\0\0user.a!",
             b"\0\0\0\0\0\x06\0\0user.a\0\0\0",
             b"\0\0\0\0\0\x05\0\0user.\0",
+            b"\0\0\0\0\0\x0e\x03\0USER.dosattrib\x000x7",
             b"\0\0\0\0\0\x06\0\0user.:\0",
             b"\0\0\0\0\0\x06\0\0user.\0\0",
             b"\0\0\0\0\0\x0a\0\0security.x\0",

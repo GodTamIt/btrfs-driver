@@ -132,6 +132,15 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "$(BTRFS_BUNDLE_ID).Extension";
 				SKIP_INSTALL = YES;
 				SWIFT_OBJC_BRIDGING_HEADER = Extension/Bridge.h;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(BTRFS_HANDLER) $(BTRFS_RENAME)";
+				BTRFS_HANDLER = FSKIT_HANDLER;
+				"BTRFS_HANDLER[sdk=macosx26*]" = "";
+				BTRFS_RENAME = FSKIT_RENAME_FLAGS;
+				"BTRFS_RENAME[sdk=macosx26*]" = "";
+				"BTRFS_RENAME[sdk=macosx27]" = "";
+				"BTRFS_RENAME[sdk=macosx27.0*]" = "";
+				"BTRFS_RENAME[sdk=macosx27.1*]" = "";
+				"BTRFS_RENAME[sdk=macosx27.2*]" = "";
 			};
 			name = Debug;
 		};

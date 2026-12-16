@@ -12,18 +12,18 @@ platform's userspace filesystem interface, and edits unmounted images offline.
 >
 > Access is permissive by default: anyone who can reach a writable mount can
 > modify eligible files. On Linux, `btrfs-fuse --permissions` has the kernel
-> check modes and POSIX ACLs. Fixed [Unix credentials](docs/ARCHITECTURE.md#access-policy)
-> are available on read-only mounts only.
+> check modes and POSIX ACLs. WinFsp can project Unix permissions into DACLs.
+> FSKit can enforce [one fixed identity](docs/ARCHITECTURE.md#access-policy).
 
 ## Status
 
 | Area | Status |
 | --- | --- |
 | Reads: all profiles, checksums and compression codecs | ✅ |
-| Writes: files, directories, links, attributes, ACLs | ✅ on every profile. RAID5/6 writes only fill complete free rows. |
+| Writes: files, directories, links, attributes, ACLs | ✅ on every profile. [Partial RAID5/6 data writes](docs/TRANSACTIONS.md#parity-writes) are opt-in. |
 | Linux mounts (FUSE) | ✅ read and write |
-| Windows mounts (WinFsp) | ✅ read and write |
-| macOS mounts (FSKit) | 🧪 callbacks tested; signed native mounts not yet verified |
+| Windows mounts (WinFsp) | ✅ read and write · 🟡 [reparse creation, DOS attributes, POSIX deletion and supersede](crates/btrfs-winfsp/README.md) |
+| macOS mounts (FSKit) | 🧪 [BSD flags, special files, labels and properties](crates/btrfs-fskit/README.md); signed native mounts not yet verified |
 | Subvolumes and snapshots | ✅ select and read · 🟡 create, move and delete offline only |
 | Check, scrub, repair, data balance | ✅ offline, with `btrfs-admin` |
 | Send and receive | ✅ full and incremental, v1 and v2 |
@@ -31,8 +31,9 @@ platform's userspace filesystem interface, and edits unmounted images offline.
 | Hotplug | 🟡 reattach missing members to a degraded read-only volume |
 | [Resize](docs/ADMIN.md#resize-a-device) and chunk growth | 🟡 resize within mirror geometry; growth reuses gaps |
 | Device add/remove/replace, degraded writes | ❌ |
-| Metadata balance, profile conversion | ❌ |
-| Encryption, fs-verity, native zoned devices | ❌ |
+| [Metadata and system balance, profile conversion](docs/ADMIN.md#move-or-convert-a-group) | 🟡 one group at a time |
+| [fs-verity](docs/TRANSACTIONS.md#fs-verity) | 🟡 verify, measure and enable unsigned files |
+| Encryption, native zoned devices | ❌ |
 
 [docs/FEATURES.md](docs/FEATURES.md) breaks this down per platform, RAID
 profile and on-disk format.

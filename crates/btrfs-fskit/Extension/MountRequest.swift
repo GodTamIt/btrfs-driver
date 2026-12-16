@@ -12,11 +12,13 @@ struct MountRequest {
     private(set) var ignoreLog = false
     private(set) var replayLog = false
     private(set) var degraded = false
+    private(set) var emulatedZoned = false
     private var readOnly = false
     private var unsupported = false
 
     // Probing identifies a container. Never merge this choice into a mount.
     static let probe = MountRequest(ignoreLog: true, degraded: true)
+    static let zonedProbe = MountRequest(ignoreLog: true, emulatedZoned: true)
 
     func applying(_ options: [String], final: Bool = false) throws -> Self {
         var request = self
@@ -68,6 +70,7 @@ struct MountRequest {
                 case "-W": request.writable = true
                 case "-R": request.replayLog = true
                 case "-D", "degraded", "--degraded": request.degraded = true
+                case "-Z", "emulated-zoned", "--emulated-zoned": request.emulatedZoned = true
                 case "-B", "--buffered":
                     guard request.deferWrites != false else { throw Failure.invalid }
                     request.deferWrites = true
@@ -105,10 +108,12 @@ struct MountRequest {
             guard request.subvolume == nil || request.subvolume == subvolume else { throw Failure.invalid }
             request.subvolume = subvolume
         }
+        if request.emulatedZoned && (request.degraded || request.writable) { throw Failure.unsupported }
         if request.writable {
             guard !request.readOnly else { throw Failure.readOnly }
+            let policy = request.policy ?? "permissive"
             guard !request.ignoreLog, !request.degraded, !request.unsupported,
-                  (request.policy ?? "permissive") == "permissive" else {
+                  policy == "permissive" || (policy.hasPrefix("act-as:") && !request.replayLog) else {
                 throw Failure.unsupported
             }
         } else if final && (request.replayLog || request.deferWrites != nil || request.stagingMiB != nil) {

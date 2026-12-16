@@ -11,11 +11,11 @@
         <key>FSSupportsBlockResources</key>
         <true/>
         <key>FSSupportsPathURLs</key>
-        <false/>
+        <true/>
         <key>FSActivateOptionSyntax</key>
         <dict>
             <key>shortOptions</key>
-            <string>o:rP:WBYS:LDRT:</string>
+            <string>o:rP:WBYS:LDZRT:</string>
         </dict>
         <key>FSPersonalities</key>
         <dict>

@@ -49,7 +49,7 @@ struct Args {
     #[arg(long,conflicts_with_all=["write","degraded"])]
     emulated_zoned: bool,
     /// Modify exclusive images or one lockable volume. Windows caches eligible writes by default.
-    #[arg(long, conflicts_with_all = ["act_as", "identity_map"])]
+    #[arg(long)]
     write: bool,
     #[command(flatten)]
     creation: Creation,
@@ -72,7 +72,7 @@ struct Args {
     #[arg(long, requires = "write", value_parser=clap::value_parser!(u64).range(1..=(usize::MAX >> 20) as u64))]
     staging_mib: Option<u64>,
     /// Explicitly enable Windows writeback and driver buffering. Check flush errors.
-    #[arg(long, requires = "write")]
+    #[arg(long, requires = "write", conflicts_with_all = ["act_as", "identity_map"])]
     writeback: bool,
     /// Cache policy for unrestricted read-only mounts (default: full).
     #[arg(long, value_enum, conflicts_with_all = ["write", "act_as", "identity_map"])]
@@ -87,10 +87,10 @@ struct Args {
     #[arg(long)]
     symlink_root: Option<String>,
     /// Check access as uid=N,gid=N[,groups=N:N] instead of permissive access.
-    #[arg(long, conflicts_with = "identity_map")]
+    #[arg(long, conflicts_with_all = ["identity_map", "uid", "gid"])]
     act_as: Option<btrfs_driver::Credentials>,
     /// Map Windows user SIDs to explicit Unix credentials from a file.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["uid", "gid"])]
     identity_map: Option<std::path::PathBuf>,
 }
 
@@ -133,7 +133,11 @@ impl Args {
             None
         } else if self.sync {
             Some(WriteMode::Sync)
-        } else if self.buffered || self.ignore_case {
+        } else if self.buffered
+            || self.ignore_case
+            || self.act_as.is_some()
+            || self.identity_map.is_some()
+        {
             Some(WriteMode::Buffered)
         } else {
             Some(WriteMode::Writeback)
@@ -268,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_allow_selected_roots_and_members_but_not_translated_credentials() {
+    fn checked_writes_disable_writeback_and_cannot_override_the_request_owner() {
         let base = ["btrfs-winfsp", "scratch.img", "X:"];
         assert!(!Args::try_parse_from(base).unwrap().write);
         let write = base.into_iter().chain(["--write"]);
@@ -282,8 +286,15 @@ mod tests {
             &["--act-as", "uid=0,gid=0"],
             &["--identity-map", "identity.map"],
         ] {
-            let result = Args::try_parse_from(write.clone().chain(conflict.iter().copied()));
-            assert_eq!(result.err().unwrap().kind(), ErrorKind::ArgumentConflict);
+            let checked = write.clone().chain(conflict.iter().copied());
+            assert_eq!(
+                Args::try_parse_from(checked.clone()).unwrap().write_mode(),
+                Some(WriteMode::Buffered)
+            );
+            for flags in [&["--writeback"][..], &["--uid", "0"], &["--gid", "0"]] {
+                let result = Args::try_parse_from(checked.clone().chain(flags.iter().copied()));
+                assert_eq!(result.err().unwrap().kind(), ErrorKind::ArgumentConflict);
+            }
         }
     }
 }

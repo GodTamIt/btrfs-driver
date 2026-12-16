@@ -171,9 +171,43 @@ final class DirectorySnapshot {
     }
 }
 
-/// A mounted generation and the block resource shared by its requests.
+/// A block resource never establishes that a zoned filesystem is an emulated image.
+enum Source {
+    case block(FSBlockDeviceResource, TransferRanges)
+    case zoned(FSPathURLResource)
+
+    func matches(_ resource: FSResource) -> Bool {
+        switch self {
+        case .block(let device, _): return (resource as? FSBlockDeviceResource)?.bsdName == device.bsdName
+        case .zoned(let image): return (resource as? FSPathURLResource)?.url == image.url
+        }
+    }
+
+    func probe() throws -> Reader {
+        switch self {
+        case .block: return try Reader(self, request: .probe)
+        case .zoned: return try Reader(self, request: .zonedProbe)
+        }
+    }
+}
+
+private final class ImageAccess {
+    let url: URL
+    private let scoped: Bool
+
+    init(_ url: URL) {
+        self.url = url
+        scoped = url.startAccessingSecurityScopedResource()
+    }
+
+    deinit { if scoped { url.stopAccessingSecurityScopedResource() } }
+}
+
+/// A mounted generation and the resource shared by its requests.
 final class Reader {
-    private let device: Device
+    private let device: Device?
+    private let image: ImageAccess?
+    let fixedOwner: Bool
     private let handle: OpaquePointer
     private var closed = false
     let writable: Bool
@@ -184,35 +218,53 @@ final class Reader {
     let uuid: UUID
     let label: String
 
-    init(_ resource: FSBlockDeviceResource, ranges: TransferRanges, request: MountRequest) throws {
-        defer { withExtendedLifetime(ranges) {} }
+    init(_ source: Source, request: MountRequest) throws {
+        defer { withExtendedLifetime(source) {} }
         let policy = request.policy ?? "permissive"
         guard !policy.utf8.contains(0) else { throw POSIXError(.EINVAL) }
         writable = request.writable
-        let (size, overflow) = resource.blockCount.multipliedReportingOverflow(by: resource.blockSize)
-        guard !overflow, size > 0, size <= Int64.max else { throw POSIXError(.EINVAL) }
-        let device = Device(resource)
+        fixedOwner = policy.hasPrefix("act-as:")
         var info = BtrfsInfo()
         var options = BtrfsOptions(subvolume: request.subvolume ?? 0, ignore_log: request.ignoreLog,
                                    buffered: request.buffered, degraded: request.degraded,
                                    replay_log: request.replayLog,
                                    staging_mib: request.stagingMiB ?? 0)
         let status: BtrfsStatus
-        if request.writable {
-            guard resource.isWritable else { throw POSIXError(.EROFS) }
-            guard let sector = UInt32(exactly: resource.physicalBlockSize), sector > 0,
-                  sector <= 4096, 4096 % sector == 0, 4096 % resource.blockSize == 0 else {
+        switch source {
+        case .zoned(let resource):
+            guard request.emulatedZoned, !request.writable, !resource.isWritable, resource.url.isFileURL else {
                 throw POSIXError(.ENOTSUP)
             }
-            device.released.enter()
-            let context = Unmanaged.passRetained(device).toOpaque()
-            status = btrfs_fskit_open_writable(context, readDevice, writeDevice, flushDevice,
-                                                releaseDevice, size, sector, &options, ranges.handle, &info)
-            if status != BTRFS_OK { device.released.wait() }
-        } else {
-            status = withExtendedLifetime(device) {
+            device = nil
+            let access = ImageAccess(resource.url)
+            image = access
+            status = try access.url.withUnsafeFileSystemRepresentation { path in
+                guard let path else { throw POSIXError(.EINVAL) }
+                return policy.withCString { btrfs_fskit_open_zoned(path, $0, &options, &info) }
+            }
+        case .block(let resource, let ranges):
+            guard !request.emulatedZoned else { throw POSIXError(.ENOTSUP) }
+            image = nil
+            let (size, overflow) = resource.blockCount.multipliedReportingOverflow(by: resource.blockSize)
+            guard !overflow, size > 0, size <= Int64.max else { throw POSIXError(.EINVAL) }
+            let device = Device(resource)
+            self.device = device
+            if request.writable {
+                guard resource.isWritable else { throw POSIXError(.EROFS) }
+                guard let sector = UInt32(exactly: resource.physicalBlockSize), sector > 0,
+                      sector <= 4096, 4096 % sector == 0, 4096 % resource.blockSize == 0 else {
+                    throw POSIXError(.ENOTSUP)
+                }
+                device.released.enter()
+                let context = Unmanaged.passRetained(device).toOpaque()
+                status = policy.withCString {
+                    btrfs_fskit_open_writable(context, readDevice, writeDevice, flushDevice,
+                                             releaseDevice, size, sector, $0, &options, ranges.handle, &info)
+                }
+                if status != BTRFS_OK { device.released.wait() }
+            } else {
                 let context = Unmanaged.passUnretained(device).toOpaque()
-                return policy.withCString {
+                status = policy.withCString {
                     btrfs_fskit_open_with_policy(context, readDevice, size, $0, &options, ranges.handle, &info)
                 }
             }
@@ -221,7 +273,6 @@ final class Reader {
         if status == BTRFS_CORRUPT { throw POSIXError(.EINVAL) }
         try check(status)
         guard let handle = info.handle else { throw POSIXError(.EIO) }
-        self.device = device
         self.handle = handle
         root = info.root
         pendingLog = info.pending_log
@@ -239,7 +290,7 @@ final class Reader {
         let status = btrfs_fskit_close(handle)
         // A cancelled publication can outlive the handle. Don't admit a new
         // mount until all callbacks have stopped using this resource.
-        device.released.wait()
+        device?.released.wait()
         try check(status)
     }
 
@@ -277,9 +328,15 @@ final class Reader {
         }
     }
 
-    func setAttributes(_ inode: UInt64, changes: BtrfsSetAttributes) throws {
+    func setLabel(_ name: FSFileName) throws {
         defer { withExtendedLifetime(self) {} }
-        var changes = changes
+        try name.data.withUnsafeBytes { bytes in
+            try check(btrfs_fskit_set_label(handle, BtrfsBytes(data: bytes.baseAddress, length: bytes.count)))
+        }
+    }
+
+    func setAttributes(_ inode: UInt64, changes: inout BtrfsSetAttributes) throws {
+        defer { withExtendedLifetime(self) {} }
         try check(btrfs_fskit_set_attributes(handle, inode, &changes))
     }
 
@@ -359,14 +416,14 @@ final class Reader {
     }
 
     func rename(_ inode: UInt64, parent: UInt64, name: FSFileName, destination: UInt64,
-                newName: FSFileName, over: UInt64?) throws {
+                newName: FSFileName, over: UInt64?, flags: UInt32 = 0) throws {
         defer { withExtendedLifetime(self) {} }
         try name.withBytes { from in
             try newName.withBytes { to in
                 if var over {
-                    try check(btrfs_fskit_rename(handle, inode, parent, from, destination, to, &over))
+                    try check(btrfs_fskit_rename(handle, inode, parent, from, destination, to, &over, flags))
                 } else {
-                    try check(btrfs_fskit_rename(handle, inode, parent, from, destination, to, nil))
+                    try check(btrfs_fskit_rename(handle, inode, parent, from, destination, to, nil, flags))
                 }
             }
         }

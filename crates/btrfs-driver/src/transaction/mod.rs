@@ -17,12 +17,14 @@ mod quotas;
 mod receive;
 mod reflink;
 mod replay;
+mod restripe;
 mod scrub;
 mod shared;
 mod space;
 mod subvolumes;
 mod timing;
 mod trees;
+mod verity;
 
 use std::{
     borrow::Cow,
@@ -39,6 +41,7 @@ pub use self::{
     attributes::{SetAttributes, XattrEdit},
     directory::CreateOptions,
     receive::{ReceiveError, ReceiveLimits},
+    restripe::{GroupKind, Profile},
     scrub::{MetadataReport, ScrubReport},
     timing::PublicationStats,
 };
@@ -152,7 +155,8 @@ pub(crate) struct HandleHistory {
 /// subvolumes are validated but not selected for edits. The writer requires
 /// a valid free space tree or a disabled space cache. New data, metadata and
 /// mixed chunks preserve the existing profile and stripe order.
-/// Parity allocations require complete free rows.
+/// Parity writes require complete free rows unless you opt into
+/// [`OpenOptions::partial_stripe_writes`].
 /// Staged contents default to an 8 MiB [budget](OpenOptions::staging_bytes). Space and tree capacity
 /// are checked again at commit. No device writes occur during staging.
 ///
@@ -259,10 +263,14 @@ impl Transaction {
         previous: Option<(&Volume, HandleHistory, crate::tree::Written)>,
     ) -> Result<Self> {
         let staging = options.staging;
+        let partial = options.partial_stripe_writes;
         let (previous, history) = previous
             .map(|(view, history, written)| ((view, written), history))
             .unzip();
         let (base, mut catalog, ids) = Box::pin(Self::verified(options, &images, previous)).await?;
+        if partial && base.data.store.storage.has_parity_data() {
+            catalog.allocation.allow_partial(&catalog.checksums)?;
+        }
         if catalog
             .subvolumes
             .item(&catalog.roots, catalog.names.owner)?
@@ -587,9 +595,6 @@ impl Transaction {
             Change::Resize => at.end,
             Change::Defragment => meta.size,
             Change::Preallocate { keep_size, .. } => {
-                if self.base.data.store.storage.has_parity_data() {
-                    return Err(WriteError::Unsupported);
-                }
                 if keep_size {
                     meta.size
                 } else {
@@ -1015,8 +1020,9 @@ impl Transaction {
     /// the range. Unwritten sectors read as zeros and have no data checksums.
     ///
     /// # Errors
-    /// Requires non-parity data chunks. Rejects empty or
-    /// overflowing ranges. Space is checked at commit. A later copy-on-write edit may need additional space.
+    /// Rejects empty or overflowing ranges. Space is checked at commit.
+    /// Copy-on-write may need additional space even for a first write on
+    /// RAID5/6. See [`OpenOptions::partial_stripe_writes`].
     pub async fn preallocate(
         &mut self,
         id: InodeId,
@@ -1132,8 +1138,9 @@ impl Transaction {
     ///
     /// # Errors
     /// Planning failures change no bytes. A pre-publication I/O failure may
-    /// change free or unwritten sectors but preserves the committed trees. If publication or
-    /// its flush fails, returns [`WriteError::Indeterminate`]. Reopen the image
+    /// change free or unwritten sectors but preserves the committed trees.
+    /// A failed update of [live parity](OpenOptions::partial_stripe_writes),
+    /// publication or its flush returns [`WriteError::Indeterminate`]. Reopen the image
     /// after this error or a cancelled commit; do not assume rollback.
     pub async fn commit(self) -> Result<u64> {
         self.commit_with(Default::default(), false)
@@ -1157,7 +1164,8 @@ impl Transaction {
             });
         }
         let worker = self.devices.values().next().ok_or(Error::NotFound)?;
-        let (plan, timing) = worker
+        let base = self.base.clone();
+        let (mut plan, timing) = worker
             .prepare(move || {
                 let timing = measure.then(|| {
                     let staged = self
@@ -1170,10 +1178,12 @@ impl Transaction {
                 });
                 let store = &self.base.data.store;
                 let plan = self.catalog.plan(store, self.edits, written)?;
-                Ok::<_, WriteError>((plan, timing.map(|(bytes, start)| (bytes, start.elapsed()))))
+                Ok::<_, WriteError>((plan, timing))
             })
             .await??;
-        let mut plan = plan;
+        plan.finish_partial(&base.data.store).await?;
+        drop(base);
+        let timing = timing.map(|(bytes, start)| (bytes, start.elapsed()));
         let next = plan
             .next
             .take()

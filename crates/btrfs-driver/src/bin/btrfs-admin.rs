@@ -6,7 +6,9 @@ use std::{
 };
 
 use btrfs_diskformat::constants::FS_TREE_OBJECTID;
-use btrfs_driver::{Kind, OpenOptions, ScrubReport, SeekKind, Transaction, Volume};
+use btrfs_driver::{
+    GroupKind, Kind, OpenOptions, Profile, ScrubReport, SeekKind, Transaction, Volume,
+};
 use futures_lite::future::block_on;
 
 const USAGE: &str = "Usage: btrfs-admin [--emulated-zoned] [--root ID] COMMAND -- IMAGE [IMAGE ...]
@@ -19,6 +21,10 @@ Commands:
   --write replay         Replay a supported fsync log on one image
   --write resize DEVID BYTES
                          Resize the formatted member within its backing image
+  --write balance CLASS [--from BYTE] [--budget-mib N]
+                         Move one data, metadata, system or mixed group to fresh stripes
+  --write convert CLASS PROFILE [--from BYTE] [--budget-mib N]
+                         Convert one group not already using the requested profile
   --write balance PCT [--budget-mib N]
                          Evacuate one data group at or below PCT percent usage
   --write repair-data [--budget-mib N]
@@ -57,8 +63,20 @@ enum Command<'a> {
     RepairData(usize),
     RepairMirrors,
     Replay,
-    Resize { device: u64, bytes: u64 },
-    Balance { usage: u8, budget: usize },
+    Resize {
+        device: u64,
+        bytes: u64,
+    },
+    Balance {
+        usage: u8,
+        budget: usize,
+    },
+    Restripe {
+        kind: GroupKind,
+        target: Option<Profile>,
+        first: u64,
+        budget: usize,
+    },
     Discard,
     Edit(Operation<'a>),
 }
@@ -91,6 +109,39 @@ enum Operation<'a> {
         name: &'a [u8],
         expected: u64,
     },
+}
+
+fn restripe<'a>(class: &str, target: Option<&str>, args: &[&str]) -> Result<Command<'a>> {
+    let kind = match class {
+        "data" => GroupKind::Data,
+        "metadata" => GroupKind::Metadata,
+        "system" => GroupKind::System,
+        "mixed" => GroupKind::Mixed,
+        _ => return Err(USAGE.into()),
+    };
+    let target = match target {
+        None => None,
+        Some("single") => Some(Profile::Single),
+        Some("dup") => Some(Profile::Dup),
+        Some("raid0") => Some(Profile::Raid0),
+        Some("raid1") => Some(Profile::Raid1),
+        Some("raid1c3") => Some(Profile::Raid1c3),
+        Some("raid1c4") => Some(Profile::Raid1c4),
+        Some("raid10") => Some(Profile::Raid10),
+        Some("raid5") => Some(Profile::Raid5),
+        Some("raid6") => Some(Profile::Raid6),
+        _ => return Err(USAGE.into()),
+    };
+    let (first, args) = match args {
+        ["--from", offset, rest @ ..] => (offset.parse()?, rest),
+        _ => (0, args),
+    };
+    Ok(Command::Restripe {
+        kind,
+        target,
+        first,
+        budget: budget(args)?,
+    })
 }
 
 fn budget(args: &[&str]) -> Result<usize> {
@@ -478,6 +529,13 @@ fn run(args: &[OsString]) -> Result<String> {
             device: device.parse()?,
             bytes: bytes.parse()?,
         },
+        [
+            "--write",
+            "balance",
+            class @ ("data" | "metadata" | "system" | "mixed"),
+            args @ ..,
+        ] => restripe(class, None, args)?,
+        ["--write", "convert", class, profile, args @ ..] => restripe(class, Some(profile), args)?,
         ["--write", "balance", usage, args @ ..] => Command::Balance {
             usage: usage.parse()?,
             budget: budget(args)?,
@@ -528,6 +586,21 @@ fn run(args: &[OsString]) -> Result<String> {
             let generation =
                 execute(async || Transaction::resize_images(paths, device, bytes).await)?;
             Ok(format!("generation {generation}\n"))
+        }
+        Command::Restripe {
+            kind,
+            target,
+            first,
+            budget,
+        } => {
+            let top = top.staging_bytes(budget)?;
+            match execute(async || top.balance_group_images(paths, kind, first, target).await)? {
+                Some(range) => Ok(format!(
+                    "relocated logical bytes {}..{}\n",
+                    range.start, range.end
+                )),
+                None => Ok("no matching group\n".to_owned()),
+            }
         }
         Command::Balance { usage, budget } => {
             let top = top.staging_bytes(budget)?;

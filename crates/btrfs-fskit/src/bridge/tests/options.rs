@@ -153,6 +153,16 @@ fn writable(
     barrier: impl Fn() -> bool + Send + Sync + 'static,
     edit: impl FnOnce(&Session, &Transfers),
 ) -> Result<Status, Status> {
+    writable_as(image, options, c"permissive", barrier, edit)
+}
+
+fn writable_as(
+    image: &tempfile::NamedTempFile,
+    options: Options,
+    policy: &CStr,
+    barrier: impl Fn() -> bool + Send + Sync + 'static,
+    edit: impl FnOnce(&Session, &Transfers),
+) -> Result<Status, Status> {
     let (released, done) = mpsc::channel();
     let transfers = Arc::<Transfers>::default();
     let resource = Box::new(Resource {
@@ -175,6 +185,7 @@ fn writable(
             release,
             size,
             4096,
+            policy.as_ptr(),
             &options,
             &TransferRanges::default(),
             &mut info,
@@ -192,6 +203,213 @@ fn writable(
     };
     done.recv_timeout(TIMEOUT).unwrap();
     result
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn fixed_identity_cannot_clear_offline_protection_or_open_devices() {
+    let image = fixture();
+    let mut tx = block_on(btrfs_driver::Transaction::open_image(image.path())).unwrap();
+    let root = tx.base().root();
+    let docs = tx.lookup(root, b"docs").unwrap();
+    let id = tx.lookup(docs, b"hello").unwrap();
+    block_on(tx.set_attributes(
+        id,
+        SetAttributes {
+            uid: Some(41),
+            ..SetAttributes::default()
+        },
+    ))
+    .unwrap();
+    tx.set_protection(id, FileFlags::APPEND).unwrap();
+    tx.set_protection(docs, FileFlags::IMMUTABLE).unwrap();
+    let device = btrfs_driver::DeviceNumber {
+        major: 1023,
+        minor: 12345,
+    };
+    tx.mknod(root, b"node", 42, 42, 0o060600, Some(device))
+        .unwrap();
+    block_on(tx.commit()).unwrap();
+    let result = writable_as(
+        &image,
+        buffered(),
+        c"act-as:uid=41;gid=42",
+        || true,
+        |session, _| {
+            let docs = session.lookup(session.mount.root(), b"docs").unwrap();
+            let id = session.lookup(docs, b"hello").unwrap().0;
+            let node = session.lookup(session.mount.root(), b"node").unwrap().0;
+            let meta = metadata(session, node);
+            assert_eq!(
+                (meta.kind, meta.major, meta.minor),
+                (ItemKind::Block, device.major, device.minor)
+            );
+            assert_eq!(
+                btrfs_fskit_open_item(session, node, true, true),
+                Status::Unsupported
+            );
+            assert_eq!(metadata(session, docs.0).flags, UF_IMMUTABLE | SF_IMMUTABLE);
+            assert_eq!(metadata(session, id).flags, UF_APPEND | SF_APPEND);
+            for clear in [0, UF_APPEND, SF_APPEND] {
+                assert_eq!(chflags(session, id, clear), Err(Status::PermissionDenied));
+            }
+            let mut count = 0;
+            // SAFETY: The single static byte is separate from the output count.
+            let write = unsafe {
+                btrfs_fskit_write(
+                    session,
+                    id,
+                    metadata(session, id).size,
+                    b"X".as_ptr(),
+                    1,
+                    &mut count,
+                )
+            };
+            assert_eq!(write, Status::PermissionDenied);
+        },
+    );
+    assert_eq!(result, Ok(Status::Ok));
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn writable_policy_checks_permissions_after_a_concurrent_chmod() {
+    let image = fixture();
+    let (started, paused) = mpsc::channel();
+    let pause = Arc::new(AtomicBool::new(false));
+    let armed = pause.clone();
+    let result = writable_as(
+        &image,
+        buffered(),
+        c"act-as:uid=41;gid=42;groups=43:44",
+        move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                let (resume, wait) = mpsc::channel();
+                started.send(resume).unwrap();
+                wait.recv_timeout(TIMEOUT).unwrap();
+            }
+            true
+        },
+        |session, _| {
+            let id = hello(session, session.mount.root().0);
+            block_on(session.mount.set_attributes(
+                InodeId(id),
+                SetAttributes {
+                    uid: Some(41),
+                    gid: Some(42),
+                    mode: Some(0o600),
+                    ..SetAttributes::default()
+                },
+            ))
+            .unwrap();
+            assert_eq!(btrfs_fskit_open_item(session, id, true, true), Status::Ok);
+            pause.store(true, Ordering::SeqCst);
+            thread::scope(|scope| {
+                let revoke = scope.spawn(|| {
+                    btrfs_fskit_set_attributes(
+                        session,
+                        id,
+                        &mut Changes {
+                            has_mode: true,
+                            mode: 0,
+                            ..Changes::default()
+                        },
+                    )
+                });
+                let resume = paused.recv_timeout(TIMEOUT).unwrap();
+                let read = scope.spawn(|| {
+                    let mut byte = 0;
+                    let mut count = 0;
+                    // SAFETY: Both outputs remain exclusive through the read.
+                    unsafe { btrfs_fskit_read(session, id, 0, &mut byte, 1, &mut count) }
+                });
+                let write = scope.spawn(|| {
+                    let mut count = 0;
+                    // SAFETY: The static byte and count are disjoint.
+                    unsafe { btrfs_fskit_write(session, id, 0, b"x".as_ptr(), 1, &mut count) }
+                });
+                resume.send(()).unwrap();
+                assert_eq!(revoke.join().unwrap(), Status::Ok);
+                assert_eq!(read.join().unwrap(), Status::PermissionDenied);
+                assert_eq!(write.join().unwrap(), Status::PermissionDenied);
+            });
+            assert_eq!(
+                btrfs_fskit_check_write(session, id),
+                Status::PermissionDenied
+            );
+            assert_eq!(
+                btrfs_fskit_preallocate(session, id, 4096, false, &mut 0),
+                Status::PermissionDenied
+            );
+            assert_eq!(
+                set_xattr(session, id, b"user.x", Some(b"y"), XATTR_SET),
+                Status::PermissionDenied
+            );
+            assert_eq!(
+                btrfs_fskit_list_xattrs(session, id, &mut Bytes::default()),
+                Status::PermissionDenied
+            );
+            assert_eq!(btrfs_fskit_close_item(session, id, false), Status::Ok);
+        },
+    );
+    assert_eq!(result, Ok(Status::Ok));
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn writable_policy_is_validated_before_device_access() {
+    let image = fixture();
+    for (policy, expected) in [
+        (c"mapped", Status::Unsupported),
+        (c"act-as:uid=1", Status::InvalidOption),
+    ] {
+        assert_eq!(
+            writable_as(
+                &image,
+                buffered(),
+                policy,
+                || unreachable!(),
+                |_, _| unreachable!()
+            ),
+            Err(expected)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_ZONED naming one emulated zoned image"]
+fn zoned_image_is_opened_only_as_a_read_only_regular_file() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let Some(path) = std::env::var_os("BTRFS_FSKIT_ZONED") else {
+        return;
+    };
+    let path = CString::new(path.as_bytes()).unwrap();
+    let mut info = Info::default();
+    for (options, expected) in [
+        (buffered(), Status::InvalidOption),
+        (
+            Options {
+                degraded: true,
+                ..Options::default()
+            },
+            Status::InvalidOption,
+        ),
+        (Options::default(), Status::Ok),
+    ] {
+        // SAFETY: The two C strings and the result slot live through open.
+        let status = unsafe {
+            btrfs_fskit_open_zoned(path.as_ptr(), c"permissive".as_ptr(), &options, &mut info)
+        };
+        assert_eq!(status, expected);
+    }
+    // SAFETY: The last open succeeded, and close consumes the only handle.
+    unsafe {
+        assert_eq!(
+            btrfs_fskit_check_write(&*info.handle, info.root),
+            Status::ReadOnly
+        );
+        assert_eq!(btrfs_fskit_close(info.handle), Status::Ok);
+    }
 }
 
 fn write(session: &Session, inode: u64, offset: u64, data: &[u8]) {

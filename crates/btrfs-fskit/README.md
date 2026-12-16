@@ -5,9 +5,10 @@ Btrfs volumes read-only or writable, and test it. The last section describes
 how the extension works inside, for when you need the exact behavior.
 
 The `Btrfs` app embeds the `btrfs` extension, an `FSUnaryFileSystem`. It uses
-one `FSBlockDeviceResource` from FSKit, which is either a leaf partition or a
-whole unpartitioned device, and it never reopens a device by path. The
-extension doesn't format or repair volumes or assemble arrays.
+one `FSBlockDeviceResource` from FSKit, either a leaf partition or a whole
+unpartitioned device. It never reopens that device by path. [Emulated zoned
+images](#inspect-an-emulated-zoned-image) use a separate read-only file URL.
+The extension doesn't format or repair volumes or assemble arrays.
 
 > [!WARNING]
 > **Mounts are read-only by default**, even on writable media. [Enable writes](#writable-mounts)
@@ -141,6 +142,16 @@ conflict with `-W`.
   extension logs a warning and neither replays nor clears the log. A probe can
   identify the volume even when a pending log blocks a normal mount.
 
+### Inspect an emulated zoned image
+
+Use `-Z` (`emulated-zoned`) only with an FSKit client supplying a read-only
+[`FSPathURLResource`](https://developer.apple.com/documentation/fskit/fspathurlresource)
+for a [regular emulated image](../../docs/BRINGUP.md#emulated-zoned-images).
+The extension accepts only this format on file URLs. It keeps security-scoped
+access open for the reader's lifetime. Probing can scan hundreds of MiB of
+reserved zones. Don't attach the image with `hdiutil`: a block resource can't
+prove that it represents a regular image. `-W` and `-D` conflict with `-Z`.
+
 ## Mount options
 
 Pass these with `mount -t btrfs -o`. If `mount(8)` doesn't forward a long
@@ -153,8 +164,9 @@ option, use the short option declared by `FSActivateOptionSyntax` instead.
 | `-S=N`, `subvolid=N`, `subvol=N` | Mounts subvolume `N`, a positive decimal ID. | Read-only and writable. See [Select a subvolume](#select-a-subvolume). |
 | `-D` (`degraded`) | Accepts a surviving member that covers every chunk. | Read-only; conflicts with `-W`. |
 | `-L` (`nologreplay`) | Opens the committed generation despite a pending tree log. | Read-only; conflicts with `-W`. Recent changes may be missing. |
-| `-P=permissive` | Lets anyone who can reach the mount read the image. | The default. |
-| `-P=act-as:uid=…;gid=…;groups=…` | Checks Linux mode and ACLs for one identity. | `-W` rejects `act-as`. See [Control read access](#control-read-access). |
+| `-Z` (`emulated-zoned`) | Opens one emulated zoned image. | Read-only file URL only. |
+| `-P=permissive` | Adds no Linux permission checks. | The default. |
+| `-P=act-as:uid=…;gid=…;groups=…` | Checks Linux mode and ACLs for one identity. | Read-only or `-W`, without `-R`. See [Control access](#control-access). |
 | `-P=mapped` | Returns `ENOTSUP`. | `-W` rejects `mapped`. |
 | `-W` | Enables writes, batching ordinary writes. | Exclusive, disposable devices only. See [Writable mounts](#writable-mounts). |
 | `-B` (`--buffered`) | Selects the batched default of `-W` explicitly. | Conflicts with `-Y`. |
@@ -188,17 +200,17 @@ The mount succeeds only if all of these hold:
 
 - You pass `-W`. `rw` alone never enables writes.
 - You don't also pass an explicit read-only request (including load-time
-  `--rdonly`), `degraded`, `nologreplay`, `act-as`, `mapped` or an
+  `--rdonly`), `degraded`, `nologreplay`, `emulated-zoned`, `mapped` or an
   unrecognized option. `-W` rejects all of them.
 - The resource already has `isWritable` set.
 - Both the physical and logical block sizes divide 4096.
 - The synchronous buffer flush succeeds, and the volume has a supported
   [transaction layout](../../docs/TRANSACTIONS.md#eligibility-and-limits).
 
-**Assume anyone with mount access can edit eligible files and their
-ownership.** macOS can restrict operations using the reported numeric UIDs,
-GIDs and permission bits, excluding set-ID bits. But the driver doesn't infer
-Linux user identities or enforce Linux permissions on writable mounts.
+**On a permissive mount, assume anyone with mount access can edit eligible
+files and their ownership.** macOS can further restrict operations using the
+reported numeric UIDs, GIDs and permission bits, excluding set-ID bits. Use
+[`act-as`](#control-access) to add Linux checks for one fixed identity.
 
 ### Buffering and synchronization
 
@@ -226,15 +238,20 @@ writeback and direct read-ahead](#caching-and-writeback).
 
 ### Create and edit files
 
-- **Files and directories:** supply a numeric UID, GID and nine permission
-  bits. The extension uses FSKit's mode without a second umask, though the
+- **Files and directories:** supply nine permission bits. Supply a numeric UID
+  and GID unless you use `act-as`. The extension uses FSKit's mode without a second umask, though the
   parent's Linux default ACL can further restrict it, and new directories
   inherit that ACL. A nonzero initial size creates a sparse file. Initial
   access, modification, change and nonzero birth times commit together with
   the name and the inherited ACL.
-- **Symlinks:** these require a UID and GID, use `0777` and store the raw
-  target without resolution. A conflicting mode or a missing owner fails,
-  because the extension never substitutes its own credentials.
+- **Symlinks:** these use `0777` and store the raw target without resolution.
+  The same ownership rules apply.
+- **Special files:** listings and attributes distinguish FIFOs, sockets and
+  character and block devices. The extension never opens a host device or
+  provides a data stream for these inodes. It can create inert FIFOs and
+  sockets with creation-time timestamps. FSKit's `FSItem.Attributes` has no
+  device-number field, so device numbers remain in the C metadata and you
+  can't create device nodes.
 - **Contents and extended attributes:** overwrite, extend or truncate regular
   files. Set binary `user.*` and selected [macOS attributes](#macos-attribute-names)
   on files and directories.
@@ -247,7 +264,6 @@ writeback and direct read-ahead](#caching-and-writeback).
 [`consumedAttributes`](https://developer.apple.com/documentation/fskit/fsitem/setattributesrequest/consumedattributes)
 reports only the fields that were applied. The extension skips:
 
-- flags,
 - backup and added times,
 - symlink modes,
 - sizes on directories and symlinks, and
@@ -255,11 +271,32 @@ reports only the fields that were applied. The extension skips:
 
 Invalid values, such as set-ID bits on regular files, fail before publication.
 
+### File flags and volume name
+
+On permissive writable mounts, `chflags` can change `UF_NODUMP` and the
+[immutable and append-only bits](../../docs/TRANSACTIONS.md#immutable-and-append-only-files).
+Each protection has two names for one stored bit: `UF_IMMUTABLE` and
+`SF_IMMUTABLE`, or `UF_APPEND` and `SF_APPEND`. Setting either alias reports
+both. Clearing either from the reported pair clears both. For example,
+`chflags uchg file` sets immutable and `chflags nouchg file` clears it.
+**Anyone allowed to change flags on this mount can remove protection.**
+`act-as` permits only the owner's `UF_NODUMP` edits on unprotected items.
+
+The extension preserves unrelated Btrfs bits. Submit flags separately from
+other attributes; combined requests fail without publishing a partial edit.
+FSKit supplies explicit offsets, not an append intent, so even writes at EOF
+on append-only files fail.
+
+A permissive writable mount accepts [volume renames](https://developer.apple.com/documentation/fskit/fsvolume/renameoperations)
+as UTF-8 labels up to 255 bytes without NULs. An empty label clears the label
+and displays `Btrfs`. The mount point and subvolume names don't change.
+
 ### Reserve space
 
 [Preallocate](https://developer.apple.com/documentation/fskit/fsvolume/preallocateoperations)
 with `F_PREALLOCATE` from physical EOF. The adapter reserves complete sectors,
-all or nothing, without changing the visible length or exposing disk mappings.
+all or nothing, including on parity data profiles, without changing the
+visible length or exposing disk mappings.
 
 Final close releases unused sectors beyond EOF unless you requested
 `F_ALLOCATEPERSIST`. An interruption can leave reservations allocated.
@@ -267,9 +304,8 @@ Final close releases unused sectors beyond EOF unless you requested
 These aren't supported:
 
 - contiguous placement,
-- a trailing sparse gap,
-- a persistent request after a temporary one on the same open item, and
-- parity data.
+- a trailing sparse gap, and
+- a persistent request after a temporary one on the same open item.
 
 ### Link, rename and remove
 
@@ -282,13 +318,16 @@ atomically replace a compatible item that matches FSKit's earlier lookup.
   [closes it with no retained modes](https://developer.apple.com/documentation/fskit/fsvolume/opencloseoperations/closeitem(_:modes:replyhandler:)),
   including those for memory mappings.
 
-FSKit rejects `RENAME_SWAP` and `RENAME_EXCL` before they reach the macOS 26.4
-[rename callback](https://developer.apple.com/documentation/fskit/fsvolume/operations/renameitem(_:indirectory:named:to:indirectory:overitem:replyhandler:)).
-[Flagged renames](https://developer.apple.com/documentation/fskit/fsvolume/handler/supportedrenameflags)
-require the macOS 27.3 `FSVolume.Handler`, which this extension doesn't
-implement.
+With both the macOS 27 SDK and runtime, the extension uses
+[`FSVolume.Handler`](https://developer.apple.com/documentation/fskit/fsvolume/handler)
+and returns item attributes with operation results. Earlier builds and
+runtimes use `FSVolume.Operations`. With both SDK and runtime at 27.3 or
+later, [flagged renames](https://developer.apple.com/documentation/fskit/fsvolume/handler/supportedrenameflags)
+can exchange two existing names (`RENAME_SWAP`) or require an absent
+destination (`RENAME_EXCL`) in one transaction. Earlier versions can't
+request these flags.
 
-## Control read access
+## Control access
 
 **Anyone who can reach the default mount can read the image**, regardless of
 Linux ownership, mode or ACLs. So restrict access to the image and mount it
@@ -308,6 +347,15 @@ mount -t btrfs -o 'rdonly,nosuid,nodev,noexec,-P=act-as:uid=1000;gid=1000;groups
   directory enumeration and search. Denial returns `EACCES`.
 - To go back to the default, use `-P=permissive`.
 
+For a writable mount, replace `rdonly` with `-W`. New items belong to the
+fixed UID and primary GID, not the Mac account. UID 0 has no special powers.
+The adapter checks writes, truncation, reservations and user attributes;
+directory changes require write and search. Sticky directories restrict
+removal and replacement to the directory or item owner. Hard links, explicit
+timestamps, permissions, compression properties and `UF_NODUMP` require
+ownership. Owners can select their own groups, not transfer ownership. The
+policy denies volume renaming and log replay.
+
 ### How the policy is applied
 
 `FSActivateOptionSyntax` declares `P:`, so `mount(8)` passes `-P=value` as
@@ -319,8 +367,13 @@ before changing the policy.
 `-P=mapped` returns `ENOTSUP`, because the macOS 26.4 callbacks, including
 [`checkAccess`](https://developer.apple.com/documentation/fskit/fsvolume/accesscheckoperations/checkaccess(to:requestedaccess:replyhandler:)),
 don't identify the requesting user. Neither the extension process nor the
-mounting user identifies the caller. [FSContext](https://developer.apple.com/documentation/fskit/fscontext)
-requires macOS 27 and isn't part of these protocols.
+mounting user identifies the caller. Even with macOS 27
+[FSContext](https://developer.apple.com/documentation/fskit/fscontext), the
+extension uses one policy for all callbacks, including data transfers without
+a context. On writable mounts it checks the current ACL and mode before each
+operation, including resumed listings. Permission changes wait for these
+operations to finish. This policy applies only through the adapter; it grants
+no raw transaction access.
 
 ### What read-only mounts report
 
@@ -358,9 +411,10 @@ BTRFS_FSKIT_IMAGE="$BTRFS_FIXTURES/populated.img" cargo test -p btrfs-fskit --li
 BTRFS_FSKIT_RAID1=/path/to/raid1-1.img cargo test -p btrfs-fskit --lib degraded_single_resource -- --ignored
 ```
 
-For a read-only pending-log check, also set `BTRFS_FSKIT_LOGGED` to a
-disposable regular image with a pending tree log and a readable committed
-generation.
+For a zoned check, also set `BTRFS_FSKIT_ZONED` to the absolute path of a
+regular emulated zoned image. For a read-only pending-log check, set
+`BTRFS_FSKIT_LOGGED` to a disposable regular image with a pending tree log
+and a readable committed generation.
 
 The callback tests use memory and private files. They cover overlapping reads,
 cancellation, direct and cached boundaries, large reads through EOF, subvolume
@@ -579,6 +633,7 @@ require macOS 27 and a different open/close lifecycle.
 
 **Kernel-offloaded I/O.** The extension uses
 [`ReadWriteOperations`](https://developer.apple.com/documentation/fskit/fsvolume/readwriteoperations)
+or [`ReadWriteHandler`](https://developer.apple.com/documentation/fskit/fsvolume/readwritehandler)
 and doesn't export raw extents with [`blockmapFile`](https://developer.apple.com/documentation/fskit/fsvolumekerneloffloadediooperations/blockmapfile(_:offset:length:flags:operationid:packer:replyhandler:)).
 Reusing physical mappings could bypass checksum verification and
 decompression, or overwrite live and shared blocks instead of publishing new
@@ -634,6 +689,12 @@ on-disk spelling isn't a second macOS alias:
 - `com.apple.metadata:kMDItemFinderComment`
 - `com.apple.metadata:kMDItemWhereFroms`
 - `com.apple.metadata:_kMDItemUserTags`
+
+`btrfs.compression` is a separate property, not a `user.*` alias. Set it to
+`zlib`, `zstd`, `lzo` or `none` without a trailing NUL. The filesystem must
+support the codec. It affects future writes and inheritance, not existing
+extents. Deleting it removes the explicit choice. Listing properties pins one
+generation and can publish buffered writes.
 
 Other user attributes keep their prefix. The extension doesn't expose
 `com.apple.macl`, `com.apple.provenance` or `com.apple.decmpfs` as native

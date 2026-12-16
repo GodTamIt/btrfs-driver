@@ -9,6 +9,7 @@ use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 use super::{
     Result, WriteError,
     allocation::Allocation,
+    checksums::Checksums,
     global::{Slot, global},
     names::Names,
     subvolumes::{Branch, Subvolumes, filesystem},
@@ -27,7 +28,7 @@ pub(super) fn block_limit(sb: &SuperBlock) -> usize {
 }
 
 /// Owned items in the same order as their on-disk keys.
-pub(super) type Records = BTreeMap<Order, Vec<u8>>;
+pub(super) type Records<T = Vec<u8>> = BTreeMap<Order, T>;
 
 /// All mutable indexes of the selected generation. No unverified free-space
 /// record controls a write destination.
@@ -50,7 +51,7 @@ pub(super) struct Catalog {
     pub(super) attribute_keys: BTreeSet<Order>,
     pub(super) attr_limit: usize,
     pub(super) attr_bytes: usize,
-    pub(super) checksums: super::checksums::Checksums,
+    pub(super) checksums: Checksums,
     /// Covers live tree blocks, including those about to be retired.
     pub(super) parity_metadata: crate::storage::ParityRows,
     pub(super) allocation: Allocation,
@@ -79,7 +80,8 @@ impl Catalog {
     /// Geometry and feature requirements common to edits and mirror recovery.
     pub(super) fn eligible(device: &dyn ReadDevice, sb: &SuperBlock) -> Result<()> {
         let required = CompatRoFlags::FREE_SPACE_TREE | CompatRoFlags::FREE_SPACE_TREE_VALID;
-        let flags = CompatRoFlags::from_bits_retain(sb.compat_ro_flags.get());
+        let flags =
+            CompatRoFlags::from_bits_retain(sb.compat_ro_flags.get()) - CompatRoFlags::VERITY;
         // A disabled space cache has neither a v2 tree nor a live v1
         // generation. Never interpret an invalid v2 tree as a cacheless image.
         if flags.is_empty() {
@@ -321,7 +323,17 @@ impl Catalog {
             {
                 return Err(LayoutError::RootRemoval(owner).into());
             }
-            let (records, Inventory { blocks, leaves }) = items(&tree, store, sb, mutable).await?;
+            // Only a root leaf lacks a retained copy. Index larger checksum
+            // trees directly from their verified leaves after the last walk.
+            let (records, Inventory { blocks, leaves }) =
+                if owner == CSUM_TREE_OBJECTID && item.level > 0 {
+                    let inventory = tree
+                        .inventory(store, block_limit(sb), mutable, |_, _| Ok(()))
+                        .await?;
+                    (Records::new(), inventory)
+                } else {
+                    items(&tree, store, sb, mutable).await?
+                };
             if !active && (!records.is_empty() || blocks.len() != 1) {
                 return Err(Error::Corrupt.into());
             }
@@ -383,7 +395,12 @@ impl Catalog {
         let mut extents = take(EXTENT_TREE_OBJECTID)?;
         let metadata_format =
             super::metadata::MetadataFormat::normalize(&live.extents, &mut extents, node, skinny)?;
-        let sums = take(CSUM_TREE_OBJECTID)?;
+        let mut sums = Checksums::load(take(CSUM_TREE_OBJECTID)?, store.checksum, store.sector)?;
+        for (&slot, leaves) in &original {
+            if slot.owner == CSUM_TREE_OBJECTID {
+                sums.extend(store, slot, leaves)?;
+            }
+        }
         let space = if sb.compat_ro_flags.get() & CompatRoFlags::FREE_SPACE_TREE.bits() != 0 {
             Some(take(FREE_SPACE_TREE_OBJECTID)?)
         } else {
@@ -409,15 +426,8 @@ impl Catalog {
             return Err(Error::Corrupt.into());
         }
         let no_holes = sb.incompat_flags.get() & IncompatFlags::NO_HOLES.bits() != 0;
-        let checksums = Self::verify_data(
-            &filesystems,
-            sums,
-            &extents,
-            &mut live,
-            store,
-            no_holes,
-            sb.generation.get(),
-        )?;
+        let checksums =
+            Self::verify_data(&filesystems, sums, &extents, &mut live, store, no_holes, sb)?;
         let quotas = trees
             .remove(&QUOTA_TREE_OBJECTID)
             .map(|records| {
@@ -684,8 +694,8 @@ impl TreeImage {
 
     /// Preserve unchanged leaves even when inserts or deletes shift the
     /// packing of earlier keys. Merge adjacent dirty ranges before repacking.
-    pub(super) fn changed(
-        records: &Records,
+    pub(super) fn changed<T: AsRef<[u8]>>(
+        records: &Records<T>,
         node: usize,
         original: &[OriginalLeaf],
     ) -> Result<Vec<Leaf>> {
@@ -733,8 +743,8 @@ impl TreeImage {
         Self::pack_items(records.iter(), node)
     }
 
-    fn pack_items<'a>(
-        records: impl Iterator<Item = (&'a Order, &'a Vec<u8>)>,
+    fn pack_items<'a, T: AsRef<[u8]> + 'a>(
+        records: impl Iterator<Item = (&'a Order, &'a T)>,
         node: usize,
     ) -> Result<Vec<Leaf>> {
         let mut leaves = Vec::new();
@@ -743,6 +753,7 @@ impl TreeImage {
         let mut end = capacity;
         let mut count = 0;
         for (&order, bytes) in records {
+            let bytes = bytes.as_ref();
             if bytes.len() + size_of::<Item>() > capacity {
                 return Err(WriteError::NoSpace);
             }

@@ -7,6 +7,10 @@ private extension BtrfsKind {
         case BTRFS_FILE: return .file
         case BTRFS_DIRECTORY: return .directory
         case BTRFS_SYMLINK: return .symlink
+        case BTRFS_FIFO: return .fifo
+        case BTRFS_SOCKET: return .socket
+        case BTRFS_CHARACTER: return .charDevice
+        case BTRFS_BLOCK: return .blockDevice
         default: return .unknown
         }
     }
@@ -29,6 +33,8 @@ private extension BtrfsSetAttributes {
         ]
         guard !readOnly.contains(where: request.isValid) else { throw POSIXError(.EINVAL) }
         self.init()
+        has_flags = request.isValid(.flags)
+        if has_flags { flags = request.flags }
         has_mode = request.isValid(.mode)
         has_uid = request.isValid(.uid)
         has_gid = request.isValid(.gid)
@@ -52,14 +58,18 @@ private extension BtrfsSetAttributes {
     }
 
     var isEmpty: Bool {
-        !has_mode && !has_uid && !has_gid && !has_size &&
+        !has_flags && !has_mode && !has_uid && !has_gid && !has_size &&
             !has_accessed && !has_modified && !has_changed && !has_created
     }
 
-    // The driver commits the requested values exactly. Avoid a fallible read after publication.
+    // The bridge canonicalizes flag aliases. Avoid a fallible read after publication.
     func result(for request: FSItem.SetAttributesRequest) -> FSItem.Attributes {
         let result = FSItem.Attributes()
         var consumed: FSItem.Attribute = []
+        if has_flags {
+            result.flags = flags
+            consumed.insert(.flags)
+        }
         if has_mode {
             result.mode = mode
             consumed.insert(.mode)
@@ -97,7 +107,7 @@ private extension BtrfsSetAttributes {
     }
 }
 
-private final class Item: FSItem {
+final class Item: FSItem {
     let inode: UInt64
     let parent: UInt64
     // FSKit assigns sequence numbers as attribute objects are populated. A read
@@ -111,11 +121,10 @@ private final class Item: FSItem {
     }
 }
 
-final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperations,
-                         FSVolume.ReadWriteOperations, FSVolume.XattrOperations,
-                         FSVolume.PreallocateOperations {
-    private let device: FSBlockDeviceResource
-    private let ranges: TransferRanges
+// Export shared selectors without requiring the SDK to name CommonOperations.
+class BtrfsVolume: FSVolume, FSVolume.PathConfOperations {
+    let source: Source
+    private let labelLock = NSLock()
     private let loadRequest: MountRequest
     private let uuid: UUID
     private let root: UInt64
@@ -129,11 +138,17 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
     private let lock = NSLock()
     private let items = NSMapTable<NSNumber, Item>.strongToWeakObjects()
 
-    init(device: FSBlockDeviceResource, ranges: TransferRanges, request: MountRequest) throws {
+    static func load(source: Source, request: MountRequest) throws -> BtrfsVolume {
+        #if FSKIT_HANDLER
+        if #available(macOS 27, *) { return try HandlerVolume(source: source, request: request) }
+        #endif
+        return try OperationsVolume(source: source, request: request)
+    }
+
+    init(source: Source, request: MountRequest) throws {
         // Probe read-only until all three stages have supplied their options.
-        let probe = try Reader(device, ranges: ranges, request: .probe)
-        self.device = device
-        self.ranges = ranges
+        let probe = try source.probe()
+        self.source = source
         loadRequest = request
         uuid = probe.uuid
         root = probe.root
@@ -142,10 +157,16 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
                    volumeName: FSFileName(string: probe.label))
     }
 
-    var deviceName: String { device.bsdName }
+    func setName(_ newName: FSFileName, reader: Reader) throws -> FSFileName {
+        try labelLock.withLock {
+            try reader.setLabel(newName)
+            name = newName.data.isEmpty ? FSFileName(string: "Btrfs") : newName
+            return name
+        }
+    }
 
     private var requiredOptions: FSVolume.MountOptions = []
-    var requestedMountOptions: FSVolume.MountOptions {
+    @objc var requestedMountOptions: FSVolume.MountOptions {
         get {
             lifecycle.withLock {
                 reader?.writable == true ? requiredOptions : requiredOptions.union(.readOnly)
@@ -158,7 +179,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
     var truncatesLongNames: Bool { false }
     var restrictsOwnershipChanges: Bool { true }
 
-    var supportedVolumeCapabilities: FSVolume.SupportedCapabilities {
+    @objc var supportedVolumeCapabilities: FSVolume.SupportedCapabilities {
         let capabilities = FSVolume.SupportedCapabilities()
         capabilities.caseFormat = .sensitive
         capabilities.supports64BitObjectIDs = true
@@ -169,7 +190,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         return capabilities
     }
 
-    var volumeStatistics: FSStatFSResult {
+    @objc var volumeStatistics: FSStatFSResult {
         let stats = FSStatFSResult(fileSystemTypeName: "btrfs")
         stats.blockSize = 4096
         stats.ioSize = 65536
@@ -183,7 +204,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
 
     // All live aliases of an inode must return the same FSItem. FSKit owns
     // those references; the cache must not extend their lifetime past reclaim.
-    private func item(_ inode: UInt64, parent: UInt64) -> Item {
+    func item(_ inode: UInt64, parent: UInt64) -> Item {
         lock.withLock {
             let key = NSNumber(value: inode)
             if let live = items.object(forKey: key) { return live }
@@ -199,8 +220,8 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         return id
     }
 
-    func activate(options: FSTaskOptions,
-                  replyHandler reply: @escaping @Sendable (FSItem?, Error?) -> Void) {
+    func start(options: FSTaskOptions,
+               replyHandler reply: @escaping @Sendable (FSItem?, Error?) -> Void) {
         do {
             let request = try loadRequest.applying(options)
             try lifecycle.withLock {
@@ -214,7 +235,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         }
     }
 
-    func deactivate(options: FSDeactivateOptions, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
+    func stop(options: FSDeactivateOptions, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
         let error = lifecycle.withLock {
             activation = nil
             return drain()
@@ -222,13 +243,14 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         reply(error)
     }
 
+    @objc(mountWithOptions:replyHandler:)
     func mount(options: FSTaskOptions, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
         do {
             try lifecycle.withLock {
                 guard let activation, !unloaded, reader == nil else { throw POSIXError(.EBUSY) }
                 let request = try activation.applying(options, final: true)
                 if request.writable && requiredOptions.contains(.readOnly) { throw POSIXError(.EROFS) }
-                let mount = try Reader(device, ranges: ranges, request: request)
+                let mount = try Reader(source, request: request)
                 guard mount.uuid == uuid, mount.root == root else { throw POSIXError(.EIO) }
                 if mount.degraded {
                     NSLog("btrfs: degraded read-only mount; absent devices may contain newer data")
@@ -247,7 +269,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
 
     // Admission and teardown share the lifecycle lock, but completion never
     // needs it. Leave the group before replying: a reply can trigger unmount.
-    private func withReader<T>(writing: Bool = false, _ body: (Reader) throws -> T) throws -> T {
+    func withReader<T>(writing: Bool = false, _ body: (Reader) throws -> T) throws -> T {
         try withAccess { reader, writable in
             if writing && !writable { throw POSIXError(.EROFS) }
             return try body(reader)
@@ -287,11 +309,13 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         }
     }
 
+    @objc(unmountWithReplyHandler:)
     func unmount(replyHandler reply: @escaping @Sendable () -> Void) {
         lifecycle.withLock { _ = drain() }
         reply()
     }
 
+    @objc(synchronizeWithFlags:replyHandler:)
     func synchronize(flags: FSSyncFlags, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
         do {
             try withReader { try $0.sync() }
@@ -301,12 +325,33 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         }
     }
 
+    @objc(reclaimItem:replyHandler:)
     func reclaimItem(_ item: FSItem, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
         if let item = item as? Item {
             // Unmount already drops all cached listings.
             try? withReader { $0.reclaim(item.inode) }
         }
         reply(nil)
+    }
+}
+
+// The two generations use the same Objective-C read/write selectors with
+// different reply types. Only the selected subclass may implement them.
+final class OperationsVolume: BtrfsVolume, FSVolume.Operations, FSVolume.OpenCloseOperations,
+                              FSVolume.ReadWriteOperations, FSVolume.XattrOperations,
+                              FSVolume.PreallocateOperations, FSVolume.RenameOperations {
+    func activate(options: FSTaskOptions, replyHandler reply: @escaping @Sendable (FSItem?, Error?) -> Void) {
+        start(options: options, replyHandler: reply)
+    }
+
+    func deactivate(options: FSDeactivateOptions, replyHandler reply: @escaping @Sendable (Error?) -> Void) {
+        stop(options: options, replyHandler: reply)
+    }
+
+    func setVolumeName(_ name: FSFileName, replyHandler reply: @escaping @Sendable (FSFileName?, Error?) -> Void) {
+        do {
+            reply(try withReader(writing: true) { try setName(name, reader: $0) }, nil)
+        } catch { reply(nil, error) }
     }
 
     func lookupItem(named name: FSFileName, inDirectory directory: FSItem,
@@ -321,9 +366,57 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
             reply(nil, nil, error)
         }
     }
+}
 
-    private func attributes(_ request: FSItem.GetAttributesRequest, inode: UInt64, parent: UInt64,
-                            reader: Reader) throws -> FSItem.Attributes {
+extension BtrfsVolume {
+    func update(_ request: FSItem.SetAttributesRequest, item: Item, reader: Reader) throws -> FSItem.Attributes {
+        var changes = try BtrfsSetAttributes(request)
+        return try item.attributeLock.withLock {
+            if changes.has_size || changes.has_mode {
+                let kind = try reader.metadata(item.inode).kind
+                if kind != BTRFS_FILE { changes.has_size = false }
+                if kind == BTRFS_SYMLINK { changes.has_mode = false }
+            }
+            if !changes.isEmpty { try reader.setAttributes(item.inode, changes: &changes) }
+            return changes.result(for: request)
+        }
+    }
+
+    func makeItem(_ name: FSFileName, type: FSItem.ItemType, in directory: Item,
+                  attributes: FSItem.SetAttributesRequest, target: FSFileName?, reader: Reader) throws -> Item {
+        let kind: BtrfsKind
+        switch type {
+        case .file: kind = BTRFS_FILE
+        case .directory: kind = BTRFS_DIRECTORY
+        case .symlink where target != nil: kind = BTRFS_SYMLINK
+        case .fifo: kind = BTRFS_FIFO
+        case .socket: kind = BTRFS_SOCKET
+        default: throw POSIXError(.ENOTSUP)
+        }
+        var changes = try BtrfsSetAttributes(attributes, creating: type)
+        if type == .fifo || type == .socket {
+            // mknod assigns all four times in the creation transaction.
+            changes.has_accessed = false
+            changes.has_modified = false
+            changes.has_changed = false
+            changes.has_created = false
+        }
+        let inode = try reader.create(directory.inode, name: name, kind: kind, attributes: changes, target: target)
+        var used: FSItem.Attribute = reader.fixedOwner ? [] : [.uid, .gid]
+        if changes.has_flags { used.insert(.flags) }
+        if changes.has_mode { used.insert(.mode) }
+        if changes.has_size { used.insert(.size) }
+        if changes.has_accessed { used.insert(.accessTime) }
+        if changes.has_modified { used.insert(.modifyTime) }
+        if changes.has_changed { used.insert(.changeTime) }
+        if changes.has_created { used.insert(.birthTime) }
+        if attributes.isValid(.type) { used.insert(.type) }
+        attributes.consumedAttributes = used
+        return item(inode, parent: directory.inode)
+    }
+
+    func attributes(_ request: FSItem.GetAttributesRequest, inode: UInt64, parent: UInt64,
+                    reader: Reader) throws -> FSItem.Attributes {
         let owner = reader.writable ? item(inode, parent: parent) : nil
         owner?.attributeLock.lock()
         defer { owner?.attributeLock.unlock() }
@@ -331,6 +424,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         let attrs = FSItem.Attributes()
         if request.isAttributeWanted(.fileID) { attrs.fileID = try identifier(inode) }
         if request.isAttributeWanted(.type) { attrs.type = metadata.kind.itemType }
+        if request.isAttributeWanted(.flags) { attrs.flags = metadata.flags }
         if request.isAttributeWanted(.size) { attrs.size = metadata.size }
         if request.isAttributeWanted(.allocSize) { attrs.allocSize = metadata.allocated }
         // Only writable mounts expose Unix ownership. Never enable set-ID execution.
@@ -365,7 +459,9 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         }
         return attrs
     }
+}
 
+extension OperationsVolume {
     func getAttributes(_ desiredAttributes: FSItem.GetAttributesRequest, of item: FSItem,
                        replyHandler reply: @escaping @Sendable (FSItem.Attributes?, Error?) -> Void) {
         guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
@@ -383,6 +479,14 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
                             verifier: FSDirectoryVerifier, attributes request: FSItem.GetAttributesRequest?,
                             packer: FSDirectoryEntryPacker,
                             replyHandler reply: @escaping @Sendable (FSDirectoryVerifier, Error?) -> Void) {
+        enumerate(directory, startingAt: cookie, verifier: verifier, attributes: request, packer: packer, reply: reply)
+    }
+}
+
+extension BtrfsVolume {
+    func enumerate(_ directory: FSItem, startingAt cookie: FSDirectoryCookie,
+                   verifier: FSDirectoryVerifier, attributes request: FSItem.GetAttributesRequest?,
+                   packer: FSDirectoryEntryPacker, reply: @Sendable (FSDirectoryVerifier, Error?) -> Void) {
         guard let directory = directory as? Item else { return reply(.initial, POSIXError(.EINVAL)) }
         do {
             let version = try withReader { reader in
@@ -409,7 +513,9 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
             reply(.initial, error)
         }
     }
+}
 
+extension OperationsVolume {
     func openItem(_ item: FSItem, modes: FSVolume.OpenModes,
                   replyHandler reply: @escaping @Sendable (Error?) -> Void) {
         guard let item = item as? Item else { return reply(POSIXError(.EINVAL)) }
@@ -517,20 +623,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         newAttributes.consumedAttributes = []
         guard let item = item as? Item else { return reply(nil, POSIXError(.EINVAL)) }
         do {
-            let attrs = try withReader(writing: true) { reader in
-                var changes = try BtrfsSetAttributes(newAttributes)
-                return try item.attributeLock.withLock {
-                    if changes.has_size || changes.has_mode {
-                        let kind = try reader.metadata(item.inode).kind
-                        if kind != BTRFS_FILE { changes.has_size = false }
-                        if kind == BTRFS_SYMLINK { changes.has_mode = false }
-                    }
-                    if !changes.isEmpty {
-                        try reader.setAttributes(item.inode, changes: changes)
-                    }
-                    return changes.result(for: newAttributes)
-                }
-            }
+            let attrs = try withReader(writing: true) { try update(newAttributes, item: item, reader: $0) }
             reply(attrs, nil)
         } catch {
             reply(nil, error)
@@ -544,26 +637,7 @@ final class BtrfsVolume: FSVolume, FSVolume.Operations, FSVolume.OpenCloseOperat
         guard let directory = directory as? Item else { return reply(nil, nil, POSIXError(.EINVAL)) }
         do {
             let child = try withReader(writing: true) { reader in
-                let kind: BtrfsKind
-                switch type {
-                case .file: kind = BTRFS_FILE
-                case .directory: kind = BTRFS_DIRECTORY
-                case .symlink where target != nil: kind = BTRFS_SYMLINK
-                default: throw POSIXError(.ENOTSUP)
-                }
-                let changes = try BtrfsSetAttributes(attributes, creating: type)
-                let inode = try reader.create(directory.inode, name: name, kind: kind,
-                                              attributes: changes, target: target)
-                var used: FSItem.Attribute = [.uid, .gid]
-                if changes.has_mode { used.insert(.mode) }
-                if changes.has_size { used.insert(.size) }
-                if changes.has_accessed { used.insert(.accessTime) }
-                if changes.has_modified { used.insert(.modifyTime) }
-                if changes.has_changed { used.insert(.changeTime) }
-                if changes.has_created { used.insert(.birthTime) }
-                if attributes.isValid(.type) { used.insert(.type) }
-                attributes.consumedAttributes = used
-                return item(inode, parent: directory.inode)
+                try makeItem(name, type: type, in: directory, attributes: attributes, target: target, reader: reader)
             }
             reply(child, name, nil)
         } catch {

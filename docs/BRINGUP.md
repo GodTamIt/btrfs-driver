@@ -81,6 +81,7 @@ mode can't authorize a repair, write or rebuild.
 To open a regular file formatted with `mkfs.btrfs -O zoned`:
 
 - **FUSE or WinFsp:** pass `--emulated-zoned` on a read-only mount.
+- **FSKit:** use `-Z` with a [read-only file URL](../crates/btrfs-fskit/README.md#inspect-an-emulated-zoned-image), not a block device.
 - **`btrfs-admin`:** pass `--emulated-zoned` before `list` or `check`.
 - **Rust:** use `OpenOptions::new().emulated_zoned().open_image(path)`, or
   `.open_paths(paths)` instead for a complete set of regular images.

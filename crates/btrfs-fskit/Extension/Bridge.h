@@ -39,7 +39,10 @@ typedef struct {
     uint64_t staging_mib; // Zero selects the default.
 } BtrfsOptions;
 
-typedef enum { BTRFS_FILE, BTRFS_DIRECTORY, BTRFS_SYMLINK } BtrfsKind;
+typedef enum {
+    BTRFS_FILE, BTRFS_DIRECTORY, BTRFS_SYMLINK, BTRFS_FIFO, BTRFS_SOCKET,
+    BTRFS_CHARACTER, BTRFS_BLOCK
+} BtrfsKind;
 
 typedef struct {
     int64_t seconds;
@@ -49,7 +52,8 @@ typedef struct {
 typedef struct {
     uint64_t size, allocated, parent; // Parent is zero when unknown or ambiguous.
     BtrfsTimestamp accessed, modified, changed, created;
-    uint32_t mode, uid, gid, nlink;
+    uint32_t mode, uid, gid, nlink, flags; // Darwin st_flags, not raw Btrfs flags.
+    uint32_t major, minor; // Only for character and block nodes; never a host device.
     BtrfsKind kind;
     bool has_created;
 } BtrfsMetadata;
@@ -59,8 +63,8 @@ typedef struct {
 typedef struct {
     uint64_t size;
     BtrfsTimestamp accessed, modified, changed, created;
-    uint32_t mode, uid, gid;
-    bool has_size, has_accessed, has_modified, has_changed, has_created, has_mode, has_uid, has_gid;
+    uint32_t mode, uid, gid, flags;
+    bool has_flags, has_size, has_accessed, has_modified, has_changed, has_created, has_mode, has_uid, has_gid;
 } BtrfsSetAttributes;
 
 typedef struct {
@@ -107,12 +111,17 @@ typedef void (*BtrfsRelease)(void *_Nonnull context);
 
 // Transfers one retained, exclusive context even on failure. Keep callbacks and
 // exclusive access valid until release runs once on the last user thread (which
-// may be after close). Sector size is in bytes. Only permissive mode is supported.
+// may be after close). Sector size is in bytes. Policy is borrowed as above.
 BtrfsStatus btrfs_fskit_open_writable(void *_Nonnull context, BtrfsRead _Nonnull read,
                                       BtrfsWrite _Nonnull write, BtrfsFlush _Nonnull flush,
                                       BtrfsRelease _Nonnull release, uint64_t bytes,
-                                      uint32_t sector, const BtrfsOptions *_Nonnull options,
+                                      uint32_t sector, const char *_Nonnull policy,
+                                      const BtrfsOptions *_Nonnull options,
                                       const BtrfsRanges *_Nonnull ranges, BtrfsInfo *_Nonnull out);
+// Only a regular image supplied by a read-only file URL may use zoned emulation.
+// Both NUL-terminated strings are borrowed until return.
+BtrfsStatus btrfs_fskit_open_zoned(const char *_Nonnull path, const char *_Nonnull policy,
+                                    const BtrfsOptions *_Nonnull options, BtrfsInfo *_Nonnull out);
 // Flush buffered writes before release. Close consumes the handle even on error.
 BtrfsStatus btrfs_fskit_close(BtrfsVolume *_Nonnull volume);
 BtrfsStatus btrfs_fskit_check_write(const BtrfsVolume *_Nonnull volume, uint64_t inode);
@@ -122,8 +131,8 @@ BtrfsStatus btrfs_fskit_metadata(const BtrfsVolume *_Nonnull volume, uint64_t in
 BtrfsStatus btrfs_fskit_lookup(const BtrfsVolume *_Nonnull volume, uint64_t parent,
                                 const void *_Nonnull name, size_t length, uint64_t *_Nonnull out);
 
-// An open grants access until a close with no retained modes. Reclaim releases
-// cached directory listings, not access retained by an open or mapping.
+// An open retains the item until close with no retained modes. Fixed-identity
+// sessions recheck access on each request. Reclaim drops cached listings only.
 BtrfsStatus btrfs_fskit_open_item(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                                    bool read, bool write);
 BtrfsStatus btrfs_fskit_close_item(const BtrfsVolume *_Nonnull volume, uint64_t inode,
@@ -162,6 +171,7 @@ BtrfsStatus btrfs_fskit_read(const BtrfsVolume *_Nonnull volume, uint64_t inode,
 // Only buffered file writes can defer publication. Attribute changes publish together.
 // Names are raw components. Only symlinks take a target. Removal and rename
 // check the expected inode of each named object. A null over forbids replacement.
+// Exclusive requires a missing destination; swap requires its exact inode.
 BtrfsStatus btrfs_fskit_create(const BtrfsVolume *_Nonnull volume, uint64_t parent,
                                BtrfsBytes name, BtrfsKind kind, const BtrfsSetAttributes *_Nonnull attrs,
                                const BtrfsBytes *_Nullable target, uint64_t *_Nonnull out);
@@ -169,14 +179,19 @@ BtrfsStatus btrfs_fskit_link(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                              uint64_t parent, BtrfsBytes name);
 BtrfsStatus btrfs_fskit_remove(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                                uint64_t parent, BtrfsBytes name);
+#define BTRFS_RENAME_EXCLUSIVE 1u
+#define BTRFS_RENAME_SWAP 2u
 BtrfsStatus btrfs_fskit_rename(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                                uint64_t parent, BtrfsBytes name, uint64_t destination,
-                               BtrfsBytes new_name, const uint64_t *_Nullable over);
+                               BtrfsBytes new_name, const uint64_t *_Nullable over, uint32_t flags);
 BtrfsStatus btrfs_fskit_write(const BtrfsVolume *_Nonnull volume, uint64_t inode,
                                uint64_t offset, const void *_Nonnull buffer, size_t length,
                                size_t *_Nonnull out);
+// UTF-8 without embedded NULs; zero bytes clear the label.
+BtrfsStatus btrfs_fskit_set_label(const BtrfsVolume *_Nonnull volume, BtrfsBytes label);
+// On success a flags request returns both aliases of each stored protection bit.
 BtrfsStatus btrfs_fskit_set_attributes(const BtrfsVolume *_Nonnull volume, uint64_t inode,
-                                       const BtrfsSetAttributes *_Nonnull changes);
+                                       BtrfsSetAttributes *_Nonnull changes);
 
 #define BTRFS_XATTR_SET 0u
 #define BTRFS_XATTR_CREATE 1u

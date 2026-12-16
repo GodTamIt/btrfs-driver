@@ -5,8 +5,13 @@ use std::collections::BTreeMap;
 use btrfs_diskformat::{KeyType, constants::EXTENT_CSUM_OBJECTID};
 use bytes::Bytes;
 
-use super::{Result, trees::Records};
-use crate::{Error, checksum::Checksum, storage::Logical};
+use super::{Result, global::Slot, trees::Records};
+use crate::{
+    Error,
+    checksum::Checksum,
+    storage::Logical,
+    tree::{Order, OriginalLeaf, Store},
+};
 
 /// Disjoint, nonempty runs keyed by their first checksummed sector. A clone
 /// shares the packed bytes so validation can consume the live ranges once.
@@ -28,13 +33,33 @@ impl Checksums {
             algorithm,
             sector,
         };
-        for ((owner, kind, addr), bytes) in records {
-            if owner != EXTENT_CSUM_OBJECTID || kind != KeyType::ExtentCsum as u8 {
-                return Err(Error::Corrupt.into());
-            }
-            sums.insert(Logical(addr), bytes.into())?;
+        for (key, bytes) in records {
+            sums.insert_record(key, bytes.into())?;
         }
         Ok(sums)
+    }
+
+    /// Indexes a checksum tree's retained leaves, sharing their packed digests.
+    pub(super) fn extend(
+        &mut self,
+        store: &Store,
+        slot: Slot,
+        leaves: &[OriginalLeaf],
+    ) -> Result<()> {
+        for leaf in leaves {
+            for (key, bytes) in leaf.shared_items()? {
+                slot.check_record(store, key, &bytes)?;
+                self.insert_record(key, bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_record(&mut self, (owner, kind, addr): Order, bytes: Bytes) -> Result<()> {
+        if owner != EXTENT_CSUM_OBJECTID || kind != KeyType::ExtentCsum as u8 {
+            return Err(Error::Corrupt.into());
+        }
+        self.insert(Logical(addr), bytes)
     }
 
     fn insert(&mut self, addr: Logical, bytes: Bytes) -> Result<()> {
@@ -154,6 +179,19 @@ impl Checksums {
         self.insert(addr, bytes.into())
     }
 
+    /// Lends the digest at a sector boundary. On an admitted data-only
+    /// parity group, absence proves that the sector is free or unwritten.
+    pub(super) fn sector_digest(&self, addr: Logical) -> Option<&[u8]> {
+        let (&start, run) = self.runs.range(..=addr).next_back()?;
+        let index = (addr.0 - start.0) / self.sector;
+        let width = self.algorithm.width();
+        if index >= (run.len() / width) as u64 {
+            return None;
+        }
+        let offset = index as usize * width;
+        Some(&run[offset..offset + width])
+    }
+
     /// Lends adjacent digests covering at most 128 KiB of stored data.
     pub(super) fn windows(&self) -> impl Iterator<Item = (Logical, &[u8])> {
         let size = (128 << 10) / self.sector as usize * self.algorithm.width();
@@ -165,11 +203,12 @@ impl Checksums {
     }
 
     /// Merges adjacent runs up to the leaf payload limit, splitting only at
-    /// digest boundaries. Unchanged standalone runs can move into the tree.
-    pub(super) fn records(self, max_bytes: usize) -> Records {
+    /// digest boundaries. Slices of unchanged runs share their original leaf
+    /// until the layout planner decides which leaves actually need repacking.
+    pub(super) fn records(self, max_bytes: usize) -> Records<Bytes> {
         let width = self.algorithm.width();
         let limit = (max_bytes - max_bytes % width).max(width);
-        let mut records = Records::new();
+        let mut records = Records::<Bytes>::new();
         let mut next = None;
         for (Logical(mut start), mut bytes) in self.runs {
             if next == Some(start)
@@ -177,14 +216,18 @@ impl Checksums {
             {
                 let available = limit - last.get().len();
                 let take = available.min(bytes.len());
-                last.get_mut().extend_from_slice(&bytes.split_to(take));
-                start += (take / width) as u64 * self.sector;
+                if take != 0 {
+                    let mut merged = bytes::BytesMut::from(std::mem::take(last.get_mut()));
+                    merged.extend_from_slice(&bytes.split_to(take));
+                    *last.get_mut() = merged.freeze();
+                    start += (take / width) as u64 * self.sector;
+                }
             }
             while !bytes.is_empty() {
                 let part = bytes.split_to(limit.min(bytes.len()));
                 let key = (EXTENT_CSUM_OBJECTID, KeyType::ExtentCsum as u8, start);
                 start += (part.len() / width) as u64 * self.sector;
-                records.insert(key, part.into());
+                records.insert(key, part);
             }
             next = Some(start);
         }
@@ -217,6 +260,47 @@ mod tests {
             })
             .collect();
         Checksums::load(records, Checksum(ChecksumType::CRC32C), SECTOR)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn writable_open_shares_checksum_runs_with_retained_leaves() {
+        use std::{fs, process::Command};
+
+        use btrfs_diskformat::constants::CSUM_TREE_OBJECTID;
+
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("sums.img");
+        let seed = dir.path().join("seed");
+        fs::create_dir(&seed).unwrap();
+        fs::write(seed.join("data"), vec![7; 4 << 20]).unwrap();
+        fs::File::create_new(&image)
+            .unwrap()
+            .set_len(256 << 20)
+            .unwrap();
+        assert!(
+            Command::new("mkfs.btrfs")
+                .args(["-q", "-s", "4096", "-n", "16384"])
+                .args(["--csum", "sha256", "--rootdir"])
+                .arg(seed)
+                .arg(&image)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let tx = crate::OpenOptions::new()
+            .cache_bytes(0)
+            .open_transaction(&image)
+            .await
+            .unwrap();
+        let leaves = &tx.catalog.original[&Slot::primary(CSUM_TREE_OBJECTID)];
+        assert!(leaves.len() > 1);
+        for leaf in leaves {
+            for ((_, _, start), bytes) in leaf.items().unwrap() {
+                let run = &tx.catalog.checksums.runs[&Logical(start)];
+                assert!(std::ptr::eq(bytes, &run[..]));
+            }
+        }
     }
 
     #[test]

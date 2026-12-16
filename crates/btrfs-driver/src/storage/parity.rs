@@ -1,5 +1,4 @@
-//! Full-stripe writes. No parity update may touch an occupied row of the
-//! previous generation, even when the requested sectors themselves are free.
+//! Rotating parity equations for scrub, whole-row writes and checked updates.
 
 use std::{collections::BTreeMap, ops::Range};
 
@@ -7,7 +6,7 @@ use btrfs_diskformat::AllocationType;
 use bytes::Bytes;
 
 use super::{Logical, Mapping, Physical, Storage, multiply};
-use crate::{Error, Result};
+use crate::{Error, Result, checksum::Checksum};
 
 /// One parity equation over the observed data lanes, not a determination
 /// that parity itself is at fault.
@@ -92,17 +91,8 @@ impl ParityRows {
                             q.extend_from_slice(&bytes);
                         }
                     } else {
-                        for (out, &byte) in p.iter_mut().zip(&bytes) {
-                            *out ^= byte;
-                        }
-                        if layout.parity == 2 {
-                            let table = std::array::from_fn::<_, 256, _>(|i| {
-                                multiply(coefficient, i as u8)
-                            });
-                            for (out, &byte) in q.iter_mut().zip(&bytes) {
-                                *out ^= table[usize::from(byte)];
-                            }
-                        }
+                        let dual = (layout.parity == 2).then_some(q.as_mut_slice());
+                        accumulate(&mut p, dual, coefficient, &bytes);
                     }
                     coefficient = multiply(coefficient, 2);
                 } else {
@@ -147,6 +137,14 @@ impl Mapping {
     }
 }
 
+impl Storage {
+    /// Mixed groups need a separate proof of live tree block coverage.
+    pub(crate) fn data_only(&self, origin: Logical) -> Result<bool> {
+        let map = self.chunks.ranges.get(&origin).ok_or(Error::Corrupt)?;
+        Ok(map.allocation == AllocationType::DATA.bits())
+    }
+}
+
 /// Payload slices indexed by logical row base and byte offset within the row.
 #[derive(Default)]
 pub(crate) struct StripeWrites {
@@ -183,28 +181,158 @@ impl StripeWrites {
         Ok(())
     }
 
-    /// Checks the original free-space proof before encoding each row.
+    /// Encodes wholly free rows and retains only explicitly authorized file
+    /// writes for asynchronous verification against the original devices.
     pub(crate) fn finish(
-        self,
+        &mut self,
         storage: &Storage,
         free: &[Range<u64>],
+        permitted: &mut [Range<u64>],
         blocks: &mut Vec<(Physical, Bytes)>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        permitted.sort_unstable_by_key(|range| range.start);
+        if permitted.windows(2).any(|pair| pair[0].end > pair[1].start) {
+            return Err(Error::Corrupt);
+        }
+        let covers = |gaps: &[Range<u64>], start, len| {
+            let i = gaps.partition_point(|gap| gap.end <= start);
+            gaps.get(i)
+                .is_some_and(|gap| gap.start <= start && start + len <= gap.end)
+        };
+        for (addr, pieces) in std::mem::take(&mut self.rows) {
+            let (start, width) = storage.parity_row(addr)?.ok_or(Error::Corrupt)?;
+            let map = storage.chunks.ranges.get(&start).ok_or(Error::Corrupt)?;
+            if covers(free, addr.0, width) {
+                encode(map, (addr.0 - start.0) / width, pieces, blocks)?;
+            } else {
+                if !storage.data_only(start)?
+                    || pieces.iter().any(|(&offset, bytes)| {
+                        !covers(permitted, addr.0 + offset as u64, bytes.len() as u64)
+                    })
+                {
+                    return Err(Error::Corrupt);
+                }
+                self.rows.insert(addr, pieces);
+            }
+        }
+        Ok(!self.rows.is_empty())
+    }
+
+    /// Checks the old equations and replaces only affected positions. `digest`
+    /// must cover all written sectors of the original data group, including
+    /// those retired by this transaction. Returns whether live parity changes.
+    pub(crate) async fn update<'a>(
+        self,
+        storage: &Storage,
+        sector: usize,
+        checksum: Checksum,
+        digest: impl Fn(Logical) -> Option<&'a [u8]>,
+        blocks: &mut Vec<(Physical, Bytes)>,
+    ) -> Result<bool> {
+        let mut in_place = false;
         for (addr, pieces) in self.rows {
             let (start, width) = storage.parity_row(addr)?.ok_or(Error::Corrupt)?;
             let map = storage.chunks.ranges.get(&start).ok_or(Error::Corrupt)?;
-            let i = free.partition_point(|gap| gap.end <= addr.0);
-            if !free
-                .get(i)
-                .is_some_and(|gap| gap.start <= addr.0 && addr.0 + width <= gap.end)
-            {
+            if !storage.data_only(start)? || !(addr.0 - start.0).is_multiple_of(width) {
                 return Err(Error::Corrupt);
             }
             let row = (addr.0 - start.0) / width;
-            encode(map, row, pieces, blocks)?;
+            let unit = map.layout.unit as usize;
+            let mut positions = BTreeMap::new();
+            for (offset, bytes) in pieces {
+                if offset as u64 >= width
+                    || bytes.len() > unit - offset % unit
+                    || !offset.is_multiple_of(sector)
+                    || !bytes.len().is_multiple_of(sector)
+                {
+                    return Err(Error::Corrupt);
+                }
+                for i in (0..bytes.len()).step_by(sector) {
+                    let lanes = positions
+                        .entry((offset + i) % unit)
+                        .or_insert_with(|| vec![None; map.layout.data]);
+                    if lanes[offset / unit]
+                        .replace(bytes.slice(i..i + sector))
+                        .is_some()
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                }
+            }
+            for (offset, changes) in positions {
+                let location = |lane| {
+                    let mut at = map.lane(row, lane);
+                    at.offset += offset as u64;
+                    at
+                };
+                let read = |lane| {
+                    let at = location(lane);
+                    storage.members.read_bytes(at.device, at.offset, sector)
+                };
+                let sum = |lane| digest(Logical(addr.0 + (lane * unit + offset) as u64));
+                let live = (0..map.layout.data).any(|lane| sum(lane).is_some());
+                // Without a prior equation this position is entirely free
+                // or unwritten. Discarded bytes need not read back consistently.
+                let mut data = vec![Bytes::from_static(&ZERO[..sector]); map.layout.data];
+                if live {
+                    for (lane, bytes) in data.iter_mut().enumerate() {
+                        *bytes = read(lane).await?;
+                        if let Some(expected) = sum(lane)
+                            && (changes[lane].is_some() || !checksum.matches(bytes, expected))
+                        {
+                            return Err(Error::Corrupt);
+                        }
+                    }
+                    // The old equation includes stale bytes in unused lanes.
+                    // Never turn a disagreement into apparently good parity.
+                    for (i, expected) in equations(&data, map.layout.parity).enumerate() {
+                        if read(data.len() + i).await? != expected {
+                            return Err(Error::Corrupt);
+                        }
+                    }
+                    in_place = true;
+                }
+                for (lane, replacement) in changes.into_iter().enumerate() {
+                    if let Some(bytes) = replacement {
+                        data[lane] = bytes;
+                    } else if live {
+                        continue;
+                    }
+                    blocks.push((location(lane), data[lane].clone()));
+                }
+                for (i, bytes) in equations(&data, map.layout.parity).enumerate() {
+                    blocks.push((location(data.len() + i), bytes.into()));
+                }
+            }
         }
-        Ok(())
+        Ok(in_place)
     }
+}
+
+static ZERO: [u8; 65536] = [0; 65536];
+
+fn accumulate(p: &mut [u8], q: Option<&mut [u8]>, coefficient: u8, bytes: &[u8]) {
+    for (out, &input) in p.iter_mut().zip(bytes) {
+        *out ^= input;
+    }
+    if let Some(q) = q {
+        let table = std::array::from_fn::<_, 256, _>(|i| multiply(coefficient, i as u8));
+        for (out, &input) in q.iter_mut().zip(bytes) {
+            *out ^= table[usize::from(input)];
+        }
+    }
+}
+
+/// Computes P and, for RAID6, Q over one sector from each logical data lane.
+fn equations(data: &[Bytes], parity: usize) -> impl Iterator<Item = Vec<u8>> {
+    let mut p = data[0].to_vec();
+    let mut q = (parity == 2).then(|| p.clone());
+    let mut coefficient = 2;
+    for bytes in &data[1..] {
+        accumulate(&mut p, q.as_deref_mut(), coefficient, bytes);
+        coefficient = multiply(coefficient, 2);
+    }
+    std::iter::once(p).chain(q)
 }
 
 /// Emit each data lane without repacking its slices. P and Q are accumulated
@@ -215,7 +343,6 @@ fn encode(
     pieces: BTreeMap<usize, Bytes>,
     blocks: &mut Vec<(Physical, Bytes)>,
 ) -> Result<()> {
-    static ZERO: [u8; 65536] = [0; 65536];
     let layout = &map.layout;
     let unit = layout.unit as usize;
     let mut p = vec![0u8; unit];

@@ -17,8 +17,7 @@ that changes support.
 - Adding, removing or replacing devices, and rebuilding onto a new
   device
 - Writes to a degraded array
-- Metadata and system balance, and profile conversion
-- Encryption, fs-verity, and security labels
+- Encryption and security labels
 - Native zoned devices, the RAID stripe tree, and seed devices
 - Creating snapshots or subvolumes from a mount (use `btrfs-admin`)
 
@@ -41,23 +40,23 @@ experimental.
 | [Degraded](BRINGUP.md#opening-a-volume) read-only inspection | ✅ | ✅ | ✅ | 🟡 one survivor |
 | Skip a pending tree log | ✅ | ✅ | ✅ | ✅ |
 | [Replay](TRANSACTIONS.md#tree-log-replay) a pending tree log | 🟡 | 🟡 | 🟡 | 🟡 |
-| [Emulated zoned](BRINGUP.md#emulated-zoned-images) images | 🟡 read-only | 🟡 read-only | 🟡 read-only | ❌ |
+| [Emulated zoned](BRINGUP.md#emulated-zoned-images) images | 🟡 read-only | 🟡 read-only | 🟡 read-only | 🟡 read-only file URL |
 | **Files and directories** | | | | |
 | Create, write, truncate, rename, delete | ✅ | ✅ | ✅ | ✅ |
 | Create hard links | ✅ | ✅ | ❌ | ✅ |
-| Symbolic links | ✅ | ✅ | 🟡 read as reparse points | ✅ |
-| Create FIFOs, sockets, device nodes | ✅ inert | ✅ inert | ❌ | ❌ |
+| Symbolic links | ✅ | ✅ | 🟡 create relative reparse points | ✅ |
+| Create FIFOs, sockets, device nodes | ✅ inert | ✅ inert | 🟡 WSL reparse points | 🟡 create FIFOs and sockets, inspect device nodes |
 | [Sparse files](TRANSACTIONS.md#sparse-ranges-and-reservations) and preallocation | ✅ | ✅ | 🟡 reserve only | 🟡 `F_PREALLOCATE` |
 | [Reflinks](TRANSACTIONS.md#reflinks) | ✅ | 🟡 `copy_file_range` | ❌ | ❌ |
 | Read and write [compressed](TRANSACTIONS.md#compression) data | ✅ | ✅ | ✅ | ✅ |
-| Set the compression property | ✅ | ✅ | ❌ | ❌ |
+| Set the compression property | ✅ | ✅ | ❌ | ✅ |
 | Timestamps | ✅ | 🟡 access and modify | ✅ | ✅ |
 | `user.*` extended attributes | ✅ | ✅ | ✅ [as EAs](../crates/btrfs-winfsp/README.md#extended-attributes) | ✅ [+ macOS names](../crates/btrfs-fskit/README.md#macos-attribute-names) |
-| [Inode flags](TRANSACTIONS.md#inode-flags) | ✅ | ✅ `chattr` | 🟡 enforced, not settable | 🟡 enforced, not settable |
+| [Inode flags](TRANSACTIONS.md#inode-flags) | ✅ | ✅ `chattr` | 🟡 DOS attributes in `user.DOSATTRIB` | 🟡 BSD protection and no-dump flags |
 | Ownership and mode | ✅ | ✅ | 🟡 new files only | ✅ |
 | POSIX ACL edits | ✅ | ✅ | ❌ | 🟡 via mode changes |
-| Permission checks ([policy](ARCHITECTURE.md#access-policy)) | 🟡 read-only | ✅ `--permissions` | 🟡 read-only | 🟡 read-only |
-| Filesystem label | ✅ | ✅ | ✅ | 🟡 read-only |
+| Permission checks ([policy](ARCHITECTURE.md#access-policy)) | 🟡 read-only | ✅ `--permissions` | 🟡 projected DACLs | 🟡 fixed identity |
+| Filesystem label | ✅ | ✅ | ✅ | ✅ |
 | [TRIM and discard](ADMIN.md#device-trim-and-continuous-discard) | ✅ | ✅ | ✅ | ❌ |
 | Case-insensitive names | ➖ | ➖ | ✅ `--ignore-case` | ➖ |
 | **Verified natively** | [suite](VALIDATION.md) | ✅ | ✅ | 🧪 |
@@ -86,8 +85,8 @@ and data chunks can each use a different profile.
 | RAID0 | ✅ | ✅ | None. Writes split at stripe boundaries. |
 | RAID1, RAID1C3, RAID1C4 | ✅ | ✅ | Retry a verified mirror. Writes update all 2, 3 or 4 copies. |
 | RAID10 | ✅ | ✅ | Retry the other member of the pair. |
-| RAID5 | ✅ | 🟡 | Rebuild one bad stripe from P. Writes need complete free rows. |
-| RAID6 | ✅ | 🟡 | Rebuild up to two bad stripes. [Writes](TRANSACTIONS.md#parity-writes) need complete free rows, with up to 255 data stripes. |
+| RAID5 | ✅ | 🟡 | Rebuild one bad stripe from P. Partial data writes are opt-in. |
+| RAID6 | ✅ | 🟡 | Rebuild up to two bad stripes. [Partial data writes](TRANSACTIONS.md#parity-writes) are opt-in. Up to 255 data stripes. |
 
 Rebuilt bytes are checked against their original checksums before they're
 returned, and `Volume::recovered_reads()` counts each recovery. RAID6
@@ -129,15 +128,15 @@ disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 | [Transactions](TRANSACTIONS.md) | ✅ | Stage, read, abort and commit. Multilevel trees grow and shrink, and unchanged branches stay put. Legacy and skinny metadata both work. |
 | [Mounted writes](TRANSACTIONS.md#mounted-writes) | ✅ | Buffered by default, with `--sync` to publish each write before replying. Check `fsync` results, because errors can surface late. |
 | Links | ✅ | Hard links, extended references and inline symlinks. Windows reparse points stay confined to the volume. |
-| [Sparse files](TRANSACTIONS.md#sparse-ranges-and-reservations) | 🟡 | Seek data and holes, punch holes and edit reservations. Preallocating and zeroing ranges need non-parity data. |
+| [Sparse files](TRANSACTIONS.md#sparse-ranges-and-reservations) | 🟡 | Seek data and holes, punch holes, preallocate and zero ranges, including on parity data. |
 | [Reflinks](TRANSACTIONS.md#reflinks) | 🟡 | Clone through Rust or FUSE `copy_file_range`, and restore or deduplicate offline. WinFsp and FSKit have no clone operation. |
 | Extended attributes | ✅ | Read, set and remove binary `user.*` values. |
-| Permissions | 🟡 | Edit and inherit POSIX ACLs, which FUSE can enforce. SID mapping is read-only. |
+| Permissions | 🟡 | Edit and inherit POSIX ACLs, which FUSE can enforce. WinFsp maps SIDs on both mount types. |
 | [Inode flags](TRANSACTIONS.md#inode-flags) | ✅ | Enforces immutable and append-only. Special inodes never activate host devices. |
 | [Tree log replay](TRANSACTIONS.md#tree-log-replay) | 🟡 | Opt-in. Replays simple writes, creations, full replacements and user attributes on one device. Read-only opens can skip the log, but they may miss fsynced changes. |
 | [Quotas](TRANSACTIONS.md#quota-groups) | 🟡 | Full and simple quotas, parent groups and limits. Inconsistent counters aren't repaired and block writable opens. |
 | [Chunk growth](TRANSACTIONS.md#chunk-growth) | 🟡 | Grows data, metadata and mixed groups into aligned gaps between chunks and at member tails. |
-| Large filesystems | 🟡 | Writable opens index every editable tree in memory, so RAM has to fit that index and a commit plan. The [staging budget](TRANSACTIONS.md#memory-and-space) defaults to 8 MiB per transaction. It limits batching, not file size. |
+| Large filesystems | 🟡 | Writable opens share packed checksum leaves with the run index. RAM must still fit the editable trees and commit plan. The [staging budget](TRANSACTIONS.md#memory-and-space) defaults to 8 MiB per transaction. It limits batching, not file size. |
 
 ### Subvolumes, snapshots and replication
 
@@ -158,11 +157,11 @@ images.
 | [Data and parity repair](TRANSACTIONS.md#scrub-and-repair) | ✅ | Replaces bad sectors and P/Q from an agreeing copy or a verified reconstruction. It isn't atomic, so work on a spare copy. |
 | [Interrupted publication](TRANSACTIONS.md#interrupted-publication) | ✅ | Mirror repair can finish a superblock update that was cut short. |
 | [Balance data groups](ADMIN.md#balance-data-groups) | 🟡 | Frees one data group at a time without changing its profile. |
-| Balance metadata and system groups | ❌ | |
-| Convert profiles | ❌ | |
+| [Balance metadata and system groups](ADMIN.md#move-or-convert-a-group) | 🟡 | Relocate one group to fresh physical stripes, preserving its logical range. |
+| [Convert profiles](ADMIN.md#move-or-convert-a-group) | 🟡 | One group per transaction. Requires spare unmapped space and a compatible stripe width. |
 | [Defragment files](TRANSACTIONS.md#file-defragmentation) | 🟡 | Rust API only. |
 | Restore and deduplicate | ✅ | Offline. |
-| Label | ✅ | Through the Rust API, FUSE or WinFsp. There's no `btrfs-admin` command for it. |
+| Label | ✅ | Through the Rust API, FUSE, WinFsp or FSKit. There's no `btrfs-admin` command for it. |
 | [Discard and TRIM](ADMIN.md#device-trim-and-continuous-discard) | ✅ | Offline image discard on every host. Device TRIM and continuous discard on FUSE and WinFsp. |
 
 ### On-disk formats
@@ -180,7 +179,7 @@ images.
 | RAID stripe tree | ❌ | |
 | Seed and sprout devices | ❌ | |
 | Encryption | ❌ | |
-| fs-verity | ❌ | |
+| [fs-verity](TRANSACTIONS.md#fs-verity) | 🟡 | Verified reads, measurement and unsigned enablement through Rust. No signature validation. |
 | Security labels and capabilities | ❌ | They're neither enforced nor editable. |
 
 ## How support is verified

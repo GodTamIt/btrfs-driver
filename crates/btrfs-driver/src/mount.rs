@@ -13,6 +13,7 @@ use std::{
 use async_lock::RwLock;
 
 mod buffered;
+mod windows;
 use buffered::Placement;
 
 use crate::{
@@ -487,6 +488,7 @@ impl Mount {
         quotas() -> Option<crate::Quotas>;
         subvolumes() -> Vec<crate::Subvolume>;
         read_link(id: InodeId) -> Vec<u8>;
+        measure_verity(id: InodeId) -> Option<crate::VerityDigest>;
         compression_property(id: InodeId) -> Option<crate::CompressionProperty>;
         acl(id: InodeId, kind: AclKind) -> Option<Vec<u8>>;
         checked_acl(id: InodeId, kind: AclKind) -> Option<Vec<u8>>;
@@ -1641,6 +1643,25 @@ impl Mount {
             tx.set_file_flags(id, current.flags.difference(mask) | flags)
         })
         .await
+    }
+
+    /// Atomically replaces the immutable, append-only and no-dump bits on a
+    /// file or directory. Preserves every other flag. The host must authorize
+    /// this privileged operation, including removal of existing protection.
+    /// Use [`Self::update_file_flags`] for unprivileged changes.
+    ///
+    /// # Errors
+    /// Rejects any other requested bits. See [`Transaction::set_protection`]
+    /// and [`Transaction::commit`].
+    pub async fn set_protection_flags(
+        &self,
+        id: InodeId,
+        flags: crate::FileFlags,
+    ) -> std::result::Result<(), WriteError> {
+        use crate::FileFlags;
+        let mask = FileFlags::IMMUTABLE | FileFlags::APPEND | FileFlags::NO_DUMP;
+        self.change(async |tx| tx.replace_protection(id, flags, mask.bits()))
+            .await
     }
 
     /// Changes a compression property under the writer lock. The existence

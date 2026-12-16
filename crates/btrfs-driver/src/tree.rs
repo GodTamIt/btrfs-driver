@@ -698,6 +698,17 @@ impl Store {
         .await
     }
 
+    /// The allocation index covering the block group at `addr`.
+    pub(crate) async fn extent_tree(&self, addr: Logical) -> Result<Tree> {
+        if let Some(global) = &self.global {
+            Ok(global.extent(addr)?.clone())
+        } else {
+            Ok(Tree(
+                self.roots.root_item(self, EXTENT_TREE_OBJECTID).await?.0,
+            ))
+        }
+    }
+
     /// Check the allocation and inline or keyed backreference in this store.
     async fn lookup_reference(&self, reference: Reference) -> Result<bool> {
         let Reference {
@@ -706,11 +717,7 @@ impl Store {
             parent,
             ..
         } = reference;
-        let extents = if let Some(global) = &self.global {
-            global.extent(expected.addr)?.clone()
-        } else {
-            Tree(self.roots.root_item(self, EXTENT_TREE_OBJECTID).await?.0)
-        };
+        let extents = self.extent_tree(expected.addr).await?;
         let key = (
             expected.addr.0,
             KeyType::MetadataItem as u8,
@@ -913,13 +920,23 @@ impl OriginalLeaf {
             .map(|item| (order(item.key), &body[payload_range(item)])))
     }
 
+    /// Pins each payload in the verified leaf without copying its bytes.
+    pub(crate) fn shared_items(&self) -> Result<impl Iterator<Item = (Order, bytes::Bytes)>> {
+        let Block::Leaf { items, body, .. } = &*self.block else {
+            return Err(Error::Corrupt);
+        };
+        Ok(items
+            .iter()
+            .map(|item| (order(item.key), body.slice(payload_range(item)))))
+    }
+
     /// Compares a complete proposed replacement, including item order.
-    pub(crate) fn matches<'a>(
+    pub(crate) fn matches<'a, T: AsRef<[u8]> + 'a>(
         &self,
-        proposed: impl Iterator<Item = (&'a Order, &'a Vec<u8>)>,
+        proposed: impl Iterator<Item = (&'a Order, &'a T)>,
     ) -> bool {
         self.items()
-            .is_ok_and(|items| items.eq(proposed.map(|(key, bytes)| (*key, bytes.as_slice()))))
+            .is_ok_and(|items| items.eq(proposed.map(|(key, bytes)| (*key, bytes.as_ref()))))
     }
 }
 

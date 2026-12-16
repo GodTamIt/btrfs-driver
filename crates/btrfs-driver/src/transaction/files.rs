@@ -131,9 +131,6 @@ impl Edit {
         if size > i64::MAX as u64 {
             return Err(WriteError::InvalidInput);
         }
-        if store.storage.has_parity_data() {
-            return Err(WriteError::Unsupported);
-        }
         let range = 0..size.next_multiple_of(store.sector);
         Ok(Some(Self {
             size: 0,
@@ -430,10 +427,35 @@ impl Catalog {
         out: &mut [u8],
         mode: crate::storage::ReadMode,
     ) -> Result<usize> {
-        let (extents, len) = self.file_range(data, number, offset, out.len())?;
-        extents
-            .read(&data.access(mode), offset, &mut out[..len])
+        let meta = Self::read_header(&self.files, number)?;
+        let len = meta.size.saturating_sub(offset).min(out.len() as u64) as usize;
+        if len == 0 {
+            return Ok(0);
+        }
+        let range = offset..offset + len as u64;
+        let reader = data.access(mode);
+        if meta.flags.contains(crate::FileFlags::VERITY) {
+            let descriptor =
+                Self::verity_descriptor(&self.files, number, meta.size, data.store.sector)?;
+            let extents = Self::read_map(
+                &self.files,
+                data,
+                number,
+                meta.size,
+                descriptor.range(range),
+            )?;
+            Box::pin(descriptor.read(
+                &extents,
+                &reader,
+                offset,
+                &mut out[..len],
+                crate::verity::Merkle::Staged(number, &self.files),
+            ))
             .await?;
+        } else {
+            let extents = Self::read_map(&self.files, data, number, meta.size, range)?;
+            extents.read(&reader, offset, &mut out[..len]).await?;
+        }
         Ok(len)
     }
 
@@ -476,31 +498,50 @@ impl Catalog {
         offset: u64,
         count: usize,
     ) -> Result<(Extents, usize, u64)> {
-        let bytes = files.get(&inode_key(number)).ok_or(Error::Corrupt)?;
-        let inode = InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
-        if inode.flags.get() & btrfs_diskformat::InodeFlags::NO_DATA_SUM.bits() != 0 {
-            return Err(WriteError::Unsupported);
-        }
-        let meta = Metadata::decode(bytes)?;
-        if meta.kind != Kind::File {
+        let meta = Self::read_header(files, number)?;
+        // Raw mappings are for edits and remaps, never authenticated reads.
+        if meta.flags.contains(crate::FileFlags::VERITY) {
             return Err(WriteError::Unsupported);
         }
         let len = meta.size.saturating_sub(offset).min(count as u64) as usize;
         if len == 0 {
             return Ok((Extents::default(), 0, meta.size));
         }
+        let extents = Self::read_map(files, data, number, meta.size, offset..offset + len as u64)?;
+        Ok((extents, len, meta.size))
+    }
+
+    fn read_header(files: &Records, number: u64) -> Result<Metadata> {
+        let bytes = files.get(&inode_key(number)).ok_or(Error::Corrupt)?;
+        let inode = InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+        let meta = Metadata::from_item(inode)?;
+        if meta.kind != Kind::File || inode.flags.get() & InodeFlags::NO_DATA_SUM.bits() != 0 {
+            return Err(WriteError::Unsupported);
+        }
+        Ok(meta)
+    }
+
+    fn read_map(
+        files: &Records,
+        data: &Data,
+        number: u64,
+        size: u64,
+        range: Range<u64>,
+    ) -> Result<Extents> {
+        let offset = range.start;
+        let end = range.end;
         let extent = |at| (number, KeyType::ExtentData as u8, at);
-        let mut extents = Extents::for_range(offset..offset + len as u64, &data.store.codecs);
+        let mut extents = Extents::for_range(range, &data.store.codecs);
         // Catalog loading verified the complete extent order and allocation
         // charge. Only the predecessor can cross the start of this read.
         let first = files
             .range(extent(0)..=extent(offset))
             .next_back()
             .map_or(offset, |(key, _)| key.2);
-        for (&(_, _, start), item) in files.range(extent(first)..extent(offset + len as u64)) {
-            extents.push(start, meta.size, item, data.store.sector)?;
+        for (&(_, _, start), item) in files.range(extent(first)..extent(end)) {
+            extents.push(start, size, item, data.store.sector)?;
         }
-        Ok((extents, len, meta.size))
+        Ok(extents)
     }
 
     /// Proves every written mapping has complete checksum coverage and no
@@ -508,14 +549,14 @@ impl Catalog {
     /// entire stored frame, not just the mapped portion.
     pub(super) fn verify_data(
         filesystems: &BTreeMap<u64, Records>,
-        sums: Records,
+        mut sectors: Checksums,
         disk: &Records,
         live: &mut Allocation,
         store: &Store,
         no_holes: bool,
-        generation: u64,
+        sb: &btrfs_diskformat::SuperBlock,
     ) -> Result<Checksums> {
-        let mut sectors = Checksums::load(sums, store.checksum, store.sector)?;
+        let generation = sb.generation.get();
         let mut remaining = sectors.clone();
         let mut allocations = BTreeMap::new();
         for (&tree, files) in filesystems {
@@ -523,6 +564,7 @@ impl Catalog {
                 super::holes::verify(files, store.sector)?;
             }
             let mut current = None;
+            let mut verity = None;
             let mut unsummed = false;
             let mut extents = Extents::for_range(0..0, &store.codecs);
             for (&(number, kind, offset), bytes) in files {
@@ -546,6 +588,11 @@ impl Catalog {
                         unsummed = inode.flags.get()
                             & btrfs_diskformat::InodeFlags::NO_DATA_SUM.bits()
                             != 0;
+                        verity = (inode.flags.get() & crate::FileFlags::VERITY.bits() != 0)
+                            .then_some(number);
+                        if verity.is_some() {
+                            Self::check_verity(files, number, &inode, sb)?;
+                        }
                         if unsummed && inode.mode.get() & 0o170000 != 0o100000 {
                             return Err(WriteError::Unsupported);
                         }
@@ -665,6 +712,7 @@ impl Catalog {
                             return Err(Error::Corrupt.into());
                         }
                     }
+                    Ok(KeyType::VerityDesc | KeyType::VerityMerkle) if verity == Some(number) => (),
                     Ok(
                         KeyType::DirIndex
                         | KeyType::DirItem
@@ -980,13 +1028,11 @@ impl Catalog {
         store: &Store,
         reserved: Option<Logical>,
         len: u64,
-    ) -> Result<Logical> {
+        split: bool,
+    ) -> Result<(Logical, u64)> {
         match reserved {
-            Some(addr) => Ok(addr),
-            None => match self
-                .allocation
-                .reserve(AllocationType::DATA, len, store.sector)
-            {
+            Some(addr) => Ok((addr, len)),
+            None => match self.allocation.reserve_data(len, store.sector, split) {
                 Err(WriteError::NoSpace) => {
                     self.physical.grow(
                         store,
@@ -994,8 +1040,7 @@ impl Catalog {
                         &mut self.allocation,
                         AllocationType::DATA,
                     )?;
-                    self.allocation
-                        .reserve(AllocationType::DATA, len, store.sector)
+                    self.allocation.reserve_data(len, store.sector, split)
                 }
                 result => result,
             },
@@ -1043,10 +1088,7 @@ impl Catalog {
             let mut offset = range.start;
             while offset < range.end {
                 let (len, reserved) = reservations.run(offset, range.end - offset);
-                let addr = self.data_address(store, reserved, len)?;
-                if reserved.is_none() && self.placement(store).storage.parity_row(addr)?.is_some() {
-                    return Err(WriteError::Unsupported);
-                }
+                let (addr, len) = self.data_address(store, reserved, len, true)?;
                 self.allocation
                     .data(addr, len, generation, self.names.file(number), offset)?;
                 let item = FileExtentItem {
@@ -1104,8 +1146,8 @@ impl Catalog {
             let mut bytes = Bytes::from(bytes);
             let mut offset = start;
             while !bytes.is_empty() {
-                let (decoded, reserved) = reservations.run(offset, bytes.len() as u64);
-                let mut data = bytes.split_to(decoded as usize);
+                let (mut decoded, mut reserved) = reservations.run(offset, bytes.len() as u64);
+                let mut data = bytes.slice(..decoded as usize);
                 let mut compression = CompressionType::None;
                 let sector = store.sector as usize;
                 if let Some(codec) = codec
@@ -1123,13 +1165,24 @@ impl Catalog {
                     data = encoded.into();
                 }
                 let len = data.len() as u64;
-                // Even a private preallocation can share parity with live
-                // sectors. First writes there must move to a fresh row.
-                let reserved = match reserved {
-                    Some(addr) if store.storage.parity_row(addr)?.is_some() => None,
-                    other => other,
-                };
-                let addr = self.data_address(store, reserved, len)?;
+                if let Some(addr) = reserved
+                    && let Some((origin, _)) = store.storage.parity_row(addr)?
+                {
+                    // Only a private, whole reservation was returned by
+                    // release_extent. Permit just this first write, not its tail.
+                    if self.allocation.partial.is_some() && store.storage.data_only(origin)? {
+                        self.allocation.partial_writes.push(addr.0..addr.0 + len);
+                    } else {
+                        reserved = None;
+                    }
+                }
+                let (addr, len) =
+                    self.data_address(store, reserved, len, compression == CompressionType::None)?;
+                if compression == CompressionType::None {
+                    decoded = len;
+                    data.truncate(len as usize);
+                }
+                bytes = bytes.slice(decoded as usize..);
                 self.allocation
                     .data(addr, len, generation, self.names.file(number), offset)?;
                 self.checksums.add(addr, &data)?;

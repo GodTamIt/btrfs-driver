@@ -89,8 +89,8 @@ impl Volume {
     /// error or cancellation. Only receive trusted streams on isolated disks.
     ///
     /// # Errors
-    /// Rejects writable roots, fixed credentials, unverified data, unsupported
-    /// attributes and paths longer than 4,095 bytes. Propagates output errors.
+    /// Rejects writable roots, fixed credentials, unverified data, fs-verity files,
+    /// unsupported attributes and paths longer than 4,095 bytes. Propagates output errors.
     ///
     /// # Examples
     ///
@@ -263,6 +263,10 @@ impl Volume {
                 continue;
             }
             let meta = object.data_metadata(store).await?;
+            // Neither stream version can preserve the descriptor and its policy.
+            if meta.flags.contains(crate::FileFlags::VERITY) {
+                return Err(Error::Unsupported.into());
+            }
             if meta.kind == Kind::Directory && meta.nlink != 1 {
                 return Err(Error::Corrupt.into());
             }

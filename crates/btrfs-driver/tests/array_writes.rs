@@ -51,6 +51,74 @@ fn mirrors(paths: &[PathBuf]) -> Vec<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn profile_conversion_preserves_partial_rows_and_reservations() {
+    use btrfs_driver::{GroupKind, Profile};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = format(dir.path(), "raid1", 4);
+    let mut tx = Transaction::open_images(&paths).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"live", 1, 2, 0o600).await.unwrap();
+    let payload: Vec<_> = (0..(384 << 10) + 8192).map(|n| (n % 251) as u8).collect();
+    tx.write(file, 0, &payload).await.unwrap();
+    tx.preallocate(file, 1 << 20, 65536, false).await.unwrap();
+    tx.commit().await.unwrap();
+    for target in [
+        Profile::Raid10,
+        Profile::Raid5,
+        Profile::Raid6,
+        Profile::Raid0,
+        Profile::Raid1c3,
+        Profile::Raid1c4,
+        Profile::Raid1,
+    ] {
+        let moved = OpenOptions::new()
+            .balance_group_images(&paths, GroupKind::Data, 0, Some(target))
+            .await
+            .unwrap();
+        assert!(moved.is_some(), "{target:?}");
+        assert!(Volume::scrub_paths(&paths).await.unwrap().is_clean());
+        let view = OpenOptions::new().open_paths(&paths).await.unwrap();
+        let id = view.lookup(root, b"live").await.unwrap();
+        assert!(view.read_bytes(id, 0, payload.len()).await.unwrap()[..] == payload);
+        assert_eq!(
+            &view.read_bytes(id, 1 << 20, 4096).await.unwrap()[..],
+            &[0; 4096]
+        );
+    }
+}
+
+#[tokio::test]
+async fn recovering_resize_when_only_another_members_primary_was_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = format(dir.path(), "raid1", 2);
+    let before = mirrors(&paths);
+    let second = File::options().write(true).open(&paths[1]).unwrap();
+    second.set_len(384 << 20).unwrap();
+    let generation = Transaction::resize_images(paths.iter().rev(), 2, 384 << 20)
+        .await
+        .unwrap();
+    let first = File::options().write(true).open(&paths[0]).unwrap();
+    let [primary, backup] = btrfs_diskformat::constants::SUPERBLOCK_ADDRS[..2] else {
+        unreachable!()
+    };
+    first.write_all_at(&before[1], backup).unwrap();
+    second.write_all_at(&before[2], primary).unwrap();
+    second.write_all_at(&before[3], backup).unwrap();
+    assert_eq!(
+        Transaction::repair_images(&paths).await.unwrap(),
+        generation
+    );
+    assert_eq!(
+        OpenOptions::new()
+            .open_paths(&paths)
+            .await
+            .unwrap()
+            .total_bytes(),
+        640 << 20
+    );
+}
+
+#[tokio::test]
 async fn returning_member_must_match_the_open_generation_and_preserves_handles() {
     let dir = tempfile::tempdir().unwrap();
     let paths = format(dir.path(), "raid1", 2);
@@ -840,14 +908,10 @@ async fn failed_hole_fill_does_not_change_parity_covering_live_data() {
             .create_file(tx.base().root(), b"reserved", 1, 2, 0o600)
             .await
             .unwrap();
-        // One data lane and one gap share a row. A reservation would not
-        // guarantee a subsequent write without changing live parity.
+        // The default first write must use a fresh row, even with a
+        // private reservation sharing parity with live data.
         tx.write(id, 0, &vec![0x57; 65536]).await.unwrap();
-        assert_eq!(
-            tx.preallocate(id, 65536, 65536, false).await,
-            Err(WriteError::Unsupported)
-        );
-        tx.set_len(id, 131072).await.unwrap();
+        tx.preallocate(id, 65536, 65536, false).await.unwrap();
         tx.commit().await.unwrap();
         let before = mirrors(&paths);
         let trace = Arc::new(Mutex::new(Vec::new()));
@@ -884,6 +948,148 @@ async fn failed_hole_fill_does_not_change_parity_covering_live_data() {
     }
 }
 
+#[tokio::test]
+async fn first_writes_share_parity_across_handoffs_and_zero_range_preserves_edges() {
+    for (profile, count) in [("raid5", 3), ("raid6", 4)] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = format(dir.path(), profile, count);
+        let mut tx = Transaction::open_images(&paths).await.unwrap();
+        let id = tx
+            .create_file(tx.base().root(), b"mixed", 1, 2, 0o600)
+            .await
+            .unwrap();
+        tx.preallocate(id, 0, 65536, true).await.unwrap();
+        let mut expected = vec![0; 65536];
+        expected.extend([0x57; 65536]);
+        tx.write(id, 65536, &expected[65536..]).await.unwrap();
+        tx.commit().await.unwrap();
+        let initial = Volume::scrub_paths(&paths).await.unwrap();
+        assert!(initial.is_clean());
+        assert_eq!(initial.data_sectors, 16);
+        let mount = OpenOptions::new()
+            .partial_stripe_writes()
+            .discard()
+            .open_writable_images(&paths)
+            .await
+            .unwrap();
+        let id = mount.lookup(mount.root(), b"mixed").await.unwrap();
+        let free = mount.available_data_bytes();
+        for (start, value) in [(4095, 0x39), (32768, 0x91)] {
+            mount
+                .write(id, WritePosition::Offset(start), &[value; 4096])
+                .await
+                .unwrap();
+            expected[start as usize..start as usize + 4096].fill(value);
+            assert_eq!(mount.available_data_bytes(), free);
+        }
+        mount.zero_range(id, 65535, 8194, true).await.unwrap();
+        expected[65535..65535 + 8194].fill(0);
+        assert_eq!(
+            mount.metadata(id).await.unwrap().allocated,
+            expected.len() as u64
+        );
+        mount.trim().await.unwrap();
+        assert_eq!(mount.discard_error(), None);
+        assert_eq!(
+            mount.read_bytes(id, 0, expected.len()).await.unwrap(),
+            expected
+        );
+        drop(mount);
+        let report = Volume::scrub_paths(&paths).await.unwrap();
+        assert!(report.is_clean(), "{profile}: {report:?}");
+        // The surviving suffix pins all 16 original checksums. Only the
+        // three first-written sectors and one partial edge need new ones.
+        assert_eq!(report.data_sectors, 20);
+        for first in 0..count {
+            let retained = (0..2).map(|i| &paths[(first + i) % count]);
+            let view = OpenOptions::new()
+                .degraded()
+                .open_paths(retained)
+                .await
+                .unwrap();
+            let id = view.lookup(view.root(), b"mixed").await.unwrap();
+            assert_eq!(
+                view.read_bytes(id, 0, expected.len()).await.unwrap(),
+                expected
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn occupied_data_gaps_are_a_last_resort_and_never_trimmed() {
+    for (profile, count) in [("raid5", 3), ("raid6", 4)] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = format(dir.path(), profile, count);
+        let mount = OpenOptions::new()
+            .partial_stripe_writes()
+            .discard()
+            .open_writable_images(&paths)
+            .await
+            .unwrap();
+        let file = mount
+            .create_file(mount.root(), b"last", 1, 2, 0o600)
+            .await
+            .unwrap();
+        let fill = mount
+            .create_file(mount.root(), b"fill", 1, 2, 0o600)
+            .await
+            .unwrap();
+        let capacity = mount.available_data_bytes();
+        mount
+            .write(file, WritePosition::Append, &[0x57; 65536])
+            .await
+            .unwrap();
+        // Two separate commits must take fresh rows. Leave only the
+        // second lane of each row free, with no contiguous 128 KiB gap.
+        mount
+            .write(file, WritePosition::Append, &[0x57; 65536])
+            .await
+            .unwrap();
+        mount
+            .preallocate(fill, 0, capacity - 2 * 131072, false)
+            .await
+            .unwrap();
+        assert_eq!(mount.available_data_bytes(), 131072);
+        assert_eq!(mount.trim().await.unwrap(), 0);
+        drop(mount);
+        let default = Mount::open_paths(&paths).await.unwrap();
+        assert_eq!(default.available_data_bytes(), 0);
+        drop(default);
+        let mount = OpenOptions::new()
+            .partial_stripe_writes()
+            .open_writable_images(&paths)
+            .await
+            .unwrap();
+        let file = mount.lookup(mount.root(), b"last").await.unwrap();
+        mount
+            .write(file, WritePosition::Append, &vec![0x39; 131072])
+            .await
+            .unwrap();
+        assert_eq!(mount.available_data_bytes(), 0);
+        // A reservation without any written neighbor has no old P/Q to check.
+        let fill = mount.lookup(mount.root(), b"fill").await.unwrap();
+        mount
+            .write(fill, WritePosition::Offset(4096), &[0x66; 4096])
+            .await
+            .unwrap();
+        assert_eq!(mount.available_data_bytes(), 0);
+        assert_eq!(mount.trim().await.unwrap(), 0);
+        drop(mount);
+        assert!(Volume::scrub_paths(&paths).await.unwrap().is_clean());
+        let view = OpenOptions::new().open_paths(&paths).await.unwrap();
+        let file = view.lookup(view.root(), b"last").await.unwrap();
+        let bytes = view.read_bytes(file, 0, 2 * 131072).await.unwrap();
+        assert!(bytes[..131072].iter().all(|&b| b == 0x57));
+        assert!(bytes[131072..].iter().all(|&b| b == 0x39));
+        let fill = view.lookup(view.root(), b"fill").await.unwrap();
+        let bytes = view.read_bytes(fill, 0, 131072).await.unwrap();
+        assert!(bytes[..4096].iter().all(|&b| b == 0));
+        assert!(bytes[4096..8192].iter().all(|&b| b == 0x66));
+        assert!(bytes[8192..].iter().all(|&b| b == 0));
+    }
+}
+
 fn lane(paths: &[PathBuf], marker: u8) -> (File, u64) {
     let mut bytes = vec![0; 1 << 20];
     for path in paths {
@@ -901,6 +1107,60 @@ fn lane(paths: &[PathBuf], marker: u8) -> (File, u64) {
         }
     }
     panic!("missing {marker:#x} lane");
+}
+
+#[tokio::test]
+async fn partial_writes_recheck_data_and_both_equations_after_open() {
+    for (profile, count) in [("raid5", 4), ("raid6", 5)] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = format(dir.path(), profile, count);
+        let mut tx = Transaction::open_images(&paths).await.unwrap();
+        let root = tx.base().root();
+        let data = tx.create_file(root, b"live", 1, 2, 0o600).await.unwrap();
+        let reserved = tx
+            .create_file(root, b"reserved", 1, 2, 0o600)
+            .await
+            .unwrap();
+        tx.write(data, 0, &[vec![0x11; 65536], vec![0x22; 65536]].concat())
+            .await
+            .unwrap();
+        tx.preallocate(reserved, 0, 65536, false).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut lanes = vec![(lane(&paths, 0x11), 0x11), (lane(&paths, 0x33), 0x33)];
+        if profile == "raid6" {
+            lanes.push((lane(&paths, 0x55), 0x55));
+        }
+        let before = mirrors(&paths);
+        for bad in 0..lanes.len() {
+            let mut tx = OpenOptions::new()
+                .partial_stripe_writes()
+                .open_transaction_images(&paths)
+                .await
+                .unwrap();
+            let id = tx.lookup(root, b"reserved").unwrap();
+            tx.write(id, 0, &[0x39; 4096]).await.unwrap();
+            // Lane zero contributes with coefficient one. Changing it and
+            // both parity bytes together defeats an equation-only check.
+            // Retirement in this transaction cannot waive the old checksum.
+            if bad == 0 {
+                tx.unlink(root, b"live").unwrap();
+            }
+            let faults = if bad == 0 {
+                &lanes[..]
+            } else {
+                &lanes[bad..=bad]
+            };
+            for ((file, at), value) in faults {
+                file.write_all_at(&[value ^ 0x80], *at).unwrap();
+            }
+            assert_eq!(tx.commit().await, Err(WriteError::Base(Error::Corrupt)));
+            assert_eq!(mirrors(&paths), before);
+            for ((file, at), value) in faults {
+                file.write_all_at(&[*value], *at).unwrap();
+            }
+            assert!(Volume::scrub_paths(&paths).await.unwrap().is_clean());
+        }
+    }
 }
 
 #[tokio::test]

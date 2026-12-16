@@ -92,14 +92,31 @@ impl Btrfs {
     /// `depth` counts real directories between the selected root and `parent`.
     /// A missing target is a file link; an unsafe target is not exposed.
     pub(super) async fn link(&self, id: InodeId, parent: InodeId, depth: usize) -> Result<Link> {
+        self.expand_link(id, parent, depth, None).await
+    }
+
+    /// Test a proposed target against the same resolver used for reads. A
+    /// path back through the placeholder would be a cycle after conversion.
+    pub(super) async fn expand_link(
+        &self,
+        id: InodeId,
+        parent: InodeId,
+        depth: usize,
+        mut proposed: Option<Vec<u8>>,
+    ) -> Result<Link> {
         let mut target = Target::default();
+        let creating = proposed.is_some();
         let mut current = Some(parent);
         let mut link = id;
         let root = self.volume.root();
         for _ in 0..MAX_LINKS {
-            let bytes = match self.volume.read_link(link).await {
-                Err(Error::Unsupported) => return Err(STATUS_REPARSE_POINT_NOT_RESOLVED.into()),
-                result => result.map_err(status)?,
+            let bytes = if let Some(bytes) = proposed.take() {
+                bytes
+            } else {
+                match self.volume.read_link(link).await {
+                    Err(Error::Unsupported) => return Err(STATUS_REPARSE_POINT_NOT_RESOLVED.into()),
+                    result => result.map_err(status)?,
+                }
             };
             if target.expand(&bytes, self.symlink_root.as_deref(), depth)? {
                 current = Some(root);
@@ -122,6 +139,8 @@ impl Btrfs {
                         if dir != root {
                             current = Some(self.volume.lookup(dir, b"..").await.map_err(status)?);
                             target.ascend();
+                        } else if creating {
+                            return Err(STATUS_REPARSE_POINT_NOT_RESOLVED.into());
                         }
                         continue;
                     }
@@ -149,6 +168,9 @@ impl Btrfs {
                     }
                     result => result.map_err(status)?,
                 };
+                if child == id {
+                    return Err(STATUS_REPARSE_POINT_NOT_RESOLVED.into());
+                }
                 match self.volume.metadata(child).await.map_err(status)?.kind {
                     Kind::Symlink => {
                         link = child;

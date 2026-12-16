@@ -83,9 +83,9 @@ waits for callbacks to finish.
 so use private disposable copies.
 
 > [!WARNING]
-> Anyone who can reach the mount can request writes, and Windows accounts don't
-> imply Unix identities, so restrict access to the mount. `--write` rejects
-> `--act-as` and `--identity-map`.
+> By default anyone who can reach a writable mount can modify eligible files
+> and create Unix device nodes. Restrict access or use a [permission policy](#permissions).
+> The adapter never opens a device node, but a later Linux mount can use it.
 
 For an array, supply one regular image per member:
 
@@ -122,8 +122,8 @@ reach the disk:
 | Command | Ordinary writes and size changes |
 | --- | --- |
 | `--write` | [Windows writeback](#windows-writeback) on eligible handles plus driver buffering. |
-| `--write --ignore-case` | Driver buffering only unless you add `--sync`. |
-| `--write --writeback` | Explicit Windows writeback. Conflicts with `--ignore-case`. |
+| `--write` with `--ignore-case`, `--act-as` or `--identity-map` | Driver buffering only unless you add `--sync`. |
+| `--write --writeback` | Explicit Windows writeback. Conflicts with `--ignore-case` and permission policies. |
 | `--write --buffered` | [Driver buffering only](#buffered-writes), without the Windows file cache. |
 | `--write --sync` | Bypass both buffers and publish before replying. |
 
@@ -166,11 +166,11 @@ Extensions read as zeros until written, and immutable files appear read-only.
 For append-only files, request `FILE_APPEND_DATA` without `FILE_WRITE_DATA`;
 the driver resolves EOF under the writer lock.
 
-New files and directories inherit the parent's UID and GID. You can set the
-owner and mode of new inodes with these options, which require `--write` and
-affect neither existing inodes nor Windows access:
+On unrestricted mounts, new files and directories inherit the parent's UID
+and GID. A permission policy instead uses the declared user and primary group.
+These options require `--write` and affect only new inodes:
 
-- **`--uid` and `--gid`:** override the owner and group independently.
+- **`--uid` and `--gid`:** override the owner and group independently on unrestricted mounts.
 - **`--file-mode` (default `0600`) and `--dir-mode` (default `0700`):** use
   three octal digits with an optional leading zero. The parent's default ACL
   can further restrict permissions.
@@ -195,11 +195,15 @@ both file and directory inheritance or neither. These descriptors fail:
 `FileAllocationInfo` can reserve a prefix without extending EOF, release whole
 reserved sectors beyond EOF or truncate below EOF. Windows reports the larger
 of rounded EOF and the inode's allocation charge, not a sparse extent map.
-Reservations require non-parity data.
+On parity data, a first write can still require space for a fresh row.
 
 An overwrite can replace reservations and set initial EAs atomically with
-truncation. EAs require `FILE_WRITE_EA` and no existing `user.*` attributes.
-Supersede, security changes and reparse point edits are unsupported.
+truncation. EAs require `FILE_WRITE_EA` and no existing `user.*` attributes
+other than `user.DOSATTRIB`. `FILE_SUPERSEDE` instead replaces a name with a
+new file, leaving other hard links on the previous inode. Request `DELETE`
+and close other handles and mappings first. The new inode takes its owner,
+mode, allocation, DOS attributes and EAs from the creation policy and request.
+Explicit security changes remain unsupported.
 
 ### Times, attributes and labels
 
@@ -216,12 +220,18 @@ also sets change time.
 - Btrfs reserves the Unix epoch (1970-01-01 00:00:00 UTC) for missing birth
   time, so setting it fails.
 
-Create, overwrite and basic information requests accept `NORMAL`, `ARCHIVE`,
-`TEMPORARY` and `NOT_CONTENT_INDEXED` as hints, not persistent DOS attributes.
-`TEMPORARY` neither enables caching nor deletes on close, and directories can
-return `DIRECTORY` unchanged. Setting `HIDDEN` or `SYSTEM`, changing
-`READONLY` or requesting other unsupported attributes rejects the whole edit,
-including times.
+`HIDDEN`, `SYSTEM` and `READONLY` persist in the ASCII hexadecimal mask in
+`user.DOSATTRIB`. An overwrite merges flags; basic information replaces them
+and commits them together with the requested times. `NORMAL` clears all three,
+while zero leaves the flags unchanged. Other stored bits survive. Unrecognized
+formats, including binary Samba records, aren't decoded or rewritten.
+The EA interface reserves this name, including alternate case spellings.
+
+`READONLY` on a file prevents new data writers, deletion and replacement.
+It doesn't revoke earlier grants, change Unix modes or prevent clearing the
+flag through `FILE_WRITE_ATTRIBUTES`. Immutable inodes stay protected.
+`NORMAL`, `ARCHIVE`, `TEMPORARY` and `NOT_CONTENT_INDEXED` don't persist.
+Unsupported attributes reject the entire request.
 
 The volume label callback accepts up to 32 valid UTF-16 code units. It
 changes the filesystem label, not the mount point, and an empty label clears
@@ -231,14 +241,17 @@ free space on a read-only mount doesn't grant write access.
 
 ### Rename and delete
 
-Rename works within the mount. A file can atomically replace a closed regular
-file, but not a directory or another name for the source inode. The root,
+Rename works within the mount. A file can atomically replace a regular file,
+but not a directory or another name for the source inode. The root,
 reparse points and directories on the `--symlink-root` path can't be renamed
 or deleted.
 
 `DeleteFile` and `RemoveDirectory` mark a name or empty directory for
-deletion, and you can cancel the disposition. WinFsp waits for cleanup of the
-last handle to that name, while other hard links remain usable. Cleanup can't
+deletion, and you can cancel the disposition. Ordinary Windows deletion waits
+for cleanup of the last handle to that name. When Windows and WinFsp support
+POSIX disposition and rename flags, a regular file can instead lose its name
+while still open. Existing handles keep the previous inode until `Close`,
+even after the name is reused. Windows still enforces sharing rules. Cleanup can't
 return errors, so the adapter logs failures and reports them on subsequent
 flushes and unmount.
 
@@ -246,8 +259,7 @@ You can also use `FILE_FLAG_DELETE_ON_CLOSE` when creating a regular file or
 opening one without other registered handles. It requires a delete grant and
 a parent that permits deletion, and the name stays pending until cleanup.
 
-- Directories, supersede and overwrite of existing files reject this flag.
-- POSIX unlink is unsupported.
+Directories, supersede and overwrite of existing files reject this flag.
 
 ### Buffered writes
 
@@ -307,7 +319,7 @@ pages.
 
 The first table lists general options, each linked to the section that
 describes it in full. Several of them work only on read-only mounts: `--write`
-rejects `--act-as`, `--identity-map` and `--read-cache`, and `--degraded`,
+rejects `--read-cache`, and `--degraded`,
 `--ignore-log` and `--emulated-zoned` are for read-only inspection.
 
 | Option | Effect |
@@ -318,7 +330,7 @@ rejects `--act-as`, `--identity-map` and `--read-cache`, and `--degraded`,
 | `--emulated-zoned` | Inspect regular images with 256 MiB [emulated zones](../../docs/BRINGUP.md#emulated-zoned-images), read-only. |
 | `--ignore-case` | Match names by Windows ordinal rules. See [case-insensitive lookup](#case-insensitive-lookup). |
 | `--read-cache full\|lookups\|off` | Cache policy for unrestricted read-only mounts. See [read-only caching](#read-only-caching). |
-| `--act-as uid=N,gid=N[,groups=N:N]` | Check one credential for all callers. See [read permissions](#read-permissions). |
+| `--act-as uid=N,gid=N[,groups=N:N]` | Check one credential for all callers. See [permissions](#permissions). |
 | `--identity-map PATH` | Map Windows user SIDs to Unix credentials. See [identity maps](#identity-maps). |
 | `--symlink-root /prefix` | Resolve absolute Unix link targets under this directory. See [absolute targets](#absolute-targets). |
 
@@ -367,7 +379,7 @@ Each open directory keeps its listing, including sizes, across resumed
 scans. To refresh it, restart the scan or reopen the directory. Under
 writeback, Windows can also cache directory information.
 
-## Read permissions
+## Permissions
 
 By default, anyone with mount access can read the contents. To check access
 instead, choose at most one
@@ -375,8 +387,16 @@ instead, choose at most one
 
 - **`--act-as uid=1000,gid=1000,groups=10:20`** checks one credential for all
   callers.
-- **`--identity-map PATH`** builds protected, read-only Windows DACLs from a
-  map of Windows users to Unix credentials.
+- **`--identity-map PATH`** builds protected Windows DACLs from a map of
+  Windows users to Unix credentials.
+
+On writable mounts both policies project mode bits and access ACLs into
+Windows grants. File writes require write permission. Creating a name needs
+write and search on the parent. Removing a name also respects the sticky bit.
+Rename checks the destination parent and any victim. These policies disable
+Windows writeback, label changes, device-node creation and owner overrides.
+Mapped creates use the request token's user SID. If WinFsp doesn't supply a
+usable token for a mapped write open, create or rename, the request fails.
 
 ### Identity maps
 
@@ -428,7 +448,17 @@ target, and `..` stops at the mount root. Directory links carry the directory
 attribute, while dangling links appear as file links.
 
 Listings omit unsafe or unrepresentable targets and chains longer than 32
-links. Creating, replacing or deleting reparse points fails.
+links. To create a link on a writable mount, use a **relative** Windows
+target, for example `cmd /c mklink X:\alias hello.txt`.
+Windows may require Developer Mode or the symbolic link privilege.
+
+`FSCTL_SET_REPARSE_POINT` converts an empty, singly linked placeholder on
+its creating handle with `FILE_WRITE_ATTRIBUTES`. Use `FILE_FLAG_OPEN_REPARSE_POINT`
+when creating it to bypass Windows data caching. The handle must be exclusive,
+with no pending delete, reservation or unrelated user attributes. The target
+must match the placeholder type and resolve without climbing above the mount
+root. Absolute Windows paths, junctions, retargeting and
+`FSCTL_DELETE_REPARSE_POINT` are unsupported.
 
 ### Absolute targets
 
@@ -440,6 +470,17 @@ the volume root.
 - Drive, UNC and device paths are invalid.
 - In mapped mode, every mapped user must be able to search each traversed
   directory, because WinFsp shares reparse data across callers.
+
+### WSL special nodes
+
+On an empty regular placeholder, set a zero-payload `LX_FIFO`, `AF_UNIX`,
+`LX_CHR` or `LX_BLK` reparse tag to create an inert FIFO, socket, character
+or block inode. WinFsp can also supply the tag directly at creation. For a
+nonzero device number, first supply the `$LXDEV` EA as two little-endian
+32-bit words (major, minor). Its staging attribute `user.$LXDEV` is consumed
+at conversion. Without it the device number is `0:0`. On reads, device inodes
+expose the number through `$LXDEV`. The adapter doesn't serve any data stream
+for special files or emulate a running Unix socket or FIFO.
 
 ## Extended attributes
 
@@ -503,7 +544,9 @@ The tests edit private `populated.img` copies and recheck the originals, never
 real disks or volumes. They cover locking, write and truncate visibility,
 append, unbuffered I/O, flush, four timestamps, binary EA batches across
 aliases and on directories, invalid batches, restricted descriptors,
-creation, rename, replacement, delete cancellation and final cleanup.
+creation, supersede, rename, POSIX handle lifetime, DOS attributes, writable
+permissions, delete cancellation and final cleanup. `reparse_points_create_unix_inodes`
+also needs permission to create Windows symbolic links.
 
 - `cached_writes_flush_and_reopen` checks an earlier reader, partial pages,
   EOF, hard-link and direct I/O fallbacks, append protection, safe save, flush

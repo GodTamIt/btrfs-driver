@@ -45,6 +45,7 @@ mod subvolumes;
 mod superblock;
 mod transaction;
 mod tree;
+mod verity;
 mod volume;
 
 pub use acl::{AclKind, Credentials, Permissions};
@@ -60,9 +61,10 @@ pub use send::SendError;
 pub use subvolumes::Subvolume;
 pub use superblock::SuperblockLocation;
 pub use transaction::{
-    CreateOptions, MetadataReport, PublicationStats, ReceiveError, ReceiveLimits, ScrubReport,
-    SetAttributes, Transaction, WriteError, XattrEdit,
+    CreateOptions, GroupKind, MetadataReport, Profile, PublicationStats, ReceiveError,
+    ReceiveLimits, ScrubReport, SetAttributes, Transaction, WriteError, XattrEdit,
 };
+pub use verity::{VerityAlgorithm, VerityDigest};
 pub use volume::{OpenOptions, SeekKind, Volume};
 
 /// Location of a native file operation that failed.

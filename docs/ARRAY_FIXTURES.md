@@ -208,6 +208,6 @@ Look for `DEGRADED PROFILE` followed by `VERIFIED fuse-PROFILE`.
 ### Limits
 
 - Striped and mirrored profiles use preallocation.
-- RAID5 and RAID6 require full writes because parity reservations are
-  unsupported. CI skips those two bulk fills, but an ignored Rust test checks
+- The RAID5 and RAID6 growth checks use full writes to exercise parity
+  generation. CI skips those two bulk fills, but an ignored Rust test checks
   parity growth on disposable host images.

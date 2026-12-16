@@ -69,6 +69,9 @@ impl Catalog {
     fn check_edit(&self, number: u64, intent: Intent) -> Result<InodeItem> {
         let inode = self.inode(number)?;
         let flags = inode.flags.get();
+        if flags & crate::FileFlags::VERITY.bits() != 0 {
+            return Err(Error::PermissionDenied.into());
+        }
         if !matches!(intent, Intent::Protection)
             && (flags & InodeFlags::IMMUTABLE.bits() != 0
                 || flags & InodeFlags::APPEND.bits() != 0 && !matches!(intent, Intent::Append))
@@ -201,24 +204,34 @@ impl Catalog {
 
 impl Transaction {
     /// Replaces the immutable and append-only bits on a file or directory.
-    /// Pass an empty set to clear both. Only the privileged offline editor
-    /// can change protection; mounted flag setters cannot do so.
+    /// Pass an empty set to clear both. This is a privileged operation.
     ///
     /// # Errors
     /// Rejects other flags, special inodes, stale handles,
     /// set-ID modes and unsupported security attributes.
     pub fn set_protection(&mut self, id: InodeId, flags: crate::FileFlags) -> Result<()> {
-        if flags.bits() & !PROTECTED != 0
+        self.replace_protection(id, flags, PROTECTED)
+    }
+
+    /// Host flag updates can include NODUMP together with protection bits.
+    pub(crate) fn replace_protection(
+        &mut self,
+        id: InodeId,
+        flags: crate::FileFlags,
+        mask: u64,
+    ) -> Result<()> {
+        if mask & !(PROTECTED | InodeFlags::NO_DUMP.bits()) != 0
+            || flags.bits() & !mask != 0
             || !matches!(self.metadata(id)?.kind, Kind::File | Kind::Directory)
         {
             return Err(WriteError::InvalidInput);
         }
         let number = self.number(id)?;
         let mut inode = self.catalog.check_edit(number, Intent::Protection)?;
-        if inode.flags.get() & PROTECTED == flags.bits() {
+        if inode.flags.get() & mask == flags.bits() {
             return Ok(());
         }
-        inode.flags = (inode.flags.get() & !PROTECTED | flags.bits()).into();
+        inode.flags = (inode.flags.get() & !mask | flags.bits()).into();
         let modified = inode.mtime;
         touch(&mut inode, now()?, self.catalog.generation() + 1)?;
         inode.mtime = modified;
@@ -338,8 +351,8 @@ impl Transaction {
     /// and any requested file reservation. No name is installed on failure.
     ///
     /// # Errors
-    /// Rejects other types, directory reservations, parity reservations,
-    /// duplicate attributes and removals. Space is checked again at commit.
+    /// Rejects other types, directory reservations, duplicate attributes
+    /// and removals. Space is checked again at commit.
     pub fn create_with(
         &mut self,
         parent: InodeId,

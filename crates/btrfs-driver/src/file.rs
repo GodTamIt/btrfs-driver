@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::RwLock,
+    sync::{Arc, RwLock},
 };
 
 use btrfs_diskformat::{AllocationType, KeyType, constants::EXTENT_CSUM_OBJECTID};
@@ -9,9 +9,85 @@ use futures_lite::future::try_zip;
 
 use crate::{
     Error, Result,
+    extent::{Encoded, Extents},
     storage::{Logical, ReadMode},
     tree::{Store, Tree},
+    verity::{Merkle, Verity},
 };
+
+/// Cached mappings and their authentication policy for one immutable inode.
+#[derive(Default)]
+pub(crate) struct Window {
+    extents: Extents,
+    verity: Option<Arc<Verity>>,
+}
+
+impl Window {
+    /// Mappings must cover every complete fs-verity block intersecting the request.
+    pub(crate) fn new(extents: Extents, verity: Option<Arc<Verity>>) -> Self {
+        Self { extents, verity }
+    }
+
+    /// Includes any retained descriptor and tree identity in the cache charge.
+    pub(crate) fn weight(&self) -> u32 {
+        self.extents
+            .weight()
+            .saturating_add(self.verity.as_deref().map_or(0, |v| size_of_val(v) as u32))
+    }
+
+    /// A cached prefix or suffix must also cover the rest of its hash block.
+    pub(crate) fn covers(&self, offset: u64, len: usize) -> bool {
+        if !self.extents.covers(offset, len) {
+            return false;
+        }
+        let Some(verity) = &self.verity else {
+            return true;
+        };
+        let range = verity.descriptor.range(offset..offset + len as u64);
+        usize::try_from(range.end - range.start)
+            .is_ok_and(|len| self.extents.covers(range.start, len))
+    }
+
+    /// Authenticates decoded bytes, including implicit and explicit holes.
+    pub(crate) async fn read(&self, data: &Reader<'_>, offset: u64, out: &mut [u8]) -> Result<()> {
+        if let Some(verity) = &self.verity {
+            return Box::pin(verity.descriptor.read(
+                &self.extents,
+                data,
+                offset,
+                out,
+                Merkle::Committed(verity),
+            ))
+            .await;
+        }
+        self.extents.read(data, offset, out).await
+    }
+
+    /// Returns only the requested bytes, not the surrounding authentication blocks.
+    pub(crate) async fn read_bytes(
+        &self,
+        data: &Reader<'_>,
+        offset: u64,
+        len: usize,
+    ) -> Result<Bytes> {
+        if self.verity.is_none() {
+            return self.extents.read_bytes(data, offset, len).await;
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| Error::Io)?;
+        out.resize(len, 0);
+        self.read(data, offset, &mut out).await?;
+        Ok(out.into())
+    }
+
+    /// Encoded sends cannot authenticate the decoded file on the receiver.
+    pub(crate) async fn encoded(&self, data: &Reader<'_>, offset: u64) -> Result<Option<Encoded>> {
+        if self.verity.is_some() {
+            return Err(Error::Unsupported);
+        }
+        self.extents.encoded(data, offset).await
+    }
+}
 
 /// Logical data reads verified against the selected checksum tree.
 pub(crate) struct Data {

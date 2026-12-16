@@ -363,7 +363,7 @@ impl Transaction {
         if self.receiving || kind == 0o120000 {
             return Ok((mode, Vec::new()));
         }
-        let mut records = Records::new();
+        let mut records: Records = Records::new();
         let mut total = self.catalog.attr_bytes;
         let mut append = |name: &[u8], value: &[u8]| {
             let bytes = records.entry(attr(number, name_hash(name))).or_default();
@@ -550,7 +550,7 @@ impl Transaction {
     ///
     /// # Errors
     /// Rejects protected inodes, unknown flags, directory sync on files and
-    /// changes to append-only, immutable or no-COW state.
+    /// changes to append-only, immutable, verity or no-COW state.
     pub fn set_file_flags(&mut self, id: InodeId, flags: FileFlags) -> Result<()> {
         let meta = self.metadata(id)?;
         if !matches!(meta.kind, Kind::File | Kind::Directory)
@@ -560,7 +560,9 @@ impl Transaction {
             return Err(WriteError::InvalidInput);
         }
         let changed = meta.flags ^ flags;
-        if changed.intersects(FileFlags::IMMUTABLE | FileFlags::APPEND | FileFlags::NO_COW) {
+        if changed.intersects(
+            FileFlags::IMMUTABLE | FileFlags::APPEND | FileFlags::NO_COW | FileFlags::VERITY,
+        ) {
             return Err(Error::PermissionDenied.into());
         }
         if changed.is_empty() {

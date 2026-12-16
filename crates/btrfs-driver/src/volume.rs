@@ -9,7 +9,7 @@ use moka::future::Cache;
 use crate::{
     Credentials, Entry, Error, InodeId, Kind, Metadata, ReadDevice, Result,
     extent::{Extents, Frames},
-    file::Data,
+    file::{Data, Window},
     members::Members,
     namespace::{Attributes, Namespace},
     storage::ReadMode,
@@ -50,6 +50,8 @@ pub struct OpenOptions {
     /// Upper bound on resident replacement runs in a single edit batch.
     pub(crate) staging: usize,
     pub(crate) discard: bool,
+    /// Allow file writes to update parity protecting the committed generation.
+    pub(crate) partial_stripe_writes: bool,
     codecs: crate::compression::Codecs,
 }
 
@@ -65,6 +67,7 @@ impl Default for OpenOptions {
             capacity: 32 << 20,
             staging: 8 << 20,
             discard: false,
+            partial_stripe_writes: false,
             codecs: Default::default(),
         }
     }
@@ -322,6 +325,27 @@ impl OpenOptions {
         self
     }
 
+    /// Allows RAID5/6 file writes to update partially occupied data rows.
+    ///
+    /// By default, parity writes require completely free rows, even on the
+    /// first write to a reservation. This option allows first writes to reuse
+    /// private reservations and new allocations to use gaps when no complete
+    /// free row fits. Metadata, mixed groups and balance still require free rows.
+    /// At each affected position, written sectors and their parity must verify
+    /// before submission. If no lane has written data, unused lanes are zeroed.
+    ///
+    /// **RAID write hole:** data and parity on separate members cannot be
+    /// updated atomically. A crash or I/O failure can invalidate parity for
+    /// previously committed data even before any superblock changes. A further
+    /// member failure can then cause data loss. After interruption, keep all
+    /// members and scrub before relying on recovery. An uncertain update returns
+    /// [`crate::WriteError::Indeterminate`] and fences a writable mount.
+    #[must_use]
+    pub fn partial_stripe_writes(mut self) -> Self {
+        self.partial_stripe_writes = true;
+        self
+    }
+
     /// Requests continuous discard on writable mounts. After each successful
     /// publication, submit newly free data ranges for device TRIM or image
     /// hole punching. Wait for readers of the old generation before discard
@@ -479,6 +503,9 @@ impl OpenOptions {
             uuid: sb.fsid,
             pending_log: sb.log_root.get() != 0,
             simple_quota: sb.incompat_flags.get() & IncompatFlags::SIMPLE_QUOTA.bits() != 0,
+            verity_feature: sb.compat_ro_flags.get()
+                & btrfs_diskformat::CompatRoFlags::VERITY.bits()
+                != 0,
             label: String::from_utf8_lossy(&sb.label[..end]).into_owned(),
             total_bytes: sb.total_bytes.get(),
             used_bytes: sb.bytes_used.get(),
@@ -493,7 +520,7 @@ impl OpenOptions {
             windows: (self.capacity >= 65536).then(|| {
                 Cache::builder()
                     .max_capacity((self.capacity / 16).min(2 << 20))
-                    .weigher(|_, extents: &Arc<Extents>| extents.weight())
+                    .weigher(|_, window: &Arc<Window>| window.weight())
                     .build()
             }),
         })
@@ -508,7 +535,9 @@ impl OpenOptions {
 pub struct Volume {
     uuid: [u8; 16],
     pending_log: bool,
-    windows: Option<Cache<(u64, u64), Arc<Extents>>>,
+    windows: Option<Cache<(u64, u64), Arc<Window>>>,
+    /// Whether the superblock permits fs-verity inodes in this generation.
+    pub(crate) verity_feature: bool,
     frames: Option<Arc<Frames>>,
     /// The quota tree must agree with the superblock's accounting mode.
     pub(crate) simple_quota: bool,
@@ -895,7 +924,9 @@ impl Volume {
     /// The first nonempty read validates the file's complete extent map.
     /// Later reads require only records intersecting the requested range.
     /// A partial read still verifies complete sectors and decodes each
-    /// intersecting compressed extent in full.
+    /// intersecting compressed extent in full. On fs-verity files it also
+    /// checks each complete decoded block against the inode's Merkle root.
+    /// See [`Self::measure_verity`] to compare against a trusted digest.
     ///
     /// # Errors
     ///
@@ -983,7 +1014,7 @@ impl Volume {
         id: InodeId,
         offset: u64,
         len: usize,
-    ) -> Result<(Arc<Extents>, usize)> {
+    ) -> Result<(Arc<Window>, usize)> {
         let key = self.namespace.object(id)?.file_key();
         if let (Some(windows), Some(key)) = (&self.windows, key)
             && let Some(extents) = windows.get(&key).await
@@ -1011,7 +1042,7 @@ impl Volume {
         offset: u64,
         count: Option<usize>,
         mut visit: impl FnMut(Range<u64>) -> bool,
-    ) -> Result<(Extents, u64)> {
+    ) -> Result<(Window, u64)> {
         self.check_read(id).await?;
         let object = self.namespace.object(id)?;
         let store = &self.data.store;
@@ -1021,25 +1052,32 @@ impl Volume {
             Kind::Symlink | Kind::Special(_) => return Err(Error::Unsupported),
             Kind::File => {}
         }
+        let verity = self.verity(&object, &metadata).await?;
         let len = metadata
             .size
             .saturating_sub(offset)
             .min(count.map_or(u64::MAX, |n| n as u64));
         if len == 0 {
-            return Ok((Extents::default(), 0));
+            return Ok((Window::default(), 0));
         }
         let key = |start| (object.number, KeyType::ExtentData as u8, start);
         let end = offset + len;
         // Only a complete pass can distinguish a hole from a missing extent.
         // Refill a whole mapping window after a miss, including on later passes.
         let verified = object.verified_extents.load(Ordering::Relaxed);
-        let keep = match count {
+        let mut keep = match count {
             None => 0..0,
             Some(_) if self.windows.is_some() => {
                 offset..metadata.size.min(end.max(offset.saturating_add(1 << 20)))
             }
             Some(_) => offset..end,
         };
+        if count.is_some()
+            && let Some(v) = &verity
+        {
+            keep = v.descriptor.range(keep);
+        }
+        let offset = if count.is_some() { keep.start } else { offset };
         let last = if verified {
             end.max(keep.end) - 1
         } else {
@@ -1063,7 +1101,7 @@ impl Volume {
                 && kind == KeyType::ExtentData as u8
                 && !record(at, &bytes)?
             {
-                return Ok((extents, len));
+                return Ok((Window::new(extents, verity), len));
             }
             start = offset + 1;
         }
@@ -1080,6 +1118,6 @@ impl Volume {
         if count.is_some() {
             extents.cache_window(metadata.size, self.frames.as_ref());
         }
-        Ok((extents, len))
+        Ok((Window::new(extents, verity), len))
     }
 }
