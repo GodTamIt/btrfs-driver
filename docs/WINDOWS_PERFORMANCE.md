@@ -10,7 +10,7 @@ From Developer PowerShell at the workspace root:
 $env:BTRFS_FIXTURES = (Resolve-Path target/fixtures).Path
 cargo build --locked --release -p btrfs-winfsp --bin btrfs-winfsp --example winfsp-bench
 if ($LASTEXITCODE) { throw 'Build failed' }
-& target/release/examples/winfsp-bench.exe target/release/btrfs-winfsp.exe --trials 4 2>&1 | Tee-Object bench.log
+& target/release/examples/winfsp-bench.exe target/release/btrfs-winfsp.exe --trials 6 2>&1 | Tee-Object bench.log
 if ($LASTEXITCODE) { throw 'Benchmark failed' }
 ```
 
@@ -36,19 +36,20 @@ these arms:
 | `full` | On | `u32::MAX` | Allowed |
 | `writable` | Off | Zero | Disabled on open and create |
 | `buffered` | Off | Zero | Disabled; the driver batches writes |
+| `writeback` | Off | Host cache policy | Windows Cache Manager and driver batching |
 
 Even trials reverse the three read-only arms. Compare `lookups` with `off`
 to measure the adapter changes, and `full` with `lookups` to measure the host
 cache policy. Pair rows by trial and operation. Report the number of verified
-pairs and median rates or paired ratios. Both writable arms run after the
-read-only arms, reversing their order on even trials. Compare `--write`
-with `--write --buffered` at the same application flush points.
+pairs and median rates or paired ratios. Three writable arms follow the
+read-only trials. Compare `--write`, `--write --buffered` and `--write
+--writeback` at the same application flush points.
 
-Use a multiple of four trials to balance both orders. The two writable arms
-in a pair use the same target order. Trials 1 and 2 run `overwrite-batch`
-first; trials 3 and 4 run `overwrite-sync` first. This cycle repeats, so each
-target runs first with each writable arm order. `arm_order` counts from 1 to
-5 within the trial. The `target_order` on overwrite `BENCH` rows counts from
+Use a multiple of six trials to balance both orders. Rotate the three
+writable modes one place each trial. All three modes run `overwrite-batch`
+first on odd trials and `overwrite-sync` first on even trials. Each mode
+runs in every position with each target first. `arm_order` counts from 1 to
+6 within the trial. The `target_order` on overwrite `BENCH` rows counts from
 1 to 2 within the arm.
 
 Each arm checks every read pass, handle length and directory listing, then

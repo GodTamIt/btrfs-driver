@@ -8,18 +8,25 @@ pub(super) const TARGETS: [&str; 2] = ["overwrite-batch", "overwrite-sync"];
 pub(super) struct Trial {
     number: u8,
     arm_order: usize,
-    /// Read-cache setting, `writable` or `buffered`.
+    /// Read-cache setting, `writable`, `buffered` or `writeback`.
     pub(super) mode: &'static str,
 }
 
 impl Trial {
-    /// Reverse the read-only and writable groups separately on even trials.
+    /// Rotate the three publication policies independently of target order.
     pub(super) fn arms(number: u8) -> impl Iterator<Item = Self> {
-        let mut modes = ["off", "lookups", "full", "writable", "buffered"];
+        let mut modes = [
+            "off",
+            "lookups",
+            "full",
+            "writable",
+            "buffered",
+            "writeback",
+        ];
         if number.is_multiple_of(2) {
             modes[..3].reverse();
-            modes[3..].reverse();
         }
+        modes[3..].rotate_left(usize::from((number - 1) % 3));
         modes
             .into_iter()
             .enumerate()
@@ -30,10 +37,10 @@ impl Trial {
             })
     }
 
-    /// Both arms use the same order. Cross it with both arm orders every four trials.
+    /// All three writable arms of a trial run the same target first.
     pub(super) fn targets(self) -> [&'static str; 2] {
         let mut targets = TARGETS;
-        if (self.number - 1) % 4 >= 2 {
+        if self.number.is_multiple_of(2) {
             targets.reverse();
         }
         targets
@@ -41,7 +48,7 @@ impl Trial {
 
     /// Whether this arm runs the two overwrites.
     pub(super) fn writable(self) -> bool {
-        matches!(self.mode, "writable" | "buffered")
+        matches!(self.mode, "writable" | "buffered" | "writeback")
     }
 
     /// Label a timing record without interpreting the server's fields.
@@ -80,23 +87,15 @@ mod tests {
 
     #[test]
     fn writable_arms_pair_targets_and_cross_both_orders() {
-        let mut orders = Vec::new();
-        for number in 1..=4 {
-            let mut writes = Trial::arms(number).filter(|arm| arm.writable());
-            let first = writes.next().unwrap();
-            let second = writes.next().unwrap();
-            assert!(writes.next().is_none());
-            assert_eq!(first.targets(), second.targets());
-            orders.push((first.mode, second.mode, first.targets()[0]));
+        let mut orders = std::collections::HashSet::new();
+        for number in 1..=6 {
+            let arms: Vec<_> = Trial::arms(number).filter(|arm| arm.writable()).collect();
+            assert_eq!(arms.len(), 3);
+            for arm in &arms {
+                assert_eq!(arms[0].targets(), arm.targets());
+                assert!(orders.insert((arm.mode, arm.arm_order, arm.targets()[0])));
+            }
         }
-        assert_eq!(
-            orders,
-            [
-                ("writable", "buffered", "overwrite-batch"),
-                ("buffered", "writable", "overwrite-batch"),
-                ("writable", "buffered", "overwrite-sync"),
-                ("buffered", "writable", "overwrite-sync"),
-            ]
-        );
+        assert_eq!(orders.len(), 18);
     }
 }

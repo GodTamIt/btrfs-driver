@@ -28,8 +28,8 @@ use super::{trial::Trial, workload};
 struct Args {
     /// Path to the release btrfs-winfsp.exe from this build.
     server: PathBuf,
-    /// Number of paired trials. Use a multiple of four to balance both orders.
-    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=20))]
+    /// Number of paired trials. Use a multiple of six to balance both orders.
+    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=20))]
     trials: u8,
 }
 
@@ -138,8 +138,14 @@ impl Trial {
         let mut command = Command::new(server);
         if self.writable() {
             command.arg("--write").env("BTRFS_TRACE_PUBLICATION", "1");
-            if self.mode == "buffered" {
-                command.arg("--buffered");
+            match self.mode {
+                "writeback" => {
+                    command.arg("--writeback");
+                }
+                "buffered" => {
+                    command.arg("--buffered");
+                }
+                _ => (),
             }
         } else {
             command.args(["--read-cache", self.mode]);
