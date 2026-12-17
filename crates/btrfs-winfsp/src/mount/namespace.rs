@@ -47,6 +47,9 @@ pub(super) struct State {
 
 struct Binding {
     token: Arc<()>,
+    // Cleanup ends an application open. Close can be deferred by Windows
+    // even after the last application handle and all mappings are gone.
+    active: usize,
     // A replaced file object can still receive paging I/O until Close.
     path: Option<String>,
     delete: Disposition,
@@ -155,6 +158,7 @@ impl State {
                 return Err(STATUS_DELETE_PENDING.into());
             }
             binding.phase = Phase::Open;
+            binding.active += 1;
             binding.paging = binding.paging.max(paging);
             return Ok(Arc::clone(&binding.token));
         }
@@ -271,6 +275,7 @@ impl State {
         let token = Arc::new(());
         self.names.entry(id).or_default().push(Binding {
             token: Arc::clone(&token),
+            active: 1,
             path: Some(path),
             delete: Disposition {
                 on_close,
@@ -282,6 +287,18 @@ impl State {
             phase,
         });
         token
+    }
+
+    /// End an application open, but keep the section's paging rights until
+    /// Close. An unsuccessful Open can go straight to Close without Cleanup.
+    pub(super) fn end_open(&mut self, id: InodeId, token: &Arc<()>) {
+        if let Some(binding) = self
+            .names
+            .get_mut(&id)
+            .and_then(|names| names.iter_mut().find(|b| Arc::ptr_eq(&b.token, token)))
+        {
+            binding.active -= 1;
+        }
     }
 
     /// Close can arrive after a name has been removed and reused.
@@ -1043,9 +1060,12 @@ impl Btrfs {
                     if binding.delete.pending() || binding.phase == Phase::Overwriting {
                         return Err(STATUS_DELETE_PENDING.into());
                     }
-                    // A displaced mapping disappears from volume flushes and
-                    // can keep the last writeback Close outstanding indefinitely.
-                    binding.check_detach(self.writeback.is_some())?;
+                    // Last Cleanup flushes non-deleting files. Do not make a
+                    // safe save wait for the asynchronous Close notification.
+                    // A victim with active handles has not had that flush yet.
+                    if binding.active != 0 {
+                        binding.check_detach(self.writeback.is_some())?;
+                    }
                 }
                 Some((other, new.clone(), meta.nlink == 1))
             }
@@ -1234,6 +1254,26 @@ mod tests {
             let _reopened = state.open(id, "file".into(), Paging::Denied).unwrap();
             assert!(state.names[&id][0].check_detach(true).is_ok());
         }
+    }
+
+    #[test]
+    fn last_cleanup_does_not_disarm_late_pages_or_another_open() {
+        let id = InodeId(7);
+        let mut state = State::default();
+        let writer = state.open(id, "file".into(), Paging::Buffered).unwrap();
+        let reader = state.open(id, "file".into(), Paging::Denied).unwrap();
+        state.end_open(id, &writer);
+        assert_eq!(state.names[&id][0].active, 1);
+        state.end_open(id, &reader);
+        assert_eq!(state.names[&id][0].active, 0);
+        assert_eq!(state.paging(id, &reader).0, Paging::Buffered);
+        let other = state.open(id, "file".into(), Paging::Denied).unwrap();
+        state.close(id, reader);
+        state.close(id, writer);
+        assert_eq!(state.names[&id][0].active, 1);
+        state.end_open(id, &other);
+        state.close(id, other);
+        assert!(state.names.is_empty());
     }
 
     #[test]

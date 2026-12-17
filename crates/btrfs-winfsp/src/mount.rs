@@ -232,6 +232,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .supports_posix_unlink_rename(volume.is_writable())
         .wsl_features(true)
         .post_disposition_only_when_necessary(false)
+        .post_cleanup_when_modified_only(false)
         // Mapped opens must reach our per-request privilege check.
         .allow_open_in_kernel_mode(false)
         .persistent_acls(mappings.is_some())
@@ -357,6 +358,7 @@ impl std::ops::Deref for LiveNode {
 struct Handle {
     node: LiveNode,
     posix_delete: std::sync::atomic::AtomicBool,
+    cleaned: std::sync::atomic::AtomicBool,
     user: Option<btrfs_driver::Credentials>,
     token: Option<Arc<()>>,
     access: Access,
@@ -383,6 +385,7 @@ impl Handle {
                 replacement: Default::default(),
             },
             posix_delete: Default::default(),
+            cleaned: Default::default(),
             user: None,
             access,
             granted,
@@ -663,6 +666,9 @@ impl FileSystemContext for Btrfs {
         if let Some(token) = handle.token {
             self.runtime.block_on(async {
                 let mut state = self.mutation.write().await;
+                if !handle.cleaned.into_inner() {
+                    state.end_open(handle.node.id, &token);
+                }
                 state.close(handle.node.id, token);
                 if handle.node.kind == Kind::File
                     && let Err(error) = self.volume.release_file(handle.node.id).await
@@ -902,6 +908,13 @@ impl FileSystemContext for Btrfs {
             return;
         }
         let mut state = self.mutation.blocking_write();
+        if let Some(token) = &handle.token
+            && !handle
+                .cleaned
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            state.end_open(handle.node.id, token);
+        }
         let result = self.runtime.block_on(async {
             if sync {
                 self.volume.sync().await.map_err(write_status)?;
@@ -1135,6 +1148,7 @@ impl Btrfs {
             && let Err(error) = self.volume.retain_file(node.id).await
         {
             if let (Some(state), Some(token)) = (state.as_mut(), token) {
+                state.end_open(node.id, &token);
                 state.close(node.id, token);
             }
             return Err(write_status(error).into());
