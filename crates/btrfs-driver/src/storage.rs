@@ -185,8 +185,10 @@ impl ChunkMap {
         {
             return Err(Error::Corrupt);
         }
+        let native = members.zone_bytes();
+        let zone = native.unwrap_or(zoned::EMULATED_ZONE);
         if sb.is_zoned() {
-            chunk.check_zoned(start)?;
+            chunk.check_zoned(start, zone)?;
         }
         let layout = Layout::parse(&chunk, sector)?;
         let features = IncompatFlags::from_bits_retain(sb.incompat_flags.get());
@@ -220,7 +222,7 @@ impl ChunkMap {
             let offset = stripe.offset.get();
             let limit = offset.checked_add(span).ok_or(Error::Corrupt)?;
             if sb.is_zoned() {
-                zoned::check_stripe(offset, limit)?;
+                zoned::check_stripe(offset, limit, zone, native.is_some())?;
             }
             if id.0 == 0
                 || !offset.is_multiple_of(sector)
@@ -282,7 +284,7 @@ pub(crate) struct Storage {
     /// Identified members, including unallocated or explicitly absent devices.
     pub(crate) members: Members,
     chunks: Arc<ChunkMap>,
-    emulated_zoned: bool,
+    zoned_layout: bool,
     /// Metadata admission policy, fixed for the lifetime of this generation.
     pub(crate) mode: ReadMode,
     next_mirror: AtomicUsize,
@@ -300,7 +302,7 @@ impl Storage {
         Ok(Self {
             members,
             chunks: Arc::new(chunks),
-            emulated_zoned: sb.is_zoned(),
+            zoned_layout: sb.is_zoned(),
             mode,
             next_mirror: AtomicUsize::new(0),
             recovered: AtomicU64::new(0),
@@ -308,9 +310,9 @@ impl Storage {
         })
     }
 
-    /// Whether this generation uses fixed superblocks and zone-aligned groups.
-    pub(crate) fn emulated_zoned(&self) -> bool {
-        self.emulated_zoned
+    /// Whether every group occupies whole zones, native or emulated.
+    pub(crate) fn zoned_layout(&self) -> bool {
+        self.zoned_layout
     }
 
     /// Counts verified logical ranges recovered by a mirror or parity retry.
@@ -340,14 +342,14 @@ impl Storage {
         }
         // A writer can move the chunk tree to any SYSTEM group. For emulated
         // images also require complete agreement with the bootstrap placement.
-        if (self.mode == ReadMode::RequireAgreement || self.emulated_zoned())
+        if (self.mode == ReadMode::RequireAgreement || self.zoned_layout())
             && chunks.ranges.iter().any(|(start, mapping)| {
                 mapping.supports(&AllocationType::SYSTEM) && !self.chunks.ranges.contains_key(start)
             })
         {
             return Err(Error::Unsupported);
         }
-        if self.emulated_zoned() {
+        if self.zoned_layout() {
             // The ordinary tail estimate cannot account for reserved zone pairs.
             chunks.growth = Ok(0).into();
             for (id, member) in self.members.items() {
@@ -389,7 +391,7 @@ impl Storage {
         Self {
             members: self.members.clone(),
             chunks: self.chunks.clone(),
-            emulated_zoned: self.emulated_zoned,
+            zoned_layout: self.zoned_layout,
             mode: self.mode,
             next_mirror: AtomicUsize::new(0),
             recovered: AtomicU64::new(0),

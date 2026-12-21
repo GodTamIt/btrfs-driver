@@ -110,6 +110,83 @@ pub(super) fn discard(file: &File, range: std::ops::Range<i64>) -> io::Result<()
     Ok(())
 }
 
+/// Bytes per zone of a zoned block device, or `None` for a conventional one.
+#[allow(unsafe_code, reason = "Linux reports the zone size through ioctl")]
+pub(super) fn zone_bytes(file: &File) -> io::Result<Option<u64>> {
+    if !file.metadata()?.file_type().is_block_device() {
+        return Ok(None);
+    }
+    let get_zone_size = libc::_IOR::<u32>(0x12, 132);
+    let mut sectors = 0_u32;
+    // SAFETY: The open file and the integer output live through the query.
+    if unsafe { libc::ioctl(file.as_raw_fd(), get_zone_size, &raw mut sectors) } == -1 {
+        let error = io::Error::last_os_error();
+        // Drivers without zone support don't know this request.
+        return match error.raw_os_error() {
+            Some(libc::ENOTTY | libc::EINVAL | libc::EOPNOTSUPP) => Ok(None),
+            _ => Err(error),
+        };
+    }
+    Ok((sectors != 0).then_some(u64::from(sectors) << 9))
+}
+
+/// Bytes written to the sequential zone that starts at `start`.
+#[allow(unsafe_code, reason = "Linux reports write pointers through ioctl")]
+pub(super) fn zone_written(file: &File, start: u64) -> io::Result<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Zone {
+        start: u64,
+        len: u64,
+        pointer: u64,
+        kind: u8,
+        condition: u8,
+        flags: [u8; 6],
+        capacity: u64,
+        reserved: [u64; 3],
+    }
+    #[repr(C)]
+    struct Report {
+        sector: u64,
+        count: u32,
+        flags: u32,
+        zone: Zone,
+    }
+    const HEADER: usize = std::mem::offset_of!(Report, zone);
+    // The request number covers only the header. The kernel fills one record
+    // after it, because `count` is one.
+    let report_zones = libc::_IOWR::<[u64; HEADER / 8]>(0x12, 130);
+    let mut report = Report {
+        sector: start >> 9,
+        count: 1,
+        flags: 0,
+        zone: Zone::default(),
+    };
+    // SAFETY: The structure matches the documented layout, has room for the
+    // one record requested, and outlives this synchronous call.
+    if unsafe { libc::ioctl(file.as_raw_fd(), report_zones, &raw mut report) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let zone = &report.zone;
+    if report.count != 1 || zone.start != start >> 9 || zone.capacity > zone.len {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let written = match zone.condition {
+        1 => 0,
+        2..=4 => zone
+            .pointer
+            .checked_sub(zone.start)
+            .filter(|&n| n <= zone.len)
+            .ok_or(io::ErrorKind::InvalidData)?,
+        // A full zone has no pointer. Older kernels don't report a capacity.
+        14 if zone.capacity != 0 => zone.capacity,
+        14 => zone.len,
+        // Conventional zones have no pointer either. Offline ones have no data.
+        _ => return Err(io::ErrorKind::Unsupported.into()),
+    };
+    Ok(written << 9)
+}
+
 /// Measures the open block device, not the containing disk of a partition.
 #[allow(unsafe_code, reason = "Linux exposes block geometry through ioctl")]
 pub(super) fn geometry(file: &File) -> io::Result<Geometry> {

@@ -124,6 +124,9 @@ impl Members {
         let id = DeviceId(sb.dev_item.devid.get());
         let expected = self.missing.get(&id).ok_or(Error::Corrupt)?;
         Self::check_device(expected, &sb.dev_item)?;
+        if device.zone_bytes() != self.zone_bytes() {
+            return Err(Error::Unsupported);
+        }
         self.attached.insert(id, (sb.dev_item, device));
         self.missing.remove(&id);
         if self.missing.is_empty() {
@@ -193,10 +196,14 @@ impl Members {
     ) -> Result<Self> {
         let mut members = BTreeMap::new();
         let mut uuids = HashSet::new();
+        let mut zone = None;
         let mut total = 0_u64;
         for (item, device) in records {
             if item.fsid != superblock::metadata_uuid(sb) {
                 return Err(Error::Corrupt);
+            }
+            if *zone.get_or_insert(device.zone_bytes()) != device.zone_bytes() {
+                return Err(Error::Unsupported);
             }
             total = total
                 .checked_add(item.total_bytes.get())
@@ -330,6 +337,14 @@ impl Members {
             missing: self.missing.clone(),
             degraded: self.degraded.clone(),
         })
+    }
+
+    /// Zone size shared by all attached devices, or `None` if they are
+    /// conventional.
+    pub(crate) fn zone_bytes(&self) -> Option<u64> {
+        self.attached
+            .values()
+            .find_map(|(_, device)| device.zone_bytes())
     }
 
     /// Whether this device has a real read lease.

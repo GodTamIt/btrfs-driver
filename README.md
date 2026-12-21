@@ -34,7 +34,8 @@ platform's userspace filesystem interface, and edits unmounted images offline.
 | [Degraded writes](docs/BRINGUP.md#degraded-writes) | ✅ opt-in; a missing device must then be rebuilt |
 | [Metadata and system balance, profile conversion](docs/ADMIN.md#move-or-convert-a-group) | 🟡 one group at a time |
 | [fs-verity](docs/TRANSACTIONS.md#fs-verity) | 🟡 verify, measure and enable unsigned files |
-| Encryption, native zoned devices | ❌ |
+| [Native zoned devices](docs/BRINGUP.md#native-zoned-devices) | 🟡 read-only on Linux |
+| Encryption | ❌ |
 
 [docs/FEATURES.md](docs/FEATURES.md) breaks this down per platform, RAID
 profile and on-disk format.

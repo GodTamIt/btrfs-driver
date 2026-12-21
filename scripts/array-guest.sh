@@ -22,6 +22,11 @@ case $profile in
     fuzz-write|fuzz-mixed|fuzz-explicit|fuzz-namespace) seed=$3; steps=$4; writer=1 ;;
 esac
 set -- /dev/vd[a-d]
+if [ "$profile" = fuse-zoned ]; then
+    until [ -b /dev/nvme0n1 ]; do sleep 0.1; done
+    ln -s nvme0n1 /dev/vda
+    set -- /dev/vda
+fi
 [ "$#" = "$count" ] && [ -b /dev/vda ] || exit 1
 
 start_fuse() {
@@ -377,6 +382,48 @@ case $profile in
         exit 0 ;;
 esac
 case $profile in
+    # A native zoned namespace with 4 MiB zones, the smallest that Btrfs takes.
+    # Its superblock log wraps after 1,024 commits.
+    fuse-zoned)
+        [ "$count" = 1 ] && [ "$(cat /sys/block/nvme0n1/queue/zoned)" = host-managed ] || exit 1
+        mkfs.btrfs -K /dev/vda
+        mount -t btrfs -o noatime /dev/vda /mnt
+        yes 'native zoned file' | head -c 3000000 > /expected
+        cp /expected /mnt/data
+        btrfs subvolume snapshot -r /mnt /mnt/saved
+        printf 'changed' | dd of=/mnt/data conv=notrunc bs=1 seek=65534
+        cp /mnt/data /changed
+        check_reader() {
+            umount /mnt
+            btrfs-fuse /dev/vda /mnt &
+            await_mount "$!"
+            cmp /changed /mnt/data
+            cmp /expected /mnt/saved/data
+            [ "$(cat /mnt/counter)" = "$1" ]
+            umount /mnt
+            wait "$server"
+            printf 'READ after commit %s\n' "$1"
+            mount -t btrfs -o noatime /dev/vda /mnt
+        }
+        commit=0
+        # Stop with one zone in use, both full, and after the first is reused.
+        for stop in 5 1030 2100; do
+            while [ "$commit" -lt "$stop" ]; do
+                commit=$((commit + 1))
+                echo "$commit" > /mnt/counter
+                btrfs filesystem sync /mnt
+            done
+            check_reader "$commit"
+        done
+        umount /mnt
+        blkzone report /dev/vda > /before
+        if btrfs-fuse --write /dev/nvme0n1 /mnt 2> /refused; then exit 1; fi
+        cat /refused
+        grep 'unsupported' /refused
+        blkzone report /dev/vda | cmp /before -
+        btrfs check --readonly --check-data-csum /dev/vda
+        printf 'VERIFIED %s\n' "$profile"
+        exit 0 ;;
     # Sets whose membership the driver changed. Linux must accept every copy
     # of the new device map, not just the data it locates.
     member-*)

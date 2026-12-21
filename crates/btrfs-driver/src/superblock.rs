@@ -152,6 +152,15 @@ pub(crate) async fn replay_source(device: &dyn ReadDevice) -> Result<(SuperBlock
     Ok((sb, selected.bytes))
 }
 
+/// Whether these bytes are an intact superblock written for `address`.
+fn valid(bytes: &[u8], address: u64) -> bool {
+    SuperBlock::try_read_from_bytes(bytes).is_ok_and(|copy| {
+        copy.magic.get() == MAGIC
+            && copy.bytenr.get() == address
+            && Checksum(copy.csum_type).metadata(bytes)
+    })
+}
+
 /// Selects the latest committed roots without following any log pointer.
 /// Linux can update just the primary on fsync. Preserve a nonempty log
 /// indication from any copy of that generation, even a secondary.
@@ -164,12 +173,25 @@ pub(super) async fn committed(device: &dyn ReadDevice, emulated_zoned: bool) -> 
     let mut agreement = Ok(());
     let mut failure = Error::Corrupt;
     let mut verified = [false; SUPERBLOCK_ADDRS.len()];
-    for (index, location) in SuperblockLocation::candidates(device.len_bytes()).enumerate() {
-        let offset = location.byte_offset();
-        let bytes = match device
-            .read_bytes_at(offset, SuperblockLocation::BYTE_LEN)
-            .await
-        {
+    // A native log supplies records that were already checked one by one. The
+    // fixed locations report each unreadable or invalid copy instead.
+    let zone = device.zone_bytes();
+    let mut copies = Vec::new();
+    if let Some(zone) = zone {
+        for (address, bytes) in zoned::logged(device, zone).await? {
+            copies.push((address, Ok(bytes)));
+        }
+    } else {
+        for location in SuperblockLocation::candidates(device.len_bytes()) {
+            let offset = location.byte_offset();
+            let bytes = device
+                .read_bytes_at(offset, SuperblockLocation::BYTE_LEN)
+                .await;
+            copies.push((offset, bytes));
+        }
+    }
+    for (index, (offset, bytes)) in copies.into_iter().enumerate() {
+        let bytes = match bytes {
             Ok(bytes) if bytes.len() == SuperblockLocation::BYTE_LEN => bytes,
             result => {
                 failure = result.err().unwrap_or(Error::Io);
@@ -185,12 +207,12 @@ pub(super) async fn committed(device: &dyn ReadDevice, emulated_zoned: bool) -> 
             }
             continue;
         };
-        if copy.magic.get() != MAGIC
-            || copy.bytenr.get() != offset
-            || !Checksum(copy.csum_type).metadata(&bytes)
-        {
+        if !valid(&bytes, offset) {
             agreement = Err(Error::Corrupt);
             continue;
+        }
+        if zone.is_some() && !copy.is_zoned() {
+            return Err(Error::Unsupported);
         }
         // Linux can also write the conventional secondary on small emulated
         // devices. Outside the formatter's zone pairs it can only corroborate
@@ -202,7 +224,9 @@ pub(super) async fn committed(device: &dyn ReadDevice, emulated_zoned: bool) -> 
         {
             return Err(Error::Unsupported);
         }
-        verified[index] = true;
+        if zone.is_none() {
+            verified[index] = true;
+        }
         if let Some(previous) = best {
             if previous.is_zoned() != copy.is_zoned()
                 || previous.fsid != copy.fsid
@@ -247,7 +271,7 @@ pub(super) async fn committed(device: &dyn ReadDevice, emulated_zoned: bool) -> 
         | IncompatFlags::NO_HOLES
         | IncompatFlags::METADATA_UUID
         | IncompatFlags::SIMPLE_QUOTA
-        | if emulated_zoned {
+        | if emulated_zoned || zone.is_some() {
             IncompatFlags::ZONED
         } else {
             IncompatFlags::MIXED_GROUPS
@@ -282,7 +306,13 @@ pub(super) async fn committed(device: &dyn ReadDevice, emulated_zoned: bool) -> 
     {
         return Err(Error::Corrupt);
     }
+    if zone.is_some() && sb.flags.get() != 1 {
+        return Err(Error::Unsupported);
+    }
     if emulated_zoned {
+        if zone.is_some() {
+            return Err(Error::Unsupported);
+        }
         if sb.flags.get() != 1 {
             return Err(Error::Unsupported);
         }

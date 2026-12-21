@@ -82,6 +82,23 @@ pub trait ReadDevice: Send + Sync {
         self.read_exact_at(offset, &mut data).await?;
         Ok(data.into())
     }
+
+    /// Returns the bytes per zone of a device whose zones accept only
+    /// sequential writes, or `None` for a conventional device. The answer must
+    /// stay the same for the lifetime of the device.
+    fn zone_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    /// Returns how many bytes were written to the zone starting at physical
+    /// byte `start`. Implement this together with [`Self::zone_bytes`].
+    ///
+    /// # Errors
+    /// The default returns [`Error::Unsupported`]. Report the same for a zone
+    /// without a write pointer.
+    async fn zone_written(&self, _start: u64) -> Result<u64> {
+        Err(Error::Unsupported)
+    }
 }
 
 #[async_trait]
@@ -262,6 +279,8 @@ struct Image {
     len: u64,
     sector: usize,
     alignment: usize,
+    #[cfg(target_os = "linux")]
+    zone: Option<u64>,
     pool: FilePool,
 }
 
@@ -271,6 +290,11 @@ impl Image {
     fn open_for_mount(path: &Path, pool: FilePool) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         let (file, geometry, raw) = btrfs_block_device::open_for_update_with_discard(path)?;
+        // The writer overwrites superblocks and reuses free space in place.
+        #[cfg(target_os = "linux")]
+        if btrfs_block_device::zone_bytes(&file)?.is_some() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         #[cfg(windows)]
         let (file, geometry, raw) = if btrfs_block_device::is_raw_path(path) {
             let (file, geometry, raw) = btrfs_block_device::open_for_update_with_discard(path)?;
@@ -288,6 +312,8 @@ impl Image {
             len: geometry.len_bytes,
             sector: geometry.sector_bytes,
             alignment: geometry.alignment,
+            #[cfg(target_os = "linux")]
+            zone: None,
             pool,
         })
     }
@@ -399,6 +425,8 @@ impl Image {
             file.try_lock_shared().map_err(io::Error::from)?;
         }
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            zone: btrfs_block_device::zone_bytes(&file)?,
             #[cfg(not(windows))]
             file: Arc::new(Lease(file)),
             #[cfg(windows)]
@@ -457,6 +485,22 @@ impl Image {
 impl ReadDevice for Image {
     fn len_bytes(&self) -> u64 {
         self.len
+    }
+
+    #[cfg(target_os = "linux")]
+    fn zone_bytes(&self) -> Option<u64> {
+        self.zone
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn zone_written(&self, start: u64) -> Result<u64> {
+        let file = self.file.clone();
+        self.pool
+            .run_with(
+                move |_| btrfs_block_device::zone_written(&file.0, start),
+                Some(DeviceOperation::Read(start)),
+            )
+            .await
     }
 
     async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
@@ -601,6 +645,8 @@ impl ExclusiveDevice {
             len,
             sector: 1,
             alignment: 1,
+            #[cfg(target_os = "linux")]
+            zone: None,
             pool,
         }))
     }

@@ -98,6 +98,36 @@ pub fn open(path: &Path) -> io::Result<(File, Geometry)> {
     host::open(path)
 }
 
+/// Returns the number of bytes per zone if `file` is a zoned block device,
+/// whose zones accept only sequential writes. Returns `None` for conventional
+/// devices and regular files.
+///
+/// # Errors
+/// Returns an error if the device can't answer the query.
+///
+/// # Examples
+/// ```
+/// let image = tempfile::tempfile()?;
+/// assert_eq!(btrfs_block_device::zone_bytes(&image)?, None);
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[cfg(target_os = "linux")]
+pub fn zone_bytes(file: &File) -> io::Result<Option<u64>> {
+    host::zone_bytes(file)
+}
+
+/// Returns how many bytes have been written to one sequential zone, counted
+/// from `start`, the byte offset of its first sector. A full zone reports its
+/// writable capacity.
+///
+/// # Errors
+/// Returns [`io::ErrorKind::Unsupported`] for a conventional, read-only or
+/// offline zone, and [`io::ErrorKind::InvalidData`] if no zone starts there.
+#[cfg(target_os = "linux")]
+pub fn zone_written(file: &File, start: u64) -> io::Result<u64> {
+    host::zone_written(file, start)
+}
+
 /// Opens and locks one existing image or block device for reading and writing.
 ///
 /// Regular images have the same path restrictions as [`open_image_for_update`].

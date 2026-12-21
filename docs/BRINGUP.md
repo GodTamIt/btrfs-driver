@@ -148,6 +148,33 @@ array and the chunk tree must agree on every SYSTEM mapping.
 `Volume::estimated_free_bytes` reports unused space in existing data groups.
 It doesn't project growth or estimate which bytes can be reused.
 
+## Native zoned devices
+
+On Linux you can mount a host-managed zoned block device read-only. The driver
+detects it, so there's no option to pass:
+
+```sh
+btrfs-fuse /dev/nvme0n1 mnt
+```
+
+From Rust, `OpenOptions::open_paths` works the same way. A custom `ReadDevice`
+must implement `zone_bytes` and `zone_written`.
+
+- **Superblocks** are appended to a pair of zones at 0, 512 GiB and 4 TiB. The
+  driver reads the last record before each write pointer and picks the newest
+  valid one. If a power loss tore the last record, it uses the one before.
+- **Zones** must be 4 MiB to 8 GiB, a power of two, and the same size on every
+  member. The superblock zones must be sequential.
+- **Layout:** SINGLE data, and SINGLE or DUP metadata and SYSTEM groups. Each
+  stripe fills one zone. RAID profiles need a RAID stripe tree, which isn't
+  supported.
+- **Writes** are refused before anything changes, because the writer overwrites
+  superblocks and reuses free space in place. That also covers `btrfs-admin`
+  commands.
+
+A regular file that holds a copy of a native zoned device can't be opened,
+because the copy has no write pointers.
+
 ## Extent tree v2
 
 [Btrfs classifies this format as experimental](https://btrfs.readthedocs.io/en/latest/Status.html#experimental-features).

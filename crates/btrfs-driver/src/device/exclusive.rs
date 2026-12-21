@@ -144,6 +144,20 @@ impl ReadDevice for ExclusiveDevice {
         }
     }
 
+    fn zone_bytes(&self) -> Option<u64> {
+        match &self.access {
+            Access::File(image) => image.zone_bytes(),
+            Access::Callback(device) => device.zone_bytes(),
+        }
+    }
+
+    async fn zone_written(&self, start: u64) -> Result<u64> {
+        match &self.access {
+            Access::File(image) => image.zone_written(start).await,
+            Access::Callback(device) => device.zone_written(start).await,
+        }
+    }
+
     async fn read_bytes_at(&self, offset: u64, len: usize) -> Result<bytes::Bytes> {
         match &self.access {
             Access::File(image) => image.read_bytes_at(offset, len).await,

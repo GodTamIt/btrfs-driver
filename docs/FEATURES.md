@@ -16,7 +16,7 @@ that changes support.
 
 - Removing or rebuilding a device while it's mounted (use `btrfs-admin`)
 - Encryption and security labels
-- Native zoned devices, the RAID stripe tree, and seed devices
+- Writes to native zoned devices, the RAID stripe tree, and seed devices
 - Creating snapshots or subvolumes on a macOS mount (use `btrfs-admin` offline)
 
 ## Mounts by platform
@@ -178,7 +178,7 @@ images.
 | Free space tree | ✅ | Extents or bitmaps per group. The v1 space cache must be disabled before a writable open. |
 | [Extent tree v2](BRINGUP.md#extent-tree-v2) | 🧪 | Reads, edits, growth, balance and recovery across global roots. Verified through FUSE and experimental tools, not the Linux Btrfs driver. |
 | [Zoned storage](BRINGUP.md#emulated-zoned-images) | 🟡 | Emulated images with 256 MiB zones, read-only. |
-| Native zoned devices | ❌ | No sequential allocation or zone reset. |
+| [Native zoned devices](BRINGUP.md#native-zoned-devices) | 🟡 | Read-only on Linux, for unstriped profiles. No sequential allocation or zone reset. |
 | RAID stripe tree | ❌ | |
 | Seed and sprout devices | ❌ | |
 | Encryption | ❌ | |

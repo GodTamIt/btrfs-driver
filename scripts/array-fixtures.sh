@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|zoned|log-overwrite|log-append|log-new|log-files|fuse-replay|log-rename|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY member-NAME ... | NEW_DIRECTORY fuse-v2 | NEW_DIRECTORY send | NEW_DIRECTORY bench[-sync|-buffered|-writeback]\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|zoned|log-overwrite|log-append|log-new|log-files|fuse-replay|log-rename|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY fuse-zoned | NEW_DIRECTORY member-NAME ... | NEW_DIRECTORY fuse-v2 | NEW_DIRECTORY send | NEW_DIRECTORY bench[-sync|-buffered|-writeback]\n' "$0" >&2
     exit 1
 fi
 
@@ -62,6 +62,10 @@ if [[ $# == 2 && ( $2 == fuzz || $2 == fuzz-zstd || $2 == fuzz-zlib || $2 == fuz
     fi
     tools+=(setfattr getfattr)
     fuzz_args=" $seed $steps"
+fi
+if [[ " $* " == *' fuse-zoned '* ]]; then
+    drivers+=(nvme)
+    tools+=(blkzone)
 fi
 members=
 if [[ ${2:-} == member-* ]]; then
@@ -147,7 +151,7 @@ for profile in "$@"; do
         fuse-replay)
             [[ -f log-files.img ]] || { printf 'Generate log-files before fuse-replay\n' >&2; exit 1; }
             images=("$profile.img") ;;
-        fuse-write|fuse-mixed|fuse-nocache|fuse-subvolume|fuse-quota|fuse-squota|fuse-v2)
+        fuse-write|fuse-mixed|fuse-nocache|fuse-subvolume|fuse-quota|fuse-squota|fuse-v2|fuse-zoned)
             [[ -n $fuse ]] || { printf 'Run fuse-write separately\n' >&2; exit 1; }
             if [[ $profile == fuse-write ]]; then cache=,discard=unmap; fi
             images=("$profile.img") ;;
@@ -186,7 +190,13 @@ for profile in "$@"; do
         else
             truncate -s 256M "$image"
         fi
-        drives+=(-drive "file=$image,format=raw,if=virtio$cache")
+        if [[ $profile == fuse-zoned ]]; then
+            truncate -s 1G "$image"
+            drives+=(-drive "file=$image,format=raw,if=none,id=zoned" -device nvme,serial=zoned,id=nvme
+                -device nvme-ns,drive=zoned,bus=nvme,zoned=on,zoned.zone_size=4M,logical_block_size=4096,physical_block_size=4096)
+        else
+            drives+=(-drive "file=$image,format=raw,if=virtio$cache")
+        fi
     done
     printf 'Generating %s\n' "${images[*]}"
     timeout 180 "$qemu" -machine "accel=$accel" -m 768 -smp 2 -nodefaults -no-reboot \

@@ -269,8 +269,10 @@ checks all 18 images through Rust. See
 - **Zoned devices:** a guest emulates zoning on a conventional 4 GiB virtual
   disk, creates a hard link and read-only snapshot and changes the live file
   across a 64 KiB boundary. The host compares both views with the emulation
-  reader. Other zoned tests need sparse files longer than 4 TiB, and none uses
-  physical zoned media.
+  reader. Another guest formats a zoned NVMe namespace that QEMU emulates. Linux
+  commits until the superblock log wraps, and FUSE reads the raw device before,
+  during and after. Other zoned tests need sparse files longer than 4 TiB, and
+  none uses physical zoned media.
 
 ### Windows jobs
 
