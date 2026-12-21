@@ -589,7 +589,6 @@ async fn metadata_does_not_require_a_readable_stream() {
     let seed = dir.path().join("seed");
     fs::create_dir(&seed).unwrap();
     fs::write(seed.join("ordinary"), b"readable").unwrap();
-    fs::write(seed.join("journal"), [0; 8192]).unwrap();
     assert!(
         Command::new("mkfifo")
             .arg(seed.join("pipe"))
@@ -606,22 +605,12 @@ async fn metadata_does_not_require_a_readable_stream() {
     tx.unlink(root, b"pipe").unwrap();
     tx.rename(root, b"alias", root, b"pipe").unwrap();
     tx.commit().await.unwrap();
-    let volume = Volume::open(Fault(File::open(&image).unwrap(), |_, block| {
-        change_leaf(block, KeyType::InodeItem, |bytes| {
-            let inode = InodeItem::mut_from_bytes(bytes).unwrap();
-            if inode.size.get() == 8192 {
-                inode.flags = btrfs_diskformat::InodeFlags::NO_DATA_SUM.bits().into();
-            }
-        });
-    }))
-    .await
-    .unwrap();
+    let volume = Volume::open_image(&image).await.unwrap();
     let root = volume.root();
-    assert_eq!(volume.entries(root).await.unwrap().len(), 4);
+    assert_eq!(volume.entries(root).await.unwrap().len(), 3);
     for (name, kind) in [
         (&b"pipe"[..], Kind::Special(Special::Fifo)),
         (b"sock", Kind::Special(Special::Socket)),
-        (b"journal", Kind::File),
     ] {
         let id = volume.lookup(root, name).await.unwrap();
         assert_eq!(volume.metadata(id).await.unwrap().kind, kind);
@@ -740,4 +729,192 @@ async fn reject_an_unsupported_checksum_before_tree_access() {
         Volume::open(device).await,
         Err(Error::Unsupported)
     ));
+}
+
+/// Fails every transfer that touches the given physical ranges.
+struct Unreadable(File, Vec<std::ops::Range<u64>>);
+
+#[async_trait::async_trait]
+impl ReadDevice for Unreadable {
+    fn len_bytes(&self) -> u64 {
+        CAPACITY
+    }
+
+    async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let end = offset + buf.len() as u64;
+        if self.1.iter().any(|bad| offset < bad.end && bad.start < end) {
+            return Err(Error::Io);
+        }
+        self.0.read_exact_at(buf, offset).map_err(|_| Error::Io)
+    }
+}
+
+#[tokio::test]
+async fn files_without_checksums_are_readable_but_never_enter_an_edit() {
+    use btrfs_driver::{Mount, OpenOptions, Transaction, WriteError, WritePosition};
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("journal.img");
+    let seed = dir.path().join("seed");
+    fs::create_dir(&seed).unwrap();
+    // Every sector is distinct, so each has exactly two copies on the image.
+    let bytes: Vec<u8> = (0..200_000 / 16)
+        .flat_map(|line| format!("{line:015}\n").into_bytes())
+        .collect();
+    fs::write(seed.join("journal"), &bytes).unwrap();
+    fs::write(seed.join("ordinary"), vec![0x3c; 65536]).unwrap();
+    format(
+        &image,
+        &[
+            "-d",
+            "dup",
+            "-m",
+            "dup",
+            "--inode-flags",
+            "nodatacow:journal",
+        ],
+        Some(&seed),
+    );
+    let volume = Volume::open_image(&image).await.unwrap();
+    let root = volume.root();
+    let journal = volume.lookup(root, b"journal").await.unwrap();
+    let ordinary = volume.lookup(root, b"ordinary").await.unwrap();
+    volume.read_bytes(ordinary, 0, 65536).await.unwrap();
+    assert_eq!(volume.unverified_reads(), 0);
+    for (offset, len) in [(0, bytes.len()), (4095, 2), (131_071, 9000), (199_990, 99)] {
+        let expected = &bytes[offset..bytes.len().min(offset + len)];
+        let before = volume.unverified_reads();
+        let actual = volume
+            .read_bytes(journal, offset as u64, len)
+            .await
+            .unwrap();
+        assert!(actual[..] == *expected, "{offset}+{len}");
+        let mut buf = vec![0; len];
+        let count = volume.read(journal, offset as u64, &mut buf).await.unwrap();
+        assert!(buf[..count] == *expected, "{offset}+{len}");
+        assert!(volume.unverified_reads() >= before + 2);
+    }
+    drop(volume);
+
+    let disk = File::options().read(true).write(true).open(&image).unwrap();
+    let mut sector = [0; 4096];
+    let copies: Vec<u64> = (0..CAPACITY)
+        .step_by(4096)
+        .filter(|&at| {
+            disk.read_exact_at(&mut sector, at).unwrap();
+            sector == bytes[8192..12288]
+        })
+        .collect();
+    assert_eq!(copies.len(), 2);
+    // An unreadable copy falls back to the other, even within one request.
+    let bad = copies.iter().take(1).map(|&at| at..at + 4096).collect();
+    let volume = Volume::open(Unreadable(disk.try_clone().unwrap(), bad))
+        .await
+        .unwrap();
+    let journal = volume.lookup(root, b"journal").await.unwrap();
+    assert!(volume.read_bytes(journal, 0, bytes.len()).await.unwrap()[..] == bytes);
+    let bad = copies.iter().map(|&at| at..at + 4096).collect();
+    let volume = Volume::open(Unreadable(disk.try_clone().unwrap(), bad))
+        .await
+        .unwrap();
+    let journal = volume.lookup(root, b"journal").await.unwrap();
+    assert!(volume.read_bytes(journal, 8192, 4096).await.is_err());
+    volume.read_bytes(journal, 0, 8192).await.unwrap();
+
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let journal = tx.lookup(root, b"journal").unwrap();
+    let copy = tx.create_file(root, b"copy", 1, 2, 0o600).await.unwrap();
+    assert!(tx.clone_file(journal, copy).is_err());
+    let refused = tx.write(journal, 0, b"x").await;
+    assert!(matches!(refused, Err(WriteError::InodeFlags { .. })));
+    let mut buf = vec![0; bytes.len()];
+    tx.read(journal, 0, &mut buf).await.unwrap();
+    assert!(buf == bytes);
+    tx.commit().await.unwrap();
+
+    // Without a checksum, damage is visible only as a disagreement.
+    disk.write_all_at(&[0xee; 4096], copies[0]).unwrap();
+    let mount = Mount::open_path(&image).await.unwrap();
+    let journal = mount.lookup(root, b"journal").await.unwrap();
+    let copy = mount.lookup(root, b"copy").await.unwrap();
+    mount
+        .write_buffered(copy, WritePosition::Append, b"pending")
+        .await
+        .unwrap();
+    let damaged = mount.read_bytes(journal, 8192, 4096).await.unwrap();
+    assert_eq!(&damaged[..], &[0xee; 4096]);
+    drop(mount);
+    let tx = Transaction::open_image(&image).await.unwrap();
+    let journal = tx.lookup(root, b"journal").unwrap();
+    assert_eq!(
+        tx.read(journal, 8192, &mut [0; 4096]).await,
+        Err(WriteError::Base(Error::Corrupt))
+    );
+    tx.abort();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let frozen = tx.snapshot(5, root, b"frozen", true).unwrap();
+    tx.commit().await.unwrap();
+    // A receiver would store the unverified bytes with new checksums.
+    let options = OpenOptions::new().subvolume(frozen);
+    let volume = options.open_image(&image).await.unwrap();
+    let sent = volume.send(b"all", &mut Vec::new()).await;
+    assert!(format!("{sent:?}").contains("Unsupported"), "{sent:?}");
+}
+
+#[tokio::test]
+async fn unverified_frames_are_not_shared_with_checksummed_files() {
+    use btrfs_driver::Transaction;
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("frames.img");
+    format(&image, &["-d", "single"], None);
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    for (name, byte) in [(b"a", 0x61), (b"b", 0x62)] {
+        let file = tx.create_file(root, name, 1, 2, 0o600).await.unwrap();
+        tx.set_compression(file, true).unwrap();
+        tx.write(file, 0, &vec![byte; 131_072]).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let source = tx.lookup(root, b"a").unwrap();
+    let alias = tx.create_file(root, b"alias", 77, 2, 0o600).await.unwrap();
+    tx.clone_file(source, alias).unwrap();
+    tx.commit().await.unwrap();
+    // Each frame fits one sector. Replace the shared one with the other,
+    // which still decodes but no longer matches its checksum.
+    let disk = File::options().read(true).write(true).open(&image).unwrap();
+    let ranges = Volume::open_image(&image)
+        .await
+        .unwrap()
+        .dedicated_data_ranges();
+    let mut frames = Vec::new();
+    for at in ranges.into_iter().flat_map(|range| range.step_by(4096)) {
+        let mut sector = vec![0; 4096];
+        disk.read_exact_at(&mut sector, at).unwrap();
+        if sector.iter().any(|&byte| byte != 0) {
+            frames.push((at, sector));
+        }
+    }
+    let [(first, _), (_, other)] = &frames[..] else {
+        panic!("expected two frames, found {}", frames.len());
+    };
+    disk.write_all_at(other, *first).unwrap();
+    let volume = Volume::open(Fault(File::open(&image).unwrap(), |_, block| {
+        change_leaf(block, KeyType::InodeItem, |bytes| {
+            let inode = InodeItem::mut_from_bytes(bytes).unwrap();
+            if inode.uid.get() == 77 {
+                inode.flags =
+                    (inode.flags.get() | btrfs_diskformat::InodeFlags::NO_DATA_SUM.bits()).into();
+            }
+        });
+    }))
+    .await
+    .unwrap();
+    let alias = volume.lookup(root, b"alias").await.unwrap();
+    let bytes = volume.read_bytes(alias, 0, 131_072).await.unwrap();
+    assert!(bytes.iter().all(|&byte| byte == 0x62));
+    let source = volume.lookup(root, b"a").await.unwrap();
+    assert_eq!(
+        volume.read_bytes(source, 0, 131_072).await,
+        Err(Error::Corrupt)
+    );
 }

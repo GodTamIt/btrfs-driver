@@ -721,8 +721,13 @@ writers do this once per lease set, not after each commit.
 
 On one device, an uncompressed `NODATASUM` file need not prevent unrelated
 edits. The driver accounts for its mappings and checks that the allocation has
-neither checksums nor checksummed owners. But it can't read the contents, edit
-the inode or clone the data.
+neither checksums nor checksummed owners. You can read the file, but not edit
+the inode, clone its data or send it, because that would give unverified bytes
+a new checksum.
+
+A mounted read returns the first readable copy and can't detect damage.
+`Volume::unverified_reads()` counts these reads. `Transaction::read` requires
+all mirrors to agree instead.
 
 ### Memory and space
 

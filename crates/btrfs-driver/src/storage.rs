@@ -287,6 +287,7 @@ pub(crate) struct Storage {
     pub(crate) mode: ReadMode,
     next_mirror: AtomicUsize,
     recovered: AtomicU64,
+    unverified: AtomicU64,
 }
 
 impl Storage {
@@ -303,6 +304,7 @@ impl Storage {
             mode,
             next_mirror: AtomicUsize::new(0),
             recovered: AtomicU64::new(0),
+            unverified: AtomicU64::new(0),
         })
     }
 
@@ -314,6 +316,16 @@ impl Storage {
     /// Counts verified logical ranges recovered by a mirror or parity retry.
     pub(crate) fn recovered_reads(&self) -> u64 {
         self.recovered.load(Ordering::Relaxed)
+    }
+
+    /// Counts transfers of file data that no checksum covers.
+    pub(crate) fn unverified_reads(&self) -> u64 {
+        self.unverified.load(Ordering::Relaxed)
+    }
+
+    /// Records a successful transfer without a checksum.
+    pub(crate) fn count_unverified(&self) {
+        self.unverified.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Installs the complete map only if it agrees with the bootstrap mappings.
@@ -381,6 +393,7 @@ impl Storage {
             mode: self.mode,
             next_mirror: AtomicUsize::new(0),
             recovered: AtomicU64::new(0),
+            unverified: AtomicU64::new(0),
         }
     }
 

@@ -427,7 +427,7 @@ impl Catalog {
         out: &mut [u8],
         mode: crate::storage::ReadMode,
     ) -> Result<usize> {
-        let meta = Self::read_header(&self.files, number)?;
+        let (meta, unchecked) = Self::read_header(&self.files, number)?;
         let len = meta.size.saturating_sub(offset).min(out.len() as u64) as usize;
         if len == 0 {
             return Ok(0);
@@ -443,7 +443,8 @@ impl Catalog {
                 number,
                 meta.size,
                 descriptor.range(range),
-            )?;
+            )?
+            .unchecked(unchecked);
             Box::pin(descriptor.read(
                 &extents,
                 &reader,
@@ -453,7 +454,8 @@ impl Catalog {
             ))
             .await?;
         } else {
-            let extents = Self::read_map(&self.files, data, number, meta.size, range)?;
+            let extents =
+                Self::read_map(&self.files, data, number, meta.size, range)?.unchecked(unchecked);
             extents.read(&reader, offset, &mut out[..len]).await?;
         }
         Ok(len)
@@ -498,9 +500,10 @@ impl Catalog {
         offset: u64,
         count: usize,
     ) -> Result<(Extents, usize, u64)> {
-        let meta = Self::read_header(files, number)?;
+        let (meta, unchecked) = Self::read_header(files, number)?;
         // Raw mappings are for edits and remaps, never authenticated reads.
-        if meta.flags.contains(crate::FileFlags::VERITY) {
+        // An edit would give unverified bytes a checksum.
+        if unchecked || meta.flags.contains(crate::FileFlags::VERITY) {
             return Err(WriteError::Unsupported);
         }
         let len = meta.size.saturating_sub(offset).min(count as u64) as usize;
@@ -511,14 +514,18 @@ impl Catalog {
         Ok((extents, len, meta.size))
     }
 
-    fn read_header(files: &Records, number: u64) -> Result<Metadata> {
+    /// Also returns whether the file's data has no checksums.
+    fn read_header(files: &Records, number: u64) -> Result<(Metadata, bool)> {
         let bytes = files.get(&inode_key(number)).ok_or(Error::Corrupt)?;
         let inode = InodeItem::read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
         let meta = Metadata::from_item(inode)?;
-        if meta.kind != Kind::File || inode.flags.get() & InodeFlags::NO_DATA_SUM.bits() != 0 {
+        if meta.kind != Kind::File {
             return Err(WriteError::Unsupported);
         }
-        Ok(meta)
+        Ok((
+            meta,
+            inode.flags.get() & InodeFlags::NO_DATA_SUM.bits() != 0,
+        ))
     }
 
     fn read_map(

@@ -149,16 +149,22 @@ impl Data {
 
     /// Use the same policy on both sides of a staged replacement interval.
     pub(crate) fn access(&self, mode: ReadMode) -> Reader<'_> {
-        Reader { data: self, mode }
+        Reader {
+            data: self,
+            mode,
+            unchecked: false,
+        }
     }
 }
 
-/// Reader and editor share only verified checksum records, never unchecked data.
+/// Reader and editor share only verified checksum records, never file data.
 pub(crate) struct Reader<'a> {
     /// Immutable checksum index of the current generation.
     pub(crate) data: &'a Data,
     /// Replica policy for all reads of this request.
     pub(crate) mode: ReadMode,
+    /// The inode has no checksums, so accept any readable copy.
+    unchecked: bool,
 }
 
 impl std::ops::Deref for Reader<'_> {
@@ -170,6 +176,11 @@ impl std::ops::Deref for Reader<'_> {
 
 impl Reader<'_> {
     const WINDOW: usize = 128 << 10;
+
+    /// The same request for an inode with or without data checksums.
+    pub(crate) fn unchecked(&self, unchecked: bool) -> Self {
+        Self { unchecked, ..*self }
+    }
 
     /// Reads at most two 128 KiB windows concurrently. Interior windows start
     /// on sector boundaries so adjacent reads never need the same sector.
@@ -303,6 +314,23 @@ impl Reader<'_> {
         }
         let start = Logical(addr.0 - skip as u64);
         let padded = (skip + len).next_multiple_of(sector);
+        if self.unchecked {
+            let data = self
+                .store
+                .storage
+                .read_contiguous(
+                    self.mode,
+                    start,
+                    &AllocationType::DATA,
+                    padded,
+                    |_| Some(()),
+                )
+                .await?;
+            return Ok(data.map(|(bytes, ())| {
+                self.store.storage.count_unverified();
+                bytes.slice(skip..skip + len)
+            }));
+        }
         let (sums, index) = self.sums(start).await?;
         let sums = &sums[index..];
         if sums.len() / self.store.checksum.width() < padded / sector {
@@ -318,8 +346,46 @@ impl Reader<'_> {
         Ok(data.map(|(bytes, ())| bytes.slice(skip..skip + len)))
     }
 
+    /// Takes the first readable copy of each span. Without a checksum nothing
+    /// can choose between copies that differ, or prove a reconstruction.
+    async fn read_unchecked(&self, mut start: Logical, mut remaining: &mut [u8]) -> Result<()> {
+        let sector = self.store.sector as usize;
+        let storage = &self.store.storage;
+        let read = async |at, out: &mut [u8]| {
+            storage
+                .read(self.mode, at, AllocationType::DATA, out, |_| Some(()))
+                .await
+        };
+        while !remaining.is_empty() {
+            let size = storage.read_span(start, remaining.len())?;
+            if size == 0 || !size.is_multiple_of(sector) {
+                return Err(Error::Corrupt);
+            }
+            let (run, tail) = remaining.split_at_mut(size);
+            if let Err(error) = read(start, run).await {
+                if size == sector {
+                    return Err(error);
+                }
+                // The run can cross a chunk boundary, or each copy can have
+                // a different unreadable sector.
+                let mut at = start;
+                for part in run.chunks_exact_mut(sector) {
+                    read(at, part).await?;
+                    at.0 += self.store.sector;
+                }
+            }
+            storage.count_unverified();
+            start.0 += size as u64;
+            remaining = tail;
+        }
+        Ok(())
+    }
+
     /// Coalesces adjacent sectors covered by the same checksum item.
     async fn read_aligned(&self, mut start: Logical, mut remaining: &mut [u8]) -> Result<()> {
+        if self.unchecked {
+            return self.read_unchecked(start, remaining).await;
+        }
         let sector = self.store.sector as usize;
         let checksum = self.store.checksum;
         let width = checksum.width();

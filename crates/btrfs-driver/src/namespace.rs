@@ -522,17 +522,14 @@ impl Object {
 
     /// Reads the inode and checks its type against the referring directory entry.
     pub(crate) async fn metadata(&self, store: &Store) -> Result<Metadata> {
-        self.read_inode(store, false).await
+        Ok(self.data_metadata(store).await?.0)
     }
 
-    /// Unchecksummed data is not exposed even when its metadata is valid.
-    pub(crate) async fn data_metadata(&self, store: &Store) -> Result<Metadata> {
-        self.read_inode(store, true).await
-    }
-
-    async fn read_inode(&self, store: &Store, data: bool) -> Result<Metadata> {
+    /// Also returns whether the inode's data has no checksums. Its metadata
+    /// is verified either way.
+    pub(crate) async fn data_metadata(&self, store: &Store) -> Result<(Metadata, bool)> {
         if self.stub {
-            return Ok(Metadata {
+            let stub = Metadata {
                 generation: 0,
                 kind: Kind::Directory,
                 mode: 0o40555,
@@ -547,7 +544,8 @@ impl Object {
                 accessed: Timestamp::default(),
                 modified: Timestamp::default(),
                 changed: Timestamp::default(),
-            });
+            };
+            return Ok((stub, false));
         }
         let header = if let Some(header) = store.inodes.get(self.root.id, self.number) {
             header
@@ -561,14 +559,11 @@ impl Object {
             store.inodes.remember(self.root.id, self.number, header);
             header
         };
-        if data && header.unchecked {
-            return Err(Error::Unsupported);
-        }
         let metadata = header.metadata;
         if metadata.kind != self.kind || (metadata.nlink == 0) != self.orphan {
             return Err(Error::Corrupt);
         }
-        Ok(metadata)
+        Ok((metadata, header.unchecked))
     }
 
     /// Checks every matching hash bucket, including collisions.

@@ -705,6 +705,32 @@ impl Volume {
         self.data.store.storage.recovered_reads()
     }
 
+    /// Returns the number of device reads of file data that has no checksums.
+    /// One [`read`](Self::read) can count more than once. Holes, inline data
+    /// and files with checksums don't contribute.
+    ///
+    /// A nonzero value means some returned bytes could not be verified, not
+    /// that they are damaged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use btrfs_driver::{Error, InodeId, Volume};
+    ///
+    /// /// Rejects a copy that relies on unverifiable bytes.
+    /// async fn verified(volume: &Volume, id: InodeId, len: usize) -> Result<Vec<u8>, Error> {
+    ///     let before = volume.unverified_reads();
+    ///     let bytes = volume.read_bytes(id, 0, len).await?;
+    ///     if volume.unverified_reads() != before {
+    ///         return Err(Error::Unsupported);
+    ///     }
+    ///     Ok(bytes.to_vec())
+    /// }
+    /// ```
+    pub fn unverified_reads(&self) -> u64 {
+        self.data.store.storage.unverified_reads()
+    }
+
     /// Returns the number of global roots per index in the experimental
     /// extent-tree-v2 format, or `None` for the original format.
     pub fn global_root_count(&self) -> Option<usize> {
@@ -860,7 +886,7 @@ impl Volume {
     pub async fn read_link(&self, id: InodeId) -> Result<Vec<u8>> {
         let object = self.namespace.object(id)?;
         let store = &self.data.store;
-        let metadata = object.data_metadata(store).await?;
+        let metadata = object.metadata(store).await?;
         if metadata.kind != Kind::Symlink {
             return Err(Error::Unsupported);
         }
@@ -957,10 +983,15 @@ impl Volume {
     /// checks each complete decoded block against the inode's Merkle root.
     /// See [`Self::measure_verity`] to compare against a trusted digest.
     ///
+    /// Files marked `NODATASUM`, usually by `chattr +C` or a `nodatacow` mount,
+    /// have no checksums. Their bytes are returned as stored, from the first
+    /// readable copy, so damage and disagreeing mirrors go unnoticed.
+    /// [`Self::unverified_reads`] counts these reads.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::IsDirectory`] for directories, [`Error::Unsupported`]
-    /// for links, special inodes and files without checksums, or
+    /// for links and special inodes, or
     /// [`Error::NotFound`] for an unknown inode. Device or
     /// validation errors leave the contents of `buf` unspecified.
     ///
@@ -1075,7 +1106,7 @@ impl Volume {
         self.check_read(id).await?;
         let object = self.namespace.object(id)?;
         let store = &self.data.store;
-        let metadata = object.data_metadata(store).await?;
+        let (metadata, unchecked) = object.data_metadata(store).await?;
         match metadata.kind {
             Kind::Directory => return Err(Error::IsDirectory),
             Kind::Symlink | Kind::Special(_) => return Err(Error::Unsupported),
@@ -1112,7 +1143,7 @@ impl Volume {
         } else {
             u64::MAX
         };
-        let mut extents = Extents::for_range(keep, &store.codecs);
+        let mut extents = Extents::for_range(keep, &store.codecs).unchecked(unchecked);
         let tree = object.tree();
         let mut searching = true;
         let mut record = |start, bytes: &[u8]| -> Result<bool> {

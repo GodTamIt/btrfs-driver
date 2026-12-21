@@ -262,7 +262,11 @@ impl Volume {
                 }
                 continue;
             }
-            let meta = object.data_metadata(store).await?;
+            let (meta, unchecked) = object.data_metadata(store).await?;
+            // The receiver would store unverified bytes with new checksums.
+            if unchecked {
+                return Err(Error::Unsupported.into());
+            }
             // Neither stream version can preserve the descriptor and its policy.
             if meta.flags.contains(crate::FileFlags::VERITY) {
                 return Err(Error::Unsupported.into());

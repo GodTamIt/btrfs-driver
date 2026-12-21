@@ -375,8 +375,8 @@ impl Volume {
     /// are not verified. Reads check the requested data against the measured root.
     ///
     /// # Errors
-    /// Rejects non-files, denied access, malformed descriptors, unsupported
-    /// algorithms and files without Btrfs data checksums.
+    /// Rejects non-files, denied access, malformed descriptors and unsupported
+    /// algorithms.
     ///
     /// # Examples
     /// ```
@@ -388,7 +388,7 @@ impl Volume {
     pub async fn measure_verity(&self, id: InodeId) -> Result<Option<VerityDigest>> {
         self.check_read(id).await?;
         let object = self.namespace.object(id)?;
-        let meta = object.data_metadata(&self.data.store).await?;
+        let meta = object.metadata(&self.data.store).await?;
         match meta.kind {
             Kind::Directory => Err(Error::IsDirectory),
             Kind::File => Ok(self

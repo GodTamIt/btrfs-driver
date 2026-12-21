@@ -597,7 +597,7 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
     fi
     if [ "$profile" = fuse-write ]; then
         lsattr -d /mnt/journal | grep -q 'C'
-        if dd if=/mnt/journal of=/dev/null bs=4096 count=1; then exit 1; fi
+        cmp /journal /mnt/journal
         if (printf 'forbidden' >> /mnt/journal); then exit 1; fi
         btrfs filesystem label /mnt 'mounted-label'
         [ "$(btrfs filesystem label /mnt)" = mounted-label ]

@@ -271,8 +271,12 @@ and extended references must account for every alias and its exact index.
 
 The generation-local cache holds one decoded header per 2 KiB of tree cache, up
 to 16,384 entries. A complete scan of an inode's attribute keys can also prove
-absence. Neither fact bypasses access checks or the `NODATASUM` read
-restriction. Handle reads share a lock, and no guard spans device I/O.
+absence. Neither fact bypasses access checks. Handle reads share a lock, and no
+guard spans device I/O.
+
+Each window of file mappings records whether the inode is `NODATASUM`. Frames
+decoded from such a file never enter the frame cache, because files with
+checksums share it by disk address.
 
 Pass `Volume::metadata` an `InodeId` from the same volume. Hard links share an
 inode, but its number alone can't identify it across volumes. File extent

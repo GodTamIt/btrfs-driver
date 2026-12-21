@@ -84,6 +84,7 @@ pub(crate) struct Extents {
     frames: Option<Arc<Frames>>,
     end: u64,
     allocated: u64,
+    unchecked: bool,
 }
 
 impl Extents {
@@ -94,6 +95,13 @@ impl Extents {
             range: Some(range),
             ..Self::default()
         }
+    }
+
+    /// Marks external data as having no checksums, a property of the inode
+    /// rather than of any extent.
+    pub(crate) fn unchecked(mut self, unchecked: bool) -> Self {
+        self.unchecked = unchecked;
+        self
     }
 
     /// Only publish a range after validating the complete allocation total.
@@ -241,6 +249,9 @@ impl Extents {
     /// Do not transmit hidden parts of an allocation or nonzero padding.
     /// A sliced mapping can contain unrelated data from a different file.
     pub(crate) async fn encoded(&self, data: &Reader<'_>, offset: u64) -> Result<Option<Encoded>> {
+        if self.unchecked {
+            return Ok(None);
+        }
         let index = self.items.partition_point(|extent| extent.end <= offset);
         let Some(Extent {
             start,
@@ -308,7 +319,9 @@ impl Extents {
                 .decode(&input, encoding.sector, &self.codecs)
                 .map(Bytes::from)
         };
-        let Some(frames) = &self.frames else {
+        // Frames are keyed by disk address. A checksummed file must never
+        // receive bytes that another inode loaded without verification.
+        let Some(frames) = self.frames.as_ref().filter(|_| !self.unchecked) else {
             return load.await;
         };
         let key = Frame {
@@ -342,6 +355,7 @@ impl Extents {
         if len == 0 {
             return Ok(Bytes::new());
         }
+        let data = &data.unchecked(self.unchecked);
         let end = offset.checked_add(len as u64).ok_or(Error::Corrupt)?;
         let index = self.items.partition_point(|extent| extent.end <= offset);
         if let Some(extent) = self.items.get(index)
@@ -391,9 +405,13 @@ impl Extents {
     /// Fills a range already clipped to the file size. The caller supplies
     /// all items intersecting the range, including any starting before it.
     pub(crate) async fn read(&self, data: &Reader<'_>, offset: u64, out: &mut [u8]) -> Result<()> {
-        let mode = data.mode;
+        let (mode, unchecked) = (data.mode, self.unchecked);
         self.read_with(data.data, offset, out, async move |source, addr, buf| {
-            source.access(mode).read(addr, buf).await
+            source
+                .access(mode)
+                .unchecked(unchecked)
+                .read(addr, buf)
+                .await
         })
         .await
     }

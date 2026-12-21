@@ -117,7 +117,7 @@ disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 | Superblocks and members | ✅ | Checks a common generation, filesystem UUID and metadata UUID. You supply member paths, and nothing scans disks. |
 | B-trees | ✅ | Exact, predecessor and range lookup. Checks checksums, ownership, key bounds and generations. Concurrent misses share one load. |
 | Checksums | ✅ | CRC32C, xxHash64, SHA-256 and BLAKE2b-256. |
-| Files without checksums (`NODATASUM`) | 🟡 | Single-device edits preserve uncompressed ones, but the reader never returns unchecked data. |
+| [Files without checksums](TRANSACTIONS.md#data-checksums) (`NODATASUM`) | 🟡 | Read as stored and counted by `Volume::unverified_reads()`. Single-device edits preserve uncompressed ones, but can't change, clone or send them. |
 | Files and directories | ✅ | Raw names, stable inode handles, enumeration, inline prefixes, shared extent slices and partial reads. |
 | [Compression](TRANSACTIONS.md#compression) | ✅ | Reads and writes zlib, Zstandard and Btrfs-framed LZO. New files inherit a directory's property. |
 | Asynchronous I/O | ✅ | Request [priority](ARCHITECTURE.md#request-priority) is carried down to the device queues. Linux uses [`io_uring`](ARCHITECTURE.md#file-transfers) when it's available. |

@@ -174,7 +174,7 @@ nix develop path:./nix -c just test-send "$scratch/send"
     zlib, Zstandard and LZO extent encodings.
   - Linux Btrfs checks bytes, link counts, sparse allocation, ownership, mode,
     ACL mask and default ACL inheritance under a restrictive umask.
-  - Other cases cover labels, append-only and immutable inodes, an opaque
+  - Other cases cover labels, append-only and immutable inodes, a read-only
     Linux `chattr +C` file, 200 Linux reflinks and snapshot writes sharing
     internal nodes, leaves and partially written reservations.
 - **`test-array-write`:** separate guests test complete RAID0, RAID1, RAID10,

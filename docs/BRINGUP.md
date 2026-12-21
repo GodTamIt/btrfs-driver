@@ -179,10 +179,11 @@ or zeros for holes and unwritten preallocation.
 - A read that crosses EOF returns only the available bytes.
 - A regular checked read at or beyond EOF returns zero bytes.
 - A checksum failure on all available copies fails the read.
+- Files without data checksums return the first readable copy as stored.
+  `Volume::unverified_reads()` counts these reads.
 
-**Special files.** FIFOs, sockets, device nodes and files without data
-checksums remain visible in listings, but reading their contents is
-unsupported. No disk record opens a host device.
+**Special files.** FIFOs, sockets and device nodes remain visible in listings,
+but reading their contents is unsupported. No disk record opens a host device.
 
 ## Acceptance tests
 
