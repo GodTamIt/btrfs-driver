@@ -344,9 +344,15 @@ impl Transaction {
         }
         let (sb, primary) = common.ok_or(Error::NotFound)?;
         let members = Members::from_items(&sb, records)?;
+        let quotas = if options.rescan_quotas {
+            quotas::Policy::Rescan
+        } else {
+            quotas::Policy::Exact
+        };
         let mut base =
             Box::pin(options.assemble(members, sb, ReadMode::RequireAgreement, previous)).await?;
-        let catalog = Catalog::load(primary, &sb, &base.data.store, base.subvolume_id()).await?;
+        let store = &base.data.store;
+        let catalog = Catalog::load(primary, &sb, store, base.subvolume_id(), quotas).await?;
         catalog.register(&base).await?;
         base.data.store.finish_handoff();
         Ok((base, catalog, ids))

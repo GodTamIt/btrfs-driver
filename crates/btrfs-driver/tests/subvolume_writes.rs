@@ -811,3 +811,161 @@ async fn writable_selection_survives_reopen_and_isolates_identical_inode_numbers
     assert_eq!(base.subvolume_id(), selected);
     assert_eq!(base.lookup(base.root(), b"new").await, Err(Error::NotFound));
 }
+
+/// Edit every copy of the newest quota leaf and restore its checksum.
+fn damage_quotas(image: &Path, mut edit: impl FnMut(&mut btrfs_diskformat::Key, &mut [u8])) {
+    use std::os::unix::fs::FileExt;
+
+    use btrfs_diskformat::{Header, Item, constants::QUOTA_TREE_OBJECTID};
+    use zerocopy::{FromBytes, TryFromBytes};
+    const NODE: usize = 16384;
+    let disk = File::options().read(true).write(true).open(image).unwrap();
+    let mut leaves = Vec::new();
+    for at in (0..disk.metadata().unwrap().len()).step_by(4096) {
+        let mut bytes = [0; size_of::<Header>()];
+        if disk.read_exact_at(&mut bytes, at).is_err() {
+            break;
+        }
+        if let Ok(header) = Header::try_read_from_bytes(&bytes)
+            && header.tree_id.get() == QUOTA_TREE_OBJECTID
+        {
+            leaves.push((header.generation.get(), at));
+        }
+    }
+    let newest = leaves.iter().max().unwrap().0;
+    for (_, at) in leaves.into_iter().filter(|leaf| leaf.0 == newest) {
+        let mut bytes = vec![0; NODE];
+        disk.read_exact_at(&mut bytes, at).unwrap();
+        let (header, body) = bytes.split_at_mut(size_of::<Header>());
+        let count = Header::try_read_from_bytes(header).unwrap().num_items.get();
+        for i in 0..count as usize {
+            let end = (i + 1) * size_of::<Item>();
+            let (table, data) = body.split_at_mut(end);
+            let item = Item::mut_from_bytes(&mut table[end - size_of::<Item>()..]).unwrap();
+            let start = item.offset.get() as usize - end;
+            let len = item.size.get() as usize;
+            edit(&mut item.key, &mut data[start..start + len]);
+        }
+        let sum = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI).checksum(&bytes[32..]);
+        bytes[..4].copy_from_slice(&sum.to_le_bytes());
+        disk.write_all_at(&bytes, at).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn quota_rescan_repairs_counters_without_losing_groups_or_limits() {
+    use std::os::unix::fs::FileExt;
+
+    use btrfs_diskformat::{KeyType, QgroupInfoItem, QgroupStatusItem};
+    use btrfs_driver::{LayoutError, QgroupId};
+    use zerocopy::FromBytes;
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let root = tx.base().root();
+    tx.set_quotas_enabled(true).unwrap();
+    let file = tx.create_file(root, b"data", 1, 2, 0o600).await.unwrap();
+    tx.write(file, 0, &[0x61; 65536]).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    let snapshot = tx.snapshot(5, root, b"backup", true).unwrap();
+    let parent = QgroupId::new(1, 7).unwrap();
+    tx.create_qgroup(parent).unwrap();
+    for tree in [5, snapshot] {
+        tx.set_qgroup_parent(QgroupId::new(0, tree).unwrap(), parent, true)
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    // The recorded usage is above this limit. A rescan must still succeed.
+    tx.set_quota_limits(parent, Some(4096), None).unwrap();
+    tx.commit().await.unwrap();
+    check(&image);
+    let quotas = async || {
+        let volume = Volume::open_image(&image).await.unwrap();
+        volume.quotas().await.unwrap().unwrap()
+    };
+    let expected = quotas().await;
+    let counters = |kind, bytes: &mut [u8]| {
+        if kind == KeyType::QgroupInfo as u8 {
+            let info = QgroupInfoItem::mut_from_bytes(bytes).unwrap();
+            info.referenced = (info.referenced.get() + 4096).into();
+            info.exclusive = 0.into();
+        }
+    };
+    let flags = |kind, bytes: &mut [u8]| {
+        if kind == KeyType::QgroupStatus as u8 {
+            let status = QgroupStatusItem::mut_from_bytes(bytes).unwrap();
+            // Inconsistent, with a scan interrupted partway through.
+            status.flags = 7.into();
+            status.rescan = 4096.into();
+        }
+    };
+    let secondary = btrfs_diskformat::constants::SUPERBLOCK_ADDRS[1];
+    for case in ["flags", "counters", "both"] {
+        damage_quotas(&image, |key, bytes| {
+            if case != "counters" {
+                flags(key.key_type, bytes);
+            }
+            if case != "flags" {
+                counters(key.key_type, bytes);
+            }
+        });
+        if case == "counters" {
+            let output = Command::new("btrfs")
+                .args(["check", "--readonly"])
+                .arg(&image)
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{output:?}");
+        }
+        let refused = Transaction::open_image(&image).await.err();
+        let expected_error = Error::Layout(LayoutError::QuotaCounters);
+        assert_eq!(refused, Some(WriteError::Base(expected_error)), "{case}");
+        let disk = File::options().read(true).write(true).open(&image).unwrap();
+        let mut stale = [0; 4096];
+        disk.read_exact_at(&mut stale, secondary).unwrap();
+        let generation = Transaction::rescan_quotas([&image]).await.unwrap();
+        // The same commit must be recoverable from its inexact baseline.
+        disk.write_all_at(&stale, secondary).unwrap();
+        assert_eq!(Transaction::repair_images([&image]).await, Ok(generation));
+        check(&image);
+        let actual = quotas().await;
+        assert!(actual.consistent, "{case}");
+        for (id, group) in &expected.groups {
+            let other = &actual.groups[id];
+            assert_eq!(other.referenced, group.referenced, "{case} {id:?}");
+            assert_eq!(other.exclusive, group.exclusive, "{case} {id:?}");
+            assert_eq!(other.max_referenced, group.max_referenced);
+            assert_eq!(other.parents, group.parents);
+        }
+        assert_eq!(Transaction::rescan_quotas([&image]).await, Ok(generation));
+    }
+}
+
+#[tokio::test]
+async fn quota_rescan_matches_groups_to_live_subvolumes() {
+    use btrfs_driver::QgroupId;
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    assert_eq!(
+        Transaction::rescan_quotas([&image]).await,
+        Err(WriteError::Base(Error::NotFound))
+    );
+    let mut tx = Transaction::open_image(&image).await.unwrap();
+    tx.set_quotas_enabled(true).unwrap();
+    tx.commit().await.unwrap();
+    // Leave the top level without a group, and a group without a tree.
+    damage_quotas(&image, |key, _| {
+        if key.offset.get() == 5 {
+            key.offset = 300.into();
+        }
+    });
+    assert!(Transaction::open_image(&image).await.is_err());
+    Transaction::rescan_quotas([&image]).await.unwrap();
+    check(&image);
+    let volume = Volume::open_image(&image).await.unwrap();
+    let quotas = volume.quotas().await.unwrap().unwrap();
+    let groups: Vec<_> = quotas.groups.keys().copied().collect();
+    assert_eq!(groups, [QgroupId::new(0, 5).unwrap()]);
+}

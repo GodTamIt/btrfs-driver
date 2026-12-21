@@ -30,8 +30,11 @@ operation.
 | [`check --allocation`](#check-allocation-metadata) | No | Walk all of the editor's metadata, including allocation and free space. |
 | [`scrub`](#scrub-stored-data) | No | Verify stored data and parity against checksums. |
 | [`list`](#subvolumes-and-snapshots) | No | List subvolumes, optionally with `--recursive`. |
+| [`label`](#read-or-change-the-label) | No | Print the filesystem label. |
 | [`replay`](#replay-a-pending-log) | Yes | Replay a supported single-device tree log. |
 | [`repair-data`](#repair-data-and-parity) | Yes | Replace damaged data sectors and rebuild parity. |
+| [`label NAME`](#read-or-change-the-label) | Yes | Set or clear the label. |
+| [`quota-rescan`](#rescan-quotas) | Yes | Recompute quota counters. |
 | [`create`](#subvolumes-and-snapshots) | Yes | Create an empty subvolume. |
 | [`snapshot`](#subvolumes-and-snapshots) | Yes | Snapshot a tree by ID. |
 | [`move`](#subvolumes-and-snapshots) | Yes | Move a subvolume or snapshot within its containing tree. |
@@ -271,6 +274,33 @@ regardless of the filesystem default, so select a writable root for edits.
 - `list` uses verified read-only root handles without building the editing
   catalog.
 - Empty snapshot stubs do not identify live subvolumes.
+
+## Read or change the label
+
+`label` prints the label in quotes. To set one, pass up to 255 bytes of UTF-8.
+An empty name clears it:
+
+```sh
+target/debug/btrfs-admin label -- copy.img
+target/debug/btrfs-admin --write label backup -- copy.img
+```
+
+## Rescan quotas
+
+A writable open checks every [quota](TRANSACTIONS.md#quota-groups) counter and
+fails with `quota counters need a rescan` if they are marked inconsistent,
+still being scanned or wrong. To recompute them:
+
+```sh
+target/debug/btrfs-admin --write quota-rescan -- copy.img
+```
+
+- Groups, limits and parent relationships stay in place.
+- A subvolume without a group gets one. With full quotas, groups of deleted
+  subvolumes are removed.
+- Usage can turn out to be above a limit. The rescan still succeeds, but later
+  writes that add usage to that group fail.
+- Exact counters need no commit. If quotas are disabled, the command fails.
 
 ## Add a device
 

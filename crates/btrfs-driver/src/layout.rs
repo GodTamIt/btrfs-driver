@@ -62,6 +62,9 @@ pub enum LayoutError {
     FilesystemBlocks(usize),
     /// Unchecksummed allocations prevent authentication of all members or histories.
     UncheckedData,
+    /// Quota counters are marked stale, still being scanned or wrong.
+    /// [`Transaction::rescan_quotas`](crate::Transaction::rescan_quotas) rebuilds them.
+    QuotaCounters,
 }
 
 impl fmt::Display for LayoutError {
@@ -110,6 +113,7 @@ impl fmt::Display for LayoutError {
             Self::UncheckedData => f.write_str(
                 "NODATASUM allocations prevent verification of the complete member history",
             ),
+            Self::QuotaCounters => f.write_str("quota counters need a rescan"),
         }
     }
 }

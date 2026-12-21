@@ -590,7 +590,8 @@ a report.** Fixed-credential readers can't inspect filesystem-wide quotas.
 
 Writable opens recompute accounting from the verified extent graph, including
 shared nodes and leaves. Active rescans, inconsistent counters and unsupported
-limit flags prevent writable open.
+limit flags prevent writable open. To rebuild the counters offline, use
+`Transaction::rescan_quotas` or [`quota-rescan`](ADMIN.md#rescan-quotas).
 
 ### Choose an accounting mode
 

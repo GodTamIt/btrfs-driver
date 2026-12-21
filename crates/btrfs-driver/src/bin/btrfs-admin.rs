@@ -7,7 +7,7 @@ use std::{
 
 use btrfs_diskformat::constants::FS_TREE_OBJECTID;
 use btrfs_driver::{
-    GroupKind, Kind, OpenOptions, Profile, ScrubReport, SeekKind, Transaction, Volume,
+    GroupKind, Kind, OpenOptions, Profile, ScrubReport, SeekKind, Transaction, Volume, WriteError,
 };
 use futures_lite::future::block_on;
 
@@ -20,6 +20,9 @@ Commands:
   --write discard        Deallocate free data ranges in sparse host images
   --write replay         Replay a supported fsync log on one image
   --write add-device NEW_IMAGE
+  --write quota-rescan   Recompute all quota counters, keeping groups and limits
+  label                  Print the filesystem label
+  --write label NAME     Set the label. An empty NAME clears it
   --write remove-device DEVID [--budget-mib N]
                          Move all stripes off a member and drop it from the set
   --write rebuild DEVID NEW_IMAGE [DEVID NEW_IMAGE ...]
@@ -69,6 +72,8 @@ enum Command<'a> {
     RepairData(usize),
     RepairMirrors,
     Replay,
+    RescanQuotas,
+    Label,
     AddDevice(&'a Path),
     RemoveDevice {
         device: u64,
@@ -117,6 +122,7 @@ enum Operation<'a> {
         read_only: bool,
     },
     SetDefault(u64),
+    SetLabel(&'a str),
     SetReadOnly(u64, bool),
     Delete {
         name: &'a [u8],
@@ -166,6 +172,14 @@ fn budget(args: &[&str]) -> Result<usize> {
     mib.checked_mul(1 << 20)
         .filter(|&bytes| bytes != 0)
         .ok_or_else(|| "invalid staging budget".into())
+}
+
+/// The library reports a missing object the way a file lookup does.
+fn absent(error: WriteError, message: String) -> Box<dyn Error> {
+    match error {
+        WriteError::Base(btrfs_driver::Error::NotFound) => message.into(),
+        error => error.into(),
+    }
 }
 
 /// Pair each missing device ID with its blank image.
@@ -264,6 +278,7 @@ impl<'a> Operation<'a> {
                 read_only: false,
             },
             ["--write", "set-default", tree] => Self::SetDefault(id(tree)?),
+            ["--write", "label", label] => Self::SetLabel(label),
             ["--write", "set-read-only", tree] => Self::SetReadOnly(id(tree)?, true),
             ["--write", "set-writable", tree] => Self::SetReadOnly(id(tree)?, false),
             ["--write", "delete", dest, "--confirm-id", tree] => Self::Delete {
@@ -321,7 +336,7 @@ impl<'a> Operation<'a> {
                 }
                 match tx.lookup(to, destination) {
                     Ok(_) => return Err("move destination already exists".into()),
-                    Err(btrfs_driver::WriteError::Base(btrfs_driver::Error::NotFound)) => (),
+                    Err(WriteError::Base(btrfs_driver::Error::NotFound)) => (),
                     Err(error) => return Err(error.into()),
                 }
                 tx.rename(from, source, to, destination)?;
@@ -341,6 +356,7 @@ impl<'a> Operation<'a> {
                 writeln!(output, "snapshot {tree}")?;
             }
             Self::SetDefault(tree) => tx.set_default_subvolume(tree)?,
+            Self::SetLabel(label) => tx.set_label(label)?,
             Self::SetReadOnly(tree, value) => tx.set_subvolume_read_only(tree, value)?,
             Self::Delete { name, expected } => {
                 let (root, name) = parent(&tx, name)?;
@@ -567,6 +583,8 @@ fn run(args: &[OsString]) -> Result<String> {
         ["scrub"] => Command::Scrub,
         ["--write", "repair-data", args @ ..] => Command::RepairData(budget(args)?),
         ["--write", "discard"] => Command::Discard,
+        ["--write", "quota-rescan"] => Command::RescanQuotas,
+        ["label"] => Command::Label,
         ["--write", "replay"] if paths.len() == 1 => Command::Replay,
         ["--write", "add-device", image] => Command::AddDevice(Path::new(image)),
         ["--write", "remove-device", device, args @ ..] => Command::RemoveDevice {
@@ -634,6 +652,15 @@ fn run(args: &[OsString]) -> Result<String> {
             tx.abort();
             Ok("no outstanding tree log\n".to_owned())
         }
+        Command::RescanQuotas => {
+            let generation = execute(async || Transaction::rescan_quotas(paths).await)
+                .map_err(|error| absent(error, "quotas are disabled".into()))?;
+            Ok(format!("generation {generation}\n"))
+        }
+        Command::Label => {
+            let volume = execute(async || top.open_paths(paths).await)?;
+            Ok(format!("{:?}\n", volume.label()))
+        }
         Command::AddDevice(image) => {
             check_image(image)?;
             let id = execute(async || {
@@ -644,7 +671,8 @@ fn run(args: &[OsString]) -> Result<String> {
         }
         Command::RemoveDevice { device, budget } => {
             let top = top.staging_bytes(budget)?;
-            let generation = execute(async || top.remove_device_images(paths, device).await)?;
+            let generation = execute(async || top.remove_device_images(paths, device).await)
+                .map_err(|error| absent(error, format!("no device {device} in this set")))?;
             Ok(format!(
                 "removed device {device}\ngeneration {generation}\n"
             ))

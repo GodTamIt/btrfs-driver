@@ -1093,7 +1093,9 @@ impl super::Transaction {
             .assemble(members, sb, ReadMode::RequireAgreement, None)
             .await?;
         let store = &volume.data.store;
-        let mut catalog = Box::pin(Catalog::load(primary, &sb, store, FS_TREE_OBJECTID)).await?;
+        let exact = super::quotas::Policy::Exact;
+        let mut catalog =
+            Box::pin(Catalog::load(primary, &sb, store, FS_TREE_OBJECTID, exact)).await?;
         let Some((previous, old)) = previous.zip(old) else {
             return Ok(generation);
         };
@@ -1124,6 +1126,8 @@ impl super::Transaction {
             &old,
             &old_volume.data.store,
             FS_TREE_OBJECTID,
+            // The interrupted commit can be the rescan that fixes them.
+            super::quotas::Policy::Rescan,
         ))
         .await?;
         super::global::verify_transition(store, &prior.roots, &catalog.roots)?;

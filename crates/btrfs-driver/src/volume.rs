@@ -42,6 +42,8 @@ pub struct OpenOptions {
     root: Option<Selection>,
     ignore_log: bool,
     pub(crate) replay_log: bool,
+    /// Only the offline rescan may start from stale quota counters.
+    pub(crate) rescan_quotas: bool,
     degraded: bool,
     /// Only the regular-file path may opt into fixed zoned superblocks.
     pub(crate) emulated_zoned: bool,
@@ -61,6 +63,7 @@ impl Default for OpenOptions {
             root: None,
             ignore_log: false,
             replay_log: false,
+            rescan_quotas: false,
             degraded: false,
             emulated_zoned: false,
             credential: None,

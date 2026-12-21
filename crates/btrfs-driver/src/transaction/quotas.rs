@@ -144,10 +144,21 @@ impl Counters {
     }
 }
 
+/// Whether an open may continue from counters that don't match the extents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Policy {
+    /// Limits depend on an exact baseline, so refuse anything else.
+    Exact,
+    /// Keep the hierarchy and limits, and replace every counter at commit.
+    Rescan,
+}
+
 pub(super) struct Accounting {
     records: Records,
     groups: Quotas,
     simple: Option<simple::Owners>,
+    /// The recorded counters can't serve as a baseline for limits.
+    stale: bool,
 }
 
 fn info(id: QgroupId) -> Order {
@@ -191,10 +202,11 @@ impl Accounting {
             records,
             groups,
             simple: simple.then(|| simple::Owners::new(generation)),
+            stale: false,
         })
     }
 
-    /// Require an exact accounting baseline before enforcing any limits.
+    /// Compare the recorded counters with the verified extent references.
     pub(super) fn load(
         records: Records,
         sb: &SuperBlock,
@@ -202,32 +214,40 @@ impl Accounting {
         live: &Allocation,
         disk: &mut Records,
         shared: &Blocks,
+        policy: Policy,
     ) -> Result<Self> {
         let generation = sb.generation.get();
         let is_simple = sb.incompat_flags.get() & IncompatFlags::SIMPLE_QUOTA.bits() != 0;
         let groups = Quotas::decode(&records, generation, is_simple)?;
-        if !groups.consistent {
+        if !groups.enabled {
             return Err(WriteError::Unsupported);
         }
         let mut counters = Counters::new(&groups)?;
-        if roots
-            .keys()
-            .any(|root| !counters.membership.contains_key(root))
-            || counters.membership.keys().any(|&id| !filesystem(id))
-            || !is_simple && roots.len() != counters.membership.len()
-        {
+        if counters.membership.keys().any(|&id| !filesystem(id)) {
             return Err(WriteError::Unsupported);
+        }
+        // Linux can create or delete a subvolume while accounting is stale,
+        // which leaves a tree without a group or a group without a tree.
+        let complete = roots
+            .keys()
+            .all(|root| counters.membership.contains_key(root))
+            && (is_simple || roots.len() == counters.membership.len());
+        let mut stale = !groups.consistent || !complete;
+        if stale && policy == Policy::Exact {
+            return Err(crate::LayoutError::QuotaCounters.into());
         }
         let simple = groups
             .simple_since
             .map(|since| simple::Owners::load(since, generation, live, disk))
             .transpose()?;
-        counters.account(
-            live,
-            u64::from(sb.nodesize.get()),
-            Some(shared),
-            simple.as_ref(),
-        )?;
+        if complete {
+            counters.account(
+                live,
+                u64::from(sb.nodesize.get()),
+                Some(shared),
+                simple.as_ref(),
+            )?;
+        }
         let supported = QgroupLimitFlags::MAX_RFER
             | QgroupLimitFlags::MAX_EXCL
             | QgroupLimitFlags::RFER_CMPR
@@ -242,13 +262,17 @@ impl Accounting {
                 || group.referenced_compressed != if is_simple { 0 } else { usage.referenced }
                 || group.exclusive_compressed != if is_simple { 0 } else { usage.exclusive }
             {
-                return Err(Error::Corrupt.into());
+                if policy == Policy::Exact {
+                    return Err(crate::LayoutError::QuotaCounters.into());
+                }
+                stale = true;
             }
         }
         Ok(Self {
             records,
             groups,
             simple,
+            stale,
         })
     }
 
@@ -332,8 +356,10 @@ impl Accounting {
             let exceeds = |limit: Option<u64>, old: u64, new: u64| {
                 new > old && limit.is_some_and(|n| new > n)
             };
-            if exceeds(group.max_referenced, group.referenced, usage.referenced)
-                || exceeds(group.max_exclusive, group.exclusive, usage.exclusive)
+            // A rescan reports existing usage. It charges nothing new.
+            if !self.stale
+                && (exceeds(group.max_referenced, group.referenced, usage.referenced)
+                    || exceeds(group.max_exclusive, group.exclusive, usage.exclusive))
             {
                 return Err(WriteError::QuotaExceeded);
             }
@@ -363,6 +389,12 @@ impl Accounting {
         let (status, _) =
             QgroupStatusItemHeader::mut_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
         status.generation = generation.into();
+        if self.stale {
+            let mut flags = QgroupStatusFlags::from_bits_retain(status.flags.get());
+            flags.remove(QgroupStatusFlags::RESCAN | QgroupStatusFlags::INCONSISTENT);
+            status.flags = flags.bits().into();
+            status.rescan = if self.simple.is_some() { 0 } else { u64::MAX }.into();
+        }
         Ok(self.records)
     }
 }
@@ -375,7 +407,7 @@ impl Transaction {
     ///
     /// # Errors
     /// See [`Self::commit`] for placement and accounting limits. This does
-    /// not convert simple quotas or repair an inconsistent hierarchy.
+    /// not convert simple quotas. Use [`Self::rescan_quotas`] for stale counters.
     pub fn set_quotas_enabled(&mut self, enabled: bool) -> Result<()> {
         if enabled {
             return self.enable_quotas(false);
@@ -387,6 +419,41 @@ impl Transaction {
             self.catalog.dirty = true;
         }
         Ok(())
+    }
+
+    /// Recomputes every quota counter of an unmounted set of images and
+    /// returns the committed generation. Exact counters need no commit.
+    ///
+    /// Use this when an open fails with
+    /// [`LayoutError::QuotaCounters`](crate::LayoutError::QuotaCounters).
+    /// Groups, limits and parent relationships stay in place. A subvolume
+    /// without a group gets one. With full quotas, groups of deleted
+    /// subvolumes are removed. Usage may exceed a limit afterwards, and then
+    /// blocks further growth.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # async fn rescan() -> Result<(), btrfs_driver::WriteError> {
+    /// btrfs_driver::Transaction::rescan_quotas(["copy.img"]).await?;
+    /// let volume = btrfs_driver::Volume::open_image("copy.img").await?;
+    /// assert!(volume.quotas().await?.is_none_or(|quotas| quotas.consistent));
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns [`Error::NotFound`] if quotas are disabled. See
+    /// [`Self::open_images`] and [`Self::commit`] for lease and publication
+    /// errors.
+    pub async fn rescan_quotas(
+        paths: impl IntoIterator<Item = impl AsRef<std::path::Path>>,
+    ) -> Result<u64> {
+        let mut options =
+            crate::OpenOptions::new().subvolume(btrfs_diskformat::constants::FS_TREE_OBJECTID);
+        options.rescan_quotas = true;
+        let mut tx = options.open_transaction_images(paths).await?;
+        let quotas = tx.catalog.quotas.as_ref().ok_or(Error::NotFound)?;
+        tx.catalog.dirty |= quotas.stale;
+        tx.commit().await
     }
 
     /// Enables allocation-owner accounting from the next generation. Existing

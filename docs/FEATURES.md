@@ -135,7 +135,7 @@ disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 | Permissions | 🟡 | Edit and inherit POSIX ACLs, which FUSE can enforce. WinFsp maps SIDs on both mount types. |
 | [Inode flags](TRANSACTIONS.md#inode-flags) | ✅ | Enforces immutable and append-only. Special inodes never activate host devices. |
 | [Tree log replay](TRANSACTIONS.md#tree-log-replay) | 🟡 | Opt-in. Replays simple writes, creations, full replacements and user attributes on one device. Read-only opens can skip the log, but they may miss fsynced changes. |
-| [Quotas](TRANSACTIONS.md#quota-groups) | 🟡 | Full and simple quotas, parent groups and limits. Inconsistent counters aren't repaired and block writable opens. |
+| [Quotas](TRANSACTIONS.md#quota-groups) | 🟡 | Full and simple quotas, parent groups and limits. Inconsistent counters block writable opens until an offline [rescan](ADMIN.md#rescan-quotas). |
 | [Chunk growth](TRANSACTIONS.md#chunk-growth) | 🟡 | Grows data, metadata and mixed groups into aligned gaps between chunks and at member tails. |
 | Large filesystems | 🟡 | Writable opens share packed checksum leaves. Common layouts reuse the extent map during planning. RAM must still fit the editable trees and commit plan. The [staging budget](TRANSACTIONS.md#memory-and-space) defaults to 8 MiB per transaction. It limits batching, not file size. |
 
@@ -162,7 +162,7 @@ images.
 | [Convert profiles](ADMIN.md#move-or-convert-a-group) | 🟡 | One group per transaction. Requires spare unmapped space and a compatible stripe width. |
 | [Defragment files](TRANSACTIONS.md#file-defragmentation) | 🟡 | Rust API only. |
 | Restore and deduplicate | ✅ | Offline. |
-| Label | ✅ | Through the Rust API, FUSE, WinFsp or FSKit. There's no `btrfs-admin` command for it. |
+| [Label](ADMIN.md#read-or-change-the-label) | ✅ | Through the Rust API, FUSE, WinFsp, FSKit or `btrfs-admin`. |
 | [Discard and TRIM](ADMIN.md#device-trim-and-continuous-discard) | ✅ | Offline image discard on every host. Device TRIM and continuous discard on FUSE and WinFsp. |
 
 ### On-disk formats

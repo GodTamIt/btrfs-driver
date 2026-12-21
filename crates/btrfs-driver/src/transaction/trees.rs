@@ -209,6 +209,7 @@ impl Catalog {
         sb: &SuperBlock,
         store: &Store,
         selected: u64,
+        quotas: super::quotas::Policy,
     ) -> Result<Self> {
         let node = u64::from(sb.nodesize.get());
         let root = Tree::roots(sb);
@@ -431,7 +432,15 @@ impl Catalog {
         let quotas = trees
             .remove(&QUOTA_TREE_OBJECTID)
             .map(|records| {
-                super::quotas::Accounting::load(records, sb, &keys, &live, &mut extents, &uses)
+                super::quotas::Accounting::load(
+                    records,
+                    sb,
+                    &keys,
+                    &live,
+                    &mut extents,
+                    &uses,
+                    quotas,
+                )
             })
             .transpose()?;
         if quotas.is_none() && sb.incompat_flags.get() & IncompatFlags::SIMPLE_QUOTA.bits() != 0 {

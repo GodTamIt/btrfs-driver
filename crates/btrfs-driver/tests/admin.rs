@@ -589,7 +589,26 @@ mod images {
         admin(&["check", "--allocation"], &paths, true);
         let volume = OpenOptions::new().open_paths(&paths).await.unwrap();
         volume.lookup(volume.root(), b"kept").await.unwrap();
-        admin(&["--write", "remove-device", "2"], &paths, false);
+        drop(volume);
+        let error = admin(&["--write", "remove-device", "1"], &paths, false);
+        assert!(error.contains("no device 1 in this set"), "{error}");
+        let error = admin(&["--write", "remove-device", "2"], &paths, false);
+        assert!(error.contains("unsupported"), "{error}");
         admin(&["scrub"], &paths, true);
+    }
+
+    #[test]
+    fn labels_and_quota_rescans_report_the_published_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = format(dir.path(), 1, "single");
+        assert_eq!(admin(&["label"], &paths, true), "\"\"\n");
+        admin(&["label", "implicit"], &paths, false);
+        admin(&["--write", "label", "backup \u{3c0}"], &paths, true);
+        assert_eq!(admin(&["label"], &paths, true), "\"backup \u{3c0}\"\n");
+        admin(&["--write", "label", &"x".repeat(256)], &paths, false);
+        admin(&["--write", "label", ""], &paths, true);
+        assert_eq!(admin(&["label"], &paths, true), "\"\"\n");
+        let error = admin(&["--write", "quota-rescan"], &paths, false);
+        assert!(error.contains("quotas are disabled"), "{error}");
     }
 }

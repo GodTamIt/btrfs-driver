@@ -122,6 +122,7 @@ impl Transaction {
                 sb,
                 store,
                 self.base.subvolume_id(),
+                super::quotas::Policy::Exact,
             ))
             .await?;
             ScrubReport::verify(&self.base, &mut catalog).await?;
