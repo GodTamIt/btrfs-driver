@@ -14,7 +14,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::windows::named_pipe::{NamedPipeServer, ServerOptions},
     sync::oneshot,
-    time::{Duration, sleep, timeout},
+    time::{Duration, timeout},
 };
 
 use super::{Handler, PATIENCE, frame, message_len, name};
@@ -58,41 +58,50 @@ impl Address {
                     Ok(runtime) => runtime,
                     Err(error) => return drop(ready.send(Err(error))),
                 };
-                runtime.block_on(async {
-                    let create = |first| {
-                        ServerOptions::new()
-                            .first_pipe_instance(first)
-                            .create(&address)
-                    };
-                    let mut pipe = match create(true) {
-                        Ok(pipe) => pipe,
-                        Err(error) => {
-                            // The first-instance check reports a denied open.
-                            let error = match error.kind() {
-                                io::ErrorKind::PermissionDenied => io::ErrorKind::AddrInUse.into(),
-                                _ => error,
-                            };
-                            return drop(ready.send(Err(error)));
-                        }
-                    };
-                    drop(ready.send(Ok(())));
-                    loop {
-                        let connected = tokio::select! {
-                            _ = &mut stopped => break,
-                            result = pipe.connect() => result.is_ok(),
+                let create = |first| {
+                    // Registration needs the runtime, even though it is brief.
+                    let _entered = runtime.enter();
+                    ServerOptions::new()
+                        .first_pipe_instance(first)
+                        .create(&address)
+                };
+                let mut pipe = match create(true) {
+                    Ok(pipe) => pipe,
+                    Err(error) => {
+                        // The first-instance check reports a denied open.
+                        let error = match error.kind() {
+                            io::ErrorKind::PermissionDenied => io::ErrorKind::AddrInUse.into(),
+                            _ => error,
                         };
-                        // Keep one instance alive at all times, or another
-                        // process could claim the name between requests.
-                        let Ok(next) = create(false) else { break };
-                        let client = std::mem::replace(&mut pipe, next);
-                        if connected {
-                            let _ = answer(client, &mut handler).await;
-                        } else {
-                            // The client left first. Don't spin if that repeats.
-                            sleep(Duration::from_millis(10)).await;
-                        }
+                        return drop(ready.send(Err(error)));
                     }
-                });
+                };
+                drop(ready.send(Ok(())));
+                loop {
+                    let connected = runtime.block_on(async {
+                        tokio::select! {
+                            _ = &mut stopped => None,
+                            result = pipe.connect() => Some(result.is_ok()),
+                        }
+                    });
+                    let Some(connected) = connected else { break };
+                    // Keep one instance alive at all times, or another
+                    // process could claim the name between requests.
+                    let Ok(next) = create(false) else { break };
+                    let mut client = std::mem::replace(&mut pipe, next);
+                    if !connected {
+                        // The client left first. Don't spin if that repeats.
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    let Ok(request) = runtime.block_on(receive(&mut client)) else {
+                        continue;
+                    };
+                    // Call the handler between the asynchronous steps. It can
+                    // block on a runtime of its own, which must not nest.
+                    let reply = handler(request);
+                    let _ = runtime.block_on(send(client, &reply));
+                }
             })?;
         started.recv().map_err(|_| io::ErrorKind::BrokenPipe)??;
         Ok(Server {
@@ -120,16 +129,19 @@ impl Address {
     }
 }
 
-async fn answer(mut pipe: NamedPipeServer, handler: &mut Handler) -> io::Result<()> {
-    let request = timeout(PATIENCE, async {
+async fn receive(pipe: &mut NamedPipeServer) -> io::Result<Vec<u8>> {
+    timeout(PATIENCE, async {
         let mut prefix = [0; 4];
         pipe.read_exact(&mut prefix).await?;
         let mut request = vec![0; message_len(prefix)?];
         pipe.read_exact(&mut request).await?;
-        Ok::<_, io::Error>(request)
+        Ok(request)
     })
-    .await??;
-    let reply = frame(&handler(request))?;
+    .await?
+}
+
+async fn send(mut pipe: NamedPipeServer, reply: &[u8]) -> io::Result<()> {
+    let reply = frame(reply)?;
     timeout(PATIENCE, async {
         pipe.write_all(&reply).await?;
         // Closing the pipe discards bytes that the client hasn't read.
@@ -184,5 +196,20 @@ mod tests {
         });
         drop(server);
         assert!(endpoint.call(b"late").is_err());
+    }
+
+    /// Mounts answer on their own runtime, which must not nest in the pipe's.
+    #[test]
+    fn a_handler_can_block_on_another_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::for_mount(dir.path()).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        let _server = endpoint
+            .listen(move |request| handle.block_on(async { request }))
+            .unwrap();
+        for request in [b"first", b"again"] {
+            assert_eq!(endpoint.call(request).unwrap(), request);
+        }
     }
 }
