@@ -68,11 +68,7 @@ impl Members {
             let sb = superblock::committed(&*device, emulated_zoned)
                 .await?
                 .header;
-            if sb.num_devices.get() != count
-                && (!degraded
-                    || sb.num_devices.get() < count
-                    || sb.num_devices.get() - count > 4096)
-            {
+            if sb.num_devices.get() != count && !(degraded && Self::tolerates(&sb, count)) {
                 return Err(Error::Unsupported);
             }
             let common: &SuperBlock = selected.get_or_insert(sb);
@@ -148,13 +144,36 @@ impl Members {
         Self::attach(sb, records, false)
     }
 
+    /// Attaches the surviving members only. The caller must identify the
+    /// others through the chunk tree before using any data stripe.
+    pub(crate) fn survivors(
+        sb: &SuperBlock,
+        records: Vec<(DevItem, Box<dyn ReadDevice>)>,
+    ) -> Result<Self> {
+        let count = records.len() as u64;
+        if !Self::tolerates(sb, count) {
+            return Err(Error::Unsupported);
+        }
+        Self::attach(sb, records, false)
+    }
+
+    /// Whether an explicitly degraded open may start with `count` members.
+    fn tolerates(sb: &SuperBlock, count: u64) -> bool {
+        sb.num_devices
+            .get()
+            .checked_sub(count)
+            .is_some_and(|absent| absent <= 4096)
+    }
+
     /// Build a provisional lease set for reading the chunk tree when a resize
     /// may have reached only some primaries. Never expose this view to readers.
     pub(crate) fn recovering(
         sb: &SuperBlock,
         records: Vec<(DevItem, Box<dyn ReadDevice>)>,
+        degraded: bool,
     ) -> Result<Self> {
-        if records.len() as u64 != sb.num_devices.get() {
+        let count = records.len() as u64;
+        if count != sb.num_devices.get() && !(degraded && Self::tolerates(sb, count)) {
             return Err(Error::Unsupported);
         }
         let mut members = Self::attach(sb, records, true)?;
@@ -291,8 +310,9 @@ impl Members {
 
     /// A private view over the same leases. Planning and recovery both check
     /// these counters against the complete physical extent map before use.
+    /// A missing member keeps its counter, because nothing can allocate on it.
     pub(crate) fn with_usage(&self, usage: &BTreeMap<DeviceId, u64>) -> Result<Self> {
-        if !self.missing.is_empty() || usage.len() != self.len() {
+        if usage.len() != self.attached.len() {
             return Err(Error::Corrupt);
         }
         let mut members = BTreeMap::new();
@@ -307,8 +327,8 @@ impl Members {
         }
         Ok(Self {
             attached: members,
-            missing: BTreeMap::new(),
-            degraded: None,
+            missing: self.missing.clone(),
+            degraded: self.degraded.clone(),
         })
     }
 
@@ -330,6 +350,12 @@ impl Members {
     /// Iterates the device-specific superblock records by ascending device ID.
     pub(crate) fn items(&self) -> impl Iterator<Item = (DeviceId, &DevItem)> {
         self.attached.iter().map(|(&id, (item, _))| (id, item))
+    }
+
+    /// Iterates every identified member, including absent ones.
+    pub(crate) fn all(&self) -> impl Iterator<Item = (DeviceId, &DevItem)> {
+        self.items()
+            .chain(self.missing.iter().map(|(&id, item)| (id, item)))
     }
 
     /// Returns the validated device geometry for a physical stripe.

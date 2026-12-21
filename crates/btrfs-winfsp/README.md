@@ -66,10 +66,11 @@ partitions nor scans disks.
 
 ### Missing members
 
-Use `--degraded` only for
-[read-only inspection](../../docs/BRINGUP.md#opening-a-volume), and only when
-surviving stripes cover every missing member. Be careful, because an absent
-member can hold newer data.
+Use `--degraded` only when surviving stripes cover every missing member. Be
+careful, because an absent member can hold newer data. A read-only mount is the
+safe way to [inspect the survivors](../../docs/BRINGUP.md#opening-a-volume).
+Adding `--write` makes the missing members permanently stale. Read about
+[degraded writes](../../docs/BRINGUP.md#degraded-writes) first.
 
 ### How the host serves requests
 
@@ -353,14 +354,13 @@ pages.
 ## Command-line options
 
 The first table lists general options, each linked to the section that
-describes it in full. Several of them work only on read-only mounts: `--write`
-rejects `--read-cache`, and `--degraded`,
-`--ignore-log` and `--emulated-zoned` are for read-only inspection.
+describes it in full. `--ignore-log`, `--emulated-zoned` and `--read-cache`
+work only on read-only mounts, so `--write` rejects them.
 
 | Option | Effect |
 | --- | --- |
 | `--member PATH` | Add another member of the same filesystem. Repeat for each member. |
-| `--degraded` | Read a redundant array with missing members, for [read-only inspection](#missing-members). |
+| `--degraded` | Open a redundant array with [missing members](#missing-members). With `--write`, they can never return. |
 | `--ignore-log` | Read the committed roots despite a [pending tree log](#pending-tree-logs). Recent fsynced changes may be missing. |
 | `--emulated-zoned` | Inspect regular images with 256 MiB [emulated zones](../../docs/BRINGUP.md#emulated-zoned-images), read-only. |
 | `--ignore-case` | Match names by Windows ordinal rules. See [case-insensitive lookup](#case-insensitive-lookup). |

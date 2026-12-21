@@ -21,7 +21,7 @@ by default and runs in the foreground until you unmount it.
 | Option | Effect |
 | --- | --- |
 | `--member PATH` | Add another member. Repeat it for each one. |
-| `--degraded` | Read-only inspection with missing members. See [Mount an image](#mount-an-image). |
+| `--degraded` | Open with missing members. See [Mount an image](#mount-an-image). With `--write`, [the missing members can never return](../../docs/BRINGUP.md#degraded-writes). |
 | `--ignore-log` | Read the committed roots and ignore a pending tree log. Recent fsynced changes may be missing. |
 | `--emulated-zoned` | Read-only mount of an [emulated zoned image](../../docs/BRINGUP.md#emulated-zoned-images). |
 | `--permissions` | Have Linux check stored modes and POSIX ACLs. See [Access and permissions](#access-and-permissions). |
@@ -35,7 +35,7 @@ by default and runs in the foreground until you unmount it.
 | `--trim`, `--discard` | With `--write`, see [device TRIM and continuous discard](../../docs/ADMIN.md#device-trim-and-continuous-discard). You give up recovery of deleted files. |
 
 `--permissions` and `--act-as` are alternatives: choose at most one.
-`--write` rejects `--act-as` and `--degraded`.
+`--write` rejects `--act-as`, and `--degraded` rejects `--replay-log`.
 
 ## Mount an image
 
@@ -114,8 +114,9 @@ cp --reflink=auto test.img scratch.img
 target/debug/btrfs-fuse --write scratch.img mnt
 ```
 
-`--write` never falls back to read-only, and it rejects `--act-as` and
-`--degraded`.
+`--write` never falls back to read-only, and it rejects `--act-as`. To write
+with members missing, read about [degraded writes](../../docs/BRINGUP.md#degraded-writes)
+first, then add `--degraded`.
 
 - **Other subvolumes:** supply a subvolume ID to edit a non-default root.
   Nested roots are readable, but you need a separate writable mount to edit

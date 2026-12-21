@@ -201,8 +201,16 @@ impl ScrubReport {
         let width = store.checksum.width();
         let len = sums.len() / width * sector;
         let members = &store.storage.members;
+        let offsets: Vec<_> = offsets
+            .iter()
+            .copied()
+            .filter(|at| members.attached(at.device))
+            .collect();
+        if offsets.is_empty() {
+            return self.lost_lane(store, base, sums).await;
+        }
         let mut copies = Vec::with_capacity(offsets.len());
-        for at in offsets {
+        for at in &offsets {
             copies.push(members.read_bytes(at.device, at.offset, len).await.ok());
         }
         let mut bad = Vec::new();
@@ -270,6 +278,27 @@ impl ScrubReport {
                 }
             } else {
                 self.uncorrectable_sectors += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ScrubReport {
+    /// Prove each sector of an absent lane from the surviving ones. Without
+    /// this, a second error would stay hidden until the member is rebuilt.
+    async fn lost_lane(&mut self, store: &Store, base: Logical, sums: &[u8]) -> super::Result<()> {
+        let mut bytes = vec![0; store.sector as usize];
+        for (index, sum) in sums.chunks_exact(store.checksum.width()).enumerate() {
+            let addr = Logical(base.0 + index as u64 * store.sector);
+            self.data_sectors += 1;
+            let verified = store
+                .storage
+                .reconstruct(addr, &mut bytes, |bytes| store.checksum.matches(bytes, sum))
+                .await?;
+            if !verified {
+                self.uncorrectable_sectors += 1;
+                self.first_error.get_or_insert(addr.0);
             }
         }
         Ok(())

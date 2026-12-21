@@ -14,7 +14,6 @@ that changes support.
 
 ## Not supported
 
-- Writes to a degraded array
 - Removing or rebuilding a device while it's mounted (use `btrfs-admin`)
 - Encryption and security labels
 - Native zoned devices, the RAID stripe tree, and seed devices
@@ -37,6 +36,7 @@ experimental.
 | Multi-device arrays | ✅ | ✅ | ✅ | ❌ one resource |
 | Choose a subvolume | ✅ | ✅ | ✅ | ✅ |
 | [Degraded](BRINGUP.md#opening-a-volume) read-only inspection | ✅ | ✅ | ✅ | 🟡 one survivor |
+| [Degraded writes](BRINGUP.md#degraded-writes) | ✅ | ✅ `--degraded --write` | ✅ `--degraded --write` | ❌ |
 | Skip a pending tree log | ✅ | ✅ | ✅ | ✅ |
 | [Replay](TRANSACTIONS.md#tree-log-replay) a pending tree log | 🟡 | 🟡 | 🟡 | 🟡 |
 | [Emulated zoned](BRINGUP.md#emulated-zoned-images) images | 🟡 read-only | 🟡 read-only | 🟡 read-only | 🟡 read-only file URL |
@@ -95,13 +95,14 @@ several sectors retries one sector at a time. Reads never write a fix back to
 disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 
 > [!IMPORTANT]
-> Every write needs all members. A degraded set opens read-only until you
-> rebuild it, and missing devices can hold newer changes.
+> Writes need all members unless you [opt in](BRINGUP.md#degraded-writes) to
+> degraded writes. After those, a missing device can't return and must be
+> rebuilt. Missing devices can also hold newer changes.
 
 | Device operation | Status |
 | --- | :---: |
 | Degraded read-only inspection | ✅ |
-| Degraded writes | ❌ |
+| [Degraded writes](BRINGUP.md#degraded-writes) | ✅ Opt-in on Rust, FUSE and WinFsp. Missing members must be rebuilt afterwards. |
 | [Rebuild a missing device](ADMIN.md#rebuild-a-missing-device) | ✅ Offline, onto a blank image |
 | [Add a device](ADMIN.md#add-a-device) | ✅ Blank image or exclusive adapter resource |
 | [Remove a device](ADMIN.md#remove-a-device) | 🟡 Offline. Full-width groups need room for longer stripes. |

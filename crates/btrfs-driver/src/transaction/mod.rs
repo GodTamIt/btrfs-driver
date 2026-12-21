@@ -232,7 +232,20 @@ impl Transaction {
     /// See [`crate::Mount::repair_paths`] for the required history and checks.
     /// A cancelled or indeterminate repair can leave some copies updated.
     pub async fn repair_images(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Result<u64> {
-        Self::repair(ExclusiveDevice::open_images(paths).await?).await
+        Self::repair(ExclusiveDevice::open_images(paths).await?, false).await
+    }
+
+    /// Like [`Self::repair_images`], for an array whose last commit was made
+    /// with [degraded](OpenOptions::degraded) members absent. Supply only
+    /// the members that were attached then.
+    ///
+    /// # Errors
+    /// See [`Self::repair_images`]. A set that includes a member from before
+    /// the degraded commit is rejected without any change.
+    pub async fn repair_degraded_images(
+        paths: impl IntoIterator<Item = impl AsRef<Path>>,
+    ) -> Result<u64> {
+        Self::repair(ExclusiveDevice::open_images(paths).await?, true).await
     }
 
     /// Opens an eligible image after checking the requested mount policy.
@@ -252,7 +265,7 @@ impl Transaction {
                 .await
                 .map_err(|_| WriteError::Indeterminate)?;
         }
-        if tx.devices.len() > 1 {
+        if tx.base.data.store.storage.members.len() > 1 {
             // Identical roots and allocation maps can occur in two forks of
             // one image. A member holding only data could belong to either.
             ScrubReport::verify(&tx.base, &mut tx.catalog).await?;
@@ -273,7 +286,10 @@ impl Transaction {
             .map(|(view, history, written)| ((view, written), history))
             .unzip();
         let (base, mut catalog, ids) = Box::pin(Self::verified(options, &images, previous)).await?;
-        if partial && base.data.store.storage.has_parity_data() {
+        // An in-place update needs every old lane of the row, so a degraded
+        // array writes only rows that are entirely free.
+        let storage = &base.data.store.storage;
+        if partial && storage.has_parity_data() && storage.members.missing().len() == 0 {
             catalog.allocation.allow_partial(&catalog.checksums)?;
         }
         if catalog
@@ -325,7 +341,7 @@ impl Transaction {
                 let selected = crate::superblock::select(image).await?;
                 (selected.header, selected.primary()?)
             };
-            if sb.num_devices.get() != images.len() as u64 {
+            if sb.num_devices.get() != images.len() as u64 && !options.is_degraded() {
                 return Err(Error::Unsupported.into());
             }
             Catalog::eligible(image, &sb)?;
@@ -343,7 +359,13 @@ impl Transaction {
             ));
         }
         let (sb, primary) = common.ok_or(Error::NotFound)?;
-        let members = Members::from_items(&sb, records)?;
+        let members = if options.is_degraded() && (ids.len() as u64) < sb.num_devices.get() {
+            let mut members = Members::survivors(&sb, records)?;
+            Box::pin(crate::tree::Store::discover_missing(&mut members, &sb)).await?;
+            members
+        } else {
+            Members::from_items(&sb, records)?
+        };
         let quotas = if options.rescan_quotas {
             quotas::Policy::Rescan
         } else {

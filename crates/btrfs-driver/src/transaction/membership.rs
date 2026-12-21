@@ -103,6 +103,7 @@ impl Transaction {
     /// Stage a standalone addition only after all fallible checks have succeeded.
     pub(crate) async fn add_member(&mut self, device: ExclusiveDevice) -> Result<u64> {
         if self.is_dirty()
+            || self.base.missing_devices().len() != 0
             || !self
                 .devices
                 .values()

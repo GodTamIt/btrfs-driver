@@ -701,6 +701,7 @@ impl Storage {
         let within = at % layout.unit;
         if (layout.data > 1 || layout.parity != 0) && len as u64 > layout.unit - within
             || layout.parity != 0 && mode == ReadMode::Recover
+            || mode == ReadMode::RequireAgreement && self.members.missing().len() != 0
         {
             return Ok(None);
         }
@@ -782,14 +783,22 @@ impl Storage {
         let layout = &mapping.layout;
         if mode == ReadMode::RequireAgreement {
             let at = addr.0 - start.0;
-            self.transfer(mapping, at, 0, buf).await?;
-            if layout.copies > 1 {
-                let mut mirror = vec![0; buf.len()];
-                for copy in 1..layout.copies {
-                    self.transfer(mapping, at, copy, &mut mirror).await?;
-                    if mirror != buf {
-                        return Err(Error::Corrupt);
-                    }
+            // Every attached copy must agree. A missing one has no say, and
+            // its lane is only acceptable if the rebuilt bytes verify.
+            let mut copies = (0..layout.copies).filter(|&copy| {
+                let (_, column) = layout.position(at / layout.unit, copy);
+                self.members.attached(mapping.stripes[column].device)
+            });
+            let Some(first) = copies.next() else {
+                return self.recover_lost(mapping, at, buf, verify).await;
+            };
+            self.transfer(mapping, at, first, buf).await?;
+            let mut mirror = Vec::new();
+            for copy in copies {
+                mirror.resize(buf.len(), 0);
+                self.transfer(mapping, at, copy, &mut mirror).await?;
+                if mirror != buf {
+                    return Err(Error::Corrupt);
                 }
             }
             return verify(buf).ok_or(Error::Corrupt);
@@ -903,6 +912,29 @@ impl Storage {
                 .recover_two(map, at, buf, |bytes| verify(bytes).then_some(()))
                 .await
                 .is_ok())
+    }
+
+    /// Solve for a data lane whose member is absent.
+    async fn recover_lost<T>(
+        &self,
+        mapping: &Mapping,
+        at: u64,
+        buf: &mut [u8],
+        verify: impl Fn(&[u8]) -> Option<T>,
+    ) -> Result<T> {
+        let layout = &mapping.layout;
+        if layout.parity == 0 || at % layout.unit + buf.len() as u64 > layout.unit {
+            return Err(Error::Io);
+        }
+        if self.transfer(mapping, at, layout.copies, buf).await.is_ok()
+            && let Some(value) = verify(buf)
+        {
+            return Ok(value);
+        }
+        if layout.parity == 2 {
+            return self.recover_two(mapping, at, buf, verify).await;
+        }
+        Err(Error::Corrupt)
     }
 
     /// The requested data stripe is corrupt or unreadable. Accumulate P and Q

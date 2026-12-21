@@ -278,6 +278,9 @@ impl Allocation {
         let mut ranges = Vec::new();
         let mut project = |gap| {
             storage.free_stripes(gap, |at, len| {
+                if !storage.members.attached(at.device) {
+                    return Ok(());
+                }
                 if !at.offset.is_multiple_of(4096) || !len.is_multiple_of(4096) {
                     return Err(Error::Unsupported);
                 }

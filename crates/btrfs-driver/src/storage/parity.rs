@@ -67,6 +67,15 @@ impl ParityRows {
         for (&addr, &mask) in &self.0 {
             let (origin, width) = storage.parity_row(addr)?.ok_or(Error::Corrupt)?;
             let map = storage.chunks.ranges.get(&origin).ok_or(Error::Corrupt)?;
+            // An absent lane leaves nothing to compare. Data checksums still
+            // cover every lane that a survivor holds or can rebuild.
+            if map
+                .stripes
+                .iter()
+                .any(|stripe| !storage.members.attached(stripe.device))
+            {
+                continue;
+            }
             let layout = &map.layout;
             let row = (addr.0 - origin.0) / width;
             let unit = layout.unit as usize;

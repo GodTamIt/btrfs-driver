@@ -807,6 +807,20 @@ interface instead waits on the calling thread.
 - Writes and barriers take exclusive resource access.
 - The device context lives through the last worker callback.
 
+### Degraded writes
+
+A writable open with members missing reads their device records from the chunk
+tree and holds leases on the survivors only. The planner places blocks as usual
+and then drops transfers to absent members, because the remaining lanes of each
+row or mirror can always rebuild them. Superblocks and barriers go to the
+survivors.
+
+Agreement checks compare the attached copies. A lane that no survivor holds is
+solved from parity and must match its checksum. Partial parity updates are off,
+because they need every old lane of a row. The absent member's record and
+counters stay unchanged, so a rebuild can recreate it at the current
+generation.
+
 ### Control channel
 
 `btrfs-admin --mount` sends its arguments to the process that serves the mount.

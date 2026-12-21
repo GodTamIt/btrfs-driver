@@ -585,7 +585,7 @@ pub(super) fn verify_devices(store: &Store, records: &Records) -> Result<()> {
             *used = used.checked_add(span).ok_or(Error::Corrupt)?;
         }
     }
-    for (id, device) in store.storage.members.items() {
+    for (id, device) in store.storage.members.all() {
         if allocated.remove(&id).unwrap_or_default() != device.bytes_used.get() {
             return Err(Error::Corrupt.into());
         }

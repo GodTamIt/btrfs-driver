@@ -432,8 +432,11 @@ impl Store {
                     .map_err(|_| Error::Corrupt)?;
                 let id = DeviceId(key.offset.get());
                 let size = record.total_bytes.get();
-                updated.resize(id, size, store.sector)?;
                 total = total.checked_add(size).ok_or(Error::Corrupt)?;
+                if updated.missing().any(|absent| absent == id) {
+                    return Ok(());
+                }
+                updated.resize(id, size, store.sector)?;
                 if usage.insert(id, record.bytes_used.get()).is_some()
                     || usage.len() > store.storage.members.len()
                 {

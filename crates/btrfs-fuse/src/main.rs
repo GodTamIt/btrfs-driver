@@ -21,8 +21,8 @@ struct Args {
     /// Replay a verified single-member file log before mounting.
     #[arg(long, requires = "write")]
     replay_log: bool,
-    /// Read a redundant array with missing members. Absent devices may contain newer data.
-    #[arg(long, conflicts_with = "write")]
+    /// Open a redundant array with missing members. With --write they can never return, only be rebuilt.
+    #[arg(long, conflicts_with = "replay_log")]
     degraded: bool,
     /// Inspect complete regular images with 256 MiB emulated zones, not native zoned devices.
     #[arg(long,conflicts_with_all=["write","degraded"])]

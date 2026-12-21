@@ -312,7 +312,7 @@ impl Mount {
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> std::result::Result<u64, MountError> {
         let devices = ExclusiveDevice::mount_paths(paths).await?;
-        Transaction::repair(devices)
+        Transaction::repair(devices, false)
             .await
             .map_err(MountError::Filesystem)
     }

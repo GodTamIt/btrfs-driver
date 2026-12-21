@@ -368,6 +368,234 @@ fn separately_changed_halves_are_never_combined() {
     });
 }
 
+async fn write_degraded(survivors: &[&PathBuf], byte: u8) -> u64 {
+    let options = || OpenOptions::new().degraded();
+    let mut generation = 0;
+    for round in 0..3u8 {
+        let mut tx = options().open_transaction_images(survivors).await.unwrap();
+        let root = tx.base().root();
+        let name = [b'n', b'0' + round];
+        let file = tx.create_file(root, &name, 1, 2, 0o600).await.unwrap();
+        tx.write(file, 0, &vec![byte + round; 700_000])
+            .await
+            .unwrap();
+        // Copy-on-write must work on blocks that only a survivor can supply.
+        let live = tx.lookup(root, b"live").unwrap();
+        tx.write(live, u64::from(round) * 65536, &[byte; 100])
+            .await
+            .unwrap();
+        tx.write(live, 8 * MIB, &[byte; 4096]).await.unwrap();
+        generation = tx.commit().await.unwrap();
+    }
+    generation
+}
+
+async fn check_degraded(volume: &Volume, byte: u8) {
+    let root = volume.root();
+    for round in 0..3u8 {
+        let file = volume.lookup(root, &[b'n', b'0' + round]).await.unwrap();
+        let bytes = volume.read_bytes(file, 0, 700_000).await.unwrap();
+        assert!(bytes.iter().all(|&b| b == byte + round));
+    }
+    let live = volume.lookup(root, b"live").await.unwrap();
+    let mut expected = payload();
+    for round in 0..3 {
+        expected[round * 65536..][..100].fill(byte);
+    }
+    assert!(volume.read_bytes(live, 0, expected.len()).await.unwrap()[..] == expected);
+}
+
+#[test]
+fn degraded_writes_survive_a_rebuild_and_strand_the_absent_member() {
+    let cases = [
+        ("raid1", 2, 1),
+        ("raid1", 3, 1),
+        ("raid1c3", 3, 2),
+        ("raid1c4", 4, 3),
+        ("raid10", 4, 1),
+        ("raid5", 3, 1),
+        ("raid5", 4, 1),
+        ("raid6", 4, 2),
+        ("raid6", 5, 2),
+    ];
+    // The largest tolerated loss leaves the least to work with.
+    let cases = cases.into_iter().flat_map(|(profile, count, max)| {
+        losses(count, max)
+            .filter(move |lost| lost.len() == max)
+            .map(move |lost| (profile, count, lost))
+    });
+    each(cases, async |(profile, count, lost): (_, usize, Vec<_>)| {
+        let case = format!("{profile}/{count}: {lost:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let paths = format(dir.path(), profile, profile, count);
+        fill(&paths).await;
+        let survivors: Vec<_> = (0..count)
+            .filter(|i| !lost.contains(i))
+            .map(|i| &paths[i])
+            .collect();
+        assert!(
+            Transaction::open_images(&survivors).await.is_err(),
+            "{case}"
+        );
+        let modified = |i: usize| paths[i].metadata().unwrap().modified().unwrap();
+        let before: Vec<_> = lost.iter().map(|&i| modified(i)).collect();
+        let generation = write_degraded(&survivors, 0x40).await;
+        let options = OpenOptions::new().degraded();
+        let view = options.clone().open_paths(&survivors).await.unwrap();
+        check_degraded(&view, 0x40).await;
+        drop(view);
+        // The stale member must be refused in every role, and left alone.
+        assert!(
+            OpenOptions::new().open_paths(&paths).await.is_err(),
+            "{case}"
+        );
+        assert!(Transaction::open_images(&paths).await.is_err(), "{case}");
+        assert!(Transaction::repair_images(&paths).await.is_err(), "{case}");
+        let mut view = options.open_paths(&survivors).await.unwrap();
+        assert!(view.attach_path(&paths[lost[0]]).await.is_err(), "{case}");
+        drop(view);
+        for (&i, before) in lost.iter().zip(&before) {
+            assert_eq!(modified(i), *before, "{case}");
+        }
+        let mut set = paths.clone();
+        for &i in &lost {
+            set[i] = blank(dir.path(), &format!("new-{i}"), SIZE);
+        }
+        let targets = lost.iter().map(|&i| (i as u64 + 1, &set[i]));
+        let report = Transaction::rebuild_images(&survivors, targets)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert!(report.is_clean(), "{case}: {report:?}");
+        assert_eq!(report.generation, generation);
+        assert!(Volume::scrub_paths(&set).await.unwrap().is_clean());
+        let view = OpenOptions::new().open_paths(&set).await.unwrap();
+        check_degraded(&view, 0x40).await;
+        drop(view);
+        // Full redundancy is back: any tolerated loss is survivable again.
+        let rest = set
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != (lost[0] + 1) % count);
+        let view = OpenOptions::new()
+            .degraded()
+            .open_paths(rest.map(|(_, path)| path))
+            .await
+            .unwrap();
+        check_degraded(&view, 0x40).await;
+    });
+}
+
+#[test]
+fn interrupted_degraded_commit_finishes_only_without_the_stale_member() {
+    // The last case has a spare survivor, so its commit also adds a chunk.
+    let cases = [
+        ("raid1", 2, 0, false),
+        ("raid1", 2, 1, false),
+        ("raid1c3", 3, 1, false),
+        ("raid5", 4, 2, false),
+        ("raid6", 4, 0, false),
+        ("raid1", 3, 2, true),
+    ];
+    each(cases.into_iter(), async |(profile, count, lost, grow)| {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = format(dir.path(), profile, profile, count);
+        fill(&paths).await;
+        let survivors: Vec<_> = (0..count)
+            .filter(|&i| i != lost)
+            .map(|i| &paths[i])
+            .collect();
+        let read = || -> Vec<_> { survivors.iter().map(|path| headers(path)).collect() };
+        let before = read();
+        let options = || OpenOptions::new().degraded();
+        let open = async || options().open_transaction_images(&survivors).await;
+        let mut tx = open().await.unwrap();
+        let root = tx.base().root();
+        let file = tx.create_file(root, b"new", 1, 2, 0o600).await.unwrap();
+        tx.write(file, 0, &[0x39; 65536]).await.unwrap();
+        if grow {
+            tx.preallocate(file, MIB, 60 * MIB, false).await.unwrap();
+        }
+        let generation = tx.commit().await.unwrap();
+        let after = read();
+        let order: Vec<_> = [0, 1]
+            .into_iter()
+            .flat_map(|copy| (0..survivors.len()).map(move |member| (copy, member)))
+            .collect();
+        for published in 1..order.len() {
+            let case = format!("{profile}/{count}-{lost}: {published}");
+            for &(copy, member) in &order[published..] {
+                restore(survivors[member], &before[member], std::iter::once(copy));
+            }
+            let cut = read();
+            let stale = headers(&paths[lost]);
+            // With the stale member this can look like an ordinary
+            // interruption, but that member lacks the new blocks.
+            assert!(Transaction::repair_images(&paths).await.is_err(), "{case}");
+            assert!(read() == cut && headers(&paths[lost]) == stale, "{case}");
+            assert!(open().await.is_err(), "{case}");
+            assert!(
+                Transaction::repair_images(&survivors).await.is_err(),
+                "{case}"
+            );
+            assert_eq!(
+                Transaction::repair_degraded_images(survivors.iter().rev()).await,
+                Ok(generation),
+                "{case}"
+            );
+            assert!(read() == after, "{case}");
+        }
+        let tx = open().await.unwrap();
+        let file = tx.lookup(root, b"new").unwrap();
+        let mut bytes = [0; 65536];
+        tx.read(file, 0, &mut bytes).await.unwrap();
+        assert_eq!(bytes, [0x39; 65536]);
+    });
+}
+
+#[tokio::test]
+async fn degraded_arrays_refuse_membership_and_layout_changes() {
+    use btrfs_driver::{GroupKind, Profile};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = format(dir.path(), "raid1", "raid1", 3);
+    fill(&paths).await;
+    let survivors = &paths[..2];
+    let before: Vec<_> = survivors.iter().map(|path| headers(path)).collect();
+    let options = || OpenOptions::new().degraded();
+    assert!(options().balance_images(survivors, 100).await.is_err());
+    assert!(options().remove_device_images(survivors, 3).await.is_err());
+    for (kind, target) in [
+        (GroupKind::Data, None),
+        (GroupKind::Data, Some(Profile::Single)),
+    ] {
+        let moved = options().balance_group_images(survivors, kind, 0, target);
+        assert!(moved.await.is_err());
+    }
+    assert!(
+        options()
+            .replay_log()
+            .open_transaction_images(survivors)
+            .await
+            .is_err()
+    );
+    // Losing both copies of any group leaves nothing to write to.
+    assert!(
+        options()
+            .open_transaction_images(&paths[..1])
+            .await
+            .is_err()
+    );
+    let mount = options().open_writable_images(survivors).await.unwrap();
+    let image = blank(dir.path(), "extra", SIZE);
+    assert!(mount.add_image(&image).await.is_err());
+    assert!(mount.attach_path(&paths[2]).await.is_err());
+    // Discard must skip the absent member's stripes.
+    assert!(mount.trim().await.unwrap() > 0);
+    drop(mount);
+    for (path, before) in survivors.iter().zip(&before) {
+        assert!(headers(path) == *before);
+    }
+}
+
 /// Leaves finished sets for `just test-members`, where Linux Btrfs checks,
 /// mounts and scrubs them. The guest attaches at most four disks.
 #[test]
@@ -386,6 +614,14 @@ fn export_sets_for_linux() {
         ("removed-raid5", "raid5", "raid5", 4, 1..2),
         ("removed-raid6", "raid6", "raid6", 5, 3..4),
         ("removed-raid10", "raid10", "raid10", 5, 0..1),
+        // Written while degraded, then rebuilt or left with the survivors.
+        ("degraded-raid1", "raid1", "raid1", 2, 0..1),
+        ("degraded-raid6", "raid6", "raid6", 4, 1..3),
+        ("survivor-raid1", "raid1", "raid1", 3, 1..2),
+        ("survivor-raid1c3", "raid1c3", "raid1c3", 3, 0..2),
+        ("survivor-raid10", "raid10", "raid10", 4, 1..2),
+        ("survivor-raid5", "raid5", "raid5", 4, 2..3),
+        ("survivor-raid6", "raid6", "raid6", 5, 0..2),
     ];
     each(
         cases.into_iter(),
@@ -393,7 +629,21 @@ fn export_sets_for_linux() {
             let dir = tempfile::tempdir().unwrap();
             let mut paths = format(dir.path(), data, metadata, count);
             fill(&paths).await;
-            if name.starts_with("rebuilt") {
+            if !name.starts_with("re") {
+                let survivors = (0..count).filter(|i| !lost.contains(i)).map(|i| &paths[i]);
+                let options = OpenOptions::new().degraded();
+                let mut tx = options.open_transaction_images(survivors).await.unwrap();
+                let root = tx.base().root();
+                let file = tx.create_file(root, b"alone", 1, 2, 0o600).await.unwrap();
+                tx.write(file, 0, &payload()).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+            if name.starts_with("survivor") {
+                paths = (0..count)
+                    .filter(|i| !lost.contains(i))
+                    .map(|i| paths[i].clone())
+                    .collect();
+            } else if !name.starts_with("removed") {
                 let targets: Vec<_> = lost
                     .clone()
                     .map(|i| (i as u64 + 1, blank(dir.path(), &format!("new-{i}"), SIZE)))
@@ -412,7 +662,9 @@ fn export_sets_for_linux() {
                     .unwrap();
                 paths.remove(lost.start);
             }
-            verify(&paths).await;
+            if !name.starts_with("survivor") {
+                verify(&paths).await;
+            }
             let set = out.join(name);
             std::fs::create_dir(&set).unwrap();
             for (i, path) in paths.iter().enumerate() {

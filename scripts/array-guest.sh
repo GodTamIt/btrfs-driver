@@ -380,25 +380,40 @@ case $profile in
     # Sets whose membership the driver changed. Linux must accept every copy
     # of the new device map, not just the data it locates.
     member-*)
+        options=nodiscard
+        case $profile in
+            member-survivor-*) options=nodiscard,degraded ;;
+        esac
+        check_set() {
+            # btrfs-progs reads an absent RAID5/6 lane as zeros, even on an
+            # array that was never written degraded. The kernel rebuilds it.
+            case $profile in
+                member-survivor-raid[56]) ;;
+                *) btrfs check --readonly --check-data-csum /dev/vda ;;
+            esac
+        }
         for device in "$@"; do
             btrfs inspect-internal dump-super -fa "$device" > /super
-            grep "^num_devices[[:space:]]*$count$" /super
+            if [ "$options" = nodiscard ]; then
+                grep "^num_devices[[:space:]]*$count$" /super
+            fi
             awk '$1 == "generation" { print $2 }' /super >> /generations
         done
         [ "$(sort -u /generations | wc -l)" = 1 ]
         btrfs device scan "$@"
-        btrfs check --readonly --check-data-csum /dev/vda
-        mount -t btrfs -o nodiscard /dev/vda /mnt
+        check_set
+        mount -t btrfs -o "$options" /dev/vda /mnt
         awk 'BEGIN {for (i=0; i<197376; i++) printf "%015d\n", i}' > /expected
         head -c 3158016 /mnt/live | cmp /expected -
         head -c 3158016 /mnt/frozen/live | cmp /expected -
+        if [ -f /mnt/alone ]; then cmp /expected /mnt/alone; fi
         unwinder=$(find /nix/store -name libgcc_s.so.1 | head -n 1)
         LD_PRELOAD="$unwinder" btrfs scrub start -B -r /mnt
         cp /expected /mnt/after
         sync
         btrfs device stats -c /mnt
         umount /mnt
-        btrfs check --readonly --check-data-csum /dev/vda
+        check_set
         printf 'VERIFIED %s\n' "$profile"
         exit 0 ;;
 esac

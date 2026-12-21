@@ -150,7 +150,7 @@ impl OpenOptions {
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
         device: u64,
     ) -> Result<u64> {
-        if self.replay_log {
+        if self.restricted() {
             return Err(WriteError::InvalidInput);
         }
         let id = DeviceId(device);

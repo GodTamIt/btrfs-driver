@@ -694,7 +694,8 @@ fails writable open, check the requirements below.
 
 - **Members:** supply each member with at least its formatted capacity, the
   same superblock locations as the formatted size, and at least
-  two valid superblocks. All copies must agree on the commit. Pending logs
+  two valid superblocks. Members can be missing only with an explicit
+  [degraded open](BRINGUP.md#degraded-writes). All copies must agree on the commit. Pending logs
   require [explicit replay](#tree-log-replay).
 - **Trees:** use clean trees with no relocation in progress. [Received roots](REPLICATION.md)
   must be read-only with unique received UUIDs. Legacy and skinny metadata

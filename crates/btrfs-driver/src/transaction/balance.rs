@@ -178,7 +178,7 @@ impl OpenOptions {
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
         usage: u8,
     ) -> Result<u64> {
-        if usage > 100 || self.replay_log {
+        if usage > 100 || self.restricted() {
             return Err(WriteError::InvalidInput);
         }
         let mut tx = self

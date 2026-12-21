@@ -88,6 +88,15 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
             .map_err(btrfs_driver::MountError::from)
     }
     .map_err(|e| format!("{}: {e}", args.image.display()))?;
+    if args.write && args.degraded {
+        let view = runtime.block_on(volume.pin()).map_err(|e| e.to_string())?;
+        let missing: Vec<_> = view.missing_devices().collect();
+        if !missing.is_empty() {
+            eprintln!(
+                "btrfs-fuse: degraded writable mount; rebuild missing devices {missing:?} onto blank images and never reattach the originals"
+            );
+        }
+    }
     if args.trim {
         let bytes = runtime
             .block_on(volume.trim())

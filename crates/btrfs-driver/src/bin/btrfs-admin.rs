@@ -40,7 +40,8 @@ Commands:
                          Evacuate one data group at or below PCT percent usage
   --write repair-data [--budget-mib N]
                          Repair verified data and parity sectors
-  --write repair-mirrors Finish verified interrupted superblock publication
+  --write repair-mirrors [--degraded]
+                         Finish verified interrupted superblock publication
   list                   List direct subvolume names and IDs read-only
   list --recursive       Show nested paths, flags and snapshot ancestry
   --write clone SOURCE_ID SOURCE_PATH NEW_PATH
@@ -73,7 +74,9 @@ enum Command<'a> {
     List(bool),
     Scrub,
     RepairData(usize),
-    RepairMirrors,
+    RepairMirrors {
+        degraded: bool,
+    },
     Replay,
     RescanQuotas,
     Label,
@@ -408,7 +411,8 @@ fn run(args: &[OsString]) -> Result<String> {
             usage: usage.parse()?,
             budget: budget(args)?,
         },
-        ["--write", "repair-mirrors"] => Command::RepairMirrors,
+        ["--write", "repair-mirrors"] => Command::RepairMirrors { degraded: false },
+        ["--write", "repair-mirrors", "--degraded"] => Command::RepairMirrors { degraded: true },
         args => Command::Edit(control::Edit::parse(args).map_err(explain)?),
     };
     if selected.is_some()
@@ -531,8 +535,14 @@ fn run(args: &[OsString]) -> Result<String> {
                 execute(async || Transaction::repair_data_images_with_budget(paths, bytes).await)?;
             Ok(format!("repaired physical sectors {count}\n"))
         }
-        Command::RepairMirrors => {
-            let generation = execute(async || Transaction::repair_images(paths).await)?;
+        Command::RepairMirrors { degraded } => {
+            let generation = execute(async || {
+                if degraded {
+                    Transaction::repair_degraded_images(paths).await
+                } else {
+                    Transaction::repair_images(paths).await
+                }
+            })?;
             Ok(format!("generation {generation}\n"))
         }
         Command::Edit(operation) => execute(async || {

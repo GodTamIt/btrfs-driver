@@ -664,6 +664,14 @@ target/debug/btrfs-admin --write repair-mirrors -- copy.img
 target/debug/btrfs-admin --write repair-mirrors -- copy-b.img copy-a.img
 ```
 
+If a member was missing during that commit, pass only the members that were
+attached and add `--degraded`. Never include the missing one, because it lacks
+the new blocks:
+
+```sh
+target/debug/btrfs-admin --write repair-mirrors --degraded -- copy-a.img
+```
+
 The driver accepts only a [verified publication
 sequence](TRANSACTIONS.md#interrupted-publication). It checks both generations
 and current data before updating stale copies. An already synchronized set

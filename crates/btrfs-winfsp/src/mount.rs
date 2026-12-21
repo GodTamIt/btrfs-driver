@@ -182,6 +182,15 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
             .map_err(Into::into)
     }
     .map_err(|e| format!("{}: {e}", args.image.display()))?;
+    if args.write && args.degraded {
+        let view = runtime.block_on(volume.pin())?;
+        let missing: Vec<_> = view.missing_devices().collect();
+        if !missing.is_empty() {
+            eprintln!(
+                "btrfs-winfsp: degraded writable mount; rebuild missing devices {missing:?} onto blank images and never reattach the originals"
+            );
+        }
+    }
     if args.trim {
         let bytes = runtime
             .block_on(volume.trim())

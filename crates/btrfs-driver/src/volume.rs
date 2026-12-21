@@ -91,10 +91,19 @@ impl OpenOptions {
     }
 
     fn read_only(&self) -> bool {
-        self.degraded
-            || self.emulated_zoned
+        self.emulated_zoned
             || self.credential.is_some()
-            || self.ignore_log && self.replay_log
+            || (self.ignore_log || self.degraded) && self.replay_log
+    }
+
+    /// Whether the caller accepts absent members.
+    pub(crate) fn is_degraded(&self) -> bool {
+        self.degraded
+    }
+
+    /// Moving block groups or members needs every device and a clean log.
+    pub(crate) fn restricted(&self) -> bool {
+        self.replay_log || self.degraded
     }
 
     /// Locks an offline image for editing with the configured decoders and cache.
@@ -251,11 +260,24 @@ impl OpenOptions {
         self
     }
 
-    /// Allows read-only assembly with missing devices if every chunk retains
+    /// Allows assembly with missing devices if every chunk retains
     /// a readable copy of each data column or enough parity to recover it.
     /// Missing devices can contain a newer history. This neither discovers
     /// devices nor repairs them. Inspect [`Volume::missing_devices`] after open.
-    /// Never use the result to decide which history to publish.
+    ///
+    /// Read-only opens change nothing. A writable open commits to the
+    /// surviving members only, which has lasting consequences:
+    ///
+    /// - An absent member can never return. Its contents are stale from the
+    ///   first commit. Recreate it with [`crate::Transaction::rebuild_images`].
+    /// - New data has less redundancy until then.
+    /// - If the absent members also form a usable array, writing to both halves
+    ///   creates two histories that can't be merged.
+    ///
+    /// Writes to RAID5/6 use wholly free rows, as with
+    /// [`Self::full_stripe_writes`]. New chunks need enough attached members for
+    /// their profile. Operations that move block groups or change membership
+    /// reject this option. It can't be combined with [`Self::replay_log`].
     ///
     /// # Examples
     ///
@@ -265,6 +287,16 @@ impl OpenOptions {
     /// for device in volume.missing_devices() {
     ///     eprintln!("Missing member {device}");
     /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// Continue writing to the surviving half of a mirror:
+    ///
+    /// ```no_run
+    /// # async fn resume() -> Result<(), btrfs_driver::WriteError> {
+    /// let options = btrfs_driver::OpenOptions::new().degraded();
+    /// let mount = options.open_writable_images(["raid1-1.img"]).await?;
+    /// mount.set_label("needs rebuild").await?;
     /// # Ok(()) }
     /// ```
     #[must_use]

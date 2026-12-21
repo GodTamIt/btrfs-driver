@@ -50,8 +50,7 @@ qualifies for [writable replay](TRANSACTIONS.md#tree-log-replay).
 
 ### Degraded reads
 
-A degraded open accepts up to 4,096 absent members, for read-only inspection
-only. Supply all surviving members, and note that a path you supply must open
+A degraded open accepts up to 4,096 absent members. Supply all surviving members, and note that a path you supply must open
 successfully.
 
 - Every chunk, including SYSTEM and unused groups, must have one survivor per
@@ -65,9 +64,30 @@ The driver compares the newest root tree blocks of all members at open, and when
 a member returns. It refuses to combine halves that disagree. Keep one half and
 [rebuild](ADMIN.md#rebuild-a-missing-device) the other from it.
 
-**An absent member may have a newer committed generation or tree log.** This
-mode can't authorize a repair or write. To restore redundancy, [rebuild the
-missing members](ADMIN.md#rebuild-a-missing-device) offline.
+**An absent member may have a newer committed generation or tree log.** Check
+that the survivors hold the newest commit before you write to them or rebuild.
+
+### Degraded writes
+
+Writes with a member missing need both options, `--degraded --write`, on FUSE or
+WinFsp. In Rust, combine `OpenOptions::degraded()` with any writable open.
+
+> [!WARNING]
+> **The missing member can never come back.** From the first commit its contents
+> are stale, and the driver refuses it. [Rebuild](ADMIN.md#rebuild-a-missing-device)
+> it onto a blank image as soon as you can. Until then new data has less
+> redundancy, and one more failure can lose it.
+
+- **RAID5 and RAID6** write only to rows that are entirely free, as with
+  `--full-stripe-writes`. The array can report no space earlier than usual.
+- **New chunks** need enough attached members for their profile. A two-device
+  RAID1 can't grow, but a three-device one can.
+- **Not available:** log replay, adding, removing or resizing devices, balance
+  and conversion.
+- **After an interruption,** use [`repair-mirrors --degraded`](ADMIN.md#recover-an-interrupted-superblock-publication)
+  with the survivors only.
+
+FSKit keeps degraded volumes read-only.
 
 ### Profiles, sizes and roots
 

@@ -412,7 +412,7 @@ impl OpenOptions {
         first: u64,
         target: Option<Profile>,
     ) -> Result<Option<Range<u64>>> {
-        if self.replay_log {
+        if self.restricted() {
             return Err(WriteError::InvalidInput);
         }
         let tx = self

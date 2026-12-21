@@ -689,6 +689,12 @@ impl Catalog {
         } else {
             plan.check_blocks()?;
         }
+        // The survivors of each row and mirror keep everything needed to
+        // rebuild what an absent member would have received.
+        let members = &store.storage.members;
+        if members.missing().len() != 0 {
+            plan.blocks.retain(|(at, _)| members.attached(at.device));
+        }
         let replay = sb.log_root.get() != 0;
         if replay {
             let next =
@@ -1017,7 +1023,10 @@ impl super::Transaction {
 
     /// Checks both generations and all current data before rewriting any
     /// stale copy. A stale member may still have its previous primary.
-    pub(crate) async fn repair(devices: Vec<ExclusiveDevice>) -> Result<u64> {
+    ///
+    /// With `degraded`, some members can be absent. Only the copies on the
+    /// survivors belong to the history, in the same relative order.
+    pub(crate) async fn repair(devices: Vec<ExclusiveDevice>, degraded: bool) -> Result<u64> {
         use crate::{OpenOptions, ReadDevice, members::Members, storage::ReadMode};
 
         let mut history = History::default();
@@ -1044,10 +1053,12 @@ impl super::Transaction {
             .is_some_and(|old| old.chunk_root != sb.chunk_root);
         let mut added = None;
         let mut dropped = false;
+        let absent = degraded && (leases.len() as u64) < sb.num_devices.get();
         if let Some(old) = &old
             && old.num_devices != sb.num_devices
         {
-            if !remapped || old.num_devices.get().abs_diff(sb.num_devices.get()) != 1 {
+            // Membership never changes while a member is absent.
+            if absent || !remapped || old.num_devices.get().abs_diff(sb.num_devices.get()) != 1 {
                 return Err(Error::Corrupt.into());
             }
             dropped = old.num_devices > sb.num_devices;
@@ -1063,7 +1074,9 @@ impl super::Transaction {
                 })
                 .collect();
             if remapped {
-                Members::recovering(sb, records)
+                Members::recovering(sb, records, absent)
+            } else if absent {
+                Members::survivors(sb, records)
             } else {
                 Members::from_items(sb, records)
             }
@@ -1085,7 +1098,10 @@ impl super::Transaction {
             }
             found.ok_or(Error::Corrupt)?
         } else {
-            let members = assemble(&sb, None, remapped)?;
+            let mut members = assemble(&sb, None, remapped)?;
+            if absent {
+                Box::pin(Store::discover_missing(&mut members, &sb)).await?;
+            }
             Box::pin(history.reconcile(members, &sb, remapped)).await?
         };
         let stale = history.stale(generation, added, removed)?;
@@ -1114,7 +1130,10 @@ impl super::Transaction {
         }
         // A deleted-source snapshot proves inherited blocks against its own
         // generation's extent tree. The new one may have retired all of them.
-        let old_members = assemble(&old, added, remapped)?;
+        let mut old_members = assemble(&old, added, remapped)?;
+        if absent {
+            Box::pin(Store::discover_missing(&mut old_members, &old)).await?;
+        }
         let old_members = Box::pin(history.reconcile(old_members, &old, remapped)).await?;
         let old_volume = Box::pin(OpenOptions::new().assemble(
             old_members,
