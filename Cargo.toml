@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/btrfs-block-device",
     "crates/btrfs-conformance",
+    "crates/btrfs-control",
     "crates/btrfs-driver",
     "crates/btrfs-fskit",
     "crates/btrfs-fuse",
@@ -20,6 +21,7 @@ publish = false
 [workspace.dependencies]
 btrfs-block-device = { path = "crates/btrfs-block-device" }
 btrfs-conformance = { path = "crates/btrfs-conformance" }
+btrfs-control = { path = "crates/btrfs-control" }
 btrfs-driver = { path = "crates/btrfs-driver" }
 btrfs-priority = { path = "crates/btrfs-priority" }
 # DirItem and FileExtentItemHeader have not been released on crates.io yet.

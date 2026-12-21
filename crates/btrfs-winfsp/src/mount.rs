@@ -260,10 +260,17 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         writeback: writeback.clone(),
         creation: args.creation,
     };
+    let root = runtime.block_on(volume.metadata(volume.root()))?;
+    let owner = (
+        context.creation.uid.unwrap_or(root.uid),
+        context.creation.gid.unwrap_or(root.gid),
+    );
     let mut host = FileSystemHost::<Btrfs>::new_async(params, context)?;
     host.mount(point)
         .map_err(|e| format!("{}: {e}", point.display()))?;
     host.start()?;
+    let control = serve(point, &volume, &mutation, runtime.handle(), owner)
+        .inspect_err(|e| eprintln!("btrfs-winfsp: btrfs-admin --mount is unavailable: {e}"));
     eprintln!(
         "Mounted {} at {}. Press Enter to unmount.",
         if volume.is_writable() {
@@ -274,6 +281,8 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         point.display()
     );
     let input = io::stdin().read_line(&mut String::new());
+    // Finish the current command before the final flush, and accept no more.
+    drop(control);
     // Stopping the dispatcher cancels paging requests. Flush while it can
     // still answer them, then exclude new file opens and wait for the final
     // Close (not Cleanup) of every file object, including mapped views.
@@ -290,6 +299,25 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
     flushed.transpose()?;
     input?;
     Ok(())
+}
+
+/// Answers `btrfs-admin --mount`. Hold the mutation lock as every other
+/// change does, so callbacks never see a tree disappear between two steps.
+fn serve(
+    point: &std::ffi::OsStr,
+    volume: &Arc<Mount>,
+    mutation: &Arc<RwLock<State>>,
+    runtime: &runtime::Handle,
+    owner: (u32, u32),
+) -> io::Result<btrfs_control::Server> {
+    let (volume, mutation) = (volume.clone(), mutation.clone());
+    let runtime = runtime.clone();
+    btrfs_control::Endpoint::for_mount(point)?.listen(move |request| {
+        runtime.block_on(async {
+            let _state = mutation.write().await;
+            btrfs_driver::control::respond(&volume, &request, owner).await
+        })
+    })
 }
 
 /// WinFsp treats FlushFileBuffers on its root as a volume flush. A bare

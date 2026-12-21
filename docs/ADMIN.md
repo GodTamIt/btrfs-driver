@@ -1,7 +1,8 @@
-# Offline image administration
+# Image administration
 
 `btrfs-admin` checks and edits Btrfs images without a native mount. Reach for it
-to inspect, repair or reorganize a filesystem image offline. This page covers
+to inspect, repair or reorganize a filesystem image offline, or to [manage
+subvolumes while it's mounted](#manage-a-mounted-filesystem). This page covers
 each of its commands, plus the TRIM and discard options of the writable mounts.
 
 > [!WARNING]
@@ -301,6 +302,42 @@ target/debug/btrfs-admin --write quota-rescan -- copy.img
 - Usage can turn out to be above a limit. The rescan still succeeds, but later
   writes that add usage to that group fail.
 - Exact counters need no commit. If quotas are disabled, the command fails.
+
+## Manage a mounted filesystem
+
+Replace the images with `--mount MOUNTPOINT` to run a subvolume command on a
+filesystem that `btrfs-fuse` or `btrfs-winfsp` has mounted. For example, to
+snapshot the top level without unmounting:
+
+```sh
+target/debug/btrfs-admin --mount mnt --write snapshot 5 before
+target/debug/btrfs-admin --mount mnt list --recursive
+```
+
+| Works on a mount | Use instead |
+| --- | --- |
+| `list`, `label` | |
+| `create`, `snapshot`, `delete` | |
+| `set-default`, `set-read-only`, `set-writable` | |
+| `move` | An ordinary rename, such as `mv`, on the mounted directory |
+| Everything else | The offline form, after you unmount |
+
+- **Paths** start at the root of the mount, which can be a subvolume.
+- **Pending data:** a snapshot includes every write that the driver has
+  received. If a program still has a file open, call `fsync` on it first,
+  because the operating system can hold back its newest writes.
+- **Open files:** you can't delete a subvolume while a file in it is open.
+- **Ownership:** on Linux a new subvolume belongs to the user who mounted the
+  filesystem. On Windows it follows `--uid` and `--gid`, or the root directory.
+- **Read-only mounts** accept only `list` and `label`.
+
+Only the user who started the mount and administrators can send commands. On
+Linux the driver listens on a socket in `$XDG_RUNTIME_DIR`, or in `/run` for
+root, so run `btrfs-admin` as the same user. On Windows it uses a named pipe.
+If the driver can't create its endpoint, it prints a warning and mounts without
+one.
+
+macOS isn't supported, because the FSKit extension runs in a sandbox.
 
 ## Add a device
 

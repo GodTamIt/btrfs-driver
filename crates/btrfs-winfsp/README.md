@@ -98,6 +98,9 @@ in [Backing storage](#backing-storage), without a trailing slash. Supply a
 subvolume ID to edit a non-default writable tree. Nested roots remain
 read-only through their parent.
 
+To create or delete subvolumes and snapshots on the live mount, use
+[`btrfs-admin --mount X:`](../../docs/ADMIN.md#manage-a-mounted-filesystem).
+
 ### RAID5 and RAID6 writes
 
 > [!WARNING]

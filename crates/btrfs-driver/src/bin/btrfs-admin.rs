@@ -1,4 +1,4 @@
-//! Offline administration of complete sets of disposable Btrfs images.
+//! Administration of disposable Btrfs images, offline or through a live mount.
 
 use std::{
     collections::HashSet, env, error::Error, ffi::OsString, fmt::Write, path::Path,
@@ -8,10 +8,12 @@ use std::{
 use btrfs_diskformat::constants::FS_TREE_OBJECTID;
 use btrfs_driver::{
     GroupKind, Kind, OpenOptions, Profile, ScrubReport, SeekKind, Transaction, Volume, WriteError,
+    control::{self, CommandError},
 };
 use futures_lite::future::block_on;
 
 const USAGE: &str = "Usage: btrfs-admin [--emulated-zoned] [--root ID] COMMAND -- IMAGE [IMAGE ...]
+       btrfs-admin --mount MOUNTPOINT COMMAND
 
 Commands:
   check                  Check reachable metadata only, not a full filesystem check
@@ -51,6 +53,8 @@ Commands:
   --write set-writable ID
   --write delete NAME --confirm-id ID
 
+--mount runs list, label, create, snapshot, set-default, set-read-only,
+set-writable or delete on a filesystem mounted by this driver.
 Supply every member once, except for rebuild. Use only private, unmounted, disposable regular files.
 List, check and scrub open read-only. Scrub exits nonzero even for recoverable errors.
 Repairs are not atomic. No other command attempts repair.
@@ -66,8 +70,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 enum Command<'a> {
     Check,
     Allocation,
-    List,
-    Inventory,
+    List(bool),
     Scrub,
     RepairData(usize),
     RepairMirrors,
@@ -96,38 +99,7 @@ enum Command<'a> {
         budget: usize,
     },
     Discard,
-    Edit(Operation<'a>),
-}
-
-/// One transaction independent of the current default root.
-enum Operation<'a> {
-    Clone {
-        tree: u64,
-        source: &'a [u8],
-        destination: &'a [u8],
-    },
-    Dedup {
-        source: &'a [u8],
-        destination: &'a [u8],
-    },
-    Move {
-        source: &'a [u8],
-        destination: &'a [u8],
-        expected: u64,
-    },
-    Create(&'a [u8]),
-    Snapshot {
-        source: u64,
-        name: &'a [u8],
-        read_only: bool,
-    },
-    SetDefault(u64),
-    SetLabel(&'a str),
-    SetReadOnly(u64, bool),
-    Delete {
-        name: &'a [u8],
-        expected: u64,
-    },
+    Edit(control::Edit<'a>),
 }
 
 fn restripe<'a>(class: &str, target: Option<&str>, args: &[&str]) -> Result<Command<'a>> {
@@ -174,6 +146,14 @@ fn budget(args: &[&str]) -> Result<usize> {
         .ok_or_else(|| "invalid staging budget".into())
 }
 
+/// Only this tool knows the full command list.
+fn explain(error: CommandError) -> Box<dyn Error> {
+    match error {
+        CommandError::Usage => USAGE.into(),
+        error => error.into(),
+    }
+}
+
 /// The library reports a missing object the way a file lookup does.
 fn absent(error: WriteError, message: String) -> Box<dyn Error> {
     match error {
@@ -210,215 +190,6 @@ async fn check_targets(paths: &[OsString], targets: &[(u64, &Path)]) -> Result<(
         return Err(format!("missing device IDs are {missing:?}, not {requested:?}").into());
     }
     Ok(())
-}
-
-fn id(text: &str) -> Result<u64> {
-    text.parse()
-        .map_err(|_| format!("invalid subvolume ID: {text:?}").into())
-}
-
-fn name(text: &str) -> Result<&[u8]> {
-    if text.starts_with('-')
-        || text.contains(['/', '\\'])
-        || matches!(text, "" | "." | "..")
-        || text.len() > 255
-    {
-        return Err("invalid path component or option".into());
-    }
-    Ok(text.as_bytes())
-}
-
-fn path(text: &str) -> Result<&[u8]> {
-    for component in text.split('/') {
-        name(component)?;
-    }
-    Ok(text.as_bytes())
-}
-
-/// Only ordinary directories in this transaction are eligible parents.
-fn parent<'a>(tx: &Transaction, path: &'a [u8]) -> Result<(btrfs_driver::InodeId, &'a [u8])> {
-    let mut dir = tx.base().root();
-    let mut components = path.split(|&byte| byte == b'/');
-    let name = components.next_back().ok_or(USAGE)?;
-    for component in components {
-        dir = tx.lookup(dir, component)?;
-        if tx.metadata(dir)?.kind != Kind::Directory {
-            return Err("expected a directory in the selected tree".into());
-        }
-    }
-    Ok((dir, name))
-}
-
-impl<'a> Operation<'a> {
-    fn parse(args: &[&'a str]) -> Result<Self> {
-        Ok(match args {
-            ["--write", "clone", tree, source, dest] => Self::Clone {
-                tree: id(tree)?,
-                source: path(source)?,
-                destination: path(dest)?,
-            },
-            ["--write", "dedup", source, dest] => Self::Dedup {
-                source: path(source)?,
-                destination: path(dest)?,
-            },
-            ["--write", "move", source, dest, "--confirm-id", tree] => Self::Move {
-                source: path(source)?,
-                destination: path(dest)?,
-                expected: id(tree)?,
-            },
-            ["--write", "create", dest] => Self::Create(path(dest)?),
-            ["--write", "snapshot", source, dest] => Self::Snapshot {
-                source: id(source)?,
-                name: path(dest)?,
-                read_only: true,
-            },
-            ["--write", "snapshot", "--writable", source, dest] => Self::Snapshot {
-                source: id(source)?,
-                name: path(dest)?,
-                read_only: false,
-            },
-            ["--write", "set-default", tree] => Self::SetDefault(id(tree)?),
-            ["--write", "label", label] => Self::SetLabel(label),
-            ["--write", "set-read-only", tree] => Self::SetReadOnly(id(tree)?, true),
-            ["--write", "set-writable", tree] => Self::SetReadOnly(id(tree)?, false),
-            ["--write", "delete", dest, "--confirm-id", tree] => Self::Delete {
-                name: path(dest)?,
-                expected: id(tree)?,
-            },
-            _ => return Err(USAGE.into()),
-        })
-    }
-
-    /// Check the deletion guard under the same leases as the commit. Report
-    /// new IDs only after publication succeeds.
-    async fn execute(self, mut tx: Transaction) -> Result<String> {
-        let mut output = String::new();
-        match self {
-            Self::Clone {
-                tree,
-                source,
-                destination,
-            } => {
-                let (dir, name) = parent(&tx, destination)?;
-                let file = tx.create_file(dir, name, 0, 0, 0o600).await?;
-                tx.clone_file_from(tree, source, file)?;
-                writeln!(output, "cloned {} bytes", tx.metadata(file)?.size)?;
-            }
-            Self::Dedup {
-                source,
-                destination,
-            } => {
-                let file = |path| -> Result<_> {
-                    let (dir, name) = parent(&tx, path)?;
-                    Ok(tx.lookup(dir, name)?)
-                };
-                let (src, dst) = (file(source)?, file(destination)?);
-                let size = tx.metadata(src)?.size;
-                if size == 0 {
-                    return Err("expected nonempty files".into());
-                }
-                if size != tx.metadata(dst)?.size
-                    || !tx.deduplicate_range(src, 0, dst, 0, size).await?
-                {
-                    return Err("file contents differ".into());
-                }
-                writeln!(output, "matched {size} bytes")?;
-            }
-            Self::Move {
-                source,
-                destination,
-                expected,
-            } => {
-                let (from, source) = parent(&tx, source)?;
-                let (to, destination) = parent(&tx, destination)?;
-                if tx.subvolume_id(from, source)? != expected {
-                    return Err("subvolume ID mismatch; refusing to move".into());
-                }
-                match tx.lookup(to, destination) {
-                    Ok(_) => return Err("move destination already exists".into()),
-                    Err(WriteError::Base(btrfs_driver::Error::NotFound)) => (),
-                    Err(error) => return Err(error.into()),
-                }
-                tx.rename(from, source, to, destination)?;
-            }
-            Self::Create(name) => {
-                let (root, name) = parent(&tx, name)?;
-                let tree = tx.create_subvolume(root, name, 0, 0, 0o755)?;
-                writeln!(output, "subvolume {tree}")?;
-            }
-            Self::Snapshot {
-                source,
-                name,
-                read_only,
-            } => {
-                let (root, name) = parent(&tx, name)?;
-                let tree = tx.snapshot(source, root, name, read_only)?;
-                writeln!(output, "snapshot {tree}")?;
-            }
-            Self::SetDefault(tree) => tx.set_default_subvolume(tree)?,
-            Self::SetLabel(label) => tx.set_label(label)?,
-            Self::SetReadOnly(tree, value) => tx.set_subvolume_read_only(tree, value)?,
-            Self::Delete { name, expected } => {
-                let (root, name) = parent(&tx, name)?;
-                if tx.subvolume_id(root, name)? != expected {
-                    return Err("subvolume ID mismatch; refusing to delete".into());
-                }
-                tx.delete_subvolume(root, name)?;
-            }
-        }
-        writeln!(output, "generation {}", tx.commit().await?)?;
-        Ok(output)
-    }
-}
-
-/// Only live root handles have tree IDs. Snapshot stubs are not subvolumes.
-async fn list(volume: &Volume) -> Result<String> {
-    let mut output = String::new();
-    for entry in volume.entries(volume.root()).await? {
-        let Some(tree) = volume.subvolume_root_id(entry.id)? else {
-            continue;
-        };
-        let kind = if volume.snapshot_source(entry.id)?.is_some() {
-            "snapshot"
-        } else {
-            "subvolume"
-        };
-        match str::from_utf8(&entry.name) {
-            Ok(name) => writeln!(output, "{tree}\t{kind}\t{name:?}")?,
-            Err(_) => writeln!(output, "{tree}\t{kind}\tb\"{}\"", entry.name.escape_ascii())?,
-        }
-    }
-    Ok(output)
-}
-
-async fn inventory(volume: &Volume) -> Result<String> {
-    let mut output = String::from("ID\tPARENT\tMODE\tGENERATION\tUUID\tSOURCE\tRECEIVED\tPATH\n");
-    let uuid = |value: Option<[u8; 16]>| {
-        value.map_or_else(
-            || "-".to_owned(),
-            |id| format!("{:032x}", u128::from_be_bytes(id)),
-        )
-    };
-    for tree in volume.subvolumes().await? {
-        let parent = tree
-            .parent
-            .map_or_else(|| "-".to_owned(), |id| id.to_string());
-        let mode = if tree.read_only { "ro" } else { "rw" };
-        write!(
-            output,
-            "{}\t{parent}\t{mode}\t{}\t{}\t{}\t{}\t",
-            tree.id,
-            tree.generation,
-            uuid(Some(tree.uuid)),
-            uuid(tree.source),
-            uuid(tree.received)
-        )?;
-        match str::from_utf8(&tree.path) {
-            Ok(path) => writeln!(output, "{path:?}")?,
-            Err(_) => writeln!(output, "b\"{}\"", tree.path.escape_ascii())?,
-        }
-    }
-    Ok(output)
 }
 
 /// Walk the namespace from tree 5, including nested roots, without following
@@ -555,9 +326,36 @@ fn execute<T>(operation: impl AsyncFnOnce() -> T) -> T {
     block_on(Box::pin(operation()))
 }
 
+/// The mounted driver parses and checks the command itself. This process
+/// never opens its images.
+fn remote(mountpoint: &Path, command: &[OsString]) -> Result<String> {
+    let command = command
+        .iter()
+        .map(|arg| arg.to_str())
+        .collect::<Option<Vec<_>>>()
+        .ok_or("commands and subvolume names must be UTF-8")?;
+    if command.is_empty() {
+        return Err(USAGE.into());
+    }
+    let reply = btrfs_control::Endpoint::for_mount(mountpoint)
+        .and_then(|endpoint| endpoint.call(&control::request(&command)))
+        .map_err(|error| {
+            format!(
+                "{}: no reachable driver mount: {error}",
+                mountpoint.display()
+            )
+        })?;
+    Ok(control::reply(&reply)?)
+}
+
 fn run(args: &[OsString]) -> Result<String> {
     if args == ["--help"] || args == ["-h"] {
         return Ok(format!("{USAGE}\n"));
+    }
+    if let [option, mountpoint, command @ ..] = args
+        && option == "--mount"
+    {
+        return remote(Path::new(mountpoint), command);
     }
     let split = args.iter().position(|arg| arg == "--").ok_or(USAGE)?;
     let paths = &args[split + 1..];
@@ -572,12 +370,12 @@ fn run(args: &[OsString]) -> Result<String> {
     let args = command.as_slice();
     let zoned = args.first() == Some(&"--emulated-zoned");
     let (selected, args) = match &args[usize::from(zoned)..] {
-        ["--root", tree, rest @ ..] => (Some(id(tree)?), rest),
+        ["--root", tree, rest @ ..] => (Some(control::tree_id(tree)?), rest),
         args => (None, args),
     };
     let command = match args {
-        ["list"] => Command::List,
-        ["list", "--recursive"] => Command::Inventory,
+        ["list"] => Command::List(false),
+        ["list", "--recursive"] => Command::List(true),
         ["check"] => Command::Check,
         ["check", "--allocation"] => Command::Allocation,
         ["scrub"] => Command::Scrub,
@@ -611,12 +409,12 @@ fn run(args: &[OsString]) -> Result<String> {
             budget: budget(args)?,
         },
         ["--write", "repair-mirrors"] => Command::RepairMirrors,
-        args => Command::Edit(Operation::parse(args)?),
+        args => Command::Edit(control::Edit::parse(args).map_err(explain)?),
     };
     if selected.is_some()
         && !matches!(
             command,
-            Command::List | Command::Inventory | Command::Replay | Command::Edit(_)
+            Command::List(_) | Command::Replay | Command::Edit(_)
         )
     {
         return Err(USAGE.into());
@@ -626,14 +424,16 @@ fn run(args: &[OsString]) -> Result<String> {
     }
     let mut top = OpenOptions::new().subvolume(selected.unwrap_or(FS_TREE_OBJECTID));
     if zoned {
-        if !matches!(command, Command::List | Command::Inventory | Command::Check) {
+        if !matches!(command, Command::List(_) | Command::Check) {
             return Err(USAGE.into());
         }
         top = top.emulated_zoned();
     }
     match command {
-        Command::List => execute(async || list(&top.open_paths(paths).await?).await),
-        Command::Inventory => execute(async || inventory(&top.open_paths(paths).await?).await),
+        Command::List(recursive) => execute(async || {
+            let volume = top.open_paths(paths).await?;
+            Ok(control::list(&volume, recursive).await?)
+        }),
         Command::Check => execute(async || check(&top.open_paths(paths).await?).await),
         Command::Allocation => {
             let report = execute(async || Volume::check_metadata_paths(paths).await)?;
@@ -736,9 +536,9 @@ fn run(args: &[OsString]) -> Result<String> {
             Ok(format!("generation {generation}\n"))
         }
         Command::Edit(operation) => execute(async || {
-            operation
-                .execute(top.open_transaction_images(paths).await?)
-                .await
+            let mut tx = top.open_transaction_images(paths).await?;
+            let output = operation.stage(&mut tx, (0, 0)).await?;
+            Ok(format!("{output}generation {}\n", tx.commit().await?))
         }),
     }
 }

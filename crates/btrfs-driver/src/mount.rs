@@ -1279,6 +1279,32 @@ impl Mount {
             .await
     }
 
+    /// Publish one parsed command. Its guards run under the same lock as the
+    /// commit, so the tree they checked is the tree that changes.
+    pub(crate) async fn apply(
+        &self,
+        edit: &crate::control::Edit<'_>,
+        owner: (u32, u32),
+    ) -> std::result::Result<String, crate::control::CommandError> {
+        use crate::control::CommandError;
+        let _removal = if edit.removes() {
+            Some(self.removal().await?)
+        } else {
+            None
+        };
+        // A refusal stages nothing. Return it through the success path so
+        // that only filesystem errors reach the publication logic.
+        self.change(async |tx| match edit.stage(tx, owner).await {
+            Ok(report) => {
+                let generation = tx.generation() + u64::from(tx.is_dirty());
+                Ok(Ok(format!("{report}generation {generation}\n")))
+            }
+            Err(CommandError::Write(error)) => Err(error),
+            Err(refusal) => Ok(Err(refusal)),
+        })
+        .await?
+    }
+
     /// Enables full accounting or removes all quota records and limits.
     ///
     /// # Errors

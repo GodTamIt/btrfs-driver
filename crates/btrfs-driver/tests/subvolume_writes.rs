@@ -969,3 +969,89 @@ async fn quota_rescan_matches_groups_to_live_subvolumes() {
     let groups: Vec<_> = quotas.groups.keys().copied().collect();
     assert_eq!(groups, [QgroupId::new(0, 5).unwrap()]);
 }
+
+#[tokio::test]
+async fn mounted_commands_publish_after_pending_writes_and_check_guards_first() {
+    use btrfs_driver::control::{self, CommandError};
+    let dir = tempfile::tempdir().unwrap();
+    let image = fresh(dir.path());
+    let mount = Mount::open_path(&image).await.unwrap();
+    let root = mount.root();
+    let run = async |args: &[&str]| mount.command(args, (7, 8)).await;
+    let number = |report: &str| -> u64 {
+        let line = report.lines().next().unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    let file = mount.create_file(root, b"data", 1, 2, 0o600).await.unwrap();
+    mount
+        .write_buffered(file, WritePosition::Append, b"pending")
+        .await
+        .unwrap();
+    let before = number(&run(&["--write", "snapshot", "5", "before"]).await.unwrap());
+    let work = number(&run(&["--write", "create", "work"]).await.unwrap());
+    mount
+        .write(file, WritePosition::Offset(0), b"changed")
+        .await
+        .unwrap();
+    let saved = mount.lookup(root, b"before").await.unwrap();
+    let saved = mount.lookup(saved, b"data").await.unwrap();
+    assert_eq!(
+        &mount.read_bytes(saved, 0, 7).await.unwrap()[..],
+        b"pending"
+    );
+    let owner = mount.lookup(root, b"work").await.unwrap();
+    let owner = mount.metadata(owner).await.unwrap();
+    assert_eq!((owner.uid, owner.gid), (7, 8));
+    let expected = format!("{before}\tsnapshot\t\"before\"\n{work}\tsubvolume\t\"work\"\n");
+    assert_eq!(run(&["list"]).await.unwrap(), expected);
+    assert_eq!(
+        run(&["list", "--recursive"]).await.unwrap().lines().count(),
+        4
+    );
+
+    // None of these may publish a generation or stage anything for later.
+    let state = std::fs::read(&image).unwrap();
+    let wrong = (work + 1).to_string();
+    for args in [
+        &["--write", "delete", "work", "--confirm-id", &wrong][..],
+        &["--write", "clone", "5", "data", "copy"],
+        &["--write", "dedup", "data", "data"],
+        &[
+            "--write",
+            "move",
+            "work",
+            "moved",
+            "--confirm-id",
+            &work.to_string(),
+        ],
+        &["--write", "create", "../escape"],
+        &["--write", "snapshot", "5", "missing/name"],
+        &["--write", "snapshot", "5", "work"],
+        &["--write", "set-default", "999"],
+        &["create", "implicit"],
+        &["scrub"],
+        &[],
+    ] {
+        assert!(run(args).await.is_err(), "{args:?}");
+    }
+    mount.sync().await.unwrap();
+    assert!(std::fs::read(&image).unwrap() == state);
+    let id = before.to_string();
+    let delete = ["--write", "delete", "before", "--confirm-id", &id];
+    mount.retain_file(saved).await.unwrap();
+    assert_eq!(
+        run(&delete).await,
+        Err(CommandError::Write(WriteError::Busy))
+    );
+    mount.release_file(saved).await.unwrap();
+    run(&delete).await.unwrap();
+    assert_eq!(mount.lookup(root, b"before").await, Err(Error::NotFound));
+    run(&["--write", "label", "live"]).await.unwrap();
+    let request = control::request(&["label"]);
+    let reply = control::respond(&mount, &request, (0, 0)).await;
+    assert_eq!(control::reply(&reply), Ok("\"live\"\n".to_owned()));
+    let reply = control::respond(&mount, b"\x09garbage", (0, 0)).await;
+    assert!(control::reply(&reply).is_err());
+    drop(mount);
+    check(&image);
+}

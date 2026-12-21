@@ -18,7 +18,7 @@ that changes support.
 - Removing or rebuilding a device while it's mounted (use `btrfs-admin`)
 - Encryption and security labels
 - Native zoned devices, the RAID stripe tree, and seed devices
-- Creating snapshots or subvolumes from a mount (use `btrfs-admin`)
+- Creating snapshots or subvolumes on a macOS mount (use `btrfs-admin` offline)
 
 ## Mounts by platform
 
@@ -58,6 +58,7 @@ experimental.
 | Filesystem label | ✅ | ✅ | ✅ | ✅ |
 | [TRIM and discard](ADMIN.md#device-trim-and-continuous-discard) | ✅ | ✅ | ✅ | ❌ |
 | Case-insensitive names | ➖ | ➖ | ✅ `--ignore-case` | ➖ |
+| [Create, snapshot and delete subvolumes](ADMIN.md#manage-a-mounted-filesystem) | ✅ | ✅ `btrfs-admin --mount` | ✅ `btrfs-admin --mount` | ❌ sandboxed |
 | **Verified natively** | [suite](VALIDATION.md) | ✅ | ✅ | 🧪 |
 
 Native mount tests cover:
@@ -144,7 +145,7 @@ disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 | Feature | Status | Notes |
 | --- | :---: | --- |
 | Select a subvolume | ✅ | By ID, on every surface. |
-| [Create, snapshot, move, delete, set default](ADMIN.md#subvolumes-and-snapshots) | 🟡 | Offline only, through `btrfs-admin` or Rust. Nested subvolumes become stubs in snapshots, and nothing moves across roots. |
+| [Create, snapshot, move, delete, set default](ADMIN.md#subvolumes-and-snapshots) | ✅ | Through `btrfs-admin` offline or [on a mount](ADMIN.md#manage-a-mounted-filesystem), or through Rust. Nested subvolumes become stubs in snapshots, and nothing moves across roots. |
 | [Send and receive](REPLICATION.md) | ✅ | Full and incremental v1/v2 streams, including encoded writes, preallocation and selected flags. Rust API. |
 
 ### Maintenance

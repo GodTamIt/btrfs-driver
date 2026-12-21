@@ -154,6 +154,43 @@ fn buffered_cleanup_publishes_the_final_write() -> Result<()> {
     })
 }
 
+#[test]
+#[ignore = "requires WinFsp, NTFS temporary storage and BTRFS_FIXTURES"]
+fn control_pipe_changes_subvolumes_under_a_live_mount() -> Result<()> {
+    use btrfs_driver::control;
+    write::test_mount(|image| {
+        let point = image.with_file_name("mount");
+        let mut server = Command::new(env!("CARGO_BIN_EXE_btrfs-winfsp"));
+        server.arg("--write").arg(image).arg(&point);
+        let endpoint = btrfs_control::Endpoint::for_mount(&point)?;
+        let ended = endpoint.clone();
+        common::mount(server, &point, move |root| {
+            let run = |args: &[&str]| -> Result<String> {
+                Ok(control::reply(&endpoint.call(&control::request(args))?)?)
+            };
+            let id = |report: String| report.split_whitespace().nth(1).unwrap().to_owned();
+            // The volume appears shortly before the pipe starts to listen.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while let Err(error) = run(&["list"]) {
+                assert!(std::time::Instant::now() < deadline, "{error}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!root.join("work").exists());
+            let work = id(run(&["--write", "create", "work"])?);
+            assert!(root.join("work").is_dir());
+            id(run(&["--write", "snapshot", &work, "frozen"])?);
+            assert!(run(&["list"])?.contains("\tsnapshot\t\"frozen\""));
+            assert!(run(&["--write", "delete", "work", "--confirm-id", "5"]).is_err());
+            run(&["--write", "delete", "work", "--confirm-id", &work])?;
+            assert!(!root.join("work").exists());
+            assert!(root.join("frozen").is_dir());
+            Ok(())
+        })?;
+        assert!(ended.call(&control::request(&["list"])).is_err());
+        Ok(())
+    })
+}
+
 fn edit_and_reopen(image: &Path) -> Result<()> {
     // Prepare protected files and aliases that cannot be created via WinFsp.
     let runtime = Runtime::new()?;

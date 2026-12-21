@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+btrfs-control.workspace = true
 btrfs-driver.workspace = true
 clap.workspace = true
 fuser.workspace = true

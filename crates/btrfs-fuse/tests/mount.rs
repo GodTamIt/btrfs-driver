@@ -777,6 +777,65 @@ fn edit_and_remount(image: &Path, driver_only: bool) -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires btrfs-progs, /dev/fuse and fusermount3"]
+fn control_socket_changes_subvolumes_under_a_live_kernel_mount() -> Result<()> {
+    use btrfs_control::Endpoint;
+    use btrfs_driver::control;
+    let temp = tempfile::tempdir()?;
+    let image = temp.path().join("control.img");
+    empty_image(&image)?;
+    let runtime = temp.path().join("runtime");
+    fs::create_dir(&runtime)?;
+    let mut server = Command::new(env!("CARGO_BIN_EXE_btrfs-fuse"));
+    server.env("XDG_RUNTIME_DIR", &runtime);
+    let sockets = runtime.join("btrfs-driver");
+    let status = with_server(server, &image, ["--write"], move |root| {
+        let endpoint = Endpoint::within(&runtime, root)?;
+        let run = |args: &[&str]| -> Result<String> {
+            Ok(control::reply(&endpoint.call(&control::request(args))?)?)
+        };
+        let tree = |report: String| {
+            let line = report.lines().next().unwrap().to_owned();
+            line.split_whitespace().nth(1).unwrap().to_owned()
+        };
+        let path = root.join("data");
+        fs::write(&path, b"first")?;
+        // The kernel has already looked up the name that is about to appear.
+        assert!(!root.join("before").exists());
+        let id = tree(run(&["--write", "snapshot", "5", "before"])?);
+        fs::write(&path, b"second")?;
+        assert_eq!(fs::read(root.join("before/data"))?, b"first");
+        assert_eq!(fs::read(&path)?, b"second");
+        tree(run(&["--write", "create", "work"])?);
+        let owner = fs::metadata(root.join("work"))?;
+        assert_eq!(owner.uid(), fs::metadata("/proc/self")?.uid());
+        // Moving a subvolume needs no command of its own.
+        fs::rename(root.join("before"), root.join("saved"))?;
+        assert!(run(&["list"])?.contains(&format!("{id}\tsnapshot\t\"saved\"")));
+        let delete = ["--write", "delete", "saved", "--confirm-id", &id];
+        let open = File::open(root.join("saved/data"))?;
+        assert!(run(&delete).is_err());
+        drop(open);
+        // The kernel sends the final release after close has returned.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Err(error) = run(&delete) {
+            assert!(Instant::now() < deadline, "{error}");
+            thread::sleep(POLL);
+        }
+        assert!(!root.join("saved").exists());
+        Ok(())
+    })?;
+    assert!(status.success(), "btrfs-fuse: {status}");
+    assert_eq!(fs::read_dir(sockets)?.count(), 0);
+    let output = Command::new("btrfs")
+        .args(["check", "--readonly", "--check-data-csum"])
+        .arg(&image)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires mkfs.btrfs, /dev/fuse and fusermount3"]
 fn directory_streams_resume_independently() -> Result<()> {
     let temp = tempfile::tempdir()?;

@@ -24,7 +24,7 @@ platform's userspace filesystem interface, and edits unmounted images offline.
 | Linux mounts (FUSE) | ✅ read and write |
 | Windows mounts (WinFsp) | ✅ read and write · 🟡 [reparse creation, DOS attributes, POSIX deletion and supersede](crates/btrfs-winfsp/README.md) |
 | macOS mounts (FSKit) | 🧪 [BSD flags, special files, labels and properties](crates/btrfs-fskit/README.md); signed native mounts not yet verified |
-| Subvolumes and snapshots | ✅ select and read · 🟡 create, move and delete offline only |
+| [Subvolumes and snapshots](docs/ADMIN.md#manage-a-mounted-filesystem) | ✅ select, read, create, move and delete, offline or on Linux and Windows mounts |
 | Check, scrub, repair, data balance | ✅ offline, with `btrfs-admin` |
 | Send and receive | ✅ full and incremental, v1 and v2 |
 | Extent tree v2 | 🧪 |
@@ -105,7 +105,7 @@ Writable opens index every editable tree in memory, so large filesystems need
 enough RAM for the index and a commit plan. File data staged per transaction
 defaults to 8 MiB; this limits batching, not file size.
 
-### Offline administration
+### Administration
 
 `btrfs-admin` checks and edits unmounted images without any mount runtime:
 
@@ -117,8 +117,10 @@ target/debug/btrfs-admin --write snapshot 5 before -- copy.img
 ```
 
 It also lists, creates, moves and deletes subvolumes, repairs data and parity,
-adds, removes and rebuilds array members, balances data groups, discards free space, and restores or deduplicates
-files. See [offline administration](docs/ADMIN.md).
+adds, removes and rebuilds array members, balances data groups, discards free
+space, and restores or deduplicates files. To manage subvolumes without
+unmounting, use `btrfs-admin --mount MOUNTPOINT` on Linux or Windows.
+See [image administration](docs/ADMIN.md).
 
 ### Rust API
 
@@ -158,6 +160,7 @@ covered in [replication](docs/REPLICATION.md).
 | --- | --- |
 | `crates/btrfs-driver` | Shared filesystem logic: reader, transactions, replication and the `btrfs-admin` binary |
 | `crates/btrfs-block-device` | Image file and block device handles |
+| `crates/btrfs-control` | Private local channel between a mount and `btrfs-admin` |
 | `crates/btrfs-priority` | Host thread priority hints for I/O workers |
 | `crates/btrfs-fuse` | Linux FUSE adapter |
 | `crates/btrfs-winfsp` | Windows WinFsp adapter |
@@ -186,7 +189,7 @@ Using the driver:
 
 - [Feature status](docs/FEATURES.md)
 - [Writes and transactions](docs/TRANSACTIONS.md)
-- [Offline administration](docs/ADMIN.md)
+- [Image administration](docs/ADMIN.md)
 - [Send and receive](docs/REPLICATION.md)
 - Platform guides: [Linux FUSE](crates/btrfs-fuse/README.md),
   [Windows WinFsp](crates/btrfs-winfsp/README.md),

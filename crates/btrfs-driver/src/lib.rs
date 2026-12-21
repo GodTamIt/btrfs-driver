@@ -30,6 +30,7 @@
 mod acl;
 mod checksum;
 mod compression;
+pub mod control;
 mod device;
 mod extent;
 mod file;

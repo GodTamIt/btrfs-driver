@@ -432,8 +432,9 @@ transaction operation, not a mounted ioctl.
 ## Subvolumes and snapshots
 
 Use `Transaction` or `Mount` to manage nested roots and change the default
-subvolume. These are Rust APIs, not FUSE ioctls. A mount publishes each
-operation separately, and changing the default affects future opens only. If
+subvolume. From the command line, use [`btrfs-admin`](ADMIN.md#subvolumes-and-snapshots)
+offline or [on a mount](ADMIN.md#manage-a-mounted-filesystem). There are no FUSE
+ioctls for this. A mount publishes each operation separately, and changing the default affects future opens only. If
 the default is read-only, select the top level (ID 5) explicitly:
 
 ```rust

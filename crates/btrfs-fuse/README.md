@@ -120,6 +120,8 @@ target/debug/btrfs-fuse --write scratch.img mnt
 - **Other subvolumes:** supply a subvolume ID to edit a non-default root.
   Nested roots are readable, but you need a separate writable mount to edit
   them.
+- **Snapshots:** create and delete subvolumes on the live mount with
+  [`btrfs-admin --mount mnt`](../../docs/ADMIN.md#manage-a-mounted-filesystem).
 - **Arrays:** copy every member, then pass each one, as in
   `btrfs-fuse --write a.img mnt --member b.img`. An interrupted commit can
   leave members at different generations. [RAID5/6 writes](../../docs/TRANSACTIONS.md#parity-writes)

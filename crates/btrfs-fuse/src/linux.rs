@@ -5,7 +5,7 @@ mod writes;
 use std::{
     collections::HashMap,
     ffi::OsStr,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -96,6 +96,8 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     }
     let slots = Arc::new(Semaphore::new(MAX_TRANSFERS as usize));
     let volume = Arc::new(volume);
+    let control = serve(mountpoint, &volume, runtime.handle())
+        .inspect_err(|e| eprintln!("btrfs-fuse: btrfs-admin --mount is unavailable: {e}"));
     let reads = Arc::new(ReadQueue::new(slots.clone()));
     let admission = runtime.spawn(Read::dispatch(reads.clone(), volume.clone()));
     let filesystem = Image {
@@ -128,6 +130,8 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
         config.mount_options.push(MountOption::DefaultPermissions);
     }
     let result = fuser::mount(filesystem, mountpoint, &config);
+    // Finish the current command before the final sync, and accept no more.
+    drop(control);
     // Queued reads don't hold slots yet. Hand them off before waiting for
     // all slots, or the drain itself can get ahead of outstanding replies.
     reads.close();
@@ -141,6 +145,21 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     }
     admitted.map_err(|e| format!("read admission: {e}"))?;
     result.map_err(|e| format!("{}: {e}", mountpoint.display()))
+}
+
+/// Answers `btrfs-admin --mount` for the user who started this process. New
+/// subvolumes belong to that user.
+fn serve(
+    mountpoint: &Path,
+    volume: &Arc<Mount>,
+    runtime: &Handle,
+) -> std::io::Result<btrfs_control::Server> {
+    let process = std::fs::metadata("/proc/self")?;
+    let owner = (process.uid(), process.gid());
+    let (volume, runtime) = (volume.clone(), runtime.clone());
+    btrfs_control::Endpoint::for_mount(mountpoint)?.listen(move |request| {
+        runtime.block_on(btrfs_driver::control::respond(&volume, &request, owner))
+    })
 }
 
 struct Image {

@@ -13,6 +13,7 @@ The workspace splits the driver into these crates:
 | --- | --- |
 | `btrfs-driver` | Shared filesystem logic: `Volume`, `Mount`, `Transaction` and the layers below them. |
 | `btrfs-block-device` | Image files and block device handles. |
+| `btrfs-control` | Private local channel between a mount and `btrfs-admin`. |
 | `btrfs-priority` | Host thread priority hints for I/O workers. |
 | `btrfs-fuse`, `btrfs-winfsp`, `btrfs-fskit` | [Host adapters](#host-adapters) for Linux FUSE, Windows WinFsp and macOS FSKit. |
 | `btrfs-conformance` | Disposable image fixtures and shared read-only filesystem checks. |
@@ -805,6 +806,27 @@ interface instead waits on the calling thread.
 - The publication worker lends write buffers to Swift.
 - Writes and barriers take exclusive resource access.
 - The device context lives through the last worker callback.
+
+### Control channel
+
+`btrfs-admin --mount` sends its arguments to the process that serves the mount.
+Three layers split the work:
+
+- **`btrfs_driver::control`** parses each command once and stages it on a
+  `Transaction`. Offline edits commit that transaction themselves.
+  `Mount::command` stages and publishes under the writer lock, so a
+  `--confirm-id` guard and the change see the same tree. It refuses commands
+  with two staged steps, because a mount can't roll back the first one.
+- **`btrfs-control`** moves one bounded request and reply per connection. It
+  doesn't interpret them. The operating system decides who can connect: a
+  directory with mode 0700 on Unix, or the pipe's default access list on
+  Windows. The driver checks no credentials for these commands.
+- **Host adapters** start the server and add their own locking. WinFsp holds
+  its mutation lock for each command. Both adapters stop the server before the
+  final flush, which waits for the current command.
+
+Requests run one at a time. The endpoint's name is a hash of the mount point,
+so both ends must resolve the same path.
 
 ## Interface invariants
 
