@@ -23,6 +23,7 @@ use crate::{
 struct Displaced {
     start: Logical,
     column: usize,
+    width: usize,
     flags: u64,
     from: Physical,
     len: u64,
@@ -114,7 +115,71 @@ fn reserve(free: &mut [Range<u64>], len: u64) -> Option<u64> {
     Some(start)
 }
 
+/// Placement is part of the recovery contract: mirror repair must reproduce
+/// every offset, so never change the order used by an existing variant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    /// Stay on the resized member if possible, then take the first spare.
+    Resize,
+    /// Leave the member entirely, filling the emptiest eligible device.
+    Evacuate,
+}
+
 impl Index {
+    /// Moves every stripe off a member and leaves it empty but attached.
+    /// Fails if a group already uses all the other members.
+    pub(super) fn evacuate(
+        &mut self,
+        store: &Store,
+        sb: &mut SuperBlock,
+        id: DeviceId,
+    ) -> Result<Vec<Copy>> {
+        let storage = &store.storage;
+        let mut free = BTreeMap::new();
+        for (member, _) in storage.members.items() {
+            let mut available = Vec::new();
+            if member != id {
+                for gap in storage.gaps(member)? {
+                    gaps(gap, &mut available);
+                }
+            }
+            free.insert(member, available);
+        }
+        let moves = self.displaced(store, id, |_| true)?;
+        let members = storage.members.clone();
+        self.replace(store, sb, members, free, moves, Policy::Evacuate)
+    }
+
+    /// Take the device records of the selected stripes. On a blank target a
+    /// destination can have the same offset as a different source stripe, so
+    /// remove every old key before inserting any.
+    fn displaced(
+        &mut self,
+        store: &Store,
+        id: DeviceId,
+        moves: impl Fn(u64) -> bool,
+    ) -> Result<Vec<Displaced>> {
+        let mut displaced = Vec::new();
+        for (start, _, flags) in store.storage.groups() {
+            let (stripes, span) = store.storage.stripes(start)?;
+            for (column, &stripe) in stripes.iter().enumerate() {
+                if stripe.device == id && moves(stripe.offset + span) {
+                    let key = (id.0, KeyType::DevExtent as u8, stripe.offset);
+                    displaced.push(Displaced {
+                        start,
+                        column,
+                        width: stripes.len(),
+                        flags,
+                        from: stripe,
+                        len: span,
+                        record: self.devices.remove(&key).ok_or(Error::Corrupt)?,
+                    });
+                }
+            }
+        }
+        Ok(displaced)
+    }
+
     /// Replaying the same placement from the old map proves both the new
     /// offsets and their disjointness before repairing an interrupted shrink.
     pub(super) fn resize(
@@ -141,7 +206,6 @@ impl Index {
         };
         members.resize(id, size, store.sector)?;
         let mut free = BTreeMap::new();
-        let mut usage = BTreeMap::new();
         for (member, item) in members.items() {
             let mut available = Vec::new();
             if repack {
@@ -155,28 +219,41 @@ impl Index {
                 }
             }
             free.insert(member, available);
-            usage.insert(member, item.bytes_used.get());
         }
+        let moves = self.displaced(store, id, |end| repack || end > size)?;
+        sb.total_bytes = sb
+            .total_bytes
+            .get()
+            .checked_sub(old.total_bytes.get())
+            .and_then(|n| n.checked_add(size))
+            .ok_or(WriteError::InvalidInput)?
+            .into();
+        self.replace(store, sb, members, free, moves, Policy::Resize)
+    }
+
+    /// Assign each displaced lane a disjoint gap in the previous generation,
+    /// then rebuild every index that describes it.
+    fn replace(
+        &mut self,
+        store: &Store,
+        sb: &mut SuperBlock,
+        members: Members,
+        mut free: BTreeMap<DeviceId, Vec<Range<u64>>>,
+        mut moves: Vec<Displaced>,
+        policy: Policy,
+    ) -> Result<Vec<Copy>> {
         let extent = |at: Physical| (at.device.0, KeyType::DevExtent as u8, at.offset);
-        // On a blank target a destination can have the same offset as a
-        // different source stripe. Remove every old key before inserting any.
-        let mut moves = Vec::new();
-        for (start, _, flags) in storage.groups() {
-            let (stripes, span) = storage.stripes(start)?;
-            for (column, &stripe) in stripes.iter().enumerate() {
-                if stripe.device == id && (repack || stripe.offset + span > size) {
-                    moves.push(Displaced {
-                        start,
-                        column,
-                        flags,
-                        from: stripe,
-                        len: span,
-                        record: self.devices.remove(&extent(stripe)).ok_or(Error::Corrupt)?,
-                    });
-                }
+        let mut usage: BTreeMap<_, _> = members
+            .items()
+            .map(|(member, item)| (member, item.bytes_used.get()))
+            .collect();
+        match policy {
+            Policy::Resize => moves.sort_by_key(|stripe| std::cmp::Reverse(stripe.len)),
+            // The widest groups have the fewest eligible destinations.
+            Policy::Evacuate => {
+                moves.sort_by_key(|stripe| std::cmp::Reverse((stripe.width, stripe.len)));
             }
         }
-        moves.sort_by_key(|stripe| std::cmp::Reverse(stripe.len));
         let mut copies = Vec::new();
         let mut bootstrap = false;
         for Displaced {
@@ -186,6 +263,7 @@ impl Index {
             from,
             len,
             record,
+            ..
         } in moves
         {
             let chunk_key = (FIRST_CHUNK_TREE_OBJECTID, KeyType::ChunkItem as u8, start.0);
@@ -193,12 +271,39 @@ impl Index {
                 self.chunks.get_mut(&chunk_key).ok_or(Error::Corrupt)?,
             )
             .map_err(|_| Error::Corrupt)?;
+            let id = from.device;
+            let dup = flags & btrfs_diskformat::ReplicationPolicy::DUP.bits() != 0;
             let to = if let Some(offset) = reserve(free.get_mut(&id).ok_or(Error::Corrupt)?, len) {
                 Physical { device: id, offset }
+            } else if policy == Policy::Evacuate {
+                let total = |gaps: &[Range<u64>]| gaps.iter().map(|g| g.end - g.start).sum::<u64>();
+                let fits = |gaps: &[Range<u64>], len| gaps.iter().any(|g| g.end - g.start >= len);
+                // Both DUP lanes leave together. The first picks a device
+                // with room for the pair and the second follows it.
+                let device = if dup && column != 0 {
+                    DeviceId(chunk.stripe[0].devid.get())
+                } else {
+                    let need = if dup { 2 * len } else { len };
+                    free.iter()
+                        .filter(|(candidate, gaps)| {
+                            fits(gaps, need)
+                                && !chunk.stripe.iter().any(|s| s.devid.get() == candidate.0)
+                        })
+                        .max_by_key(|&(&candidate, gaps)| {
+                            (total(gaps), std::cmp::Reverse(candidate))
+                        })
+                        .map(|(&candidate, _)| candidate)
+                        .ok_or(WriteError::NoSpace)?
+                };
+                let gaps = free.get_mut(&device).ok_or(Error::Corrupt)?;
+                Physical {
+                    device,
+                    offset: reserve(gaps, len).ok_or(WriteError::NoSpace)?,
+                }
             } else {
                 // A spare can replace a lane, but never split DUP or share a
                 // device with another lane of the same group.
-                if flags & btrfs_diskformat::ReplicationPolicy::DUP.bits() != 0 {
+                if dup {
                     return Err(WriteError::NoSpace);
                 }
                 free.iter_mut()
@@ -235,13 +340,6 @@ impl Index {
             record.total_bytes = item.total_bytes;
             record.bytes_used = item.bytes_used;
         }
-        sb.total_bytes = sb
-            .total_bytes
-            .get()
-            .checked_sub(old.total_bytes.get())
-            .and_then(|n| n.checked_add(size))
-            .ok_or(WriteError::InvalidInput)?
-            .into();
         if bootstrap {
             self.bootstrap(sb)?;
         }

@@ -278,6 +278,16 @@ impl Members {
         Ok(members)
     }
 
+    /// Drop a device once no stripe refers to it. The live reader keeps its lease.
+    pub(crate) fn without(&self, id: DeviceId) -> Result<Self> {
+        if !self.missing.is_empty() || self.len() < 2 || self.item(id)?.bytes_used.get() != 0 {
+            return Err(Error::Corrupt);
+        }
+        let mut members = self.clone();
+        members.attached.remove(&id).ok_or(Error::Corrupt)?;
+        Ok(members)
+    }
+
     /// A private view over the same leases. Planning and recovery both check
     /// these counters against the complete physical extent map before use.
     pub(crate) fn with_usage(&self, usage: &BTreeMap<DeviceId, u64>) -> Result<Self> {

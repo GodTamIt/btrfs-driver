@@ -161,6 +161,7 @@ x86_64 NixOS with the [guest prerequisites](ARRAY_FIXTURES.md#generate), FUSE,
 scratch=$(mktemp -d /tmp/btrfs-block.XXXX)
 nix develop path:./nix -c just test-block-write "$scratch/guest"
 nix develop path:./nix -c just test-array-write "$scratch/arrays"
+nix develop path:./nix -c just test-members "$scratch/members"
 nix develop path:./nix -c just test-send "$scratch/send"
 ```
 
@@ -182,6 +183,9 @@ nix develop path:./nix -c just test-send "$scratch/send"
   read-only, checks generations and data checksums, then compares contents and
   scrubs every member with Linux Btrfs. See
   [writable arrays](ARRAY_FIXTURES.md#check-writable-arrays) for details.
+- **`test-members`:** the Rust driver removes or rebuilds members of eleven
+  arrays. Linux Btrfs then checks each set, compares a file and its snapshot,
+  scrubs every member, writes new data and checks the set again.
 - **`test-send`:** exchanges [full and incremental streams](REPLICATION.md)
   between Linux and Rust, checks both destinations and remounts them
   read-only.
@@ -294,8 +298,8 @@ checks all 18 images through Rust. See
 
 You can reproduce the guest suite on x86_64 Linux without host mounts or
 elevated privileges. It uses a pinned kernel and matching modules for arrays,
-writable FUSE block tests, bidirectional replication, zoned emulation and
-seven seeded workloads:
+writable FUSE block tests, member removal and rebuild, bidirectional
+replication, zoned emulation and seven seeded workloads:
 
 ```sh
 scratch=$(mktemp -d /tmp/btrfs-guests.XXXX)

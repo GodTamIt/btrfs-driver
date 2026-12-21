@@ -75,6 +75,7 @@ run by default. Give each one a new, empty output directory.
 | `just test-mount` | Native mount tests on the current OS. See [native validation](VALIDATION.md#3-validate-a-native-mount). |
 | `just test-block-write target/block-write` | FUSE writes to virtual block devices in a private Linux guest. |
 | `just test-array-write target/array-write` | FUSE writes to arrays, then Linux remounts and scrubs them. |
+| `just test-members target/members` | The Rust driver removes and rebuilds array members, then Linux checks and scrubs the sets. |
 | `just test-send target/send` | The Rust driver and Linux exchange send streams on private virtual disks. |
 | `just fuzz target/fuzz` | [Differential fuzzing](FUZZING.md) against Linux Btrfs. Needs x86_64 NixOS. |
 | `just bench-mount target/bench` | Compares release FUSE with Linux Btrfs [in KVM](PERFORMANCE.md). |

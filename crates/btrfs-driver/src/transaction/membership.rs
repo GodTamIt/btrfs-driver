@@ -18,13 +18,14 @@ impl ExclusiveDevice {
         if SuperblockLocation::candidates(size).count() < 2 || !size.is_multiple_of(4096) {
             return Err(WriteError::InvalidInput);
         }
+        let zeros = vec![0; 1 << 20];
         for offset in (0..size).step_by(1 << 20) {
             let len = (size - offset).min(1 << 20) as usize;
             let bytes = self.read_bytes_at(offset, len).await?;
             if bytes.len() != len {
                 return Err(WriteError::Io);
             }
-            if bytes.iter().any(|&byte| byte != 0) {
+            if bytes[..] != zeros[..len] {
                 return Err(WriteError::Exists);
             }
         }

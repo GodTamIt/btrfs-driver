@@ -134,6 +134,34 @@ impl Index {
         Ok((Logical(start), len))
     }
 
+    /// An unpublished copy to test one candidate transition during recovery.
+    fn trial(&self) -> Self {
+        Self {
+            chunks: self.chunks.clone(),
+            devices: self.devices.clone(),
+            blocks: Vec::new(),
+            replacement: None,
+            relocation: None,
+        }
+    }
+
+    /// Adopt a trial only if it reproduces every new physical record.
+    fn accept(&mut self, mut trial: Self, new: &Self) -> bool {
+        let matches = trial.chunks == new.chunks && trial.devices == new.devices;
+        if matches {
+            trial.blocks = std::mem::take(&mut self.blocks);
+            *self = trial;
+        }
+        matches
+    }
+
+    /// Device bytes in use according to this index, not a member's superblock.
+    fn used(&self, id: DeviceId) -> Option<u64> {
+        let key = (DEV_ITEMS_OBJECTID, KeyType::DevItem as u8, id.0);
+        let item = DevItem::read_from_bytes(self.chunks.get(&key)?).ok()?;
+        Some(item.bytes_used.get())
+    }
+
     /// The newest mapping identifies the group class, not the permitted
     /// placement. Recompute all addresses and usage from the old generation.
     pub(super) fn verify_change(
@@ -152,6 +180,20 @@ impl Index {
             if let Some((id, size)) = resized {
                 self.resize(store, sb, id, size, None)?;
             } else {
+                // Emptying a member can change any number of groups. Moving
+                // its only group elsewhere produces the same counters, so
+                // require a full match before ruling out a single restripe.
+                for (id, item) in store.storage.members.items() {
+                    if item.bytes_used.get() == 0 || new.used(id) != Some(0) {
+                        continue;
+                    }
+                    let mut trial = self.trial();
+                    let mut header = *sb;
+                    if trial.evacuate(store, &mut header, id).is_ok() && self.accept(trial, new) {
+                        *sb = header;
+                        return Ok(None);
+                    }
+                }
                 let (&(_, _, start), bytes) = new
                     .chunks
                     .iter()
@@ -161,7 +203,22 @@ impl Index {
                     .ok_or(Error::Corrupt)?;
                 let (chunk, _) = Chunk::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
                 let target = super::Profile::from_flags(chunk.chunk_type.get())?;
-                self.restripe(store, sb, Logical(start), target)?;
+                // A removal keeps the departing member out of the new layout.
+                let (previous, _) = store.storage.stripes(Logical(start))?;
+                for without in std::iter::once(None).chain(previous.iter().map(|s| Some(s.device)))
+                {
+                    let mut trial = self.trial();
+                    let mut header = *sb;
+                    if trial
+                        .restripe(store, &mut header, Logical(start), target, without)
+                        .is_ok()
+                        && self.accept(trial, new)
+                    {
+                        *sb = header;
+                        return Ok(None);
+                    }
+                }
+                return Err(Error::Corrupt.into());
             }
             if self.chunks != new.chunks || self.devices != new.devices {
                 return Err(Error::Corrupt.into());
@@ -183,13 +240,7 @@ impl Index {
         }
         // Older writers always reused the template's devices. Accept only
         // a complete replay of one policy, never a mixture chosen per chunk.
-        let mut trial = Self {
-            chunks: self.chunks.clone(),
-            devices: self.devices.clone(),
-            blocks: Vec::new(),
-            replacement: None,
-            relocation: None,
-        };
+        let mut trial = self.trial();
         if trial.verify_growth(store, sb, new, false).is_ok() {
             trial.blocks = std::mem::take(&mut self.blocks);
             *self = trial;

@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 if (( EUID == 0 || $# == 0 )); then
-    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|zoned|log-overwrite|log-append|log-new|log-files|fuse-replay|log-rename|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY fuse-v2 | NEW_DIRECTORY send | NEW_DIRECTORY bench[-sync|-buffered|-writeback]\n' "$0" >&2
+    printf 'Run unprivileged: %s NEW_DIRECTORY [snapshot|deleted|legacy|quota|squota|zoned|log-overwrite|log-append|log-new|log-files|fuse-replay|log-rename|raid1|raid0|raid10|raid1c3|raid1c4|raid5|raid6 ...] | NEW_DIRECTORY fuzz[-zstd|-zlib|-write|-mixed|-explicit|-namespace] | NEW_DIRECTORY fuse-write [fuse-quota|fuse-squota|fuse-nocache|fuse-mixed|fuse-subvolume|fuse-raid0|fuse-raid1|fuse-raid10|fuse-raid1c3|fuse-raid1c4|fuse-raid5|fuse-raid6 ...] | NEW_DIRECTORY member-NAME ... | NEW_DIRECTORY fuse-v2 | NEW_DIRECTORY send | NEW_DIRECTORY bench[-sync|-buffered|-writeback]\n' "$0" >&2
     exit 1
 fi
 
@@ -62,6 +62,12 @@ if [[ $# == 2 && ( $2 == fuzz || $2 == fuzz-zstd || $2 == fuzz-zlib || $2 == fuz
     fi
     tools+=(setfattr getfattr)
     fuzz_args=" $seed $steps"
+fi
+members=
+if [[ ${2:-} == member-* ]]; then
+    members=$(realpath "${BTRFS_GUEST_MEMBERS:?Set BTRFS_GUEST_MEMBERS to the exported sets}")
+    # A Rust binary brings the unwinder that scrub loads by name.
+    [[ -n $reader ]] || { printf 'Set BTRFS_GUEST_READER to the conformance binary\n' >&2; exit 1; }
 fi
 versions=("$modules"/lib/modules/*)
 init=$(realpath "$(dirname "$0")/array-guest.sh")
@@ -155,6 +161,10 @@ for profile in "$@"; do
             cache=,cache=none ;;
         snapshot|deleted|legacy|quota|squota|zoned|log-overwrite|log-append|log-new|log-files|log-rename)
             images=("$profile.img") ;;
+        member-*)
+            [[ -n $members ]] || { printf 'Run member sets separately\n' >&2; exit 1; }
+            exported=("$members/${profile#member-}"/*.img)
+            images=("${exported[@]/#*\//$profile-}") ;;
         raid0|raid1|fuse-raid1) images=("$profile"-{1,2}.img) ;;
         raid1c3|raid5|fuse-raid0|fuse-raid1c3|fuse-raid5) images=("$profile"-{1,2,3}.img) ;;
         raid10|raid1c4|raid6|fuse-raid10|fuse-raid1c4|fuse-raid6) images=("$profile"-{1,2,3,4}.img) ;;
@@ -169,6 +179,8 @@ for profile in "$@"; do
         (set -C; : > "$image")
         if [[ $profile == fuse-replay ]]; then
             cp log-files.img "$image"
+        elif [[ $profile == member-* ]]; then
+            cp "$members/${profile#member-}/${image#"$profile-"}" "$image"
         elif [[ $profile == zoned ]]; then
             truncate -s 4G "$image"
         else

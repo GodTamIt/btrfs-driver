@@ -92,16 +92,8 @@ impl Plan {
         Ok(())
     }
 
-    /// Encodes a member's own device record even when the common generation
-    /// was obtained from a different member.
     fn superblock(&mut self, store: &Store, primary: &[u8], at: Physical) -> Result<()> {
-        let mut bytes = primary.to_vec();
-        let copy = SuperBlock::try_mut_from_bytes(&mut bytes).map_err(|_| Error::Corrupt)?;
-        copy.bytenr = at.offset.into();
-        copy.dev_item = *store.storage.members.item(at.device)?;
-        let (csum, body) = bytes.split_at_mut(CSUM_SIZE);
-        csum.copy_from_slice(&store.checksum.digest(body));
-        self.superblocks.push((at, bytes));
+        self.superblocks.push((at, header(store, primary, at)?));
         Ok(())
     }
 
@@ -176,6 +168,18 @@ impl Plan {
         }
         Ok(self.generation)
     }
+}
+
+/// Encodes a member's own device record even when the common generation
+/// was obtained from a different member.
+pub(super) fn header(store: &Store, primary: &[u8], at: Physical) -> Result<Vec<u8>> {
+    let mut bytes = primary.to_vec();
+    let copy = SuperBlock::try_mut_from_bytes(&mut bytes).map_err(|_| Error::Corrupt)?;
+    copy.bytenr = at.offset.into();
+    copy.dev_item = *store.storage.members.item(at.device)?;
+    let (csum, body) = bytes.split_at_mut(CSUM_SIZE);
+    csum.copy_from_slice(&store.checksum.digest(body));
+    Ok(bytes)
 }
 
 /// A stable assignment of metadata blocks, including those that describe
@@ -943,11 +947,32 @@ impl History {
         Ok(members)
     }
 
+    /// Members with no trace of the newest generation. A removal never
+    /// publishes to the departing one, so it is always among them.
+    fn behind(&self, generation: u64) -> Vec<DeviceId> {
+        let mut ids: Vec<_> = self.copies.keys().map(|&(_, id)| id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|&id| !self.usage.contains_key(&(generation, id)));
+        ids
+    }
+
     /// Returns the exact suffix that can be published without changing a
     /// current superblock. A torn or out-of-order history is not repairable.
-    fn stale(&self, generation: u64, added: Option<DeviceId>) -> Result<Vec<Physical>> {
+    fn stale(
+        &self,
+        generation: u64,
+        added: Option<DeviceId>,
+        removed: Option<DeviceId>,
+    ) -> Result<Vec<Physical>> {
         let mut stale = Vec::new();
         for (&(_, device), &(offset, seen)) in &self.copies {
+            if Some(device) == removed {
+                if seen.checked_add(1) != Some(generation) {
+                    return Err(Error::Corrupt.into());
+                }
+                continue;
+            }
             if Some(device) == added {
                 if seen != generation {
                     return Err(Error::Corrupt.into());
@@ -997,13 +1022,14 @@ impl super::Transaction {
 
         let mut history = History::default();
         let mut leases = BTreeMap::new();
-        let mut records = Vec::with_capacity(devices.len());
+        let mut observed = BTreeMap::new();
         for device in devices {
             let sb = crate::superblock::select(&device).await?.header;
             let (primary, stale) = Catalog::mirrors(&device, &sb).await?;
             history.observe(&sb, primary, stale)?;
-            records.push((sb.dev_item, Box::new(device.clone()) as Box<dyn ReadDevice>));
-            leases.insert(DeviceId(sb.dev_item.devid.get()), device);
+            let id = DeviceId(sb.dev_item.devid.get());
+            observed.insert(id, sb.dev_item);
+            leases.insert(id, device);
         }
         let (generation, primary) = history.generations.pop_last().ok_or(Error::NotFound)?;
         let sb = SuperBlock::try_read_from_bytes(&primary).map_err(|_| Error::Corrupt)?;
@@ -1016,23 +1042,53 @@ impl super::Transaction {
         let remapped = old
             .as_ref()
             .is_some_and(|old| old.chunk_root != sb.chunk_root);
-        let added = if let Some(old) = &old
+        let mut added = None;
+        let mut dropped = false;
+        if let Some(old) = &old
             && old.num_devices != sb.num_devices
         {
-            if !remapped || old.num_devices.get().checked_add(1) != Some(sb.num_devices.get()) {
+            if !remapped || old.num_devices.get().abs_diff(sb.num_devices.get()) != 1 {
                 return Err(Error::Corrupt.into());
             }
-            leases.keys().next_back().copied()
-        } else {
-            None
+            dropped = old.num_devices > sb.num_devices;
+            added = leases.keys().next_back().copied().filter(|_| !dropped);
+        }
+        let assemble = |sb: &SuperBlock, without: Option<DeviceId>, remapped| {
+            let records = leases
+                .iter()
+                .filter(|&(&id, _)| Some(id) != without)
+                .map(|(id, device)| {
+                    let device: Box<dyn ReadDevice> = Box::new(device.clone());
+                    (observed[id], device)
+                })
+                .collect();
+            if remapped {
+                Members::recovering(sb, records)
+            } else {
+                Members::from_items(sb, records)
+            }
         };
-        let stale = history.stale(generation, added)?;
-        let members = if remapped {
-            Members::recovering(&sb, records)?
+        let mut removed = None;
+        let members = if dropped {
+            // Only the new chunk tree names the survivors. Its device records
+            // match exactly one choice, and the replay below must agree.
+            let mut found = None;
+            for id in history.behind(generation) {
+                let Ok(members) = assemble(&sb, Some(id), true) else {
+                    continue;
+                };
+                if let Ok(members) = Box::pin(history.reconcile(members, &sb, true)).await {
+                    removed = Some(id);
+                    found = Some(members);
+                    break;
+                }
+            }
+            found.ok_or(Error::Corrupt)?
         } else {
-            Members::from_items(&sb, records)?
+            let members = assemble(&sb, None, remapped)?;
+            Box::pin(history.reconcile(members, &sb, remapped)).await?
         };
-        let members = Box::pin(history.reconcile(members, &sb, remapped)).await?;
+        let stale = history.stale(generation, added, removed)?;
         let volume = OpenOptions::new()
             .assemble(members, sb, ReadMode::RequireAgreement, None)
             .await?;
@@ -1054,21 +1110,7 @@ impl super::Transaction {
         }
         // A deleted-source snapshot proves inherited blocks against its own
         // generation's extent tree. The new one may have retired all of them.
-        let old_records = leases
-            .iter()
-            .filter(|(id, _)| Some(**id) != added)
-            .map(|(&id, device)| {
-                Ok((
-                    *store.storage.members.item(id)?,
-                    Box::new(device.clone()) as Box<dyn ReadDevice>,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let old_members = if remapped {
-            Members::recovering(&old, old_records)?
-        } else {
-            Members::from_items(&old, old_records)?
-        };
+        let old_members = assemble(&old, added, remapped)?;
         let old_members = Box::pin(history.reconcile(old_members, &old, remapped)).await?;
         let old_volume = Box::pin(OpenOptions::new().assemble(
             old_members,
@@ -1100,6 +1142,19 @@ impl super::Transaction {
                     || index.devices != catalog.physical.devices
                     || index.chunks[&(DEV_ITEMS_OBJECTID, KeyType::DevItem as u8, id.0)]
                         != store.storage.members.item(id)?.as_bytes()
+                {
+                    return Err(Error::Corrupt.into());
+                }
+                prior.physical = index;
+                prior.verify_contents(&mut catalog)?;
+            } else if let Some(id) = removed {
+                let header =
+                    SuperBlock::try_mut_from_bytes(&mut predicted).map_err(|_| Error::Corrupt)?;
+                let index = prior
+                    .physical
+                    .without_member(&old_volume.data.store, header, id)?;
+                if index.chunks != catalog.physical.chunks
+                    || index.devices != catalog.physical.devices
                 {
                     return Err(Error::Corrupt.into());
                 }
@@ -1144,8 +1199,15 @@ impl super::Transaction {
         drop(prior);
         drop(old_volume);
         super::ScrubReport::verify(&volume, &mut catalog).await?;
+        let retired = removed
+            .map(|id| Ok::<_, Error>((id, leases.get(&id).ok_or(Error::Corrupt)?.len_bytes())))
+            .transpose()?;
         let mut plan = Plan {
-            members: leases.keys().copied().collect(),
+            members: leases
+                .keys()
+                .copied()
+                .filter(|&id| Some(id) != removed)
+                .collect(),
             generation,
             ..Plan::default()
         };
@@ -1153,9 +1215,15 @@ impl super::Transaction {
             plan.superblock(store, &catalog.primary, at)?;
         }
         drop(volume);
-        ExclusiveDevice::publish(leases, move |target| plan.publish(target))
-            .await
-            .map_err(|_| WriteError::Indeterminate)?
+        ExclusiveDevice::publish(leases, move |target| {
+            let generation = plan.publish(target)?;
+            if let Some((id, size)) = retired {
+                super::removal::forget(target, id, size).map_err(|_| WriteError::Indeterminate)?;
+            }
+            Ok(generation)
+        })
+        .await
+        .map_err(|_| WriteError::Indeterminate)?
     }
 }
 

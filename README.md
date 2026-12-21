@@ -30,7 +30,8 @@ platform's userspace filesystem interface, and edits unmounted images offline.
 | Extent tree v2 | 🧪 |
 | [Hotplug](docs/ADMIN.md#add-a-device) | 🟡 add blank members to a writable mount or reattach missing members on degraded reads |
 | [Resize](docs/ADMIN.md#resize-a-device) and chunk growth | 🟡 relocate stripes on shrink, migrate to smaller images and reuse gaps |
-| Device removal, degraded writes and replacement of missing devices | ❌ |
+| [Device removal](docs/ADMIN.md#remove-a-device) and [rebuilding missing devices](docs/ADMIN.md#rebuild-a-missing-device) | ✅ offline |
+| Degraded writes | ❌ |
 | [Metadata and system balance, profile conversion](docs/ADMIN.md#move-or-convert-a-group) | 🟡 one group at a time |
 | [fs-verity](docs/TRANSACTIONS.md#fs-verity) | 🟡 verify, measure and enable unsigned files |
 | Encryption, native zoned devices | ❌ |
@@ -116,7 +117,7 @@ target/debug/btrfs-admin --write snapshot 5 before -- copy.img
 ```
 
 It also lists, creates, moves and deletes subvolumes, repairs data and parity,
-balances data groups, discards free space, and restores or deduplicates
+adds, removes and rebuilds array members, balances data groups, discards free space, and restores or deduplicates
 files. See [offline administration](docs/ADMIN.md).
 
 ### Rust API

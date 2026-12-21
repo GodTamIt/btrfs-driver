@@ -376,6 +376,32 @@ case $profile in
         printf 'VERIFIED %s\n' "$profile"
         exit 0 ;;
 esac
+case $profile in
+    # Sets whose membership the driver changed. Linux must accept every copy
+    # of the new device map, not just the data it locates.
+    member-*)
+        for device in "$@"; do
+            btrfs inspect-internal dump-super -fa "$device" > /super
+            grep "^num_devices[[:space:]]*$count$" /super
+            awk '$1 == "generation" { print $2 }' /super >> /generations
+        done
+        [ "$(sort -u /generations | wc -l)" = 1 ]
+        btrfs device scan "$@"
+        btrfs check --readonly --check-data-csum /dev/vda
+        mount -t btrfs -o nodiscard /dev/vda /mnt
+        awk 'BEGIN {for (i=0; i<197376; i++) printf "%015d\n", i}' > /expected
+        head -c 3158016 /mnt/live | cmp /expected -
+        head -c 3158016 /mnt/frozen/live | cmp /expected -
+        unwinder=$(find /nix/store -name libgcc_s.so.1 | head -n 1)
+        LD_PRELOAD="$unwinder" btrfs scrub start -B -r /mnt
+        cp /expected /mnt/after
+        sync
+        btrfs device stats -c /mnt
+        umount /mnt
+        btrfs check --readonly --check-data-csum /dev/vda
+        printf 'VERIFIED %s\n' "$profile"
+        exit 0 ;;
+esac
 if [ "$profile" = fuse-subvolume ]; then
     [ "$count" = 1 ] && [ -c /dev/fuse ] || exit 1
     mkfs.btrfs -K -s 4096 -n 4096 -O ^skinny-metadata -d single -m dup /dev/vda

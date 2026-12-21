@@ -51,6 +51,15 @@ test-array-write dir:
     BTRFS_GUEST_FUSE="$PWD/target/release/btrfs-fuse" BTRFS_GUEST_GROW_PARITY=1 \
         nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$1" fuse-raid0 fuse-raid1 fuse-raid10 fuse-raid1c3 fuse-raid1c4 fuse-raid5 fuse-raid6
 
+# Check rebuilt and shrunken arrays with Linux Btrfs in a private guest.
+[linux]
+test-members dir:
+    mkdir -- "$1" "$1/sets"
+    cargo build --locked -p btrfs-conformance
+    BTRFS_MEMBERS="$(realpath "$1/sets")" cargo test --locked -p btrfs-driver --test members -- --ignored
+    BTRFS_GUEST_MEMBERS="$1/sets" BTRFS_GUEST_READER="$PWD/target/debug/btrfs-conformance" \
+        nix shell --inputs-from path:./nix nixpkgs#qemu_kvm nixpkgs#pkgsStatic.busybox -c scripts/array-fixtures.sh "$1/guest" $(ls "$1/sets" | sed 's/^/member-/')
+
 # Exchange full and incremental send streams with Linux on separate guest disks.
 [linux]
 test-send dir:

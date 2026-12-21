@@ -1016,6 +1016,9 @@ and agree on the immediately preceding commit.
   sequence on existing members. If the new member has incomplete copies,
   check the original set separately: none of its superblocks should have
   changed. Never join a partially initialized device to a writable set.
+- **Device removal:** supply the removed member along with the others. Its
+  superblocks never receive the new generation, and repair clears them after it
+  updates the remaining members.
 - **Single-member log replay:** a complete new secondary and an intact old
   primary still pointing to the log allow `Mount::repair_mirrors` to finish
   publication. Repair uses the verified replay result, not a second replay.

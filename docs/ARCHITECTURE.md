@@ -616,6 +616,18 @@ writes the new tree blocks and publishes the roots. The old generation stays
 readable throughout the move. For a single image, `resize-into` can repack
 all stripes independently on the blank target.
 
+[Removing a member](ADMIN.md#remove-a-device) uses the same lane copies, but
+fills the emptiest eligible device first. Groups without a spare member are
+restriped without the departing one. The final commit changes only the device
+records. It publishes to the remaining members and then clears the superblocks
+of the removed one. Recovery needs the removed member too: it replays each
+step from the old map and requires every chunk and device record to match.
+
+[Rebuilding](ADMIN.md#rebuild-a-missing-device) commits nothing. The driver
+solves the row equations for the absent lanes and writes them at their
+original offsets. A scrub then reads the set through an overlay of the
+prospective superblocks, so an unverifiable image never claims membership.
+
 ### Planning
 
 The device pool runs placement, compression and block encoding off the

@@ -559,4 +559,37 @@ mod images {
         admin(&["create", "implicit"], &paths, false);
         assert!(admin(&["list"], &paths, true).is_empty());
     }
+
+    #[tokio::test]
+    async fn rebuild_names_the_missing_members_and_removal_drops_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = format(dir.path(), 3, "raid1");
+        let mut tx = Transaction::open_images(&paths).await.unwrap();
+        tx.create_dir(tx.base().root(), b"kept", 0, 0, 0o755)
+            .unwrap();
+        tx.commit().await.unwrap();
+        let blank = dir.path().join("blank.img");
+        File::create_new(&blank)
+            .unwrap()
+            .set_len(256 << 20)
+            .unwrap();
+        let image = blank.to_str().unwrap();
+        paths.remove(1);
+        let error = admin(&["--write", "rebuild", "3", image], &paths, false);
+        assert!(error.contains("missing device IDs are [2]"), "{error}");
+        admin(&["--write", "rebuild", "2"], &paths, false);
+        let output = admin(&["--write", "rebuild", "2", image], &paths, true);
+        assert!(output.starts_with("rebuilt members 1\nscrub clean\n"));
+        paths.push(blank);
+        admin(&["scrub"], &paths, true);
+        let output = admin(&["--write", "remove-device", "1"], &paths, true);
+        assert!(output.starts_with("removed device 1\n"));
+        admin(&["check"], &paths, false);
+        paths.remove(0);
+        admin(&["check", "--allocation"], &paths, true);
+        let volume = OpenOptions::new().open_paths(&paths).await.unwrap();
+        volume.lookup(volume.root(), b"kept").await.unwrap();
+        admin(&["--write", "remove-device", "2"], &paths, false);
+        admin(&["scrub"], &paths, true);
+    }
 }

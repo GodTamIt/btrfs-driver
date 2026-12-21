@@ -279,10 +279,10 @@ impl ScrubReport {
 /// A read-only view of the proposed repairs. A complete second scrub must
 /// validate the result before the worker may change a single sector.
 #[derive(Clone)]
-struct Preview {
-    device: ExclusiveDevice,
-    id: DeviceId,
-    repairs: Arc<BTreeMap<Physical, Vec<u8>>>,
+pub(super) struct Preview {
+    pub(super) device: ExclusiveDevice,
+    pub(super) id: DeviceId,
+    pub(super) repairs: Arc<BTreeMap<Physical, Vec<u8>>>,
 }
 
 #[async_trait::async_trait]

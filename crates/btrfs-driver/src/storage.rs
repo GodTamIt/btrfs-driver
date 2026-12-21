@@ -1,3 +1,4 @@
+mod absent;
 mod parity;
 mod tails;
 use std::{

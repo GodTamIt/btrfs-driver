@@ -39,6 +39,8 @@ operation.
 | [`set-read-only`, `set-writable`](#subvolumes-and-snapshots) | Yes | Change a tree's read-only flag. |
 | [`delete`](#subvolumes-and-snapshots) | Yes | Delete a subvolume and all its files. |
 | [`add-device`](#add-a-device) | Yes | Add an all-zero image to a complete set. |
+| [`remove-device`](#remove-a-device) | Yes | Move all stripes off a member and drop it from the set. |
+| [`rebuild`](#rebuild-a-missing-device) | Yes | Recreate missing members from the surviving images. |
 | [`resize`, `resize-into`](#resize-a-device) | Yes | Change formatted capacity or migrate an intact member to a blank image. |
 | [`balance`](#balance-data-groups) | Yes | Free one data block group or [move a group to fresh stripes](#move-or-convert-a-group). |
 | [`convert`](#move-or-convert-a-group) | Yes | Change the profile of one group. |
@@ -55,7 +57,8 @@ devices, checks for mounts or dismounts a volume. So:
 - **Paths:** put `--` before the image paths. Use a private directory and keep
   paths and backing files stable until the command exits.
 - **Members:** supply every member exactly once, in any order, from the same
-  copy of the filesystem.
+  copy of the filesystem. Only [`rebuild`](#rebuild-a-missing-device) accepts
+  an incomplete set.
 - **Access:** `list`, `check` and `scrub` open the files read-only. Every
   command that can change bytes requires `--write` and exclusive access.
 - **Locking:** file locks are advisory on Unix and cannot exclude another host.
@@ -288,6 +291,75 @@ In Rust, call `Mount::add_image` on a writable image mount or
 remount is needed. To reconnect a missing member on a degraded read-only
 mount, use `attach_path` or `attach_device` instead. Those methods never
 format a device.
+
+## Remove a device
+
+Supply every image, including the one to remove, and use its on-disk device
+ID. For example, to drop device 2 from a set of three:
+
+```sh
+target/debug/btrfs-admin --write remove-device 2 -- copy-a.img copy-b.img copy-c.img
+target/debug/btrfs-admin scrub -- copy-a.img copy-c.img
+```
+
+The driver works in separate commits, and the set is complete after each one:
+
+1. Groups that use every member, such as RAID0 or RAID5 across the whole
+   array, move to a layout one device narrower. Their live bytes must fit the
+   budget (default 8 MiB, or `--budget-mib N`).
+2. All other stripes on the device move to unused space on the other members.
+3. The device's record is dropped, and its superblocks are cleared.
+
+If a step fails, the earlier ones stay in effect. Keep all the images together
+and run the command again. If publication of the last step is interrupted, run
+[`repair-mirrors`](#recover-an-interrupted-superblock-publication) on every
+image, including the removed one.
+
+- **Minimum members:** a profile that needs every member fails before any
+  change. For example, [convert](#move-or-convert-a-group) RAID1 groups on two
+  devices to `single` or `dup` first.
+- **Space:** a narrower group has longer stripes, and each one needs a single
+  gap. If the command runs out of space, [balance](#balance-data-groups) first.
+- **Privacy:** only the superblocks on the removed image are cleared. Its old
+  file contents stay readable to anyone who inspects the image.
+
+## Rebuild a missing device
+
+If a member is lost, recreate it from the survivors on an all-zero image with
+at least the lost member's formatted size. Give one `DEVID NEW_IMAGE` pair for
+each missing member. If the IDs are wrong, the error lists the missing ones.
+
+```sh
+target/debug/btrfs-admin --write rebuild 2 new.img -- copy-a.img copy-c.img
+target/debug/btrfs-admin scrub -- copy-a.img new.img copy-c.img
+```
+
+> [!WARNING]
+> Make sure that the survivors hold the newest commit. A lost member can have
+> newer changes, and a rebuild can't detect that. Afterwards, never combine the
+> new image with the original: they share an ID and UUID.
+
+The driver recomputes every stripe from a mirror or parity, then scrubs the
+complete set. It writes superblocks to the new images only if every
+checksummed sector can be verified, and it never writes to the survivors.
+
+- **Too many losses:** SINGLE and RAID0 groups can't lose a member. Others can
+  lose as many as their [profile](FEATURES.md#device-profiles-and-recovery)
+  tolerates.
+- **Damaged survivors:** if redundancy can still correct a bad sector, the
+  rebuild finishes and reports it with a nonzero exit. Run
+  [`repair-data`](#repair-data-and-parity) on the new set. A sector that can't
+  be recovered fails the rebuild. Use a [degraded
+  mount](BRINGUP.md#degraded-reads) to copy the readable files instead.
+- **`NODATASUM` files:** their contents are copied without verification. The
+  report counts them.
+
+To replace a member that still works, use [`resize-into`](#resize-a-device)
+with an image of the same size or smaller. For a larger replacement, start at
+the same size, then extend the new image and use `resize`.
+
+In Rust, call `OpenOptions::remove_device_images` and
+`Transaction::rebuild_images`.
 
 ## Resize a device
 

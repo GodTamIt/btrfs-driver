@@ -11,7 +11,7 @@ use bytes::Bytes;
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
 use super::{
-    Catalog, Result, WriteError,
+    Catalog, Result, Transaction, WriteError,
     growth::Index,
     trees::{key, verify_devices},
 };
@@ -79,7 +79,7 @@ impl Profile {
     }
 
     /// Choose the widest layout that divides this group into complete rows.
-    fn layout(self, len: u64, members: usize) -> Result<(usize, u64)> {
+    pub(super) fn layout(self, len: u64, members: usize) -> Result<(usize, u64)> {
         let (min, max, copies, parity) = match self {
             Self::Single => (1, 1, 1, 0),
             Self::Raid1 | Self::Dup => (1, 1, 2, 0),
@@ -143,12 +143,14 @@ impl Index {
 
     /// Derive the entire successor map from the old one. In particular, do
     /// not free the outgoing spans until all new offsets have been selected.
+    /// `without` keeps a departing member out of the new layout.
     pub(super) fn restripe(
         &mut self,
         store: &Store,
         sb: &mut SuperBlock,
         start: Logical,
         profile: Profile,
+        without: Option<DeviceId>,
     ) -> Result<()> {
         let storage = &store.storage;
         let order = (FIRST_CHUNK_TREE_OBJECTID, KeyType::ChunkItem as u8, start.0);
@@ -159,7 +161,8 @@ impl Index {
             return Err(WriteError::Unsupported);
         }
         let class = chunk.chunk_type.get() & AllocationType::all().bits();
-        let (count, span) = profile.layout(chunk.length.get(), storage.members.len())?;
+        let available = storage.members.len() - usize::from(without.is_some());
+        let (count, span) = profile.layout(chunk.length.get(), available)?;
         let copies = if profile == Profile::Dup { 2 } else { 1 };
         let mut stripes = Vec::new();
         let mut usage: BTreeMap<_, _> = storage
@@ -168,6 +171,9 @@ impl Index {
             .map(|(id, item)| (id, item.bytes_used.get()))
             .collect();
         for (id, item) in storage.members.items() {
+            if Some(id) == without {
+                continue;
+            }
             let length = span.checked_mul(copies).ok_or(WriteError::NoSpace)?;
             if let Some(at) = storage.gaps(id)?.find_map(|gap| fit(gap, length)) {
                 for i in 0..copies {
@@ -340,6 +346,37 @@ impl Catalog {
     }
 }
 
+impl Transaction {
+    /// Commit one group onto fresh stripes. The caller has already checked
+    /// that it belongs to this class.
+    pub(super) async fn restripe_group(
+        mut self,
+        start: Logical,
+        kind: GroupKind,
+        profile: Profile,
+        without: Option<DeviceId>,
+    ) -> Result<Range<u64>> {
+        self.catalog.check_physical_edit()?;
+        let store = &self.base.data.store;
+        let (_, len, _) = store
+            .storage
+            .groups()
+            .find(|&(at, _, _)| at == start)
+            .ok_or(Error::Corrupt)?;
+        let range = start.0..start.0 + len;
+        let sb = SuperBlock::try_mut_from_bytes(&mut self.catalog.primary)
+            .map_err(|_| Error::Corrupt)?;
+        self.catalog
+            .physical
+            .restripe(store, sb, start, profile, without)?;
+        self.catalog
+            .copy_group(&self.base, range.clone(), kind, self.staging)
+            .await?;
+        self.commit().await?;
+        Ok(range)
+    }
+}
+
 impl OpenOptions {
     /// Relocates one block group onto fresh physical stripes. With a target
     /// profile, skips groups already converted. Otherwise preserves the profile.
@@ -378,32 +415,21 @@ impl OpenOptions {
         if self.replay_log {
             return Err(WriteError::InvalidInput);
         }
-        let mut tx = self
+        let tx = self
             .subvolume(FS_TREE_OBJECTID)
             .open_transaction_images(paths)
             .await?;
         let store = &tx.base.data.store;
-        let Some((start, len, flags)) = store.storage.groups().find(|&(at, _, flags)| {
+        let Some((start, _, flags)) = store.storage.groups().find(|&(at, _, flags)| {
             at.0 >= first
                 && flags & AllocationType::all().bits() == kind as u64
                 && target.is_none_or(|p| p as u64 != flags & !AllocationType::all().bits())
         }) else {
             return Ok(None);
         };
-        tx.catalog.check_physical_edit()?;
-        let range = start.0..start.0 + len;
-        let sb =
-            SuperBlock::try_mut_from_bytes(&mut tx.catalog.primary).map_err(|_| Error::Corrupt)?;
-        tx.catalog.physical.restripe(
-            store,
-            sb,
-            start,
-            target.unwrap_or(Profile::from_flags(flags)?),
-        )?;
-        tx.catalog
-            .copy_group(&tx.base, range.clone(), kind, tx.staging)
-            .await?;
-        tx.commit().await?;
-        Ok(Some(range))
+        let profile = target.unwrap_or(Profile::from_flags(flags)?);
+        tx.restripe_group(start, kind, profile, None)
+            .await
+            .map(Some)
     }
 }

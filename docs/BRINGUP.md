@@ -60,7 +60,8 @@ successfully.
 - `Volume::missing_devices()` lists the missing IDs.
 
 **An absent member may have a newer committed generation or tree log.** This
-mode can't authorize a repair, write or rebuild.
+mode can't authorize a repair or write. To restore redundancy, [rebuild the
+missing members](ADMIN.md#rebuild-a-missing-device) offline.
 
 ### Profiles, sizes and roots
 

@@ -14,9 +14,8 @@ that changes support.
 
 ## Not supported
 
-- Adding, removing or replacing devices, and rebuilding onto a new
-  device
 - Writes to a degraded array
+- Removing or rebuilding a device while it's mounted (use `btrfs-admin`)
 - Encryption and security labels
 - Native zoned devices, the RAID stripe tree, and seed devices
 - Creating snapshots or subvolumes from a mount (use `btrfs-admin`)
@@ -95,16 +94,17 @@ several sectors retries one sector at a time. Reads never write a fix back to
 disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 
 > [!IMPORTANT]
-> Every write needs all members. A degraded set opens read-only only, and
-> missing devices can hold newer changes.
+> Every write needs all members. A degraded set opens read-only until you
+> rebuild it, and missing devices can hold newer changes.
 
 | Device operation | Status |
 | --- | :---: |
 | Degraded read-only inspection | ✅ |
 | Degraded writes | ❌ |
-| Rebuild a missing device | ❌ |
+| [Rebuild a missing device](ADMIN.md#rebuild-a-missing-device) | ✅ Offline, onto a blank image |
 | [Add a device](ADMIN.md#add-a-device) | ✅ Blank image or exclusive adapter resource |
-| Remove a device | ❌ |
+| [Remove a device](ADMIN.md#remove-a-device) | 🟡 Offline. Full-width groups need room for longer stripes. |
+| [Replace a working device](ADMIN.md#resize-a-device) | ✅ Offline, with `resize-into` |
 | [Resize a device](ADMIN.md#resize-a-device) | 🟡 Move displaced stripes during shrink or migrate an intact member to a smaller image. In-place resize preserves the number of superblock copies. |
 | Hotplug | 🟡 `add_device` or `add_image` on a writable `Mount`; `attach_device` or `attach_path` on a degraded read-only `Volume` or `Mount` |
 

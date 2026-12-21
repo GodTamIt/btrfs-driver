@@ -20,6 +20,10 @@ Commands:
   --write discard        Deallocate free data ranges in sparse host images
   --write replay         Replay a supported fsync log on one image
   --write add-device NEW_IMAGE
+  --write remove-device DEVID [--budget-mib N]
+                         Move all stripes off a member and drop it from the set
+  --write rebuild DEVID NEW_IMAGE [DEVID NEW_IMAGE ...]
+                         Recreate each missing member from the surviving images
   --write resize DEVID BYTES
   --write resize-into DEVID NEW_IMAGE
                          Resize the formatted member within its backing image
@@ -44,7 +48,7 @@ Commands:
   --write set-writable ID
   --write delete NAME --confirm-id ID
 
-Supply every member once. Use only private, unmounted, disposable regular files.
+Supply every member once, except for rebuild. Use only private, unmounted, disposable regular files.
 List, check and scrub open read-only. Scrub exits nonzero even for recoverable errors.
 Repairs are not atomic. No other command attempts repair.
 Balance and data repair stage at most 8 MiB by default.
@@ -66,6 +70,11 @@ enum Command<'a> {
     RepairMirrors,
     Replay,
     AddDevice(&'a Path),
+    RemoveDevice {
+        device: u64,
+        budget: usize,
+    },
+    Rebuild(Vec<(u64, &'a Path)>),
     ResizeInto(u64, &'a Path),
     Resize {
         device: u64,
@@ -157,6 +166,36 @@ fn budget(args: &[&str]) -> Result<usize> {
     mib.checked_mul(1 << 20)
         .filter(|&bytes| bytes != 0)
         .ok_or_else(|| "invalid staging budget".into())
+}
+
+/// Pair each missing device ID with its blank image.
+fn targets<'a>(args: &[&'a str]) -> Result<Vec<(u64, &'a Path)>> {
+    let (pairs, []) = args.as_chunks() else {
+        return Err(USAGE.into());
+    };
+    if pairs.is_empty() {
+        return Err(USAGE.into());
+    }
+    pairs
+        .iter()
+        .map(|&[device, image]| Ok((device.parse()?, Path::new(image))))
+        .collect()
+}
+
+/// Name the missing members before asking for one image per member.
+async fn check_targets(paths: &[OsString], targets: &[(u64, &Path)]) -> Result<()> {
+    let volume = OpenOptions::new()
+        .subvolume(FS_TREE_OBJECTID)
+        .degraded()
+        .open_paths(paths)
+        .await?;
+    let missing: Vec<_> = volume.missing_devices().collect();
+    let mut requested: Vec<_> = targets.iter().map(|&(id, _)| id).collect();
+    requested.sort_unstable();
+    if missing != requested {
+        return Err(format!("missing device IDs are {missing:?}, not {requested:?}").into());
+    }
+    Ok(())
 }
 
 fn id(text: &str) -> Result<u64> {
@@ -530,6 +569,11 @@ fn run(args: &[OsString]) -> Result<String> {
         ["--write", "discard"] => Command::Discard,
         ["--write", "replay"] if paths.len() == 1 => Command::Replay,
         ["--write", "add-device", image] => Command::AddDevice(Path::new(image)),
+        ["--write", "remove-device", device, args @ ..] => Command::RemoveDevice {
+            device: device.parse()?,
+            budget: budget(args)?,
+        },
+        ["--write", "rebuild", args @ ..] => Command::Rebuild(targets(args)?),
         ["--write", "resize-into", device, image] => {
             Command::ResizeInto(device.parse()?, Path::new(image))
         }
@@ -597,6 +641,27 @@ fn run(args: &[OsString]) -> Result<String> {
                 mount.add_image(image).await
             })?;
             Ok(format!("added device {id}\n"))
+        }
+        Command::RemoveDevice { device, budget } => {
+            let top = top.staging_bytes(budget)?;
+            let generation = execute(async || top.remove_device_images(paths, device).await)?;
+            Ok(format!(
+                "removed device {device}\ngeneration {generation}\n"
+            ))
+        }
+        Command::Rebuild(targets) => {
+            for (_, image) in &targets {
+                check_image(image)?;
+            }
+            execute(async || check_targets(paths, &targets).await)?;
+            let count = targets.len();
+            let report = execute(async || Transaction::rebuild_images(paths, targets).await)?;
+            scrub_report(report)
+                .map(|report| format!("rebuilt members {count}\n{report}"))
+                .map_err(|report| {
+                    format!("rebuilt members {count}; run repair-data on the new set\n{report}")
+                        .into()
+                })
         }
         Command::ResizeInto(device, image) => {
             check_image(image)?;

@@ -41,6 +41,11 @@ BTRFS_LOGS="$output/logs" cargo test --locked -p btrfs-driver --test replay -- -
 BTRFS_GUEST_FUSE="${CARGO_TARGET_DIR:-target}/debug/btrfs-fuse" fixtures "$output/v2" fuse-v2
 fixtures "$output/replication" send
 
+mkdir "$output/members"
+BTRFS_MEMBERS="$output/members" cargo test --locked -p btrfs-driver --test members -- --ignored
+mapfile -t sets < <(ls "$output/members")
+BTRFS_GUEST_MEMBERS="$output/members" fixtures "$output/member-guests" "${sets[@]/#/member-}"
+
 fixtures "$output/zoned" zoned
 BTRFS_ZONED_IMAGE="$output/zoned/zoned.img" cargo test --locked -p btrfs-driver --test zoned -- --ignored
 
