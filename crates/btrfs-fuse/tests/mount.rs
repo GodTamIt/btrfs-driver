@@ -141,6 +141,23 @@ fn check_buffering(option: &str) -> Result<()> {
     })
 }
 
+/// Runs one test in a process of its own. A fork in a concurrent test briefly
+/// holds this process's FUSE descriptors, and closing them on exec flushes the
+/// file. That publishes a batch which the test expects to stay pending.
+/// Returns false in the new process, where the test itself must run.
+fn ran_alone(test: &str) -> Result<bool> {
+    const ALONE: &str = "BTRFS_TEST_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return Ok(false);
+    }
+    let status = Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--ignored", "--nocapture"])
+        .env(ALONE, "1")
+        .status()?;
+    assert!(status.success(), "{test}: {status}");
+    Ok(true)
+}
+
 fn empty_image(image: &Path) -> Result<()> {
     File::create_new(image)?.set_len(256 << 20)?;
     let status = Command::new("mkfs.btrfs").arg("-q").arg(image).status()?;
@@ -151,6 +168,9 @@ fn empty_image(image: &Path) -> Result<()> {
 #[test]
 #[ignore = "requires btrfs-progs, /dev/fuse and fusermount3"]
 fn ordinary_writes_share_a_commit_unless_the_mount_or_handle_requests_sync() -> Result<()> {
+    if ran_alone("ordinary_writes_share_a_commit_unless_the_mount_or_handle_requests_sync")? {
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let image = temp.path().join("batch.img");
     empty_image(&image)?;

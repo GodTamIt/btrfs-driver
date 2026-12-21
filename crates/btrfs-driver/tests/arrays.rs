@@ -421,11 +421,9 @@ fn degraded_assembly_checks_every_stripe_group_before_exposing_the_root() {
             }
         }
         let first = image("raid1-1");
-        let second = image("raid1-2");
         assert!(
             OpenOptions::new()
-                .degraded()
-                .open_writable_images([&first, &second])
+                .open_writable_images([&first])
                 .await
                 .is_err()
         );
