@@ -349,8 +349,13 @@ impl Transaction {
         } else {
             quotas::Policy::Exact
         };
+        let first = previous.is_none();
         let mut base =
             Box::pin(options.assemble(members, sb, ReadMode::RequireAgreement, previous)).await?;
+        if first {
+            // Mirrors must already agree. RAID6 can still hide a second version.
+            Box::pin(base.data.store.check_history()).await?;
+        }
         let store = &base.data.store;
         let catalog = Catalog::load(primary, &sb, store, base.subvolume_id(), quotas).await?;
         catalog.register(&base).await?;

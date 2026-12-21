@@ -95,6 +95,9 @@ pub enum Error {
     },
     /// Degraded assembly lacks enough stripes to read the chunk at this logical byte.
     UnavailableChunk(u64),
+    /// Members report the same generation but hold different trees. This
+    /// happens if halves of an array were each changed without the other.
+    DivergentMembers,
     /// The selected generation requires tree log replay.
     PendingLog,
     /// Unsupported incompatibility bits in the selected superblock.
@@ -157,6 +160,9 @@ impl core::fmt::Display for Error {
                     f,
                     "not enough surviving stripes for chunk at logical byte {start}"
                 );
+            }
+            Self::DivergentMembers => {
+                "array members were changed separately and no longer match; keep one half"
             }
             Self::PendingLog => "Btrfs tree log needs replay",
             Self::Incompatible(bits) => {

@@ -59,6 +59,12 @@ successfully.
 - A missing SINGLE or RAID0 stripe prevents assembly.
 - `Volume::missing_devices()` lists the missing IDs.
 
+**Never change two halves of an array separately.** Both can reach the same
+generation, and then their superblocks match although their contents differ.
+The driver compares the newest root tree blocks of all members at open, and when
+a member returns. It refuses to combine halves that disagree. Keep one half and
+[rebuild](ADMIN.md#rebuild-a-missing-device) the other from it.
+
 **An absent member may have a newer committed generation or tree log.** This
 mode can't authorize a repair or write. To restore redundancy, [rebuild the
 missing members](ADMIN.md#rebuild-a-missing-device) offline.

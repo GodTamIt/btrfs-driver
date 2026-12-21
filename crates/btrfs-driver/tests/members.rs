@@ -301,6 +301,73 @@ async fn interrupted_drop_finishes_from_any_published_prefix() {
     }
 }
 
+/// Two halves of one array, each changed without the other, can reach the same
+/// generation and choose the same addresses. Every block then verifies.
+#[test]
+fn separately_changed_halves_are_never_combined() {
+    let cases = [
+        ("raid1", 2, 1),
+        ("raid1c3", 3, 1),
+        ("raid1c4", 4, 2),
+        ("raid10", 4, 2),
+        ("raid6", 4, 2),
+    ];
+    each(cases.into_iter(), async |(profile, count, split)| {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = format(dir.path(), profile, profile, count);
+        fill(&ours).await;
+        let theirs: Vec<_> = ours
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let copy = dir.path().join(format!("theirs-{i}"));
+                std::fs::copy(path, &copy).unwrap();
+                copy
+            })
+            .collect();
+        for (set, byte) in [(&ours, 1), (&theirs, 2)] {
+            let mut tx = Transaction::open_images(set).await.unwrap();
+            let file = tx.lookup(tx.base().root(), b"live").unwrap();
+            tx.write(file, 0, &[byte; 4096]).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        // RAID10 pairs are neighbors, so split each pair between the halves.
+        let ours_first = |i: usize| match profile {
+            "raid10" => i.is_multiple_of(2),
+            _ => i < split,
+        };
+        let mixed: Vec<_> = (0..count)
+            .map(|i| if ours_first(i) { &ours[i] } else { &theirs[i] })
+            .collect();
+        let common = |path: &Path| {
+            // Skip the checksum and this copy's own device record.
+            let bytes = &headers(path)[0];
+            [&bytes[32..201], &bytes[299..]].concat()
+        };
+        assert!(common(mixed[0]) == common(mixed[count - 1]), "{profile}");
+        let opened = OpenOptions::new().open_paths(&mixed).await;
+        assert_eq!(opened.err(), Some(Error::DivergentMembers), "{profile}");
+        assert!(Transaction::open_images(&mixed).await.is_err(), "{profile}");
+        let before: Vec<_> = mixed.iter().map(|path| headers(path)).collect();
+        assert!(Transaction::repair_images(&mixed).await.is_err());
+        assert!(Volume::check_metadata_paths(&mixed).await.is_err());
+        for (path, before) in mixed.iter().zip(&before) {
+            assert!(headers(path) == *before, "{profile}");
+        }
+        // Each complete half stays usable, and so does a damaged copy.
+        OpenOptions::new().open_paths(&ours).await.unwrap();
+        OpenOptions::new().open_paths(&theirs).await.unwrap();
+        if profile == "raid1" {
+            let degraded = OpenOptions::new().degraded();
+            let mut volume = degraded.open_image(&ours[0]).await.unwrap();
+            let refused = volume.attach_path(&theirs[1]).await;
+            assert_eq!(refused, Err(Error::DivergentMembers));
+            assert_eq!(volume.device_count(), 1);
+            volume.attach_path(&ours[1]).await.unwrap();
+        }
+    });
+}
+
 /// Leaves finished sets for `just test-members`, where Linux Btrfs checks,
 /// mounts and scrubs them. The guest attaches at most four disks.
 #[test]

@@ -822,6 +822,57 @@ impl Storage {
         Err(failure)
     }
 
+    /// Whether two versions of a block both verify but hold different bytes.
+    /// Damage makes a copy invalid, never different, so this is evidence of
+    /// two histories. Parity can carry a version that no data lane holds.
+    pub(crate) async fn diverges(
+        &self,
+        addr: Logical,
+        class: &AllocationType,
+        len: usize,
+        verify: impl Fn(&[u8]) -> bool,
+    ) -> Result<bool> {
+        let (&start, map) = self
+            .chunks
+            .ranges
+            .range(..=addr)
+            .next_back()
+            .ok_or(Error::Corrupt)?;
+        if !map.supports(class)
+            || addr
+                .0
+                .checked_add(len as u64)
+                .is_none_or(|end| end > map.end)
+        {
+            return Err(Error::Corrupt);
+        }
+        let layout = &map.layout;
+        let at = addr.0 - start.0;
+        let mut first: Option<Vec<u8>> = None;
+        let mut bytes = vec![0; len];
+        for copy in 0..layout.copies + layout.parity.min(1) {
+            if self.transfer(map, at, copy, &mut bytes).await.is_err() || !verify(&bytes) {
+                continue;
+            }
+            match &first {
+                None => first = Some(bytes.clone()),
+                Some(first) if *first != bytes => return Ok(true),
+                Some(_) => (),
+            }
+        }
+        let Some(first) = first else {
+            return Ok(false);
+        };
+        Ok(layout.parity == 2
+            && at % layout.unit + len as u64 <= layout.unit
+            && self
+                .recover_two(map, at, &mut bytes, |other| {
+                    (verify(other) && other != first).then_some(())
+                })
+                .await
+                .is_ok())
+    }
+
     /// Attempts parity recovery for a scrubbed sector, without allowing a
     /// successful direct retry to hide the detected physical error.
     pub(crate) async fn reconstruct(

@@ -1093,6 +1093,8 @@ impl super::Transaction {
             .assemble(members, sb, ReadMode::RequireAgreement, None)
             .await?;
         let store = &volume.data.store;
+        // Agreement between superblocks alone can't rule out two histories.
+        Box::pin(store.check_history()).await?;
         let exact = super::quotas::Policy::Exact;
         let mut catalog =
             Box::pin(Catalog::load(primary, &sb, store, FS_TREE_OBJECTID, exact)).await?;

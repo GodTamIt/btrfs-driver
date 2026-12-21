@@ -387,6 +387,14 @@ impl Mount {
             return Err(Error::Unsupported);
         }
         let returning = crate::members::Returning::read(device).await?;
+        // A read-only mount never changes generation, so this holds later.
+        let returning = self
+            .published()
+            .await?
+            .data
+            .store
+            .compare(returning)
+            .await?;
         let mut current = self.current.write().await;
         let volume = Arc::get_mut(&mut current).ok_or(Error::Io)?;
         Ok(volume.data.store.storage.members.rejoin(returning)?.0)

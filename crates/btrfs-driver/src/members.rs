@@ -23,6 +23,7 @@ pub(crate) struct Members {
 
 /// Keep the selected superblock bound to its lease while waiting for readers
 /// to drain. No device I/O runs under the mount's generation lock.
+#[derive(Clone)]
 pub(crate) struct Returning {
     device: Arc<dyn ReadDevice>,
     sb: Box<SuperBlock>,

@@ -848,6 +848,55 @@ impl Store {
             .await
     }
 
+    /// Rejects members whose superblocks agree but whose trees do not. Every
+    /// commit rewrites part of the root tree, and root items hold times and
+    /// addresses, so two histories differ there. Compare its newest blocks
+    /// first and stop at a bound that covers most filesystems completely.
+    pub(crate) async fn check_history(&self) -> Result<()> {
+        self.check_history_on(&self.storage).await
+    }
+
+    /// Checks a returning member against the open ones before it is attached.
+    pub(crate) async fn compare(
+        &self,
+        returning: crate::members::Returning,
+    ) -> Result<crate::members::Returning> {
+        let mut storage = self.storage.successor();
+        storage.members.rejoin(returning.clone())?;
+        self.check_history_on(&storage).await?;
+        Ok(returning)
+    }
+
+    async fn check_history_on(&self, storage: &Storage) -> Result<()> {
+        if storage.members.items().nth(1).is_none() {
+            return Ok(());
+        }
+        let mut pending = vec![self.roots.0.clone()];
+        for _ in 0..64 {
+            let newest = (0..pending.len()).max_by_key(|&i| pending[i].generation);
+            let Some(index) = newest else {
+                break;
+            };
+            let expected = pending.swap_remove(index);
+            let block = self.block(expected.clone()).await?;
+            let verify = |bytes: &[u8]| {
+                self.checksum.metadata(bytes)
+                    && expected
+                        .decode(bytes, self.metadata_uuid)
+                        .is_ok_and(|block| expected.check(&block, false).is_ok())
+            };
+            let class = AllocationType::METADATA;
+            let len = self.node_size as usize;
+            if storage.diverges(expected.addr, &class, len, verify).await? {
+                return Err(Error::DivergentMembers);
+            }
+            if let Block::Node { pointers, .. } = &*block {
+                pending.extend((0..pointers.len()).map(|i| expected.child(pointers, i)));
+            }
+        }
+        Ok(())
+    }
+
     async fn block(&self, expected: Expected) -> Result<Arc<Block>> {
         // A deleted ancestor's proof belongs to this generation's extent
         // tree. Resolve it outside the single-flight load for the target.

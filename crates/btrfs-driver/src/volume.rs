@@ -445,7 +445,9 @@ impl OpenOptions {
     /// Returns [`Error::NotFound`] for an empty set, [`Error::Unsupported`] for
     /// an incomplete set without [`Self::degraded`], [`Error::UnavailableChunk`]
     /// for insufficient stripe coverage and [`Error::Corrupt`] for inconsistent
-    /// identities, roots or stripe geometry. See [`Self::open`] for device errors.
+    /// identities, roots or stripe geometry. Returns [`Error::DivergentMembers`]
+    /// for halves of an array that were changed separately. See [`Self::open`]
+    /// for device errors.
     pub async fn open_devices(self, devices: Vec<Box<dyn ReadDevice>>) -> Result<Volume> {
         if self.emulated_zoned {
             return Err(Error::Unsupported);
@@ -469,7 +471,9 @@ impl OpenOptions {
         if (members.len() as u64) < sb.num_devices.get() {
             Box::pin(Store::discover_missing(&mut members, &sb)).await?;
         }
-        Box::pin(self.assemble(members, sb, ReadMode::Recover, None)).await
+        let volume = Box::pin(self.assemble(members, sb, ReadMode::Recover, None)).await?;
+        Box::pin(volume.data.store.check_history()).await?;
+        Ok(volume)
     }
 
     /// Opens a checked member set with one replica policy for all reads,
@@ -672,13 +676,15 @@ impl Volume {
     ///
     /// # Errors
     /// Returns [`Error::Unsupported`] on a complete volume, [`Error::Corrupt`]
-    /// for an inconsistent identity or generation, or [`Error::PendingLog`] if
+    /// for an inconsistent identity or generation, [`Error::DivergentMembers`]
+    /// if the member has a different history, or [`Error::PendingLog`] if
     /// the log differs. See [`OpenOptions::open`] for device errors.
     pub async fn attach_device(&mut self, device: impl ReadDevice + 'static) -> Result<u64> {
         if self.missing_devices().len() == 0 {
             return Err(Error::Unsupported);
         }
         let returning = crate::members::Returning::read(device).await?;
+        let returning = self.data.store.compare(returning).await?;
         Ok(self.data.store.storage.members.rejoin(returning)?.0)
     }
 

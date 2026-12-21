@@ -115,7 +115,7 @@ disk. For that, use [offline repair](TRANSACTIONS.md#scrub-and-repair).
 
 | Feature | Status | Notes |
 | --- | :---: | --- |
-| Superblocks and members | ✅ | Checks a common generation, filesystem UUID and metadata UUID. You supply member paths, and nothing scans disks. |
+| Superblocks and members | ✅ | Checks a common generation, filesystem UUID and metadata UUID, and refuses halves of an array that were [changed separately](BRINGUP.md#degraded-reads). You supply member paths, and nothing scans disks. |
 | B-trees | ✅ | Exact, predecessor and range lookup. Checks checksums, ownership, key bounds and generations. Concurrent misses share one load. |
 | Checksums | ✅ | CRC32C, xxHash64, SHA-256 and BLAKE2b-256. |
 | [Files without checksums](TRANSACTIONS.md#data-checksums) (`NODATASUM`) | 🟡 | Read as stored and counted by `Volume::unverified_reads()`. Single-device edits preserve uncompressed ones, but can't change, clone or send them. |
