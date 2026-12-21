@@ -134,8 +134,9 @@ fn read_frame(stream: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(message)
 }
 
-/// A stable name, short enough for every host, that doesn't reveal the path.
+/// A stable name that doesn't reveal the path. Keep it short, because some
+/// hosts limit the full path of a socket to about 100 bytes.
 fn name(mount: &[u8]) -> String {
     let digest = Sha256::digest(mount);
-    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }

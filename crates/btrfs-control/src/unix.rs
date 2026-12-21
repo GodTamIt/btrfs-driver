@@ -157,6 +157,12 @@ mod tests {
         drop(hostile);
         assert_eq!(endpoint.call(b"a").unwrap(), b"a\x01");
         assert_eq!(endpoint.call(b"").unwrap(), b"\x02");
+        std::thread::scope(|scope| {
+            for client in 0..8 {
+                let endpoint = &endpoint;
+                scope.spawn(move || assert_eq!(endpoint.call(&[client]).unwrap()[0], client));
+            }
+        });
         assert_eq!(
             endpoint.call(&vec![0; MAX_MESSAGE + 1]).unwrap_err().kind(),
             io::ErrorKind::InvalidInput

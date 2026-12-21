@@ -23,6 +23,9 @@ use super::{Handler, PATIENCE, frame, message_len, name};
 /// the name first can learn who connected, but can't act as that user.
 const IDENTIFY_ONLY: u32 = 0x0011_0000;
 
+/// All instances of the pipe have a client.
+const ERROR_PIPE_BUSY: i32 = 231;
+
 #[derive(Clone, Debug)]
 pub(super) struct Address(String);
 
@@ -98,12 +101,22 @@ impl Address {
         })
     }
 
+    /// Every instance is taken while other clients wait or while the server
+    /// replaces the last one. Wait for a turn, as a socket's queue would.
     pub(super) fn connect(&self) -> io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .security_qos_flags(IDENTIFY_ONLY)
-            .open(&self.0)
+        loop {
+            let result = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .security_qos_flags(IDENTIFY_ONLY)
+                .open(&self.0);
+            match result {
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
     }
 }
 
@@ -163,6 +176,12 @@ mod tests {
         assert_eq!(same.call(b"abc").unwrap(), b"cba");
         let large = vec![7; 1 << 20];
         assert_eq!(endpoint.call(&large).unwrap(), large);
+        std::thread::scope(|scope| {
+            for client in 0..8 {
+                let endpoint = &endpoint;
+                scope.spawn(move || assert_eq!(endpoint.call(&[client]).unwrap(), [client]));
+            }
+        });
         drop(server);
         assert!(endpoint.call(b"late").is_err());
     }
