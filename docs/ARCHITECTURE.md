@@ -745,6 +745,10 @@ blocks, it also compares every item, which needs the fewest new ones.
 Path checks still scale with metadata size, and so do free-space records with
 fragmentation.
 
+The new tree blocks of one commit go into a single gap if one is large enough,
+so that each copy is one transfer. Storage often charges as much for a small
+transfer as for a large one, and a sync waits for all of them.
+
 ## Writable mounts
 
 `Mount` accepts a read-only `Volume`, exclusive paths or host `WriteDevice`

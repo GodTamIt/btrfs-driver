@@ -49,21 +49,22 @@ jobs:
           if ($install.ExitCode -ne 0) { throw "WinFsp install: $($install.ExitCode)" }
           "${env:ProgramFiles(x86)}\WinFsp\bin" >> $env:GITHUB_PATH
           "LIBCLANG_PATH=$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_ENV
-      - name: Trace requests
+      - name: Build server and client
+        run: cargo build --locked --release -p btrfs-winfsp --bin btrfs-winfsp --example winfsp-bench
+      - name: Check mapped access through hard links
+        run: cargo test --locked --release -p btrfs-winfsp --bin btrfs-winfsp mapped_aliases -- --ignored
+      - name: Run paired trials
         shell: pwsh
         run: |
-          fltmc filters
-          fltmc instances
-          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AMRunningMode, OnAccessProtectionEnabled
-          Get-MpPreference | Select-Object ExclusionPath, DisableRealtimeMonitoring
-          cargo test --locked --release -p btrfs-winfsp --features winfsp/debug --test workload --no-run
-          $env:BTRFS_DEBUG_REQUESTS = '1'
-          cmd /c "cargo test --locked --release -p btrfs-winfsp --features winfsp/debug --test workload mounted_workload -- --ignored --nocapture > trace.log 2>&1"
-          Select-String -Path trace.log -Pattern 'DIAG' | Measure-Object | Select-Object Count
-          $env:BTRFS_DEBUG_REQUESTS = $null
-          cmd /c "cargo test --locked --release -p btrfs-winfsp --test workload mounted_workload -- --ignored --nocapture > bench.log 2>&1"
-          Select-String -Path bench.log -Pattern 'PROBE'
-          Get-Content trace.log | Add-Content bench.log
+          "revision=$env:GITHUB_SHA runner=$env:ImageVersion winfsp=2.1.25156" | Tee-Object bench.log
+          rustc -Vv | Tee-Object -Append bench.log
+          & target/release/examples/winfsp-bench.exe target/release/btrfs-winfsp.exe 2>&1 | Tee-Object -Append bench.log
+          if ($LASTEXITCODE) { throw "WinFsp benchmark failed: $LASTEXITCODE" }
+      - name: Measure copies, page updates and document saves
+        shell: pwsh
+        run: |
+          cargo test --locked --release -p btrfs-winfsp --test workload -- --ignored --nocapture 2>&1 | Tee-Object -Append bench.log
+          if ($LASTEXITCODE) { throw "Application workload failed: $LASTEXITCODE" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

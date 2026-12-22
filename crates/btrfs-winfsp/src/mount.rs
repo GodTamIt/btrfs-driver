@@ -278,11 +278,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         context.creation.uid.unwrap_or(root.uid),
         context.creation.gid.unwrap_or(root.gid),
     );
-    let mut params = winfsp::host::FileSystemParams::default_params(params);
-    if std::env::var_os("BTRFS_DEBUG_REQUESTS").is_some() {
-        params.debug_mode = winfsp::host::DebugMode::all();
-    }
-    let mut host = FileSystemHost::<Btrfs>::new_with_options_async(params, context)?;
+    let mut host = FileSystemHost::<Btrfs>::new_async(params, context)?;
     host.mount(point)
         .map_err(|e| format!("{}: {e}", point.display()))?;
     host.start()?;

@@ -273,18 +273,27 @@ impl Layout {
             if !seen.insert(shape_before.clone()) {
                 break;
             }
-            let mut allocation = base.tree_trial();
+            let mut plans = Vec::with_capacity(trees.len());
+            let mut count = 0;
+            for (&slot, leaves) in trees.iter() {
+                let levels = TreeImage::levels(leaves.len(), node)?;
+                let parents = TreeImage::parents(leaves, &levels);
+                let kept = leaves
+                    .iter()
+                    .filter(|leaf| matches!(leaf, Leaf::Retained(_)));
+                count += levels.iter().sum::<usize>() - kept.count() - parents.len();
+                plans.push((slot, leaves, levels, parents));
+            }
+            let mut allocation = base.tree_trial((count * node) as u64);
             let mut reservations = BTreeMap::new();
             let mut kept = Vec::new();
-            for (&slot, leaves) in trees.iter() {
+            for (slot, leaves, levels, parents) in plans {
                 let owner = slot.owner;
                 let class = if owner == CHUNK_TREE_OBJECTID {
                     AllocationType::SYSTEM.bits()
                 } else {
                     AllocationType::METADATA.bits()
                 };
-                let levels = TreeImage::levels(leaves.len(), node)?;
-                let parents = TreeImage::parents(leaves, &levels);
                 let mut addresses = Vec::with_capacity(levels.iter().sum());
                 for (level, &count) in levels.iter().enumerate() {
                     for i in 0..count {
