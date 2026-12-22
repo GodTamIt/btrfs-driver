@@ -33,7 +33,10 @@ fn run(backend: &str, options: &[&str]) -> Result<()> {
             let native = std::env::temp_dir().join(format!("probe-{}", std::process::id()));
             steps("native", &native)?;
             std::fs::remove_dir_all(native)?;
-            std::fs::remove_dir_all(root.join("probe-dir"))?;
+            for entry in std::fs::read_dir(root.join("probe-dir"))? {
+                std::fs::remove_file(entry?.path())?;
+            }
+            std::fs::remove_dir(root.join("probe-dir"))?;
             workload::measure(root)
         })
     })
@@ -45,6 +48,35 @@ fn steps(label: &str, dir: &std::path::Path) -> Result<()> {
         io::{Read, Write},
         time::{Duration, Instant},
     };
+    if std::env::var_os("BTRFS_DEBUG_REQUESTS").is_some() {
+        fs::create_dir(dir)?;
+        for i in 0..3 {
+            let path = dir.join(format!("diag-{i}"));
+            eprintln!("DIAG create {i}");
+            let mut file = File::create_new(&path)?;
+            eprintln!("DIAG write {i}");
+            file.write_all(&[3; 512])?;
+            eprintln!("DIAG close {i}");
+            drop(file);
+            std::thread::sleep(Duration::from_millis(300));
+            eprintln!("DIAG open {i}");
+            let mut file = File::open(&path)?;
+            eprintln!("DIAG read {i}");
+            file.read_exact(&mut [0; 512])?;
+            eprintln!("DIAG reclose {i}");
+            drop(file);
+            std::thread::sleep(Duration::from_millis(300));
+            eprintln!("DIAG stat {i}");
+            fs::metadata(&path)?;
+            eprintln!("DIAG end {i}");
+        }
+        eprintln!("DIAG scan");
+        for entry in fs::read_dir(dir)? {
+            entry?.metadata()?;
+        }
+        eprintln!("DIAG done");
+        std::process::exit(0);
+    }
     if label.contains("sync=true") {
         fs::create_dir(dir)?;
         return Ok(());
