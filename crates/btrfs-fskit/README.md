@@ -227,11 +227,12 @@ writeback and direct read-ahead](#caching-and-writeback).
 **Check synchronization before unmounting.**
 
 - A crash can lose unsynchronized changes. The extension publishes pending ones
-  every five seconds.
-- The final close of a file that was open for writing publishes the batch. macOS
-  doesn't document whether `fsync` reaches an FSKit volume, so don't rely on
-  `fsync` alone while the file stays open.
-- Space, quota and I/O errors can surface at sync or at final close.
+  every five seconds, and a tenth of a second after the final close of a file
+  that was open for writing. Files closed in between share the publication.
+- macOS doesn't document whether `fsync` reaches an FSKit volume. Don't rely on
+  `fsync` alone while the file stays open, or use `-Y`.
+- Space, quota and I/O errors can surface at sync. A failed publication after a
+  close makes later changes fail.
 - The extension drains calls and syncs at unmount. FSKit's `unmount` reply
   can't return errors, so a failed final sync is logged and reported on
   deactivation and unload.
