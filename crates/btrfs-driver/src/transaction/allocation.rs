@@ -43,9 +43,22 @@ pub(super) struct Allocation {
 impl Allocation {
     /// Tree placement needs fresh cursors but neither file references nor
     /// partially occupied parity rows. Its extent map collects trial blocks.
-    pub(super) fn tree_trial(&self) -> Self {
+    ///
+    /// Reservations start in the first gap that holds `size` bytes of tree
+    /// blocks, or else in the largest. Adjacent blocks share one transfer, and
+    /// storage often charges as much for a small transfer as for a large one.
+    pub(super) fn tree_trial(&self, size: u64) -> Self {
+        let mut available = self.available.clone();
+        let gaps = available.iter().enumerate();
+        let gaps = gaps
+            .filter(|(_, (class, _))| class & AllocationType::METADATA.bits() != 0)
+            .map(|(index, (_, gap))| (index, gap.end - gap.start));
+        let first = gaps.clone().find(|&(_, len)| len >= size);
+        if let Some((index, _)) = first.or_else(|| gaps.max_by_key(|&(_, len)| len)) {
+            available[..=index].rotate_right(1);
+        }
         Self {
-            available: self.available.clone(),
+            available,
             ..Self::default()
         }
     }
