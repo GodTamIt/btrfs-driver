@@ -5,13 +5,15 @@ explains how to run the benchmark yourself and read its log.
 
 In short:
 
-- Use default writeback for repeated reads and for applications that sync
-  after several writes. In this workload the default copies a 4 MiB file in
-  120 ms and updates 32 scattered pages in 133 ms.
-- Small-file creation takes about two seconds for 32 files with either write
-  policy.
-- If you sync each overwrite separately, the server spends most of its time
-  waiting on storage.
+- Reads, page updates and renames run at about the speed of NTFS on the same
+  machine. Large writes take about one and a half times as long, and copies
+  twice as long.
+- Creating, listing, reading and replacing small files takes three to six times
+  as long. Each request makes a round trip to the server. A new file causes about
+  twenty of them, because a filter driver such as Windows Defender's opens the
+  parent directory several times to look up the name.
+- Use the default policy. With `--sync`, every change waits for storage: copies
+  take five times as long, and small files over thirty times.
 
 ## Write policies compared
 
@@ -24,28 +26,31 @@ In short:
 
 ## Application workload
 
-These results come from [Windows Server 2025, WinFsp 2.1.25156, release build `3347315`](https://github.com/GodTamIt/btrfs-driver/actions/runs/49851049690).
+These results come from [Windows Server 2025, WinFsp 2.1.25156, release build `6aae58c`](https://github.com/GodTamIt/btrfs-driver/actions/runs/51122764261).
 Each column gives the median **elapsed milliseconds** for the whole operation
-over two runs in opposite policy order. The [shared client](PERFORMANCE.md#application-workload)
-checks the files through the mount and after detaching the image.
+over eight trials with alternating policy order. NTFS is an ordinary directory
+on the volume that holds the image. The
+[shared client](PERFORMANCE.md#application-workload) checks the files through
+the mount and after detaching the image.
 
-| Operation | Default | `--sync` | Default with `--direct-image` |
-| --- | ---: | ---: | ---: |
-| Write 4 MiB and sync | 116 | 997 | 146 |
-| Read back 4 MiB | 1.3 | 9.5 | 1.4 |
-| Copy 4 MiB and sync the destination | 120 | 1,009 | 142 |
-| Read 256 scattered pages | 1.2 | 35.1 | 1.2 |
-| Update 32 pages with four syncs | 133 | 1,013 | 154 |
-| Create 32 small files | 1,973 | 1,988 | 2,133 |
-| Scan 32 directory entries | 0.53 | 0.59 | 0.56 |
-| Read 32 small files | 5.3 | 15.7 | 5.5 |
-| Save eight documents by replacing the originals | 1,040 | 800 | 970 |
-| Rename eight files | 281 | 285 | 263 |
-| Delete eight files | 451 | 358 | 572 |
+| Operation | NTFS | Default | Default with `--direct-image` | `--sync` |
+| --- | ---: | ---: | ---: | ---: |
+| Write 4 MiB and sync | 44.2 | 68.0 | 63.3 | 445 |
+| Read back 4 MiB | 0.77 | 1.09 | 0.97 | 5.4 |
+| Copy 4 MiB and sync the destination | 42.8 | 85.2 | 74.8 | 440 |
+| Read 256 scattered pages | 0.83 | 0.99 | 0.98 | 21.1 |
+| Update 32 pages with four syncs | 42.9 | 48.8 | 58.1 | 379 |
+| Create 32 small files | 5.5 | 24.6 | 23.9 | 806 |
+| Scan 32 directory entries | 0.09 | 0.33 | 0.31 | 0.54 |
+| Read 32 small files | 0.51 | 3.2 | 3.0 | 10.8 |
+| Save eight documents by replacing the originals | 36.3 | 132 | 109 | 302 |
+| Rename eight files | 2.3 | 2.2 | 2.0 | 96.8 |
+| Delete eight files | 0.54 | 1.2 | 1.2 | 180 |
 
-These short, cached runs describe one hosted VM, not a physical drive. The
-direct-image trials follow the cached-image trials, so for a balanced
-comparison of backing file policies, use the eight-trial test below.
+These short, cached runs describe one hosted VM, not a physical drive. Compare
+the columns with each other rather than with another run: the same operations
+on NTFS vary by a factor of two between hosted VMs, and their disk can stall for
+seconds.
 
 ## Read, write and metadata rates
 
@@ -55,33 +60,35 @@ trials on the same VM.
 
 | Operation | Unit | Default | `--buffered` | `--sync` | Default with `--direct-image` |
 | --- | --- | ---: | ---: | ---: | ---: |
-| First read | MiB/s | 418 | 484 | 480 | 53 |
-| Repeated reads | MiB/s | 5,924 | 512 | 510 | 5,662 |
-| Reads after reopen | MiB/s | 6,361 | 525 | 514 | 6,248 |
-| Handle metadata | calls/s | 28,201 | 14,679 | 14,043 | 27,888 |
-| Open and close | pairs/s | 6,623 | 4,116 | 3,898 | 6,672 |
-| Directory enumeration | scans/s | 1,884 | 1,665 | 1,641 | 1,870 |
-| Overwrite 4 MiB, one final sync | MiB/s | 43.50 | 35.02 | 2.54 | 32.16 |
-| Overwrite 4 MiB, sync every 128 KiB | MiB/s | 2.50 | 2.44 | 2.48 | 2.37 |
+| First read | MiB/s | 763 | 899 | 921 | 73 |
+| Repeated reads | MiB/s | 7,883 | 907 | 912 | 7,993 |
+| Reads after reopen | MiB/s | 7,945 | 904 | 902 | 8,363 |
+| Handle metadata | calls/s | 49,797 | 26,014 | 25,730 | 50,437 |
+| Open and close | pairs/s | 11,629 | 6,961 | 7,011 | 11,695 |
+| Directory enumeration | scans/s | 2,977 | 2,689 | 2,690 | 2,970 |
+| Overwrite 4 MiB, one final sync | MiB/s | 69.2 | 72.0 | 9.0 | 44.9 |
+| Overwrite 4 MiB, sync every 128 KiB | MiB/s | 9.7 | 10.3 | 9.0 | 9.7 |
 
-In every default trial, the batched overwrite published a single 4 MiB
-generation. Bypassing the image cache made the first read slower in all eight
-trials.
+Bypassing the image cache makes the first read much slower.
 
 ### Where synced writes spend their time
 
-For the 256 individually synced writes, the median server times were:
+For individually synced writes under the batching policies, the median server
+times were:
 
 | Phase | Median |
 | --- | ---: |
-| Planning | 0.20 ms |
-| Publication | 47.30 ms |
-| Handoff | 0.23 ms |
+| Planning | 0.18 ms |
+| Publication | 11.33 ms |
+| Handoff | 0.10 ms |
 
-Barriers accounted for 98.5% of the sum of these phases across all writes,
-excluding client, caching and dispatch time. With `--direct-image` the
-barrier share fell to 14.3%, but the transfers themselves took longer: the
-median publication time was 49.05 ms.
+Barriers accounted for 96.9% of the sum of these phases with a cached image,
+excluding client, caching and dispatch time. With `--direct-image`, the
+transfers themselves take longer and the barriers less.
+
+Each publication issues five transfers: the data, two copies of its tree blocks,
+the primary superblock and the previous publication's backup. This disk takes
+about 1.6 ms for each one, whether they are issued one at a time or together.
 
 ## Run on Windows
 
