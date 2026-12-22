@@ -29,7 +29,8 @@ pub(super) struct Session {
     /// Publishes batched changes that no caller synchronizes.
     pub(super) flusher: Option<Flusher>,
     pub(super) mount: Arc<Mount>,
-    /// Changes can remain staged until sync, a deadline or a writer's close.
+    /// Changes can remain staged until sync or a deadline, which is early
+    /// after a written file closes.
     pub(super) buffered: bool,
     pub(super) policy: Policy,
     namespace: Mutex<Namespace>,
@@ -361,12 +362,13 @@ impl Session {
             }) => {
                 let trimmed =
                     temporary.map_or(Ok(()), |range| block_on(self.mount.release_tail(id, range)));
-                // FSKit doesn't promise that fsync reaches the volume, so the
-                // close of a written file is its last chance to report errors.
-                let sync = if self.buffered && writer {
-                    trimmed.and(block_on(self.mount.sync()))
-                } else {
-                    trimmed
+                // FSKit doesn't promise that fsync reaches the volume. Publish
+                // soon after a written file closes, so that nothing depends on
+                // it for long, but let a burst of files share one commit.
+                let sync = match &self.flusher {
+                    _ if !self.buffered || !writer => trimmed,
+                    Some(flusher) => trimmed.inspect(|()| flusher.hasten()),
+                    None => trimmed.and(block_on(self.mount.sync())),
                 };
                 // A failed flush still consumes this last open reference.
                 sync.and(block_on(self.mount.release_file(id)))?;

@@ -106,7 +106,8 @@ it or none of it. A batch becomes durable at the first of these:
 - a file or volume sync
 - five seconds after the previous periodic sync, on native mounts
 - a change that doesn't fit, or that always publishes before it returns
-- on FSKit, the final close of a file that was open for writing
+- on FSKit, a tenth of a second after the final close of a file that was open
+  for writing
 - unmount
 
 Closing a file doesn't otherwise make it durable.

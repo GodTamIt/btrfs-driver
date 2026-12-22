@@ -24,6 +24,17 @@ fn fixture() -> tempfile::NamedTempFile {
     image
 }
 
+/// Waits for a publication that no caller asked for, after `before` barriers.
+fn await_publication(session: &Session, barriers: &AtomicUsize, before: usize) {
+    let deadline = Instant::now() + TIMEOUT;
+    while barriers.load(Ordering::Relaxed) == before {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The first barrier isn't the last. A sync waits for the publication's end.
+    assert_eq!(btrfs_fskit_sync(session), Status::Ok);
+}
+
 fn read_only(path: &Path, options: Options, check: impl FnOnce(&Session, bool)) -> Status {
     let file = File::open(path).unwrap();
     assert!(file.metadata().unwrap().is_file());
@@ -683,7 +694,7 @@ fn selected_tree_is_used_for_reads_and_writes_and_cannot_override_a_read_only_ro
 
 #[test]
 #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
-fn staged_reads_and_attributes_do_not_publish_but_final_closes_do() {
+fn staged_reads_and_attributes_do_not_publish_but_final_closes_do_soon() {
     let image = fixture();
     let barriers = Arc::new(AtomicUsize::new(0));
     let count = barriers.clone();
@@ -720,7 +731,7 @@ fn staged_reads_and_attributes_do_not_publish_but_final_closes_do() {
             assert_eq!(btrfs_fskit_close_item(session, id, true), Status::Ok);
             assert_eq!(barriers.load(Ordering::Relaxed), 1); // Open-time probe only.
             assert_eq!(btrfs_fskit_close_item(session, id, false), Status::Ok);
-            assert!(barriers.load(Ordering::Relaxed) > 1);
+            await_publication(session, &barriers, 1);
             assert!(transfers.delayed.load(Ordering::Relaxed) > 0);
             let copies =
                 SuperblockLocation::candidates(image.as_file().metadata().unwrap().len()).count();
@@ -747,7 +758,7 @@ fn staged_reads_and_attributes_do_not_publish_but_final_closes_do() {
 
 #[test]
 #[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
-fn names_batch_until_a_writer_closes_or_the_volume_syncs() {
+fn written_files_publish_together_soon_after_they_close() {
     let image = fixture();
     let barriers = Arc::new(AtomicUsize::new(0));
     let count = barriers.clone();
@@ -787,8 +798,8 @@ fn names_batch_until_a_writer_closes_or_the_volume_syncs() {
             write(session, ids[2], 0, b"contents");
             assert_eq!(barriers.load(Ordering::Relaxed), opened);
             assert_eq!(btrfs_fskit_close_item(session, ids[2], false), Status::Ok);
+            await_publication(session, &barriers, opened);
             let closed = barriers.load(Ordering::Relaxed);
-            assert!(closed > opened);
             new(root, b"last", ItemKind::File);
             assert_eq!(barriers.load(Ordering::Relaxed), closed);
             assert_eq!(btrfs_fskit_sync(session), Status::Ok);
