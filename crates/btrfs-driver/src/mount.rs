@@ -2151,7 +2151,10 @@ impl Mount {
                 .map_err(|_| WriteError::Indeterminate)?;
         // A commit that failed earlier leaves the previous one's backups as
         // they were, possibly still without a barrier.
-        if unsettled || result.is_err() {
+        if writer.options.batch && result == Err(WriteError::Io) {
+            next.distrust_backups()
+                .map_err(|_| WriteError::Indeterminate)?;
+        } else if unsettled || result.is_err() {
             next.expect_backups();
         }
         if let Ok(number) = result

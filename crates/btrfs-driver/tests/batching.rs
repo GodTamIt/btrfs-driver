@@ -18,6 +18,10 @@ use btrfs_driver::{
     XattrEdit, XattrMode,
 };
 
+/// Superblock positions on devices of less than 256 GiB.
+const PRIMARY: u64 = 64 << 10;
+const BACKUP: u64 = 64 << 20;
+
 fn fixture(dir: &Path, size: u64, args: &[&str]) -> PathBuf {
     let path = dir.join("test.img");
     let root = dir.join("seed");
@@ -307,6 +311,9 @@ struct Log {
     cached: Vec<(u64, Vec<u8>)>,
     /// The cached writes at each barrier or idle point, oldest first.
     windows: Vec<Vec<(u64, Vec<u8>)>>,
+    /// Makes the next barrier fail and drop what it should have written, while
+    /// reads still return it.
+    fail: bool,
 }
 
 #[async_trait::async_trait]
@@ -334,6 +341,9 @@ impl WriteDevice for Volatile {
     fn sync_all(&self) -> io::Result<()> {
         let mut log = self.log.lock().unwrap();
         let window = std::mem::take(&mut log.cached);
+        if std::mem::take(&mut log.fail) {
+            return Err(io::ErrorKind::Other.into());
+        }
         log.windows.push(window);
         Ok(())
     }
@@ -385,8 +395,10 @@ async fn power_loss_never_costs_a_synced_change_or_a_writable_open() {
     for cut in 0..windows.len() {
         let window = &windows[cut];
         let last = window.len().saturating_sub(1);
-        let survivors: [&dyn Fn(usize) -> bool; 4] =
-            [&|_| false, &|_| true, &|i| i == 0, &|i| i == last];
+        let survivors: [&dyn Fn(usize) -> bool; 5] =
+            [&|_| false, &|_| true, &|i| i == 0, &|i| i == last, &|_| {
+                false
+            }];
         for (case, survives) in survivors.into_iter().enumerate() {
             fs::copy(&base, &trial).unwrap();
             let disk = File::options().write(true).open(&trial).unwrap();
@@ -394,6 +406,12 @@ async fn power_loss_never_costs_a_synced_change_or_a_writable_open() {
             let partial = window.iter().enumerate().filter(|(i, _)| survives(*i));
             for (offset, bytes) in durable.chain(partial.map(|(_, write)| write)) {
                 disk.write_all_at(bytes, *offset).unwrap();
+            }
+            if case == 4 {
+                // The backup superblock got no further than its first sector.
+                for (offset, bytes) in window.iter().filter(|(offset, _)| *offset == BACKUP) {
+                    disk.write_all_at(&bytes[..512], *offset).unwrap();
+                }
             }
             // Any later write replaces this timestamp.
             disk.set_modified(SystemTime::UNIX_EPOCH).unwrap();
@@ -425,11 +443,138 @@ async fn power_loss_never_costs_a_synced_change_or_a_writable_open() {
 }
 
 async fn mount_after_power_loss(path: &Path, cut: usize, case: usize) -> Mount {
-    let options = OpenOptions::new().batch_changes();
+    let mut options = OpenOptions::new().batch_changes();
+    if case % 2 == 1 {
+        // No log is pending, so this must not make a difference.
+        options = options.replay_log();
+    }
     options
         .open_writable_images([path])
         .await
         .unwrap_or_else(|error| panic!("cut {cut}, case {case}: {error}"))
+}
+
+/// A barrier that fails can lose the backup of the commit before, although the
+/// host still shows it. The next primary may only follow another copy.
+#[tokio::test]
+async fn a_failed_barrier_costs_no_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &["-m", "dup"]);
+    let log = Arc::new(Mutex::new(Log::default()));
+    let device = Volatile {
+        file: File::options().read(true).write(true).open(&path).unwrap(),
+        log: log.clone(),
+    };
+    let options = OpenOptions::new().batch_changes();
+    let mount = options.open_writable_device(device).await.unwrap();
+    let old = mount.lookup(mount.root(), b"old").await.unwrap();
+    mount
+        .write_buffered(old, WritePosition::Offset(0), b"new")
+        .await
+        .unwrap();
+    mount.sync().await.unwrap();
+    let wrote = |window: &[(u64, Vec<u8>)], at| window.iter().any(|(offset, _)| *offset == at);
+    assert!(wrote(&log.lock().unwrap().cached, BACKUP));
+
+    log.lock().unwrap().fail = true;
+    let write = mount.write(old, WritePosition::Offset(0), b"lost").await;
+    assert_eq!(write, Err(WriteError::Io));
+    let barriers = log.lock().unwrap().windows.len();
+    mount
+        .write(old, WritePosition::Offset(0), b"kept")
+        .await
+        .unwrap();
+    let log = log.lock().unwrap();
+    let windows = &log.windows[barriers..];
+    let backup = windows.iter().position(|window| wrote(window, BACKUP));
+    let primary = windows.iter().position(|window| wrote(window, PRIMARY));
+    assert!(backup.unwrap() < primary.unwrap());
+}
+
+/// Each member's backup waits for a barrier of its own, so any of them can
+/// reach the disk before the others.
+#[tokio::test]
+async fn repair_accepts_backups_that_arrived_in_any_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [0, 1].map(|index| {
+        let path = dir.path().join(format!("{index}.img"));
+        File::create_new(&path).unwrap().set_len(512 << 20).unwrap();
+        path
+    });
+    let mut format = Command::new("mkfs.btrfs");
+    let format = format.args(["-q", "-d", "raid1", "-m", "raid1"]);
+    assert!(format.args(&paths).status().unwrap().success());
+    let backup = |path: &Path| {
+        let mut bytes = vec![0; SuperblockLocation::BYTE_LEN];
+        let file = File::open(path).unwrap();
+        file.read_exact_at(&mut bytes, BACKUP).unwrap();
+        bytes
+    };
+    let options = OpenOptions::new().batch_changes();
+    let mount = options.open_writable_images(&paths).await.unwrap();
+    let root = mount.root();
+    mount.create_dir(root, b"first", 1, 2, 0o700).await.unwrap();
+    mount.checkpoint().await.unwrap();
+    let before = paths.each_ref().map(|path| backup(path));
+    mount.create_dir(root, b"last", 1, 2, 0o700).await.unwrap();
+    mount.checkpoint().await.unwrap();
+    drop(mount);
+    let after = paths.each_ref().map(|path| backup(path));
+
+    for stale in [&[0][..], &[1], &[0, 1]] {
+        for &index in stale {
+            let file = File::options().write(true).open(&paths[index]).unwrap();
+            file.write_all_at(&before[index], BACKUP).unwrap();
+        }
+        assert!(Transaction::open_images(&paths).await.is_err());
+        Mount::repair_paths(&paths).await.unwrap();
+        assert_eq!(paths.each_ref().map(|path| backup(path)), after);
+        Transaction::open_images(&paths).await.unwrap().abort();
+    }
+}
+
+/// A process that dies with a deleted file open leaves an orphan. The next
+/// commit of any kind must remove its item together with its inode.
+#[tokio::test]
+async fn an_orphan_from_a_crash_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &["-n", "4096"]);
+    let first = mount(&path).await;
+    let root = first.root();
+    // Enough files that a commit patches some leaves and keeps the rest.
+    for index in 0..200 {
+        let name = format!("file-{index}").into_bytes();
+        first.create_file(root, &name, 1, 2, 0o600).await.unwrap();
+    }
+    let open = first
+        .create_open_file_masked(root, b"open", 1, 2, 0o600, 0)
+        .await
+        .unwrap();
+    first
+        .write(open, WritePosition::Offset(0), &[1; 9000])
+        .await
+        .unwrap();
+    first.unlink(root, b"open").await.unwrap();
+    first.checkpoint().await.unwrap();
+    drop(first);
+    let crashed = fs::read(&path).unwrap();
+
+    let next = mount(&path).await;
+    let old = next.lookup(root, b"old").await.unwrap();
+    next.write(old, WritePosition::Offset(0), b"new")
+        .await
+        .unwrap();
+    next.checkpoint().await.unwrap();
+    drop(next);
+    Transaction::open_image(&path).await.unwrap().abort();
+    check(&path);
+
+    fs::write(&path, crashed).unwrap();
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    tx.create_file(root, b"new", 1, 2, 0o600).await.unwrap();
+    tx.commit().await.unwrap();
+    Transaction::open_image(&path).await.unwrap().abort();
+    check(&path);
 }
 
 /// Until the backup is current, a torn primary would leave no usable copy.

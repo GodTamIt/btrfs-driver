@@ -87,7 +87,8 @@ pub(crate) struct Selected {
     pub(crate) header: SuperBlock,
     bytes: Bytes,
     agreement: Result<()>,
-    /// Backups that still hold the commit directly before the primary's.
+    /// Backups that hold the commit directly before the primary's, or a torn
+    /// mixture of the two.
     lagging: Vec<u64>,
 }
 
@@ -157,12 +158,13 @@ pub(crate) async fn select(device: &dyn ReadDevice) -> Result<Selected> {
 
 /// Linux publishes fsync logs through the primary alone. Require every
 /// secondary to describe exactly the same commit without a log. Never
-/// choose between two logs or accept a missing or stale superblock.
-pub(crate) async fn replay_source(device: &dyn ReadDevice) -> Result<(SuperBlock, Bytes)> {
+/// choose between two logs or accept a missing or stale superblock. Returns
+/// `None` if no log is pending, without judging the copies.
+pub(crate) async fn replay_source(device: &dyn ReadDevice) -> Result<Option<(SuperBlock, Bytes)>> {
     let selected = committed(device, false).await?;
     let sb = selected.header;
     if sb.log_root.get() == 0 {
-        return Ok((sb, selected.primary()?));
+        return Ok(None);
     }
     if sb.bytenr.get() != SUPERBLOCK_ADDRS[0] || sb.log_root_transid.get() != 0 {
         return Err(Error::Corrupt);
@@ -185,7 +187,7 @@ pub(crate) async fn replay_source(device: &dyn ReadDevice) -> Result<(SuperBlock
             return Err(Error::Corrupt);
         }
     }
-    Ok((sb, selected.bytes))
+    Ok(Some((sb, selected.bytes)))
 }
 
 /// Whether these bytes are an intact superblock written for `address`.
@@ -195,6 +197,17 @@ fn valid(bytes: &[u8], address: u64) -> bool {
             && copy.bytenr.get() == address
             && Checksum(copy.csum_type).metadata(bytes)
     })
+}
+
+/// Whether an invalid copy at `address` can be a backup of `primary` that lost
+/// power in transit. Storage writes whole sectors, and the first one names the
+/// volume, the member and the position in both the old and the new version.
+fn torn(copy: &SuperBlock, primary: &SuperBlock, address: u64) -> bool {
+    copy.magic.get() == MAGIC
+        && copy.bytenr.get() == address
+        && copy.fsid == primary.fsid
+        && copy.dev_item.uuid == primary.dev_item.uuid
+        && primary.bytenr.get() == SUPERBLOCK_ADDRS[0]
 }
 
 /// Selects the latest committed roots without following any log pointer.
@@ -245,7 +258,11 @@ pub(super) async fn committed(device: &dyn ReadDevice, emulated_zoned: bool) -> 
             continue;
         };
         if !valid(&bytes, offset) {
-            agreement = Err(Error::Corrupt);
+            if zone.is_none() && best.is_some_and(|primary| torn(&copy, &primary, offset)) {
+                lagging.push(offset);
+            } else {
+                agreement = Err(Error::Corrupt);
+            }
             continue;
         }
         if zone.is_some() && !copy.is_zoned() {
