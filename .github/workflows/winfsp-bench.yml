@@ -49,6 +49,8 @@ jobs:
           if ($install.ExitCode -ne 0) { throw "WinFsp install: $($install.ExitCode)" }
           "${env:ProgramFiles(x86)}\WinFsp\bin" >> $env:GITHUB_PATH
           "LIBCLANG_PATH=$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_ENV
+      - name: Compare barrier strategies
+        run: cargo run --locked --release -p btrfs-block-device --example barrier-probe
       - name: Build server and client
         run: cargo build --locked --release -p btrfs-winfsp --bin btrfs-winfsp --example winfsp-bench
       - name: Check mapped access through hard links
