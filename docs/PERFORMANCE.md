@@ -173,23 +173,23 @@ kernel. Use them for the shape of the gap, not for exact ratios.
 
 | Operation | Unit | Kernel | Default |
 | --- | --- | ---: | ---: |
-| `stream-read` | MiB/s | 725 | 1,104 |
-| `parallel-read` | MiB/s | 955 | 1,478 |
-| `stream-write` | MiB/s | 874 | 437 |
-| `random-read` | pages/s | 7,334 | 6,131 |
-| `random-write` | pages/s | 16,368 | 5,867 |
-| `create` | files/s | 11,888 | 3,707 |
-| `create-sync` | files/s | 818 | 295 |
-| `rename` | files/s | 62,453 | 3,433 |
-| `unlink` | files/s | 61,324 | 19,923 |
-| `list-cold` | files/s | 112,769 | 55,349 |
-| `list-warm` | files/s | 1,858,361 | 63,004 |
-| `stat-warm` | calls/s | 2,014,120 | 32,924 |
-| `read-files-cold` | files/s | 7,167 | 11,043 |
-| `read-files-warm` | files/s | 387,614 | 16,098 |
+| `stream-read` | MiB/s | 714 | 1,157 |
+| `parallel-read` | MiB/s | 962 | 1,402 |
+| `stream-write` | MiB/s | 786 | 233 |
+| `random-read` | pages/s | 7,364 | 5,920 |
+| `random-write` | pages/s | 17,195 | 5,062 |
+| `create` | files/s | 12,572 | 4,103 |
+| `create-sync` | files/s | 733 | 333 |
+| `rename` | files/s | 60,079 | 3,828 |
+| `unlink` | files/s | 61,453 | 37,162 |
+| `list-cold` | files/s | 103,877 | 56,900 |
+| `list-warm` | files/s | 2,191,277 | 1,138,983 |
+| `stat-warm` | calls/s | 1,854,559 | 1,770,624 |
+| `read-files-cold` | files/s | 6,707 | 15,593 |
+| `read-files-warm` | files/s | 374,177 | 30,394 |
 
-Warm names and attributes are slow because a writable mount asks the kernel not
-to cache them, so every lookup goes to the server.
+With writeback, the kernel can reuse names and attributes for a second. Renames
+and opening warm files always go to the server.
 
 Under either buffering policy, check `fsync` for delayed errors.
 
