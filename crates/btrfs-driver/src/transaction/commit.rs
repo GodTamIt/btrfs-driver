@@ -518,7 +518,13 @@ impl Catalog {
                 TreeImage::pack(std::mem::take(&mut self.subvolumes.uuids), node)?,
             );
         }
-        for (owner, mut branch) in std::mem::take(&mut self.subvolumes.others) {
+        // A carried catalog has no inactive tree to pack and keeps them all.
+        let others = if carry {
+            BTreeMap::new()
+        } else {
+            std::mem::take(&mut self.subvolumes.others)
+        };
+        for (owner, mut branch) in others {
             if branch.blocks.is_empty() {
                 branch.names.encode(&mut branch.files)?;
                 if !self.no_holes {
