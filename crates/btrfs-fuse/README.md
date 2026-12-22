@@ -123,6 +123,7 @@ first, then add `--degraded`.
   them.
 - **Snapshots:** create and delete subvolumes on the live mount with
   [`btrfs-admin --mount mnt`](../../docs/ADMIN.md#manage-a-mounted-filesystem).
+  A subvolume removed this way can stay visible for a second.
 - **Arrays:** copy every member, then pass each one, as in
   `btrfs-fuse --write a.img mnt --member b.img`. An interrupted commit can
   leave members at different generations. [RAID5/6 writes](../../docs/TRANSACTIONS.md#parity-writes)

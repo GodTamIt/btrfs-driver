@@ -275,11 +275,16 @@ impl Image {
         Some((priority, slot))
     }
 
+    /// How long the kernel can use names and attributes without asking again.
+    /// With writeback it owns sizes and times, and makes every change itself
+    /// except those that arrive through the control socket.
     fn ttl(&self) -> Duration {
-        if self.volume.is_writable() {
-            Duration::ZERO
-        } else {
+        if !self.volume.is_writable() {
             Duration::from_secs(60)
+        } else if self.writes.writeback() {
+            Duration::from_secs(1)
+        } else {
+            Duration::ZERO
         }
     }
 
