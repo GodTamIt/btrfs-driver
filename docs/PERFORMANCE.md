@@ -115,8 +115,9 @@ default to fall back to driver buffering.
 
 ### Guest setup
 
-Each guest has two vCPUs, 768 MiB RAM and two 256 MiB sparse virtio disks.
-Linux formats both with SINGLE data and DUP metadata.
+Each guest has two vCPUs, 768 MiB RAM and two 2 GiB sparse virtio disks.
+Linux formats both with SINGLE data and DUP metadata, and adds 20,000 files that
+the timed work never touches.
 
 1. The kernel runs first, with `nodiscard,noatime`.
 2. Then the release FUSE build runs on the second disk.
@@ -134,6 +135,16 @@ comparisons are excluded.
 - **`read-repeat`** rereads it eight times.
 - **Overwrites** each replace 4 MiB, with one final sync (`batch`) or one sync
   per block (`sync`).
+
+It then times whole operations, including opens and closes, on 2,000 files of
+4 KiB and one of 128 MiB:
+
+- **`create`**, **`rename`** and **`unlink`** cover all 2,000 files and end with
+  one `syncfs`. **`create-sync`** syncs each of 64 files instead.
+- **`list`**, **`stat`** and **`read-files`** run with cold or warm kernel
+  caches.
+- **`stream`**, **`parallel-read`** (four threads) and **`random`** use the
+  large file, in blocks of 128 KiB or scattered pages of 4 KiB.
 
 A single application write can span multiple FUSE requests.
 
@@ -156,6 +167,29 @@ for the FUSE column immediately to its right.
   versus 225–243 MiB/s).
 - With a sync after every block, all three FUSE policies delivered
   50–62 MiB/s.
+
+These are from one verified pair with the default policy, on the same host and
+kernel. Use them for the shape of the gap, not for exact ratios.
+
+| Operation | Unit | Kernel | Default |
+| --- | --- | ---: | ---: |
+| `stream-read` | MiB/s | 725 | 1,104 |
+| `parallel-read` | MiB/s | 955 | 1,478 |
+| `stream-write` | MiB/s | 874 | 437 |
+| `random-read` | pages/s | 7,334 | 6,131 |
+| `random-write` | pages/s | 16,368 | 5,867 |
+| `create` | files/s | 11,888 | 3,707 |
+| `create-sync` | files/s | 818 | 295 |
+| `rename` | files/s | 62,453 | 3,433 |
+| `unlink` | files/s | 61,324 | 19,923 |
+| `list-cold` | files/s | 112,769 | 55,349 |
+| `list-warm` | files/s | 1,858,361 | 63,004 |
+| `stat-warm` | calls/s | 2,014,120 | 32,924 |
+| `read-files-cold` | files/s | 7,167 | 11,043 |
+| `read-files-warm` | files/s | 387,614 | 16,098 |
+
+Warm names and attributes are slow because a writable mount asks the kernel not
+to cache them, so every lookup goes to the server.
 
 Under either buffering policy, check `fsync` for delayed errors.
 

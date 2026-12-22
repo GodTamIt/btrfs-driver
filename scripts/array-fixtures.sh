@@ -187,6 +187,8 @@ for profile in "$@"; do
             cp "$members/${profile#member-}/${image#"$profile-"}" "$image"
         elif [[ $profile == zoned ]]; then
             truncate -s 4G "$image"
+        elif [[ $profile == bench* ]]; then
+            truncate -s 2G "$image"
         else
             truncate -s 256M "$image"
         fi
