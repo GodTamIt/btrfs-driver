@@ -184,7 +184,7 @@ fn control_pipe_changes_subvolumes_under_a_live_mount() -> Result<()> {
             run(&["--write", "delete", "work", "--confirm-id", &work])?;
             assert!(!root.join("work").exists());
             assert!(root.join("frozen").is_dir());
-            Ok(())
+            write::check_mount(root)
         })?;
         assert!(ended.call(&control::request(&["list"])).is_err());
         Ok(())
