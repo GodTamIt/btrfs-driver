@@ -165,6 +165,30 @@ fn empty_image(image: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The kernel still writes back the timestamps of files it has just deleted.
+#[test]
+#[ignore = "requires btrfs-progs, /dev/fuse and fusermount3"]
+fn a_filesystem_sync_succeeds_after_deleting_files() -> Result<()> {
+    if ran_alone("a_filesystem_sync_succeeds_after_deleting_files")? {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let image = temp.path().join("deleted.img");
+    empty_image(&image)?;
+    with_options(&image, vec!["--write"], |root| {
+        let top = File::open(root)?;
+        for index in 0..100 {
+            fs::write(root.join(format!("file-{index}")), [7; 4096])?;
+        }
+        rustix::fs::syncfs(&top)?;
+        for index in 0..100 {
+            fs::remove_file(root.join(format!("file-{index}")))?;
+        }
+        rustix::fs::syncfs(&top)?;
+        Ok(())
+    })
+}
+
 #[test]
 #[ignore = "requires btrfs-progs, /dev/fuse and fusermount3"]
 fn ordinary_writes_share_a_commit_unless_the_mount_or_handle_requests_sync() -> Result<()> {
