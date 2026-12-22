@@ -2,6 +2,7 @@
 #![cfg(target_os = "linux")]
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io,
     os::unix::fs::FileExt,
@@ -12,9 +13,9 @@ use std::{
 };
 
 use btrfs_driver::{
-    CreateOptions, Error, FileFlags, Kind, Mount, OpenOptions, ReadDevice, SeekKind, SetAttributes,
-    SuperblockLocation, Transaction, Volume, WriteDevice, WriteError, WritePosition, XattrEdit,
-    XattrMode,
+    CreateOptions, Error, FileFlags, InodeId, Kind, Mount, OpenOptions, ReadDevice, SeekKind,
+    SetAttributes, SuperblockLocation, Transaction, Volume, WriteDevice, WriteError, WritePosition,
+    XattrEdit, XattrMode,
 };
 
 fn fixture(dir: &Path, size: u64, args: &[&str]) -> PathBuf {
@@ -471,5 +472,219 @@ async fn a_lagging_backup_is_durable_before_anything_else_changes() {
     mount.sync().await.unwrap();
     assert_eq!(log.lock().unwrap().windows[0], [(backup, current)]);
     drop(mount);
+    check(&path);
+}
+
+/// Two names with the same directory hash, found by the birthday paradox.
+fn colliding_names() -> [Vec<u8>; 2] {
+    let mut seen = std::collections::HashMap::new();
+    for index in 0u64.. {
+        let name = format!("collide-{:x}", index.wrapping_mul(0x9e37_79b9_7f4a_7c15)).into_bytes();
+        // Btrfs seeds CRC-32C with !1 and omits the final inversion.
+        let hash = name.iter().fold(!1u32, |mut crc, byte| {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = crc >> 1 ^ (0x82f6_3b78 & (crc & 1).wrapping_neg());
+            }
+            crc
+        });
+        if let Some(other) = seen.insert(hash, name.clone()) {
+            return [other, name];
+        }
+    }
+    unreachable!()
+}
+
+#[derive(Default)]
+struct Model {
+    directories: BTreeMap<InodeId, BTreeMap<Vec<u8>, InodeId>>,
+    /// Link count and one repeated content byte of each file.
+    files: BTreeMap<InodeId, (u32, u8)>,
+}
+
+impl Model {
+    /// Every directory from `id` up to the root, for refusing cyclic moves.
+    fn is_ancestor(&self, dir: InodeId, mut id: InodeId, root: InodeId) -> bool {
+        loop {
+            if id == dir {
+                return true;
+            }
+            if id == root {
+                return false;
+            }
+            id = *self
+                .directories
+                .iter()
+                .find(|(_, names)| names.values().any(|child| *child == id))
+                .unwrap()
+                .0;
+        }
+    }
+
+    async fn check(&self, view: &Volume) {
+        for (dir, names) in &self.directories {
+            let entries = view.entries(*dir).await.unwrap();
+            let listed: BTreeMap<_, _> = entries.into_iter().map(|e| (e.name, e.id)).collect();
+            assert_eq!(&listed, names);
+            for (name, id) in names {
+                assert_eq!(view.lookup(*dir, name).await, Ok(*id));
+                if self.directories.contains_key(id) {
+                    assert_eq!(view.lookup(*id, b"..").await, Ok(*dir));
+                }
+            }
+        }
+        for (id, (links, byte)) in &self.files {
+            assert_eq!(view.metadata(*id).await.unwrap().nlink, *links);
+            let bytes = view.read_bytes(*id, 0, 8).await.unwrap();
+            assert_eq!(bytes[..], [*byte; 8]);
+        }
+    }
+}
+
+/// Each commit repacks only the names that changed. Check that against what
+/// the published reader finds, through collisions, spilled references, open
+/// orphans and moved directories.
+#[tokio::test]
+async fn random_name_edits_match_a_model_across_generations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &["-n", "4096", "-m", "single"]);
+    let mount = mount(&path).await;
+    let root = mount.root();
+    mount.unlink(root, b"old").await.unwrap();
+    let mut pool: Vec<Vec<u8>> = colliding_names().into();
+    pool.extend((0..12).map(|i| format!("name-{i}").into_bytes()));
+    // A few long links to one inode overflow its packed reference item.
+    pool.extend((b'a'..=b't').map(|byte| vec![byte; 250]));
+    let mut model = Model::default();
+    model.directories.insert(root, BTreeMap::new());
+    let mut open: Vec<InodeId> = Vec::new();
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    let mut random = |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as usize % bound
+    };
+    for step in 0..3000 {
+        let dirs: Vec<_> = model.directories.keys().copied().collect();
+        let (parent, target) = (dirs[random(dirs.len())], dirs[random(dirs.len())]);
+        let (name, other) = (&pool[random(pool.len())], &pool[random(pool.len())]);
+        let found = model.directories[&parent].get(name).copied();
+        let taken = model.directories[&target].get(other).copied();
+        let is_dir = |id: &InodeId| model.directories.contains_key(id);
+        match (random(12), found) {
+            (0..=2, None) => {
+                let id = mount.create_file(parent, name, 1, 2, 0o600).await.unwrap();
+                let byte = step as u8;
+                mount
+                    .write_buffered(id, WritePosition::Offset(0), &[byte; 8])
+                    .await
+                    .unwrap();
+                model.files.insert(id, (1, byte));
+                model
+                    .directories
+                    .get_mut(&parent)
+                    .unwrap()
+                    .insert(name.clone(), id);
+            }
+            (3, None) if dirs.len() < 12 => {
+                let id = mount.create_dir(parent, name, 1, 2, 0o700).await.unwrap();
+                model.directories.insert(id, BTreeMap::new());
+                model
+                    .directories
+                    .get_mut(&parent)
+                    .unwrap()
+                    .insert(name.clone(), id);
+            }
+            (4..=6, Some(id)) if !is_dir(&id) && taken.is_none() => {
+                mount.hard_link(id, target, other).await.unwrap();
+                model.files.get_mut(&id).unwrap().0 += 1;
+                model
+                    .directories
+                    .get_mut(&target)
+                    .unwrap()
+                    .insert(other.clone(), id);
+            }
+            (7..=8, Some(id)) if is_dir(&id) => {
+                let empty = model.directories[&id].is_empty();
+                let result = mount.remove_dir(parent, name).await;
+                assert_eq!(result.is_ok(), empty);
+                if empty {
+                    model.directories.remove(&id);
+                    model.directories.get_mut(&parent).unwrap().remove(name);
+                }
+            }
+            (7..=8, Some(id)) => {
+                let last = model.files[&id].0 == 1;
+                let held = last && random(4) == 0;
+                if held {
+                    mount.retain_file(id).await.unwrap();
+                    open.push(id);
+                }
+                mount.unlink(parent, name).await.unwrap();
+                model.directories.get_mut(&parent).unwrap().remove(name);
+                if last {
+                    model.files.remove(&id);
+                    let live = mount.metadata(id).await.is_ok();
+                    assert_eq!(live, held);
+                } else {
+                    model.files.get_mut(&id).unwrap().0 -= 1;
+                }
+            }
+            (9, Some(id))
+                if taken.is_none() && !(is_dir(&id) && model.is_ancestor(id, target, root)) =>
+            {
+                mount
+                    .rename(parent, name, target, other, false)
+                    .await
+                    .unwrap();
+                model.directories.get_mut(&parent).unwrap().remove(name);
+                model
+                    .directories
+                    .get_mut(&target)
+                    .unwrap()
+                    .insert(other.clone(), id);
+            }
+            (10, Some(id)) => {
+                let Some(swap) = taken.filter(|swap| {
+                    *swap != id
+                        && !(is_dir(&id) && model.is_ancestor(id, target, root))
+                        && !(is_dir(swap) && model.is_ancestor(*swap, parent, root))
+                }) else {
+                    continue;
+                };
+                mount.exchange(parent, name, target, other).await.unwrap();
+                let mut put = |dir, name: &Vec<u8>, id| {
+                    let names: &mut BTreeMap<_, _> = model.directories.get_mut(&dir).unwrap();
+                    names.insert(name.clone(), id);
+                };
+                put(parent, name, swap);
+                put(target, other, id);
+            }
+            (11, _) if random(4) == 0 => {
+                if random(2) == 0
+                    && let Some(id) = open.pop()
+                {
+                    mount.release_file(id).await.unwrap();
+                }
+                model.check(&mount.pin().await.unwrap()).await;
+            }
+            _ => (),
+        }
+    }
+    for id in open {
+        mount.release_file(id).await.unwrap();
+    }
+    mount.sync().await.unwrap();
+    drop(mount);
+    // A new reader knows a handle only after listing its parent.
+    let view = on_disk(&path).await;
+    let mut pending = vec![root];
+    while let Some(dir) = pending.pop() {
+        let entries = view.entries(dir).await.unwrap();
+        let children = entries.iter().map(|entry| entry.id);
+        pending.extend(children.filter(|id| model.directories.contains_key(id)));
+    }
+    model.check(&view).await;
     check(&path);
 }

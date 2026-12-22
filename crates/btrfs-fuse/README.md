@@ -149,7 +149,8 @@ One policy applies to the whole mount, including all hard links:
 **Check `fsync` or `fdatasync` on each file before relying on its data or
 name.** A successful write, rename or removal can still be sitting in memory.
 The server publishes pending changes every five seconds, so a crash can lose
-the changes since then. A single system call can
+the changes since then. Linux doesn't forward `sync` without a path to a FUSE
+server. Use `sync PATH`, which calls `fsync`. A single system call can
 span several FUSE requests, and a failed publication can already be visible.
 So if an append may have committed, unmount and inspect a copy rather than
 retrying it.

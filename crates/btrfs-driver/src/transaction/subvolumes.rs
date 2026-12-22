@@ -606,6 +606,7 @@ impl Catalog {
     pub(super) fn link_root(&mut self, dir: u64, name: &[u8], id: u64, index: u64) {
         // Readers resolve a nested root's parent through the published volume.
         self.urgent = true;
+        self.dirty = true;
         let mut reference = RootRef {
             dirid: dir.into(),
             sequence: index.into(),

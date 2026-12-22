@@ -47,6 +47,8 @@ pub(super) struct Catalog {
     pub(super) names: Names,
     /// Changes outside the data and attribute patches require a new handle map.
     pub(super) dirty: bool,
+    /// Names, links or orphans changed, in ways `names` records exactly.
+    pub(super) renamed: bool,
     /// Inode and xattr keys changed independently of data replacement.
     pub(super) attribute_keys: BTreeSet<Order>,
     /// An edit whose caller can't wait for a later publication.
@@ -548,6 +550,7 @@ impl Catalog {
             original,
             names,
             dirty: false,
+            renamed: false,
             attribute_keys: BTreeSet::new(),
             urgent: false,
             staged_attributes: 0,
@@ -677,7 +680,7 @@ impl TreeImage {
                         )
                     }
                 };
-                entry.retain(|key, _| *key < start || *key > end);
+                entry.extract_if(start..=end, |_, _| true).for_each(drop);
             }
             for (&key, value) in records.range(start..=end) {
                 changed
@@ -688,23 +691,80 @@ impl TreeImage {
         }
         let mut leaves = Vec::with_capacity(original.len());
         let mut dirty = Records::new();
+        let mut size = 0;
+        let mut last = None;
         for (index, leaf) in original.iter().enumerate() {
-            if let Some(replacement) = changed.remove(&index)
-                && !leaf.matches(replacement.iter())
-            {
-                dirty.extend(replacement);
+            let replacement = changed
+                .remove(&index)
+                .filter(|items| !leaf.matches(items.iter()));
+            if let Some(items) = replacement {
+                size += items
+                    .values()
+                    .map(|bytes| size_of::<Item>() + bytes.len())
+                    .sum::<usize>();
+                dirty.extend(items);
+            } else if !dirty.is_empty() && size < node / 2 {
+                // Removals would otherwise leave a trail of nearly empty leaves.
+                for (key, bytes) in leaf.items()? {
+                    size += size_of::<Item>() + bytes.len();
+                    dirty.insert(key, bytes.to_vec());
+                }
             } else {
                 if !dirty.is_empty() {
                     leaves.extend(Self::pack(std::mem::take(&mut dirty), node)?);
                 }
+                size = 0;
                 leaves.push(Leaf::Retained(leaf.child.clone()));
+                last = Some(leaf);
             }
         }
         if !dirty.is_empty() {
             leaves.extend(Self::pack(dirty, node)?);
         }
+        // A sole surviving leaf becomes the new root, which every commit rewrites.
+        if let ([Leaf::Retained(_)], Some(leaf)) = (leaves.as_slice(), last) {
+            let items = leaf.items()?.map(|(key, bytes)| (key, bytes.to_vec()));
+            leaves = Self::pack(items.collect(), node)?;
+        }
         Self::levels(leaves.len(), node)?;
         Ok(leaves)
+    }
+
+    /// Unpacks a complete layout, to compare an incremental one with the
+    /// records it stands for.
+    #[cfg(debug_assertions)]
+    pub(super) fn unpack(leaves: &[Leaf], original: &[OriginalLeaf]) -> Result<Records> {
+        let mut records = Records::new();
+        for leaf in leaves {
+            match leaf {
+                Leaf::Retained(child) => {
+                    let address = |leaf: &OriginalLeaf| leaf.child.pointer.block_pointer;
+                    let kept = original
+                        .iter()
+                        .find(|leaf| address(leaf) == child.pointer.block_pointer)
+                        .ok_or(Error::Corrupt)?;
+                    records.extend(kept.items()?.map(|(key, bytes)| (key, bytes.to_vec())));
+                }
+                Leaf::New(bytes) => {
+                    let (header, body) =
+                        Header::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+                    for index in 0..header.num_items.get() as usize {
+                        let (item, _) = Item::read_from_prefix(&body[index * size_of::<Item>()..])
+                            .map_err(|_| Error::Corrupt)?;
+                        let start = item.offset.get() as usize;
+                        records.insert(
+                            (
+                                item.key.objectid.get(),
+                                item.key.key_type,
+                                item.key.offset.get(),
+                            ),
+                            body[start..start + item.size.get() as usize].to_vec(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(records)
     }
 
     /// Preserve unchanged leaves even when inserts or deletes shift the

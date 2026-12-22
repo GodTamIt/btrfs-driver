@@ -688,7 +688,10 @@ interrupted replay with a complete new secondary and an intact old primary.
 
 For general mutations, the mount rechecks superblocks, the chunk tree, member
 identities and old stripe mappings before promoting blocks from the pinned
-predecessor. Only blocks reached again survive.
+predecessor. Only blocks reached again survive. A
+[cached commit](#cached-commits) shares its predecessor's block cache instead.
+Cache keys include the generation that wrote a block, so reused space can't
+produce a stale hit.
 
 For new metadata, the plan passes on the exact logical bytes written, up to the
 cache target. The next generation checks checksum, identity, structure and
@@ -708,24 +711,27 @@ A cached commit can continue in memory on a single top-level tree with:
 - no quotas
 - no retained orphans
 
-Data and attribute edits patch inode, xattr and extent ranges against verified
-leaves without regenerating names. Namespace edits serialize three name
-indexes, compare borrowed ranges with the original leaves and repack changed
-spans. The catalog keeps the edited graph, not the serialized name records.
+Data, attribute and namespace edits patch the changed inode, xattr, extent and
+name records against verified leaves. The catalog keeps the edited name graph
+and the set of edges that differ from the packed indexes, not the serialized
+records. A patched leaf that ends up less than half full takes in its
+neighbors. Subvolume edits, reflinks and log replay serialize every name and
+compare all leaves instead. Debug builds check each patch against that
+complete encoding.
 
 Only durable publication transfers this state, the final free pool and
-unchanged member bindings. The successor verifies paths against new roots.
+unchanged member bindings. The successor verifies paths against new roots. It
+reads new nodes and reuses the leaves the editor already holds.
 
-- Structural changes rebuild handle registrations from the graph; other edits
-  rebind lazily.
+- Name edits add, move or retire the affected handles once the old generation's
+  readers have drained. Other structural changes rebuild every registration.
 - Changed files lose old extent validation, windows and tree pointers.
 - Chunk growth, label, quota and subvolume changes require reassembly.
 - On an extent-tree-v2 volume, handoff reloads the block-group routing and
   checks each active root by its exact tree ID and selector before reusing
   paths.
 
-Name encoding, allocation planning and path checks still scale with metadata
-size.
+Allocation planning and path checks still scale with metadata size.
 
 ## Writable mounts
 

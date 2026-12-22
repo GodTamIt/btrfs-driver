@@ -75,10 +75,8 @@ impl Catalog {
                 }
                 tree
             };
-            *leaves = tree
-                .inventory(store, block_limit(sb), true, |_, _| Ok(()))
-                .await?
-                .leaves;
+            let previous = std::mem::take(leaves);
+            *leaves = tree.relink(store, block_limit(sb), previous).await?;
         }
         Ok(())
     }
@@ -111,12 +109,15 @@ impl Handoff {
         let staging = options.staging;
         let mut base = options.resolve(store, &sb).await?;
         catalog.refresh_paths(&base, &sb).await?;
+        let mut relinked = catalog.names.take_relinked();
         if catalog.dirty {
             catalog.register(&base).await?;
             catalog.dirty = false;
+            relinked.clear();
         } else {
             base.namespace.inherit_handles(&previous.namespace)?;
         }
+        catalog.renamed = false;
         base.data.store.finish_handoff();
         catalog.names.history = history;
         catalog.urgent = false;
@@ -131,6 +132,7 @@ impl Handoff {
             deferred: 0,
             room: Default::default(),
             backups: Default::default(),
+            relinked,
         })
     }
 }

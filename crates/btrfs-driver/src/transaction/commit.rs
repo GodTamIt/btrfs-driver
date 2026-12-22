@@ -398,7 +398,8 @@ impl Catalog {
         let generation = next_generation(self.generation())?;
         let original_members = store.storage.members.len();
         let local = !edits.is_empty() || !self.attribute_keys.is_empty();
-        let carry = written.enabled() && (local || self.dirty) && self.can_continue();
+        let carry =
+            written.enabled() && (local || self.renamed || self.dirty) && self.can_continue();
         let mut plan = Plan {
             generation,
             written,
@@ -411,7 +412,9 @@ impl Catalog {
             }
         }
         let time = now()?;
-        self.subvolumes.validate(&self.roots, &self.names)?;
+        if self.dirty {
+            self.subvolumes.validate(&self.roots, &self.names)?;
+        }
         for branch in std::mem::take(&mut self.subvolumes.removed) {
             for key in branch.blocks {
                 self.allocation.extents.remove(&key).ok_or(Error::Corrupt)?;
@@ -424,32 +427,35 @@ impl Catalog {
         }
         let selected = self.names.owner;
         let patch = !self.dirty
-            && local
+            && (local || self.renamed)
             && self.no_holes
-            && self.names.removed.is_empty()
             && !self.original[&Slot::primary(selected)].is_empty();
         let removed = std::mem::take(&mut self.names.removed);
         for &number in &removed {
             self.retire_data(number, 0..u64::MAX)?;
         }
-        if !removed.is_empty() {
-            let mut retired = 0;
-            self.files.retain(|key, bytes| {
-                let remove = removed.contains(&key.0);
-                if remove && key.1 == KeyType::XattrItem as u8 {
-                    retired += bytes.len();
-                }
-                !remove
-            });
-            self.attr_bytes = self.attr_bytes.checked_sub(retired).ok_or(Error::Corrupt)?;
-        }
         let mut ranges = Vec::new();
-        if patch {
-            ranges.extend(self.attribute_keys.iter().map(|&key| (key, key)));
+        for number in removed {
+            let all = ((number, 0, 0), (number, u8::MAX, u64::MAX));
+            for (key, bytes) in self.files.extract_if(all.0..=all.1, |_, _| true) {
+                if key.1 == KeyType::XattrItem as u8 {
+                    self.attr_bytes = self
+                        .attr_bytes
+                        .checked_sub(bytes.len())
+                        .ok_or(Error::Corrupt)?;
+                }
+            }
+            ranges.push(all);
         }
+        ranges.extend(self.attribute_keys.iter().map(|&key| (key, key)));
         self.attribute_keys.clear();
-        if !patch {
+        let mut names = Vec::new();
+        if patch {
+            names = self.names.encode_changes(&mut self.files)?;
+            ranges.extend(names.iter().map(|&key| (key, key)));
+        } else {
             self.names.encode(&mut self.files)?;
+            self.names.settle();
         }
         for (number, data) in edits {
             if patch {
@@ -480,12 +486,18 @@ impl Catalog {
         let saved_sums = carry.then(|| self.checksums.clone());
         let sums = self.checksums.records(max_sum);
         let files = if patch {
-            TreeImage::patch(
-                &self.original[&Slot::primary(selected)],
-                &self.files,
-                &ranges,
-                node,
-            )?
+            let original = &self.original[&Slot::primary(selected)];
+            let leaves = TreeImage::patch(original, &self.files, &ranges, node)?;
+            for key in &names {
+                self.files.remove(key);
+            }
+            #[cfg(debug_assertions)]
+            {
+                let mut expected = self.files.clone();
+                self.names.encode(&mut expected)?;
+                assert!(TreeImage::unpack(&leaves, original)? == expected);
+            }
+            leaves
         } else {
             let leaves =
                 TreeImage::changed(&self.files, node, &self.original[&Slot::primary(selected)])?;

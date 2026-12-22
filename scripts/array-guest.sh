@@ -653,6 +653,8 @@ if [ "$profile" = fuse-write ] || [ "$profile" = fuse-mixed ] || [ "$profile" = 
         dd if=/dev/zero of=/mnt/trim-me bs=65536 count=1 conv=fsync
         before=$(discarded)
         rm /mnt/trim-me
+        # Discard follows the commit that frees the blocks.
+        sync /mnt
         [ "$(discarded)" -gt "$before" ]
     else
         start_fuse /dev/vda --buffered

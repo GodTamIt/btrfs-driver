@@ -198,6 +198,8 @@ pub struct Transaction {
     deferred: u64,
     room: std::sync::OnceLock<batch::Room>,
     backups: Backups,
+    /// Handle changes the published volume needs before it serves readers.
+    relinked: Vec<crate::namespace::Relink>,
 }
 
 /// How far the backup superblocks trail the durable primary.
@@ -368,6 +370,7 @@ impl Transaction {
             deferred: 0,
             room: Default::default(),
             backups,
+            relinked: Vec::new(),
         })
     }
 
@@ -459,6 +462,16 @@ impl Transaction {
     /// all readers before allowing a later generation to reuse old blocks.
     pub(crate) fn mounted_view(&self) -> std::sync::Arc<Volume> {
         self.base.clone()
+    }
+
+    /// Completes the published volume's handles. Call this once, with every
+    /// reader of the previous generation drained and before any new one.
+    pub(crate) fn finish_handles(&mut self) -> Result<()> {
+        let changes = std::mem::take(&mut self.relinked);
+        if !changes.is_empty() {
+            self.base.namespace.relink(changes)?;
+        }
+        Ok(())
     }
 
     /// Keep the transaction's exact publication targets for mounted handoff.
@@ -1252,6 +1265,7 @@ impl Transaction {
         !self.edits.is_empty()
             || !self.catalog.attribute_keys.is_empty()
             || self.catalog.dirty
+            || self.catalog.renamed
             || self.catalog.label.is_some()
     }
 

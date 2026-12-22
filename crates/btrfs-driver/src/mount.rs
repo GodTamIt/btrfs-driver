@@ -2162,6 +2162,8 @@ impl Mount {
         // Drain old readers before releasing the writer lock. The next
         // allocator may reclaim any block retired by this publication.
         let mut current = self.current.write().await;
+        next.finish_handles()
+            .map_err(|_| WriteError::Indeterminate)?;
         *current = next.mounted_view();
         self.total.store(current.total_bytes(), Ordering::Release);
         *writer.space() = Space {

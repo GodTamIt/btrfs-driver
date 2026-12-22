@@ -654,6 +654,14 @@ impl Object {
 
 type Handles = Arc<RwLock<HashMap<InodeId, Arc<Object>>>>;
 
+/// A handle that a commit added, moved or retired.
+pub(crate) struct Relink {
+    pub(crate) id: InodeId,
+    pub(crate) number: u64,
+    /// The containing directory and type, or `None` once the inode is gone.
+    pub(crate) link: Option<(InodeId, Kind)>,
+}
+
 /// Mount-local identities and directory parents. The handle lock is never
 /// held across an I/O operation.
 pub(crate) struct Namespace {
@@ -738,6 +746,37 @@ impl Namespace {
                 .unwrap_or(&previous.handles)
                 .clone(),
         );
+        Ok(())
+    }
+
+    /// Moves the inherited handles forward to this generation. Every earlier
+    /// generation shares the map, so drain their readers first.
+    pub(crate) fn relink(&self, changes: impl IntoIterator<Item = Relink>) -> Result<()> {
+        let inherited = self.inherited.as_ref().ok_or(Error::Corrupt)?;
+        let mut handles = inherited.write().map_err(|_| Error::Io)?;
+        let mut local = self.handles.write().map_err(|_| Error::Io)?;
+        let root = local.get(&Self::ROOT).ok_or(Error::Corrupt)?.root.clone();
+        for Relink { id, number, link } in changes {
+            local.remove(&id);
+            let Some((parent, kind)) = link else {
+                handles.remove(&id);
+                continue;
+            };
+            handles.insert(
+                id,
+                Arc::new(Object {
+                    root: root.clone(),
+                    number,
+                    kind,
+                    parent,
+                    stub: false,
+                    orphan: false,
+                    verity: OnceLock::new(),
+                    verified_extents: AtomicBool::new(false),
+                    lookups: AtomicU64::new(0),
+                }),
+            );
+        }
         Ok(())
     }
 

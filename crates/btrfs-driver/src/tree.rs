@@ -494,6 +494,10 @@ impl Store {
 
     /// Advance only the roots of an unchanged physical layout. Growth must
     /// bootstrap and verify a fresh mapping from the published device set.
+    ///
+    /// Both generations share one block cache. Its keys include the generation
+    /// that wrote a block, and only blocks behind a published root enter it, so
+    /// reused space can't produce a stale hit.
     pub(crate) async fn successor(&self, sb: &SuperBlock, written: Written) -> Result<Self> {
         let (uuid, _) = self.writable_identity()?;
         if self.roots.0.generation.checked_add(1) != Some(sb.generation.get())
@@ -509,7 +513,6 @@ impl Store {
             .as_ref()
             .and_then(|cache| cache.policy().max_capacity())
             .ok_or(Error::Corrupt)?;
-        let node = self.node_size;
         let mut next = Self {
             storage: self.storage.successor(),
             codecs: self.codecs.clone(),
@@ -518,15 +521,10 @@ impl Store {
             metadata_uuid: uuid,
             roots: Tree::roots(sb),
             global: None,
-            node_size: node,
+            node_size: self.node_size,
             inodes: crate::namespace::Inodes::new(capacity),
-            cache: Some(
-                Cache::builder()
-                    .max_capacity(capacity)
-                    .weigher(move |_, _| node)
-                    .build(),
-            ),
-            previous: self.cache.clone(),
+            cache: self.cache.clone(),
+            previous: None,
             written,
             loads: crate::priority::Loads::new(),
             proofs: OnceLock::new(),
@@ -1212,6 +1210,64 @@ impl Tree {
             }
         }
         Ok(Inventory { blocks, leaves })
+    }
+
+    /// Returns the leaves of a newly published tree with their current paths.
+    /// Leaves shared with `previous`, the tree it replaced, are reused under the
+    /// checks of a cache hit, so only nodes and new leaves are looked up.
+    pub(crate) async fn relink(
+        &self,
+        store: &Store,
+        limit: usize,
+        previous: Vec<OriginalLeaf>,
+    ) -> Result<Vec<OriginalLeaf>> {
+        let held: HashMap<_, _> = previous
+            .into_iter()
+            .map(|leaf| {
+                let pointer = &leaf.child.pointer;
+                let key = (pointer.block_pointer.get(), pointer.generation.get());
+                (key, leaf.block)
+            })
+            .collect();
+        let mut leaves = Vec::with_capacity(held.len());
+        let mut visited = 0;
+        let mut pending = vec![(self.0.clone(), None::<Child>)];
+        while let Some((expected, child)) = pending.pop() {
+            visited += 1;
+            if visited + pending.len() > limit {
+                return Err(Error::Layout(crate::LayoutError::TreeBlocks {
+                    tree: self.owner(),
+                    limit,
+                }));
+            }
+            let block = match held.get(&(expected.addr.0, expected.generation)) {
+                Some(block)
+                    if expected.level == 0
+                        && child.is_some()
+                        && expected.check(block, false).is_ok() =>
+                {
+                    block.clone()
+                }
+                _ => store.block(expected.clone()).await?,
+            };
+            match (&*block, child) {
+                (Block::Node { pointers, .. }, child) => {
+                    let path = child.map(Arc::new);
+                    for (index, &pointer) in pointers.iter().enumerate().rev() {
+                        let edge = Child {
+                            pointer,
+                            parent: path.clone(),
+                            index,
+                            siblings: pointers.len(),
+                        };
+                        pending.push((expected.child(pointers, index), Some(edge)));
+                    }
+                }
+                (Block::Leaf { .. }, Some(child)) => leaves.push(OriginalLeaf { child, block }),
+                (Block::Leaf { .. }, None) => (),
+            }
+        }
+        Ok(leaves)
     }
 
     /// Reads one exact key without traversing unrelated branches.

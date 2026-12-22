@@ -118,6 +118,18 @@ impl Catalog {
         self.dirty = true;
     }
 
+    /// Like [`Self::save`], for edits whose other changes [`Names`] and
+    /// `attribute_keys` record exactly. Only their records need repacking.
+    ///
+    /// [`Names`]: super::names::Names
+    fn save_entry(&mut self, number: u64, inode: InodeItem) {
+        let key = inode_key(number);
+        self.urgent |= super::files::is_synchronous(&inode);
+        self.files.insert(key, inode.as_bytes().to_vec());
+        self.attribute_keys.insert(key);
+        self.renamed = true;
+    }
+
     pub(super) fn parent_update(
         &self,
         number: u64,
@@ -578,10 +590,11 @@ impl Transaction {
                 other_encoding: 0.into(),
                 extent_type: FileExtentType::Inline,
             };
-            catalog.files.insert(
-                (number, KeyType::ExtentData as u8, 0),
-                [header.as_bytes(), target].concat(),
-            );
+            let key = (number, KeyType::ExtentData as u8, 0);
+            catalog
+                .files
+                .insert(key, [header.as_bytes(), target].concat());
+            catalog.attribute_keys.insert(key);
         }
         if let Some(edit) = allocation {
             self.edits.insert(number, edit);
@@ -589,8 +602,8 @@ impl Transaction {
         for bucket in inherited {
             bucket.apply(catalog);
         }
-        catalog.save(parent, directory);
-        catalog.save(number, inode);
+        catalog.save_entry(parent, directory);
+        catalog.save_entry(number, inode);
         catalog.names.insert(
             parent,
             name,
@@ -639,8 +652,8 @@ impl Transaction {
             .ok_or(WriteError::NoSpace)?
             .into();
         let generation = catalog.generation() + 1;
-        catalog.save(parent, directory);
-        catalog.save(number, inode);
+        catalog.save_entry(parent, directory);
+        catalog.save_entry(number, inode);
         catalog.names.insert(
             parent,
             name,
@@ -693,7 +706,7 @@ impl Transaction {
         let updated = self.catalog.parent_update(parent, name.len(), 0, time)?;
         let victim = self.catalog.decrement(link, time)?;
         self.catalog.names.detach(parent, name);
-        self.catalog.save(parent, updated);
+        self.catalog.save_entry(parent, updated);
         self.drop_link(link.number, victim);
         Ok(())
     }
@@ -706,9 +719,9 @@ impl Transaction {
                 self.edits.remove(&number);
                 return;
             }
-            names.orphans.insert(number);
+            names.orphan(number);
         }
-        self.catalog.save(number, inode);
+        self.catalog.save_entry(number, inode);
     }
 
     /// Only an orphan's final close needs a publication.
@@ -721,7 +734,7 @@ impl Transaction {
         if names.history.open.release(id)? {
             names.retire(number);
             self.edits.remove(&number);
-            self.catalog.dirty = true;
+            self.catalog.renamed = true;
         }
         Ok(())
     }
@@ -772,9 +785,9 @@ impl Transaction {
         };
         let left = changed(first)?;
         let right = changed(second)?;
-        self.catalog.save(a, dir);
+        self.catalog.save_entry(a, dir);
         if let Some(dir) = other {
-            self.catalog.save(b, dir);
+            self.catalog.save_entry(b, dir);
         }
         self.catalog.names.detach(a, name);
         self.catalog.names.detach(b, other_name);
@@ -783,7 +796,7 @@ impl Transaction {
             (b, other_name, second.index, first, left, at_b),
         ] {
             if let Some(item) = inode {
-                self.catalog.save(link.number, item);
+                self.catalog.save_entry(link.number, item);
             } else {
                 self.catalog.link_root(to, target, link.number, index);
             }
@@ -878,11 +891,11 @@ impl Transaction {
         )?;
         if from != to {
             let original = self.catalog.parent_update(from, old_name.len(), 0, time)?;
-            self.catalog.save(from, original);
+            self.catalog.save_entry(from, original);
         }
-        self.catalog.save(to, destination);
+        self.catalog.save_entry(to, destination);
         if let Some(inode) = moved {
-            self.catalog.save(source.number, inode);
+            self.catalog.save_entry(source.number, inode);
         } else {
             self.catalog.link_root(to, new_name, source.number, index);
         }
