@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use btrfs_diskformat::{
     KeyType, RootItem, SuperBlock,
-    constants::{FS_TREE_OBJECTID, QUOTA_TREE_OBJECTID, ROOT_TREE_OBJECTID},
+    constants::{QUOTA_TREE_OBJECTID, ROOT_TREE_OBJECTID},
 };
 use zerocopy::{FromBytes, TryFromBytes};
 
@@ -25,15 +25,16 @@ pub(crate) struct Handoff {
 }
 
 impl Catalog {
-    /// A private filesystem tree can rebuild its handles from the edited
-    /// names. Quota transitions, growth and shared metadata privatization
-    /// require a fresh inventory instead.
+    /// Whether the successor can keep this state instead of importing every
+    /// tree again. Other subvolumes stay as they are, so only a commit that
+    /// adds, removes or rewrites one of their trees needs a fresh inventory.
+    /// So do quota transitions, growth and retained orphans.
     pub(super) fn can_continue(&self) -> bool {
         self.label.is_none()
             && self.no_holes
-            && self.names.owner == FS_TREE_OBJECTID
+            && !self.shared
             && self.names.orphans.is_empty()
-            && self.subvolumes.others.is_empty()
+            && !self.subvolumes.rewrites_others()
             && self.subvolumes.removed.is_empty()
             && !self.subvolumes.uuid_dirty
             && self.quotas.is_none()

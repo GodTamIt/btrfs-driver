@@ -47,6 +47,12 @@ pub(super) fn filesystem(id: u64) -> bool {
 }
 
 impl Subvolumes {
+    /// Whether the next commit packs an inactive tree, such as a new snapshot
+    /// or one that gives up shared blocks.
+    pub(super) fn rewrites_others(&self) -> bool {
+        self.others.values().any(|branch| branch.blocks.is_empty())
+    }
+
     pub(super) fn item(&self, roots: &Records, id: u64) -> Result<RootItem> {
         let key = self.keys.get(&id).ok_or(Error::NotFound)?;
         RootItem::read_from_bytes(roots.get(key).ok_or(Error::Corrupt)?)

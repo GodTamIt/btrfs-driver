@@ -544,11 +544,9 @@ impl Model {
 /// Each commit repacks only the names that changed. Check that against what
 /// the published reader finds, through collisions, spilled references, open
 /// orphans and moved directories.
-#[tokio::test]
-async fn random_name_edits_match_a_model_across_generations() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = fixture(dir.path(), 256 << 20, &["-n", "4096", "-m", "single"]);
-    let mount = mount(&path).await;
+async fn random_name_edits_match_a_model(path: &Path, subvolume: u64) {
+    let options = OpenOptions::new().batch_changes().subvolume(subvolume);
+    let mount = options.clone().open_writable_images([path]).await.unwrap();
     let root = mount.root();
     mount.unlink(root, b"old").await.unwrap();
     let mut pool: Vec<Vec<u8>> = colliding_names().into();
@@ -556,7 +554,18 @@ async fn random_name_edits_match_a_model_across_generations() {
     // A few long links to one inode overflow its packed reference item.
     pool.extend((b'a'..=b't').map(|byte| vec![byte; 250]));
     let mut model = Model::default();
-    model.directories.insert(root, BTreeMap::new());
+    let list = async |dir| -> BTreeMap<_, _> {
+        let entries = mount.entries(dir).await.unwrap();
+        entries
+            .into_iter()
+            .map(|entry| (entry.name, entry.id))
+            .collect()
+    };
+    model.directories.insert(root, list(root).await);
+    // Random moves and additions also apply to the parent of nested subvolumes.
+    if let Some(trees) = model.directories[&root].get(&b"trees"[..]).copied() {
+        model.directories.insert(trees, list(trees).await);
+    }
     let mut open: Vec<InodeId> = Vec::new();
     let mut seed = 0x1234_5678_9abc_def1u64;
     let mut random = |bound: usize| {
@@ -667,7 +676,16 @@ async fn random_name_edits_match_a_model_across_generations() {
                 {
                     mount.release_file(id).await.unwrap();
                 }
-                model.check(&mount.pin().await.unwrap()).await;
+                let view = mount.pin().await.unwrap();
+                model.check(&view).await;
+                drop(view);
+                if random(16) == 0 {
+                    // A new editor verifies every tree against every index.
+                    let copy = path.with_extension("copy");
+                    fs::copy(path, &copy).unwrap();
+                    let options = options.clone();
+                    options.open_transaction(copy).await.unwrap().abort();
+                }
             }
             _ => (),
         }
@@ -678,7 +696,7 @@ async fn random_name_edits_match_a_model_across_generations() {
     mount.sync().await.unwrap();
     drop(mount);
     // A new reader knows a handle only after listing its parent.
-    let view = on_disk(&path).await;
+    let view = options.open_image(path).await.unwrap();
     let mut pending = vec![root];
     while let Some(dir) = pending.pop() {
         let entries = view.entries(dir).await.unwrap();
@@ -686,5 +704,57 @@ async fn random_name_edits_match_a_model_across_generations() {
         pending.extend(children.filter(|id| model.directories.contains_key(id)));
     }
     model.check(&view).await;
-    check(&path);
+    check(path);
+}
+
+#[tokio::test]
+async fn random_name_edits_match_a_model_across_generations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &["-n", "4096", "-m", "single"]);
+    random_name_edits_match_a_model(&path, 5).await;
+}
+
+/// Other subvolumes stay in memory between commits. They must survive edits to
+/// the mounted tree unchanged, whichever tree that is.
+#[tokio::test]
+async fn random_name_edits_leave_other_subvolumes_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &["-n", "4096", "-m", "single"]);
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let trees = tx.create_dir(root, b"trees", 1, 2, 0o700).unwrap();
+    // Enough inodes for shared internal nodes, not just a shared root leaf.
+    for index in 0..200 {
+        let name = format!("seed-{index}").into_bytes();
+        let id = tx.create_file(trees, &name, 1, 2, 0o600).await.unwrap();
+        tx.write(id, 0, &[index as u8; 5000]).await.unwrap();
+    }
+    tx.create_subvolume(trees, b"sub", 1, 2, 0o700).unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let snapshot = tx.snapshot(5, root, b"snap", false).unwrap();
+    tx.commit().await.unwrap();
+
+    for (mounted, other) in [(5, snapshot), (snapshot, 5)] {
+        let contents = async || {
+            let view = OpenOptions::new().subvolume(other).open_image(&path);
+            let view = view.await.unwrap();
+            let trees = view.lookup(view.root(), b"trees").await.unwrap();
+            let mut files = Vec::new();
+            for entry in view.entries(trees).await.unwrap() {
+                let meta = view.metadata(entry.id).await.unwrap();
+                let data = if meta.kind == Kind::File {
+                    view.read_bytes(entry.id, 0, 5000).await.unwrap()
+                } else {
+                    Default::default()
+                };
+                files.push((entry.name, meta, data));
+            }
+            files
+        };
+        let before = contents().await;
+        assert!(before.len() >= 200);
+        random_name_edits_match_a_model(&path, mounted).await;
+        assert!(contents().await == before);
+    }
 }

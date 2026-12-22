@@ -42,6 +42,8 @@ pub(super) struct Catalog {
     pub(super) metadata_format: super::metadata::MetadataFormat,
     pub(super) quotas: Option<super::quotas::Accounting>,
     pub(super) subvolumes: Subvolumes,
+    /// Some loaded trees share metadata blocks, which this commit untangles.
+    pub(super) shared: bool,
     pub(super) files: Records,
     pub(super) original: BTreeMap<Slot, Vec<OriginalLeaf>>,
     pub(super) names: Names,
@@ -546,6 +548,7 @@ impl Catalog {
             metadata_format,
             quotas,
             subvolumes,
+            shared: !rewrite.is_empty(),
             files,
             original,
             names,

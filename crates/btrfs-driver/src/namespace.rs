@@ -733,8 +733,9 @@ impl Namespace {
         })
     }
 
-    /// Data-only commits preserve every identity and parent. Only use this
-    /// for a single registered root with no orphan or nested-root transitions.
+    /// Keeps the handles of a generation whose reachable trees are registered.
+    /// Only the selected tree may have changed since, without leaving orphans.
+    /// Bring its edited names up to date with [`Self::relink`].
     pub(crate) fn inherit_handles(&mut self, previous: &Self) -> Result<()> {
         if self.uuid != previous.uuid || self.selected != previous.selected {
             return Err(Error::Corrupt);
@@ -795,9 +796,14 @@ impl Namespace {
             .get(&id)
             .cloned()
             .ok_or(Error::NotFound)?;
-        if prior.root.id != root.id || prior.orphan || prior.stub {
+        if prior.orphan {
             return Err(Error::Corrupt);
         }
+        let root = if prior.root.id == root.id {
+            root
+        } else {
+            prior.root.clone()
+        };
         // Never carry an old tree pointer or extent validation across the edit.
         let mut local = self.handles.write().map_err(|_| Error::Io)?;
         Ok(local
@@ -809,7 +815,7 @@ impl Namespace {
                     parent: prior.parent,
                     kind: prior.kind,
                     orphan: false,
-                    stub: false,
+                    stub: prior.stub,
                     verity: OnceLock::new(),
                     verified_extents: AtomicBool::new(false),
                     lookups: AtomicU64::new(0),

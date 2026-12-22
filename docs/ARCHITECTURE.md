@@ -704,12 +704,17 @@ barriers, not device readback.
 
 ### Cached commits
 
-A cached commit can continue in memory on a single top-level tree with:
+A cached commit can continue in memory on any selected tree with:
 
 - skinny metadata
 - implicit holes
 - no quotas
 - no retained orphans
+
+Other subvolumes keep their verified trees, blocks and handles. A commit that
+creates, removes or rewrites one of them loads everything again. That includes
+the first commit after a snapshot, which gives shared metadata blocks one owner
+each.
 
 Data, attribute and namespace edits patch the changed inode, xattr, extent and
 name records against verified leaves. The catalog keeps the edited name graph
