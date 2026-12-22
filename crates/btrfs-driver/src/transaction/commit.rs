@@ -1151,23 +1151,25 @@ impl super::Transaction {
         let Some((previous, old)) = previous.zip(old) else {
             return Ok(generation);
         };
-        // A batching mount returns before its backups have a barrier, and its
-        // next commit can then reuse blocks that only they still name.
+        let mut predicted = previous.clone();
+        if catalog.has_verity() {
+            super::verity::set_feature(&mut predicted)?;
+        }
+        if remapped {
+            super::growth::publish(
+                &mut predicted,
+                Logical(sb.chunk_root.get()),
+                sb.chunk_root_level,
+            )?;
+        }
+        // A batching mount returns before its backups have a barrier. Its next
+        // commit can then reuse blocks that only they still name, so without
+        // them trust the roots recorded in the primary. A generation that does
+        // load must still match in full.
         let superseded = !remapped
             && crate::superblock::follows(&sb, &old)
             && stale.iter().all(|at| at.offset != SUPERBLOCK_ADDRS[0]);
-        let transition = async {
-            let mut predicted = previous.clone();
-            if catalog.has_verity() {
-                super::verity::set_feature(&mut predicted)?;
-            }
-            if remapped {
-                super::growth::publish(
-                    &mut predicted,
-                    Logical(sb.chunk_root.get()),
-                    sb.chunk_root_level,
-                )?;
-            }
+        let load = async {
             // A deleted-source snapshot proves inherited blocks against its own
             // generation's extent tree. The new one may have retired all of them.
             let mut old_members = assemble(&old, added, remapped)?;
@@ -1182,7 +1184,7 @@ impl super::Transaction {
                 None,
             ))
             .await?;
-            let mut prior = Box::pin(Catalog::load(
+            let prior = Box::pin(Catalog::load(
                 previous,
                 &old,
                 &old_volume.data.store,
@@ -1191,6 +1193,15 @@ impl super::Transaction {
                 super::quotas::Policy::Rescan,
             ))
             .await?;
+            Ok::<_, WriteError>((old_volume, prior))
+        };
+        let loaded = match Box::pin(load).await {
+            Err(WriteError::Base(Error::Corrupt | Error::CorruptBlock { .. })) if superseded => {
+                None
+            }
+            result => Some(result?),
+        };
+        if let Some((old_volume, mut prior)) = loaded {
             super::global::verify_transition(store, &prior.roots, &catalog.roots)?;
             let mapping = if remapped {
                 if let Some(id) = added {
@@ -1263,11 +1274,6 @@ impl super::Transaction {
             if !crate::superblock::agrees(&predicted, &catalog.primary) || old.root == sb.root {
                 return Err(Error::Corrupt.into());
             }
-            Ok::<_, WriteError>(())
-        };
-        match Box::pin(transition).await {
-            Err(WriteError::Base(Error::Corrupt | Error::CorruptBlock { .. })) if superseded => (),
-            result => result?,
         }
         super::ScrubReport::verify(&volume, &mut catalog).await?;
         let retired = removed
