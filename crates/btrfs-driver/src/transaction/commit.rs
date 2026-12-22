@@ -34,6 +34,10 @@ pub(super) struct Plan {
     pub(super) written: crate::tree::Written,
     pub(super) next: Option<Box<Catalog>>,
     superblocks: Vec<(Physical, Vec<u8>)>,
+    /// Whether recovery can do without a barrier for each backup copy.
+    pub(super) deferrable: bool,
+    /// Leave the backup copies to the caller's next barrier.
+    pub(super) defer: bool,
 }
 
 impl Plan {
@@ -159,11 +163,20 @@ impl Plan {
         for &id in &self.members {
             target.flush(id).map_err(|_| failed(WriteError::Io))?;
         }
-        // Never expose two superblock copies to the same torn write.
+        // Never expose a primary and its backups to the same torn write. A
+        // backup without its own barrier is durable before the next primary,
+        // because the next commit flushes its blocks first.
         for (at, bytes) in &self.superblocks {
+            let settle = !self.defer || at.offset == SUPERBLOCK_ADDRS[0];
             target
                 .write(*at, bytes)
-                .and_then(|_| target.flush(at.device))
+                .and_then(|_| {
+                    if settle {
+                        target.flush(at.device)
+                    } else {
+                        Ok(())
+                    }
+                })
                 .map_err(|_| WriteError::Indeterminate)?;
         }
         Ok(self.generation)
@@ -741,6 +754,9 @@ impl Catalog {
             }
             plan.superblocks.swap(0, 1);
         }
+        // Recovery of these commits depends on the exact order of the copies,
+        // or on the old blocks to prove that moved bytes are unchanged.
+        plan.deferrable = added.is_none() && !replay && self.physical.replacement.is_none();
         if let Some(mut pool) = next {
             self.checksums = saved_sums.ok_or(Error::Corrupt)?;
             if self.allocation.partial.is_some() {
@@ -1117,112 +1133,124 @@ impl super::Transaction {
         let Some((previous, old)) = previous.zip(old) else {
             return Ok(generation);
         };
-        let mut predicted = previous.clone();
-        if catalog.has_verity() {
-            super::verity::set_feature(&mut predicted)?;
-        }
-        if remapped {
-            super::growth::publish(
-                &mut predicted,
-                Logical(sb.chunk_root.get()),
-                sb.chunk_root_level,
-            )?;
-        }
-        // A deleted-source snapshot proves inherited blocks against its own
-        // generation's extent tree. The new one may have retired all of them.
-        let mut old_members = assemble(&old, added, remapped)?;
-        if absent {
-            Box::pin(Store::discover_missing(&mut old_members, &old)).await?;
-        }
-        let old_members = Box::pin(history.reconcile(old_members, &old, remapped)).await?;
-        let old_volume = Box::pin(OpenOptions::new().assemble(
-            old_members,
-            old,
-            ReadMode::RequireAgreement,
-            None,
-        ))
-        .await?;
-        let mut prior = Box::pin(Catalog::load(
-            previous,
-            &old,
-            &old_volume.data.store,
-            FS_TREE_OBJECTID,
-            // The interrupted commit can be the rescan that fixes them.
-            super::quotas::Policy::Rescan,
-        ))
-        .await?;
-        super::global::verify_transition(store, &prior.roots, &catalog.roots)?;
-        let mapping = if remapped {
-            if let Some(id) = added {
-                let header =
-                    SuperBlock::try_mut_from_bytes(&mut predicted).map_err(|_| Error::Corrupt)?;
-                let (expected, index) = prior.physical.with_member(
-                    &old_volume.data.store,
-                    header,
-                    leases.get(&id).ok_or(Error::Corrupt)?.clone(),
-                    store.storage.members.item(id)?.uuid,
-                )?;
-                if expected != id
-                    || index.chunks != catalog.physical.chunks
-                    || index.devices != catalog.physical.devices
-                    || index.chunks[&(DEV_ITEMS_OBJECTID, KeyType::DevItem as u8, id.0)]
-                        != store.storage.members.item(id)?.as_bytes()
-                {
-                    return Err(Error::Corrupt.into());
-                }
-                prior.physical = index;
-                prior.verify_contents(&mut catalog)?;
-            } else if let Some(id) = removed {
-                let header =
-                    SuperBlock::try_mut_from_bytes(&mut predicted).map_err(|_| Error::Corrupt)?;
-                let index = prior
-                    .physical
-                    .without_member(&old_volume.data.store, header, id)?;
-                if index.chunks != catalog.physical.chunks
-                    || index.devices != catalog.physical.devices
-                {
-                    return Err(Error::Corrupt.into());
-                }
-                prior.physical = index;
-                prior.verify_contents(&mut catalog)?;
-            } else if let Some((start, len)) = prior.physical.verify_change(
-                &old_volume.data.store,
-                &mut predicted,
-                &catalog.physical,
-            )? {
-                Box::pin(prior.verify_relocation(&old_volume, start, len, &mut catalog)).await?;
-            } else if prior.physical.relocation.is_some() {
-                prior.verify_contents(&mut catalog)?;
+        // A batching mount returns before its backups have a barrier, and its
+        // next commit can then reuse blocks that only they still name.
+        let superseded = !remapped
+            && crate::superblock::follows(&sb, &old)
+            && stale.iter().all(|at| at.offset != SUPERBLOCK_ADDRS[0]);
+        let transition = async {
+            let mut predicted = previous.clone();
+            if catalog.has_verity() {
+                super::verity::set_feature(&mut predicted)?;
             }
-            prior
-                .physical
-                .replacement
-                .as_deref()
-                .ok_or(Error::Corrupt)?
-        } else {
-            &old_volume.data.store
-        };
-        for (start, _, _) in store.storage.groups() {
-            if mapping.group_owner(start)? != store.group_owner(start)? {
+            if remapped {
+                super::growth::publish(
+                    &mut predicted,
+                    Logical(sb.chunk_root.get()),
+                    sb.chunk_root_level,
+                )?;
+            }
+            // A deleted-source snapshot proves inherited blocks against its own
+            // generation's extent tree. The new one may have retired all of them.
+            let mut old_members = assemble(&old, added, remapped)?;
+            if absent {
+                Box::pin(Store::discover_missing(&mut old_members, &old)).await?;
+            }
+            let old_members = Box::pin(history.reconcile(old_members, &old, remapped)).await?;
+            let old_volume = Box::pin(OpenOptions::new().assemble(
+                old_members,
+                old,
+                ReadMode::RequireAgreement,
+                None,
+            ))
+            .await?;
+            let mut prior = Box::pin(Catalog::load(
+                previous,
+                &old,
+                &old_volume.data.store,
+                FS_TREE_OBJECTID,
+                // The interrupted commit can be the rescan that fixes them.
+                super::quotas::Policy::Rescan,
+            ))
+            .await?;
+            super::global::verify_transition(store, &prior.roots, &catalog.roots)?;
+            let mapping = if remapped {
+                if let Some(id) = added {
+                    let header = SuperBlock::try_mut_from_bytes(&mut predicted)
+                        .map_err(|_| Error::Corrupt)?;
+                    let (expected, index) = prior.physical.with_member(
+                        &old_volume.data.store,
+                        header,
+                        leases.get(&id).ok_or(Error::Corrupt)?.clone(),
+                        store.storage.members.item(id)?.uuid,
+                    )?;
+                    if expected != id
+                        || index.chunks != catalog.physical.chunks
+                        || index.devices != catalog.physical.devices
+                        || index.chunks[&(DEV_ITEMS_OBJECTID, KeyType::DevItem as u8, id.0)]
+                            != store.storage.members.item(id)?.as_bytes()
+                    {
+                        return Err(Error::Corrupt.into());
+                    }
+                    prior.physical = index;
+                    prior.verify_contents(&mut catalog)?;
+                } else if let Some(id) = removed {
+                    let header = SuperBlock::try_mut_from_bytes(&mut predicted)
+                        .map_err(|_| Error::Corrupt)?;
+                    let index =
+                        prior
+                            .physical
+                            .without_member(&old_volume.data.store, header, id)?;
+                    if index.chunks != catalog.physical.chunks
+                        || index.devices != catalog.physical.devices
+                    {
+                        return Err(Error::Corrupt.into());
+                    }
+                    prior.physical = index;
+                    prior.verify_contents(&mut catalog)?;
+                } else if let Some((start, len)) = prior.physical.verify_change(
+                    &old_volume.data.store,
+                    &mut predicted,
+                    &catalog.physical,
+                )? {
+                    Box::pin(prior.verify_relocation(&old_volume, start, len, &mut catalog))
+                        .await?;
+                } else if prior.physical.relocation.is_some() {
+                    prior.verify_contents(&mut catalog)?;
+                }
+                prior
+                    .physical
+                    .replacement
+                    .as_deref()
+                    .ok_or(Error::Corrupt)?
+            } else {
+                &old_volume.data.store
+            };
+            for (start, _, _) in store.storage.groups() {
+                if mapping.group_owner(start)? != store.group_owner(start)? {
+                    return Err(Error::Corrupt.into());
+                }
+            }
+            advance(
+                &mut predicted,
+                Logical(sb.root.get()),
+                sb.root_level,
+                sb.bytes_used.get(),
+                &catalog.roots,
+                catalog.quotas.as_ref().and_then(|q| q.simple_since()),
+                // Re-encode rather than accepting arbitrary differences in the
+                // field: changed labels require valid UTF-8 and zero padding.
+                (old.label != sb.label).then_some(volume.label()),
+            )?;
+            if !crate::superblock::agrees(&predicted, &catalog.primary) || old.root == sb.root {
                 return Err(Error::Corrupt.into());
             }
+            Ok::<_, WriteError>(())
+        };
+        match Box::pin(transition).await {
+            Err(WriteError::Base(Error::Corrupt | Error::CorruptBlock { .. })) if superseded => (),
+            result => result?,
         }
-        advance(
-            &mut predicted,
-            Logical(sb.root.get()),
-            sb.root_level,
-            sb.bytes_used.get(),
-            &catalog.roots,
-            catalog.quotas.as_ref().and_then(|q| q.simple_since()),
-            // Re-encode rather than accepting arbitrary differences in the
-            // field: changed labels require valid UTF-8 and zero padding.
-            (old.label != sb.label).then_some(volume.label()),
-        )?;
-        if !crate::superblock::agrees(&predicted, &catalog.primary) || old.root == sb.root {
-            return Err(Error::Corrupt.into());
-        }
-        drop(prior);
-        drop(old_volume);
         super::ScrubReport::verify(&volume, &mut catalog).await?;
         let retired = removed
             .map(|id| Ok::<_, Error>((id, leases.get(&id).ok_or(Error::Corrupt)?.len_bytes())))

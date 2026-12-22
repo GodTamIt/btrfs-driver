@@ -130,6 +130,7 @@ impl Handoff {
             edits: BTreeMap::new(),
             deferred: 0,
             room: Default::default(),
+            backups: Default::default(),
         })
     }
 }

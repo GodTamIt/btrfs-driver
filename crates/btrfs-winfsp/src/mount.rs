@@ -307,7 +307,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
     let _drained = writeback.as_ref().map(|gate| gate.blocking_write());
     drop(host);
     if volume.is_writable() {
-        runtime.block_on(volume.sync())?;
+        runtime.block_on(volume.checkpoint())?;
         mutation.blocking_read().check_cleanup()?;
     }
     if let Some(error) = volume.discard_error() {
@@ -349,7 +349,7 @@ fn flush_periodically(
     Flusher::spawn(Flusher::INTERVAL, move || {
         runtime.block_on(async {
             let mut state = mutation.write().await;
-            if let Err(error) = volume.sync().await {
+            if let Err(error) = volume.checkpoint().await {
                 eprintln!("btrfs-winfsp: periodic flush: {error}");
                 state.cleanup_error();
             }

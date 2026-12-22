@@ -36,7 +36,8 @@ impl MetadataReport {
         devices: &[impl ReadDevice + Clone + 'static],
     ) -> super::Result<Self> {
         let options = OpenOptions::new().subvolume(btrfs_diskformat::constants::FS_TREE_OBJECTID);
-        let (_, catalog, ids) = Transaction::verified(options, devices, None).await?;
+        let (_, catalog, ids, backups) = Transaction::verified(options, devices, None).await?;
+        backups.agree()?;
         Ok(Self {
             generation: catalog.generation(),
             devices: ids.len(),
@@ -108,8 +109,9 @@ impl ScrubReport {
         devices: &[impl ReadDevice + Clone + 'static],
         recoverable: impl FnMut(Physical, &[u8]) -> super::Result<()>,
     ) -> super::Result<(Self, Vec<DeviceId>)> {
-        let (base, mut catalog, ids) =
+        let (base, mut catalog, ids, backups) =
             Transaction::verified(OpenOptions::new(), devices, None).await?;
+        backups.agree()?;
         let report = Self::scan_live(&base, &mut catalog, recoverable).await?;
         Ok((report, ids))
     }

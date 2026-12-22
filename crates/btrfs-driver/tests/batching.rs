@@ -3,13 +3,18 @@
 
 use std::{
     fs::{self, File},
+    io,
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 use btrfs_driver::{
-    CreateOptions, Error, FileFlags, Kind, Mount, OpenOptions, SeekKind, SetAttributes, Volume,
-    WriteError, WritePosition, XattrEdit, XattrMode,
+    CreateOptions, Error, FileFlags, Kind, Mount, OpenOptions, ReadDevice, SeekKind, SetAttributes,
+    SuperblockLocation, Transaction, Volume, WriteDevice, WriteError, WritePosition, XattrEdit,
+    XattrMode,
 };
 
 fn fixture(dir: &Path, size: u64, args: &[&str]) -> PathBuf {
@@ -278,5 +283,193 @@ async fn a_full_filesystem_refuses_a_change_without_losing_earlier_ones() {
         view.entries(view.root()).await.unwrap().len(),
         names.len() + 2
     );
+    check(&path);
+}
+
+/// A disk with a volatile cache. Transfers reach the image only at a barrier.
+struct Volatile {
+    file: File,
+    log: Arc<Mutex<Log>>,
+}
+
+#[derive(Default)]
+struct Log {
+    cached: Vec<(u64, Vec<u8>)>,
+    /// The cached writes at each barrier or idle point, oldest first.
+    windows: Vec<Vec<(u64, Vec<u8>)>>,
+}
+
+#[async_trait::async_trait]
+impl ReadDevice for Volatile {
+    fn len_bytes(&self) -> u64 {
+        self.file.metadata().unwrap().len()
+    }
+
+    async fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), Error> {
+        self.file.read_exact_at(buf, offset).map_err(|_| Error::Io)
+    }
+}
+
+impl WriteDevice for Volatile {
+    fn sector_bytes(&self) -> u32 {
+        4096
+    }
+
+    fn write_all_at(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let mut log = self.log.lock().unwrap();
+        log.cached.push((offset, bytes.to_vec()));
+        self.file.write_all_at(bytes, offset)
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        let mut log = self.log.lock().unwrap();
+        let window = std::mem::take(&mut log.cached);
+        log.windows.push(window);
+        Ok(())
+    }
+}
+
+/// Cuts power inside every barrier interval of several synced commits and
+/// persists different parts of the disk's cache. Each outcome must accept a
+/// writable open, hold every synced file and survive another commit.
+#[tokio::test]
+async fn power_loss_never_costs_a_synced_change_or_a_writable_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &["-m", "dup"]);
+    let base = dir.path().join("base.img");
+    fs::copy(&path, &base).unwrap();
+    let log = Arc::new(Mutex::new(Log::default()));
+    let device = Volatile {
+        file: File::options().read(true).write(true).open(&path).unwrap(),
+        log: log.clone(),
+    };
+    let options = OpenOptions::new().batch_changes();
+    let mount = options.open_writable_device(device).await.unwrap();
+    let root = mount.root();
+    let mut synced = Vec::new();
+    for name in [&b"a"[..], b"b", b"c"] {
+        let id = mount.create_file(root, name, 1, 2, 0o600).await.unwrap();
+        // Replacing the old contents frees blocks for the next commit to reuse.
+        mount
+            .write_buffered(id, WritePosition::Offset(0), &[name[0]; 8192])
+            .await
+            .unwrap();
+        mount.sync().await.unwrap();
+        synced.push((log.lock().unwrap().windows.len(), name));
+    }
+    let deferred = log.lock().unwrap().cached.len();
+    assert_eq!(deferred, 1, "the last backup awaits a barrier");
+    mount.checkpoint().await.unwrap();
+    assert!(log.lock().unwrap().cached.is_empty());
+    let barriers = log.lock().unwrap().windows.len();
+    mount.checkpoint().await.unwrap();
+    assert_eq!(log.lock().unwrap().windows.len(), barriers);
+    drop(mount);
+    // Two barriers for each commit: its blocks, then its primary.
+    let counts: Vec<_> = synced.iter().map(|(barrier, _)| *barrier).collect();
+    let first = counts[0];
+    assert_eq!(counts, [first, first + 2, first + 4]);
+
+    let windows = std::mem::take(&mut log.lock().unwrap().windows);
+    let trial = dir.path().join("trial.img");
+    for cut in 0..windows.len() {
+        let window = &windows[cut];
+        let last = window.len().saturating_sub(1);
+        let survivors: [&dyn Fn(usize) -> bool; 4] =
+            [&|_| false, &|_| true, &|i| i == 0, &|i| i == last];
+        for (case, survives) in survivors.into_iter().enumerate() {
+            fs::copy(&base, &trial).unwrap();
+            let disk = File::options().write(true).open(&trial).unwrap();
+            let durable = windows[..cut].iter().flatten();
+            let partial = window.iter().enumerate().filter(|(i, _)| survives(*i));
+            for (offset, bytes) in durable.chain(partial.map(|(_, write)| write)) {
+                disk.write_all_at(bytes, *offset).unwrap();
+            }
+            // Any later write replaces this timestamp.
+            disk.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+            if case == 0 {
+                // Offline repair must not depend on blocks the disk may have reused.
+                let repaired = dir.path().join("repaired.img");
+                fs::copy(&trial, &repaired).unwrap();
+                Mount::repair_mirrors(&repaired).await.unwrap();
+                Transaction::open_image(&repaired).await.unwrap().abort();
+            }
+            let mount = mount_after_power_loss(&trial, cut, case).await;
+            for (barrier, name) in &synced {
+                if *barrier > cut {
+                    continue;
+                }
+                let id = mount.lookup(root, name).await.unwrap();
+                let bytes = mount.read_bytes(id, 0, 8192).await.unwrap();
+                assert!(bytes.iter().all(|b| *b == name[0]), "{cut}.{case}");
+            }
+            let modified = disk.metadata().unwrap().modified().unwrap();
+            assert_eq!(modified, SystemTime::UNIX_EPOCH, "opening wrote");
+            mount.create_dir(root, b"after", 1, 2, 0o700).await.unwrap();
+            mount.checkpoint().await.unwrap();
+            drop(mount);
+            assert!(Volume::scrub_image(&trial).await.unwrap().is_clean());
+        }
+    }
+    check(&trial);
+}
+
+async fn mount_after_power_loss(path: &Path, cut: usize, case: usize) -> Mount {
+    let options = OpenOptions::new().batch_changes();
+    options
+        .open_writable_images([path])
+        .await
+        .unwrap_or_else(|error| panic!("cut {cut}, case {case}: {error}"))
+}
+
+/// Until the backup is current, a torn primary would leave no usable copy.
+#[tokio::test]
+async fn a_lagging_backup_is_durable_before_anything_else_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &["-m", "dup"]);
+    let disk = File::options().read(true).write(true).open(&path).unwrap();
+    let backup = SuperblockLocation::candidates(256 << 20)
+        .nth(1)
+        .unwrap()
+        .byte_offset();
+    let read = || {
+        let mut bytes = vec![0; SuperblockLocation::BYTE_LEN];
+        disk.read_exact_at(&mut bytes, backup).unwrap();
+        bytes
+    };
+    let commit = async |name: &[u8]| {
+        let mut tx = Transaction::open_image(&path).await.unwrap();
+        let root = tx.base().root();
+        tx.create_file(root, name, 1, 2, 0o600).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    let oldest = read();
+    commit(b"one").await;
+    let previous = read();
+    commit(b"two").await;
+    let current = read();
+
+    // Two commits behind is not a state that power loss can produce.
+    let options = OpenOptions::new().batch_changes();
+    disk.write_all_at(&oldest, backup).unwrap();
+    assert!(options.clone().open_writable_images([&path]).await.is_err());
+
+    disk.write_all_at(&previous, backup).unwrap();
+    assert!(Transaction::open_image(&path).await.is_err());
+    let log = Arc::new(Mutex::new(Log::default()));
+    let device = Volatile {
+        file: disk.try_clone().unwrap(),
+        log: log.clone(),
+    };
+    let mount = options.open_writable_device(device).await.unwrap();
+    assert!(log.lock().unwrap().windows.iter().all(Vec::is_empty));
+    log.lock().unwrap().windows.clear();
+    mount
+        .create_file(mount.root(), b"three", 1, 2, 0o600)
+        .await
+        .unwrap();
+    mount.sync().await.unwrap();
+    assert_eq!(log.lock().unwrap().windows[0], [(backup, current)]);
+    drop(mount);
     check(&path);
 }

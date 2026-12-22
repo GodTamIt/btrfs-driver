@@ -670,6 +670,8 @@ exclusions on every physical stripe back to logical space.
 - One worker holds all leases through publication, even after cancellation.
 - Every member flushes before the first superblock write.
 - Each superblock copy retains its device item and gets a separate barrier.
+  A batching mount leaves the backups' barrier to the next commit or
+  `Mount::checkpoint`.
 
 Superblock order depends on the commit:
 
@@ -778,8 +780,8 @@ publishes. Policy lives in three places:
   compares an upper bound on new blocks and data runs with the original free
   pool, because placement never adds to that pool.
 - **Adapters** own the deadline. Each one runs a `Flusher` thread that calls
-  `Mount::sync` under the adapter's own locks, and drops it before the final
-  sync, because cancelling a publication fences the mount.
+  `Mount::checkpoint` under the adapter's own locks, and drops it before the
+  final one, because cancelling a publication fences the mount.
 
 ### Handle lifetime
 

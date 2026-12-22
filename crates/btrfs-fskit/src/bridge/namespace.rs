@@ -156,7 +156,7 @@ impl Session {
             let mount = mount.clone();
             // A failure fences the mount, so later requests report it.
             Flusher::spawn(Flusher::INTERVAL, move || {
-                let _ = block_on(mount.sync());
+                let _ = block_on(mount.checkpoint());
             })
         });
         Self {

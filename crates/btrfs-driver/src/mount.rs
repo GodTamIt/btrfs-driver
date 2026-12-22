@@ -1930,6 +1930,31 @@ impl Mount {
         Ok(())
     }
 
+    /// Like [`Self::sync`], and also waits until the backup superblocks are
+    /// durable. A mount that [batches changes](OpenOptions::batch_changes) leaves
+    /// them to the next publication, so call this instead when none may follow,
+    /// such as before unmount. Does no I/O if every copy is already durable.
+    ///
+    /// # Errors
+    /// See [`Self::sync`]. Any failure or cancellation fences the mount.
+    pub async fn checkpoint(&self) -> std::result::Result<(), WriteError> {
+        let Some(writer) = &self.writer else {
+            return Ok(());
+        };
+        let mut state = writer.transaction.write().await;
+        if state.as_ref().ok_or(WriteError::Indeterminate)?.is_dirty() {
+            self.publish(writer, &mut state).await?;
+        }
+        let mut guard = Publication {
+            fenced: &self.fenced,
+            installed: false,
+        };
+        let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
+        tx.settle().await?;
+        guard.installed = true;
+        Ok(())
+    }
+
     /// Discards all verified free data ranges in existing chunks. Returns
     /// physical bytes submitted, counting replicas and parity. The host may
     /// reclaim fewer bytes. This can destroy deleted data and recovery points.
@@ -2099,8 +2124,15 @@ impl Mount {
             fenced: &self.fenced,
             installed: false,
         };
-        let (result, stats, successor) = match tx.commit_mounted(self.observer.is_some()).await {
-            Ok(commit) => (Ok(commit.generation), commit.stats, commit.handoff),
+        let mut unsettled = false;
+        let (result, stats, successor) = match tx
+            .commit_mounted(self.observer.is_some(), writer.options.batch)
+            .await
+        {
+            Ok(commit) => {
+                unsettled = commit.unsettled;
+                (Ok(commit.generation), commit.stats, commit.handoff)
+            }
             Err(error) => (Err(error), None, Default::default()),
         };
         let handoff = stats.map(|stats| (stats, std::time::Instant::now()));
@@ -2113,9 +2145,15 @@ impl Mount {
             // Failed additions never become part of the committed lease set.
             leases.retain(|id, _| previous.data.store.storage.members.attached(*id));
         }
-        let next = Box::pin(successor.install(writer.options.clone(), leases, &previous, history))
-            .await
-            .map_err(|_| WriteError::Indeterminate)?;
+        let mut next =
+            Box::pin(successor.install(writer.options.clone(), leases, &previous, history))
+                .await
+                .map_err(|_| WriteError::Indeterminate)?;
+        // A commit that failed earlier leaves the previous one's backups as
+        // they were, possibly still without a barrier.
+        if unsettled || result.is_err() {
+            next.expect_backups();
+        }
         if let Ok(number) = result
             && next.generation() != number
         {

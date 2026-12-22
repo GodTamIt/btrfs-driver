@@ -9,7 +9,7 @@ use std::{
 
 /// Calls a function at a fixed interval on its own thread until dropped.
 ///
-/// Use it to [synchronize](crate::Mount::sync) a mount that
+/// Use it to [checkpoint](crate::Mount::checkpoint) a mount that
 /// [batches changes](crate::OpenOptions::batch_changes), which bounds how much
 /// a crash can lose. The function runs outside any executor, so it can block,
 /// and an interval starts only when the previous call returns.

@@ -141,12 +141,13 @@ impl Mount {
                 generation: tx.generation(),
                 stats: None,
                 handoff: Default::default(),
+                unsettled: false,
             };
             let previous = tx.mounted_view();
             let history = std::mem::take(tx.handle_history());
             let leases = tx.leases();
             drop(tx);
-            let next = Box::pin(committed.handoff.install(
+            let mut next = Box::pin(committed.handoff.install(
                 writer.options.clone(),
                 leases,
                 &previous,
@@ -157,6 +158,7 @@ impl Mount {
             if next.generation() != committed.generation {
                 return Err(WriteError::Indeterminate);
             }
+            next.expect_backups();
             tx = Box::new(next);
         }
         *state = Some(tx);

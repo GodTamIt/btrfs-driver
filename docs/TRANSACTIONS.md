@@ -908,8 +908,15 @@ each fragment and all replicas.
 
 Ordinary commits write and flush all primaries before secondary copies, while
 [tree log replay](#tree-log-replay) publishes the secondary first. Each copy
-gets its own barrier. Durability depends on the host filesystem and storage
-honoring flushes.
+gets its own barrier, except on a mount that batches changes. There, a commit
+that keeps the chunk map and members returns once every primary is durable:
+
+- The next commit's first barrier covers the backups before a primary changes,
+  so a torn write can never damage both.
+- `Mount::checkpoint` waits for them. Native adapters call it every five seconds
+  and at unmount.
+
+Durability depends on the host filesystem and storage honoring flushes.
 
 ## Tree log replay
 
@@ -1022,7 +1029,14 @@ Reads and writable opens never repair data.
 
 ## Interrupted publication
 
-Ordinary writable opens never repair metadata. If a commit stopped **between
+A mount that [batches changes](#publication-and-buffering) doesn't wait for the
+backup superblocks before a sync returns, so a power loss can leave them one
+commit behind. Mount again with batching enabled, which is the default for the
+native adapters. It accepts such a backup if the primary still names that
+commit's roots. Opening writes nothing. The next commit first rewrites the
+backup and waits for it.
+
+Other writable opens never repair metadata. If a commit stopped **between
 complete superblock writes**, work on a separate disposable copy:
 
 ```rust
@@ -1058,7 +1072,9 @@ and an invalid primary can't be repaired this way.
 
 The driver checks both sets of roots and allocation indexes. It reproduces the
 superblock transition, including any canonical zero-padded UTF-8 label change,
-and verifies all current data checksums and replica agreement. It then flushes
+and verifies all current data checksums and replica agreement. If only backups
+lag and the old blocks have been reused, the roots recorded in the primary take
+the place of the old generation. The driver then flushes
 every member before updating stale copies, preserves each device's identity
 and flushes each copy separately. Current copies and the generation stay
 unchanged.

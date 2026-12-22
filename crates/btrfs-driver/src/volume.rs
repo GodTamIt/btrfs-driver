@@ -431,9 +431,14 @@ impl OpenOptions {
     /// always are: [`crate::Mount::write`], [`crate::Mount::set_len`], reflinks,
     /// labels, quotas, subvolume changes and edits to synchronous inodes.
     ///
-    /// The mount publishes on its own only when a batch is full. Call `sync`
-    /// on a timer to bound what a crash can lose, and check its result before
-    /// dropping the mount. A failed publication fences the mount. To keep a full
+    /// A sync returns once the primary superblocks are durable. The backups
+    /// become durable with the next publication or [`crate::Mount::checkpoint`],
+    /// and only a mount with this option reopens an image whose backups are one
+    /// commit behind.
+    ///
+    /// The mount publishes on its own only when a batch is full. Call
+    /// `checkpoint` on a timer to bound what a crash can lose, and check its
+    /// result before dropping the mount. A failed publication fences the mount. To keep a full
     /// filesystem from causing one, changes stop batching when free metadata
     /// space runs low, and quota accounting disables batching.
     ///

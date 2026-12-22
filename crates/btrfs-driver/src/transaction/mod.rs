@@ -52,9 +52,9 @@ pub use self::{
 };
 use crate::{
     Error, InodeId, Kind, OpenOptions, Volume,
-    device::ExclusiveDevice,
+    device::{ExclusiveDevice, PublicationTarget},
     members::{DeviceId, Members},
-    storage::ReadMode,
+    storage::{Physical, ReadMode},
 };
 
 /// A staging or publication failure. Only [`Self::Indeterminate`] can indicate
@@ -139,6 +139,8 @@ pub(crate) struct Published {
     pub(crate) generation: u64,
     pub(crate) stats: Option<PublicationStats>,
     pub(crate) handoff: handoff::Handoff,
+    /// Whether some backup superblocks still await a barrier.
+    pub(crate) unsettled: bool,
 }
 
 type Result<T> = std::result::Result<T, WriteError>;
@@ -195,6 +197,42 @@ pub struct Transaction {
     /// Edits a mount has acknowledged before publication.
     deferred: u64,
     room: std::sync::OnceLock<batch::Room>,
+    backups: Backups,
+}
+
+/// How far the backup superblocks trail the durable primary.
+#[derive(Default)]
+enum Backups {
+    #[default]
+    Settled,
+    /// Current, but not known to be durable. Any later barrier settles them.
+    Written,
+    /// An interrupted commit left these a generation behind. Holds their
+    /// current contents, to be durable before the primary changes again.
+    Lagging(Vec<(Physical, Vec<u8>)>),
+}
+
+impl Backups {
+    /// Fails unless every copy already matches the primary.
+    fn agree(&self) -> Result<()> {
+        if matches!(self, Self::Lagging(_)) {
+            return Err(Error::Corrupt.into());
+        }
+        Ok(())
+    }
+
+    /// Rewrites lagging copies and waits for them. The primary is durable, so
+    /// failure or interruption leaves the committed generation intact.
+    fn settle(&self, target: &mut dyn PublicationTarget) -> std::io::Result<()> {
+        let Self::Lagging(copies) = self else {
+            return Ok(());
+        };
+        for (at, bytes) in copies {
+            target.write(*at, bytes)?;
+        }
+        let devices: BTreeSet<_> = copies.iter().map(|(at, _)| at.device).collect();
+        devices.into_iter().try_for_each(|id| target.flush(id))
+    }
 }
 
 enum Change<'a> {
@@ -289,7 +327,8 @@ impl Transaction {
         let (previous, history) = previous
             .map(|(view, history, written)| ((view, written), history))
             .unzip();
-        let (base, mut catalog, ids) = Box::pin(Self::verified(options, &images, previous)).await?;
+        let (base, mut catalog, ids, backups) =
+            Box::pin(Self::verified(options, &images, previous)).await?;
         // An in-place update needs every old lane of the row, so a degraded
         // array writes only rows that are entirely free.
         let storage = &base.data.store.storage;
@@ -328,6 +367,7 @@ impl Transaction {
             edits: BTreeMap::new(),
             deferred: 0,
             room: Default::default(),
+            backups,
         })
     }
 
@@ -336,16 +376,31 @@ impl Transaction {
         options: OpenOptions,
         images: &[impl crate::ReadDevice + Clone + 'static],
         previous: Option<(&Volume, crate::tree::Written)>,
-    ) -> Result<(Volume, Catalog, Vec<DeviceId>)> {
+    ) -> Result<(Volume, Catalog, Vec<DeviceId>, Backups)> {
         let mut common: Option<(btrfs_diskformat::SuperBlock, Vec<u8>)> = None;
         let mut ids = Vec::with_capacity(images.len());
         let mut records = Vec::with_capacity(images.len());
+        let mut lagging = Vec::new();
         for image in images {
             let (sb, primary) = if options.replay_log && previous.is_none() && images.len() == 1 {
                 crate::superblock::replay_source(image).await?
             } else {
                 let selected = crate::superblock::select(image).await?;
-                (selected.header, selected.primary()?)
+                let header = selected.header;
+                // Only a batching mount can leave this state behind. Other
+                // writers require an explicit repair.
+                let (primary, offsets) = if options.batch {
+                    selected.resumable()?
+                } else {
+                    (selected.primary()?, Vec::new())
+                };
+                let device = DeviceId(header.dev_item.devid.get());
+                lagging.extend(
+                    offsets
+                        .into_iter()
+                        .map(|offset| Physical { device, offset }),
+                );
+                (header, primary)
             };
             if sb.num_devices.get() != images.len() as u64 && !options.is_degraded() {
                 return Err(Error::Unsupported.into());
@@ -385,10 +440,19 @@ impl Transaction {
             Box::pin(base.data.store.check_history()).await?;
         }
         let store = &base.data.store;
+        let backups = if lagging.is_empty() {
+            Backups::Settled
+        } else {
+            let copies = lagging
+                .into_iter()
+                .map(|at| Ok((at, commit::header(store, &primary, at)?)))
+                .collect::<Result<_>>()?;
+            Backups::Lagging(copies)
+        };
         let catalog = Catalog::load(primary, &sb, store, base.subvolume_id(), quotas).await?;
         catalog.register(&base).await?;
         base.data.store.finish_handoff();
-        Ok((base, catalog, ids))
+        Ok((base, catalog, ids, backups))
     }
 
     /// Only the mount may retain this reader through publication. It drains
@@ -1207,10 +1271,35 @@ impl Transaction {
             .map(|result| result.generation)
     }
 
-    /// Transfer new blocks and optional device timings only after all barriers succeed.
-    pub(crate) async fn commit_mounted(self, measure: bool) -> Result<Published> {
+    /// Transfer new blocks and optional device timings only after all barriers
+    /// succeed. With `defer`, that excludes the barrier for backup superblocks:
+    /// the caller must [settle](Self::settle) them or commit again.
+    pub(crate) async fn commit_mounted(self, measure: bool, defer: bool) -> Result<Published> {
         let written = self.base.data.store.publication_cache();
-        self.commit_with(written, measure, Vec::new()).await
+        self.publish_with(written, measure, Vec::new(), defer).await
+    }
+
+    /// Notes that the last commit may have left its backups unflushed.
+    pub(crate) fn expect_backups(&mut self) {
+        if matches!(self.backups, Backups::Settled) {
+            self.backups = Backups::Written;
+        }
+    }
+
+    /// Makes every superblock copy current and durable. Costs nothing if a
+    /// barrier already did.
+    pub(crate) async fn settle(&mut self) -> Result<()> {
+        if matches!(self.backups, Backups::Settled) {
+            return Ok(());
+        }
+        let backups = std::mem::take(&mut self.backups);
+        let ids: Vec<_> = self.devices.keys().copied().collect();
+        ExclusiveDevice::publish(self.devices.clone(), move |target| {
+            backups.settle(target)?;
+            ids.into_iter().try_for_each(|id| target.flush(id))
+        })
+        .await?
+        .map_err(|_| WriteError::Io)
     }
 
     async fn commit_with(
@@ -1219,14 +1308,26 @@ impl Transaction {
         measure: bool,
         copies: Vec<resize::Copy>,
     ) -> Result<Published> {
+        self.publish_with(written, measure, copies, false).await
+    }
+
+    async fn publish_with(
+        mut self,
+        written: crate::tree::Written,
+        measure: bool,
+        copies: Vec<resize::Copy>,
+        defer: bool,
+    ) -> Result<Published> {
         use std::time::Instant;
         if !self.is_dirty() {
             return Ok(Published {
                 generation: self.catalog.generation(),
                 stats: None,
                 handoff: Default::default(),
+                unsettled: false,
             });
         }
+        let backups = std::mem::take(&mut self.backups);
         let worker = self.devices.values().next().ok_or(Error::NotFound)?;
         let base = self.base.clone();
         let (mut plan, timing) = worker
@@ -1253,7 +1354,9 @@ impl Transaction {
         drop(base);
         let timing = timing.map(|(bytes, start)| (bytes, start.elapsed()));
         let next = plan.next.take();
+        plan.defer = defer && plan.deferrable;
         ExclusiveDevice::publish(self.devices, move |target| {
+            backups.settle(target).map_err(|_| WriteError::Io)?;
             let mut stats = timing.map(|(staged_bytes, planning)| PublicationStats {
                 staged_bytes,
                 planning,
@@ -1270,6 +1373,7 @@ impl Transaction {
             Ok(Published {
                 generation,
                 stats,
+                unsettled: plan.defer,
                 handoff: handoff::Handoff {
                     written: plan.written,
                     next,

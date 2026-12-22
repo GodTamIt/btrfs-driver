@@ -87,15 +87,51 @@ pub(crate) struct Selected {
     pub(crate) header: SuperBlock,
     bytes: Bytes,
     agreement: Result<()>,
+    /// Backups that still hold the commit directly before the primary's.
+    lagging: Vec<u64>,
 }
 
 impl Selected {
     /// Returns the primary image only if every candidate verified and matched.
     /// A read-only open or explicit recovery may instead use just the header.
     pub(crate) fn primary(self) -> Result<Bytes> {
+        if !self.lagging.is_empty() {
+            return Err(Error::Corrupt);
+        }
         self.agreement?;
         Ok(self.bytes)
     }
+
+    /// Returns the primary image and the physical offsets of backups that a
+    /// mounted commit had not yet flushed. A writer must rewrite those before
+    /// it touches the primary, or a torn write could leave no usable copy.
+    pub(crate) fn resumable(self) -> Result<(Bytes, Vec<u64>)> {
+        self.agreement?;
+        Ok((self.bytes, self.lagging))
+    }
+}
+
+/// Whether `older` is the commit directly before `newer` in one history. Each
+/// commit records its roots in the superblock, so the newer copy still names
+/// the older one's. The blocks behind those roots may already be reused.
+/// Does not compare the members that hold the copies.
+pub(crate) fn follows(newer: &SuperBlock, older: &SuperBlock) -> bool {
+    newer.log_root.get() == 0
+        && older.log_root.get() == 0
+        && older.generation.get().checked_add(1) == Some(newer.generation.get())
+        && older.num_devices == newer.num_devices
+        && { older.csum_type } == { newer.csum_type }
+        && older.sectorsize == newer.sectorsize
+        && older.nodesize == newer.nodesize
+        && newer.super_roots.iter().any(|roots| {
+            roots.tree_root_gen == older.generation
+                && roots.tree_root == older.root
+                && roots.tree_root_level == older.root_level
+                && roots.chunk_root == older.chunk_root
+                && roots.chunk_root_gen == older.chunk_root_generation
+                && roots.chunk_root_level == older.chunk_root_level
+                && roots.bytes_used == older.bytes_used
+        })
 }
 
 /// Compares verified records from different members or mirror positions.
@@ -171,6 +207,7 @@ pub(super) async fn committed(device: &dyn ReadDevice, emulated_zoned: bool) -> 
     let mut best: Option<SuperBlock> = None;
     let mut selected = Bytes::new();
     let mut agreement = Ok(());
+    let mut lagging = Vec::new();
     let mut failure = Error::Corrupt;
     let mut verified = [false; SUPERBLOCK_ADDRS.len()];
     // A native log supplies records that were already checked one by one. The
@@ -236,7 +273,14 @@ pub(super) async fn committed(device: &dyn ReadDevice, emulated_zoned: bool) -> 
                 return Err(Error::Corrupt);
             }
             if previous.generation != copy.generation {
-                agreement = Err(Error::Corrupt);
+                if zone.is_none()
+                    && previous.bytenr.get() == SUPERBLOCK_ADDRS[0]
+                    && follows(&previous, &copy)
+                {
+                    lagging.push(offset);
+                } else {
+                    agreement = Err(Error::Corrupt);
+                }
             } else if selected[BODY..] != bytes[BODY..] {
                 const LOG: usize = core::mem::offset_of!(SuperBlock, log_root);
                 const TOTAL: usize = core::mem::offset_of!(SuperBlock, total_bytes);
@@ -322,5 +366,6 @@ pub(super) async fn committed(device: &dyn ReadDevice, emulated_zoned: bool) -> 
         header: sb,
         bytes: selected,
         agreement,
+        lagging,
     })
 }

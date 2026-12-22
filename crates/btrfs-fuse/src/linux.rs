@@ -117,7 +117,7 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
             let runtime = runtime.handle().clone();
             Flusher::spawn(Flusher::INTERVAL, move || {
                 // A failure fences the mount and later syncs report it.
-                if let Err(error) = runtime.block_on(writes.sync(&volume)) {
+                if let Err(error) = runtime.block_on(writes.checkpoint(&volume)) {
                     eprintln!("btrfs-fuse: periodic flush: {error}");
                 }
             })
@@ -165,7 +165,7 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let admitted = runtime.block_on(admission);
     let _drained = runtime.block_on(slots.acquire_many(MAX_TRANSFERS));
     runtime
-        .block_on(writes.sync(&volume))
+        .block_on(writes.checkpoint(&volume))
         .map_err(|e| format!("final sync: {e}"))?;
     if let Some(error) = volume.discard_error() {
         eprintln!("btrfs-fuse: continuous discard stopped: {error}");

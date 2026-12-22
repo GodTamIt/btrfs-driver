@@ -154,6 +154,13 @@ impl Writes {
         guard.delayed(volume.sync().await)
     }
 
+    /// Like [`Self::sync`], but also settles the backup superblocks, for when
+    /// no later publication may follow.
+    pub(super) async fn checkpoint(&self, volume: &Mount) -> Result<(), WriteError> {
+        let guard = self.enter().await?;
+        guard.delayed(volume.checkpoint().await)
+    }
+
     /// Closing a file doesn't make it durable. Linux does not return errors
     /// from RELEASE to the caller closing the descriptor, so keep them for sync.
     pub(super) async fn release(&self, volume: &Mount, id: InodeId) -> Result<(), WriteError> {

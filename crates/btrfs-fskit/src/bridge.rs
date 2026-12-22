@@ -967,7 +967,9 @@ unsafe extern "C" fn btrfs_fskit_close(handle: *mut Session) -> Status {
     // Let a flush in progress finish, so the final one reports its own result.
     session.flusher.take();
     if session.buffered {
-        btrfs_fskit_sync(&session)
+        block_on(session.mount.checkpoint())
+            .map_err(Status::from)
+            .into()
     } else {
         Status::Ok
     }
