@@ -951,7 +951,9 @@ fn backup(sb: &SuperBlock, roots: &Records) -> Result<RootBackup> {
 }
 
 /// An interrupted publication has one prefix of durable new copies in
-/// (publication ordinal, device ID) order. Never choose by majority.
+/// (publication ordinal, device ID) order. A mounted commit can leave its
+/// backups to a later barrier, so any subset of those may be new once every
+/// primary is. Never choose by majority.
 #[derive(Default)]
 struct History {
     generations: BTreeMap<u64, Vec<u8>>,
@@ -986,29 +988,32 @@ impl History {
         Ok(())
     }
 
-    fn observe(&mut self, sb: &SuperBlock, primary: Vec<u8>, stale: Vec<Vec<u8>>) -> Result<()> {
+    fn observe(
+        &mut self,
+        sb: &SuperBlock,
+        primary: Vec<u8>,
+        stale: Vec<(u64, Vec<u8>)>,
+    ) -> Result<()> {
         let id = DeviceId(sb.dev_item.devid.get());
         let copies = Catalog::publication_order(sb);
-        let current = copies
-            .len()
-            .checked_sub(stale.len())
-            .ok_or(Error::Corrupt)?;
         for (index, location) in copies.into_iter().enumerate() {
+            let offset = location.byte_offset();
+            let behind = stale.iter().any(|&(at, _)| at == offset);
             let generation = sb
                 .generation
                 .get()
-                .checked_sub(u64::from(index >= current))
+                .checked_sub(u64::from(behind))
                 .ok_or(Error::Corrupt)?;
             if self
                 .copies
-                .insert((index, id), (location.byte_offset(), generation))
+                .insert((index, id), (offset, generation))
                 .is_some()
             {
                 return Err(Error::Corrupt.into());
             }
         }
         self.record(primary)?;
-        if let Some(bytes) = stale.into_iter().next() {
+        if let Some((_, bytes)) = stale.into_iter().next() {
             self.record(bytes)?;
         }
         Ok(())
@@ -1052,16 +1057,19 @@ impl History {
         ids
     }
 
-    /// Returns the exact suffix that can be published without changing a
-    /// current superblock. A torn or out-of-order history is not repairable.
+    /// Returns the copies that can be published without changing a current
+    /// superblock: an exact suffix, or any set of backups if the commit could
+    /// have been `deferred`. A torn or out-of-order history is not repairable.
     fn stale(
         &self,
         generation: u64,
+        deferred: bool,
         added: Option<DeviceId>,
         removed: Option<DeviceId>,
     ) -> Result<Vec<Physical>> {
         let mut stale = Vec::new();
-        for (&(_, device), &(offset, seen)) in &self.copies {
+        let mut ordered = false;
+        for (&(index, device), &(offset, seen)) in &self.copies {
             if Some(device) == removed {
                 if seen.checked_add(1) != Some(generation) {
                     return Err(Error::Corrupt.into());
@@ -1076,7 +1084,8 @@ impl History {
             }
             if seen.checked_add(1) == Some(generation) {
                 stale.push(Physical { device, offset });
-            } else if seen != generation || !stale.is_empty() {
+                ordered |= !deferred || index == 0;
+            } else if seen != generation || ordered {
                 return Err(Error::Corrupt.into());
             }
         }
@@ -1193,7 +1202,13 @@ impl super::Transaction {
             }
             Box::pin(history.reconcile(members, &sb, remapped)).await?
         };
-        let stale = history.stale(generation, added, removed)?;
+        // Such a commit keeps the members, the chunk tree and any log as they are.
+        let deferred = !remapped
+            && sb.bytenr.get() == SUPERBLOCK_ADDRS[0]
+            && old
+                .as_ref()
+                .is_some_and(|old| crate::superblock::follows(&sb, old));
+        let stale = history.stale(generation, deferred, added, removed)?;
         let volume = OpenOptions::new()
             .assemble(members, sb, ReadMode::RequireAgreement, None)
             .await?;

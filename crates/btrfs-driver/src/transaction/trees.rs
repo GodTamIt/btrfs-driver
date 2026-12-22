@@ -131,15 +131,16 @@ impl Catalog {
         copies
     }
 
-    /// Recognizes only a prefix of matching newest copies followed by a
-    /// suffix at one identical previous generation, in publication order.
+    /// Reads the copies in publication order. Returns the first one, which must
+    /// be the newest, and the offsets and contents of those at one identical
+    /// previous generation. The caller judges which copies may trail.
     pub(super) async fn mirrors(
         device: &dyn ReadDevice,
         sb: &SuperBlock,
-    ) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+    ) -> Result<(Vec<u8>, Vec<(u64, Vec<u8>)>)> {
         Self::eligible(device, sb)?;
         let mut primary = Vec::new();
-        let mut stale: Vec<Vec<u8>> = Vec::new();
+        let mut stale: Vec<(u64, Vec<u8>)> = Vec::new();
         let start = std::mem::offset_of!(SuperBlock, flags);
         let replay = sb.bytenr.get() == SUPERBLOCK_ADDRS[1];
         if replay && sb.num_devices.get() != 1 {
@@ -193,18 +194,18 @@ impl Catalog {
                 }
                 primary = bytes;
             } else if copy.generation == sb.generation {
-                if !stale.is_empty() || primary[start..] != bytes[start..] {
+                if primary[start..] != bytes[start..] {
                     return Err(Error::Corrupt.into());
                 }
             } else {
                 if copy.generation.get().checked_add(1) != Some(sb.generation.get())
                     || stale
                         .first()
-                        .is_some_and(|other| other[start..] != bytes[start..])
+                        .is_some_and(|(_, other)| other[start..] != bytes[start..])
                 {
                     return Err(Error::Corrupt.into());
                 }
-                stale.push(bytes);
+                stale.push((location.byte_offset(), bytes));
             }
         }
         Ok((primary, stale))

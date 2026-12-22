@@ -52,7 +52,7 @@ pub use self::{
     timing::PublicationStats,
 };
 use crate::{
-    Error, InodeId, Kind, OpenOptions, Volume,
+    Error, InodeId, Kind, OpenOptions, SuperblockLocation, Volume,
     device::{ExclusiveDevice, PublicationTarget},
     members::{DeviceId, Members},
     storage::{Physical, ReadMode},
@@ -210,8 +210,9 @@ enum Backups {
     Settled,
     /// Current, but not known to be durable. Any later barrier settles them.
     Written,
-    /// An interrupted commit left these a generation behind. Holds their
-    /// current contents, to be durable before the primary changes again.
+    /// An interrupted or failed commit left these a generation behind, torn
+    /// or in doubt. Holds their current contents, to be durable before the
+    /// primary changes again.
     Lagging(Vec<(Physical, Vec<u8>)>),
 }
 
@@ -353,10 +354,9 @@ impl Transaction {
         }
         // After a crash there are no surviving open descriptions. Reap those
         // orphans on the next mutation, never as a side effect of opening.
-        for number in std::mem::take(&mut names.orphans) {
+        for number in names.orphans.clone() {
             if names.history.open.holds(names.id(number))? {
                 base.namespace.register_orphan(number)?;
-                names.orphans.insert(number);
             } else {
                 names.retire(number);
             }
@@ -386,8 +386,13 @@ impl Transaction {
         let mut records = Vec::with_capacity(images.len());
         let mut lagging = Vec::new();
         for image in images {
-            let (sb, primary) = if options.replay_log && previous.is_none() && images.len() == 1 {
+            let logged = if options.replay_log && previous.is_none() && images.len() == 1 {
                 crate::superblock::replay_source(image).await?
+            } else {
+                None
+            };
+            let (sb, primary) = if let Some(source) = logged {
+                source
             } else {
                 let selected = crate::superblock::select(image).await?;
                 let header = selected.header;
@@ -1299,6 +1304,23 @@ impl Transaction {
         if matches!(self.backups, Backups::Settled) {
             self.backups = Backups::Written;
         }
+    }
+
+    /// Rewrites every backup before the next commit. After an error, a host
+    /// can drop cached writes that it still returns to readers, so a barrier
+    /// that succeeds later says nothing about them.
+    pub(crate) fn distrust_backups(&mut self) -> Result<()> {
+        let store = &self.base.data.store;
+        let mut copies = Vec::new();
+        for (device, item) in store.storage.members.items() {
+            for location in SuperblockLocation::candidates(item.total_bytes.get()).skip(1) {
+                let offset = location.byte_offset();
+                let at = Physical { device, offset };
+                copies.push((at, commit::header(store, &self.catalog.primary, at)?));
+            }
+        }
+        self.backups = Backups::Lagging(copies);
+        Ok(())
     }
 
     /// Makes every superblock copy current and durable. Costs nothing if a
