@@ -12,7 +12,7 @@ use crate::{Error, ReadDevice, Result, storage::Logical};
 
 /// Zone size of emulation. No other has been verified on regular files.
 pub(crate) const EMULATED_ZONE: u64 = 256 << 20;
-/// https://btrfs.readthedocs.io/en/latest/Zoned-mode.html#requirements-limitations
+/// See the [requirements](https://btrfs.readthedocs.io/en/latest/Zoned-mode.html#requirements-limitations).
 const ZONE_SIZES: std::ops::RangeInclusive<u64> = 4 << 20..=8 << 30;
 // https://btrfs.readthedocs.io/en/latest/Zoned-mode.html#super-block
 const LOG_BASES: [u64; SUPERBLOCK_ADDRS.len()] = [0, 512 << 30, 4 << 40];
