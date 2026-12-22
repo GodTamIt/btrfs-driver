@@ -598,25 +598,35 @@ impl Filesystem for Image {
                     .transpose()?,
                 ..SetAttributes::default()
             };
-            if self.writes.writeback()
-                && let (Some(modified), Some(changed)) = (attrs.modified, attrs.changed)
-                && attrs.mode.is_none()
-                && attrs.uid.is_none()
-                && attrs.gid.is_none()
-                && attrs.size.is_none()
-                && attrs.accessed.is_none()
-                && self.volume.metadata(id).await.map_err(errno)?.kind == Kind::File
-            {
-                self.volume
-                    .set_writeback_times(id, modified, changed)
-                    .await
-                    .map_err(write_errno)?;
-            } else {
-                self.volume
-                    .set_attributes(id, attrs)
-                    .await
-                    .map_err(write_errno)?;
+            let delayed = attrs.modified.zip(attrs.changed).filter(|_| {
+                self.writes.writeback()
+                    && attrs.mode.is_none()
+                    && attrs.uid.is_none()
+                    && attrs.gid.is_none()
+                    && attrs.size.is_none()
+                    && attrs.accessed.is_none()
+            });
+            if let Some((modified, changed)) = delayed {
+                match self.volume.metadata(id).await {
+                    // The kernel also flushes the times of a file it has just
+                    // unlinked, and would report an error at the next syncfs.
+                    Err(Error::NotFound) => {
+                        return unlinked_attr(self.node(id), modified, changed);
+                    }
+                    Ok(metadata) if metadata.kind == Kind::File => {
+                        self.volume
+                            .set_writeback_times(id, modified, changed)
+                            .await
+                            .map_err(write_errno)?;
+                        return self.attributes(id).await;
+                    }
+                    result => result.map_err(errno)?,
+                };
             }
+            self.volume
+                .set_attributes(id, attrs)
+                .await
+                .map_err(write_errno)?;
             self.attributes(id).await
         });
         match result {
@@ -1435,6 +1445,32 @@ fn system_time(time: Timestamp) -> Result<SystemTime, Errno> {
     seconds
         .and_then(|t| t.checked_add(Duration::from_nanos(time.nanos.into())))
         .ok_or(Errno::EOVERFLOW)
+}
+
+/// Describes a regular file that has no name or open handle left.
+fn unlinked_attr(
+    ino: INodeNo,
+    modified: Timestamp,
+    changed: Timestamp,
+) -> Result<StatxAttr, Errno> {
+    let attr = FileAttr {
+        ino,
+        size: 0,
+        blocks: 0,
+        atime: system_time(modified)?,
+        mtime: system_time(modified)?,
+        ctime: system_time(changed)?,
+        crtime: UNIX_EPOCH,
+        kind: file_type(Kind::File),
+        perm: 0,
+        nlink: 0,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    };
+    Ok(attr.into())
 }
 
 fn file_attr(ino: INodeNo, metadata: Metadata) -> Result<StatxAttr, Errno> {
