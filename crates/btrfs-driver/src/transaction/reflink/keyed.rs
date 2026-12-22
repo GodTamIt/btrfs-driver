@@ -19,8 +19,9 @@ const PARENT: u8 = KeyType::SharedBlockRef as u8;
 
 /// Validates both encodings without inferring missing edges from the file
 /// trees. The caller still compares all counts, identities and header bytes
-/// with the independently reconstructed physical graph.
-pub(in crate::transaction) fn normalize(disk: &mut Records) -> Result<()> {
+/// with the independently reconstructed physical graph. Returns whether any
+/// reference was keyed.
+pub(in crate::transaction) fn normalize(disk: &mut Records) -> Result<bool> {
     let keyed: Vec<_> = disk
         .extract_if(.., |key, _| {
             matches!(key.1, DIRECT | SHARED | TREE | PARENT)
@@ -90,21 +91,27 @@ pub(in crate::transaction) fn normalize(disk: &mut Records) -> Result<()> {
         }
         *bytes = combined;
     }
-    Ok(())
+    Ok(!keyed.is_empty())
+}
+
+/// The longest extent item that keeps all of its references inline.
+pub(in crate::transaction) fn inline_limit(node: usize) -> usize {
+    node / 16
 }
 
 /// Whether any data allocation must change shape before leaf packing.
 pub(in crate::transaction) fn needs_encoding(records: &Records, node: usize) -> bool {
+    let limit = inline_limit(node);
     records
         .iter()
-        .any(|(key, bytes)| key.1 == KeyType::ExtentItem as u8 && bytes.len() > node / 16)
+        .any(|(key, bytes)| key.1 == KeyType::ExtentItem as u8 && bytes.len() > limit)
 }
 
 /// Bound the inline portion to a fraction of a leaf, keeping the extent
 /// header and any simple-quota owner prefix in the original record.
 pub(in crate::transaction) fn encode(records: &mut Records, node: usize) -> Result<()> {
     let mut keyed = Records::new();
-    let limit = node / 16;
+    let limit = inline_limit(node);
     for (&(addr, kind, _), bytes) in records.iter_mut() {
         if kind != KeyType::ExtentItem as u8 || bytes.len() <= limit {
             continue;

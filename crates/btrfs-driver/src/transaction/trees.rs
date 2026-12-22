@@ -454,7 +454,7 @@ impl Catalog {
         if quotas.is_none() && sb.incompat_flags.get() & IncompatFlags::SIMPLE_QUOTA.bits() != 0 {
             return Err(WriteError::Unsupported);
         }
-        super::reflink::keyed::normalize(&mut extents)?;
+        let keyed = super::reflink::keyed::normalize(&mut extents)?;
         let rewrite = uses.verify(&filesystems, &live, &mut extents)?;
         if rewrite.contains(&selected) {
             original.insert(Slot::primary(selected), Vec::new());
@@ -505,24 +505,24 @@ impl Catalog {
             uuid_dirty: false,
         };
         subvolumes.validate(&roots, &names)?;
-        let (groups, free, used) = live.account(store)?;
+        let accounts = live.account(store)?;
         if let Some(records) = group_records {
-            if groups != records {
+            if accounts.groups != records {
                 return Err(Error::Corrupt.into());
             }
         } else {
-            for (key, bytes) in groups {
-                if extents.remove(&key) != Some(bytes) {
+            for (key, bytes) in &accounts.groups {
+                if extents.remove(key).as_ref() != Some(bytes) {
                     return Err(Error::Corrupt.into());
                 }
             }
         }
-        if extents != live.extents || used != sb.bytes_used.get() {
+        if extents != *live.extents || accounts.used != sb.bytes_used.get() {
             return Err(Error::Corrupt.into());
         }
-        live.initialize(&store.storage, &free)?;
+        live.initialize(&store.storage, &accounts.free)?;
         if let Some(space) = space
-            && super::space::encode(free, store.sector, Some(&space))? != space
+            && super::space::encode(accounts.free.clone(), store.sector, Some(&space))? != space
         {
             return Err(Error::Corrupt.into());
         }
@@ -535,6 +535,17 @@ impl Catalog {
         if !rewrite.is_empty() {
             retired.sort_unstable();
             retired.dedup();
+        }
+        // The disk can hold the same facts in another form. Compare whole trees
+        // then, as an edit to these items doesn't describe an edit to its leaves.
+        let same_form = metadata_format.all_skinny()
+            && !keyed
+            && rewrite.is_empty()
+            && quotas.is_none()
+            && matches!(store.active_indexes(), [_])
+            && !super::reflink::keyed::needs_encoding(&live.extents, node as usize);
+        if same_form {
+            live.extents.track(accounts, std::iter::empty());
         }
         for key in retired {
             live.extents.remove(&key).ok_or(Error::Corrupt)?;

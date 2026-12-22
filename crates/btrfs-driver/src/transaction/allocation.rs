@@ -6,7 +6,12 @@ use btrfs_diskformat::{
 };
 use zerocopy::{IntoBytes, TryFromBytes};
 
-use super::{Result, WriteError, checksums::Checksums, trees::Records};
+use super::{
+    Result, WriteError,
+    checksums::Checksums,
+    extents::{Accounts, Extents},
+    trees::Records,
+};
 use crate::{
     Error,
     storage::{Logical, Storage},
@@ -23,7 +28,7 @@ pub(super) struct FileId {
 /// Retired extents never enter the reservation pool of the retiring transaction.
 #[derive(Default)]
 pub(super) struct Allocation {
-    pub(super) extents: Records,
+    pub(super) extents: Extents,
     available: Vec<(u64, Range<u64>)>,
     /// Row-aligned original gaps, consumed by the publication proof, not by reservations.
     pub(super) parity_space: Vec<Range<u64>>,
@@ -111,7 +116,7 @@ impl Allocation {
 
     /// Derives both space indexes from the referenced blocks. At open the
     /// on-disk indexes must agree exactly; at commit these are the new indexes.
-    pub(super) fn account(&self, store: &crate::tree::Store) -> Result<(Records, Records, u64)> {
+    pub(super) fn account(&self, store: &crate::tree::Store) -> Result<Accounts> {
         let storage = &store.storage;
         let node = u64::from(store.node_size);
         let sector = store.sector;
@@ -202,7 +207,11 @@ impl Allocation {
         if seen != self.extents.len() {
             return Err(Error::Corrupt.into());
         }
-        Ok((groups, free, total))
+        Ok(Accounts {
+            groups,
+            free,
+            used: total,
+        })
     }
 
     /// Takes reservations only from validated, pre-transaction gaps.

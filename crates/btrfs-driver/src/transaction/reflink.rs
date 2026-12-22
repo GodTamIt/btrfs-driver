@@ -126,7 +126,9 @@ impl Allocation {
         let len = item.disk_num_bytes.get();
         let key = (addr.0, KeyType::ExtentItem as u8, len);
         let bytes = live.extents.get(&key).ok_or(Error::Corrupt)?;
-        self.extents.entry(key).or_insert_with(|| bytes.clone());
+        if !self.extents.contains_key(&key) {
+            self.extents.insert(key, bytes.clone());
+        }
         self.share(addr, len, file, base(offset, item))
     }
 
@@ -347,7 +349,9 @@ impl Remap {
                 let len = item.disk_num_bytes.get();
                 let old = (addr.0, KeyType::ExtentItem as u8, len);
                 let bytes = catalog.allocation.extents.get(&old).ok_or(Error::Corrupt)?;
-                refs.extents.entry(old).or_insert_with(|| bytes.clone());
+                if !refs.extents.contains_key(&old) {
+                    refs.extents.insert(old, bytes.clone());
+                }
                 if refs.release(addr, len, file, base(start, &item))? {
                     retired.push(old);
                 }
@@ -393,7 +397,10 @@ impl Remap {
         for key in remove {
             catalog.files.remove(&key);
         }
-        catalog.allocation.extents.extend(refs.extents);
+        catalog
+            .allocation
+            .extents
+            .extend(refs.extents.into_records());
         catalog.files.extend(files);
         catalog.save(self.dst, inode);
         Ok(())
@@ -722,7 +729,10 @@ impl Transaction {
         touch(&mut inode, now()?, self.catalog.generation() + 1)?;
         inode.size = size.into();
         inode.nbytes = allocated.into();
-        self.catalog.allocation.extents.extend(refs.extents);
+        self.catalog
+            .allocation
+            .extents
+            .extend(refs.extents.into_records());
         self.catalog.files.extend(files);
         self.catalog.save(dst, inode);
         Ok(())

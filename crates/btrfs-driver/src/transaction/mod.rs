@@ -7,6 +7,7 @@ mod batch;
 mod checksums;
 mod commit;
 mod directory;
+mod extents;
 mod files;
 mod global;
 mod growth;

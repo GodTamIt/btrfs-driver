@@ -98,7 +98,7 @@ impl Counters {
         simple: Option<&simple::Owners>,
     ) -> Result<()> {
         let mut roots = BTreeSet::new();
-        for (&key, bytes) in &live.extents {
+        for (&key, bytes) in live.extents.iter() {
             let (addr, kind, len) = key;
             if let Some(owners) = simple {
                 let (item, _) = ExtentItem::read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
