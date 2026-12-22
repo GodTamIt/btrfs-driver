@@ -95,10 +95,11 @@ uses one device, so it doesn't assemble arrays. See the [FSKit guide](crates/btr
 
 ### Writes and synchronization
 
-Writable mounts batch writes in the driver by default. A write that returns
-successfully can still fail when the batch is published, so check `fsync`
-(`FlushFileBuffers` on Windows) before relying on the data. To publish before
-replying to each write, use `--write --sync`, or `-W,-Y` on FSKit.
+Writable mounts batch changes in the driver by default, including new names,
+renames and removals. A change that returns successfully can still fail when
+the batch is published, so check `fsync` (`FlushFileBuffers` on Windows) before
+relying on it. A crash can lose the last few seconds of changes. To publish
+before replying to each change, use `--write --sync`, or `-W,-Y` on FSKit.
 [Mounted writes](docs/TRANSACTIONS.md#mounted-writes) covers open handles,
 timestamps and error handling.
 

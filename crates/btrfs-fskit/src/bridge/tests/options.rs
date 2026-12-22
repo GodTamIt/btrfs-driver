@@ -9,7 +9,10 @@ use std::{
     time::Instant,
 };
 
-use super::*;
+use super::{
+    mutations::{attributes, create, remove, rename},
+    *,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -301,6 +304,13 @@ fn writable_policy_checks_permissions_after_a_concurrent_chmod() {
                     ..SetAttributes::default()
                 },
             ))
+            .unwrap();
+            // Only a synchronous inode reaches the paused barrier on its own.
+            block_on(
+                session
+                    .mount
+                    .set_file_flags(InodeId(id), FileFlags::SYNC, None),
+            )
             .unwrap();
             assert_eq!(btrfs_fskit_open_item(session, id, true, true), Status::Ok);
             pause.store(true, Ordering::SeqCst);
@@ -733,6 +743,59 @@ fn staged_reads_and_attributes_do_not_publish_but_final_closes_do() {
         }),
         Status::Ok
     );
+}
+
+#[test]
+#[ignore = "requires BTRFS_FSKIT_IMAGE from the README"]
+fn names_batch_until_a_writer_closes_or_the_volume_syncs() {
+    let image = fixture();
+    let barriers = Arc::new(AtomicUsize::new(0));
+    let count = barriers.clone();
+    let result = writable(
+        &image,
+        buffered(),
+        move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            true
+        },
+        |session, _| {
+            let root = session.mount.root().0;
+            let opened = barriers.load(Ordering::Relaxed);
+            let new = |parent, name: &[u8], kind| {
+                create(session, parent, name, kind, attributes(0o700), None).unwrap()
+            };
+            let dir = new(root, b"dir", ItemKind::Directory);
+            let ids = [&b"a"[..], b"b", b"c"].map(|name| {
+                let id = new(dir, name, ItemKind::File);
+                assert_eq!(btrfs_fskit_open_item(session, id, true, false), Status::Ok);
+                assert_eq!(btrfs_fskit_close_item(session, id, false), Status::Ok);
+                id
+            });
+            let moved = rename(session, ids[0], (dir, b"a"), (root, b"moved"), None);
+            assert_eq!(moved, Status::Ok);
+            assert_eq!(remove(session, ids[1], dir, b"b"), Status::Ok);
+            let lookup = |parent, name| session.lookup(InodeId(parent), name).map(|id| id.0);
+            assert_eq!(lookup(root, b"moved"), Ok(ids[0]));
+            assert_eq!(lookup(dir, b"a"), Err(Status::NotFound));
+            assert_eq!(lookup(dir, b"b"), Err(Status::NotFound));
+            assert_eq!(barriers.load(Ordering::Relaxed), opened);
+
+            assert_eq!(
+                btrfs_fskit_open_item(session, ids[2], true, true),
+                Status::Ok
+            );
+            write(session, ids[2], 0, b"contents");
+            assert_eq!(barriers.load(Ordering::Relaxed), opened);
+            assert_eq!(btrfs_fskit_close_item(session, ids[2], false), Status::Ok);
+            let closed = barriers.load(Ordering::Relaxed);
+            assert!(closed > opened);
+            new(root, b"last", ItemKind::File);
+            assert_eq!(barriers.load(Ordering::Relaxed), closed);
+            assert_eq!(btrfs_fskit_sync(session), Status::Ok);
+            assert!(barriers.load(Ordering::Relaxed) > closed);
+        },
+    );
+    assert_eq!(result, Ok(Status::Ok));
 }
 
 #[test]

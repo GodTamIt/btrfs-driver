@@ -30,7 +30,7 @@ by default and runs in the foreground until you unmount it.
 | `--replay-log` | With `--write`, opt into [verified replay](../../docs/TRANSACTIONS.md#tree-log-replay) of a pending tree log. |
 | `--writeback` | With `--write`, require kernel writeback or fail the mount. |
 | `--buffered` | With `--write`, bypass the page cache and [batch writes in the driver](#buffered-writes). |
-| `--sync` | With `--write`, bypass the page cache and publish each FUSE write before replying. |
+| `--sync` | With `--write`, bypass the page cache and publish each change before replying. |
 | `--staging-mib N` | Limit staged file data per transaction to `N` MiB (default 8). |
 | `--trim`, `--discard` | With `--write`, see [device TRIM and continuous discard](../../docs/ADMIN.md#device-trim-and-continuous-discard). You give up recovery of deleted files. |
 
@@ -141,13 +141,15 @@ One policy applies to the whole mount, including all hard links:
 
 | Command | Linux page cache | Publication |
 | --- | --- | --- |
-| `--write` | Request [writeback](#kernel-writeback); report fallback to `--buffered` if unavailable. | Batch ordinary writes. |
-| `--write --writeback` | Require writeback or fail the mount. | Batch ordinary writes. |
-| `--write --buffered` | Bypass the cache. | Batch writes [in the driver](#buffered-writes). |
-| `--write --sync` | Bypass the cache. | Publish each FUSE write before replying. |
+| `--write` | Request [writeback](#kernel-writeback); report fallback to `--buffered` if unavailable. | Batch ordinary changes. |
+| `--write --writeback` | Require writeback or fail the mount. | Batch ordinary changes. |
+| `--write --buffered` | Bypass the cache. | Batch changes [in the driver](#buffered-writes). |
+| `--write --sync` | Bypass the cache. | Publish each write, name and attribute change before replying. |
 
-**Check `fsync` or `fdatasync` on each file before relying on its data.** A
-successful write can still be sitting in memory. A single system call can
+**Check `fsync` or `fdatasync` on each file before relying on its data or
+name.** A successful write, rename or removal can still be sitting in memory.
+The server publishes pending changes every five seconds, so a crash can lose
+the changes since then. A single system call can
 span several FUSE requests, and a failed publication can already be visible.
 So if an append may have committed, unmount and inspect a copy rather than
 retrying it.
@@ -219,8 +221,9 @@ or for writing to synchronous or append-only files. For append-only files,
 open with `O_APPEND` and without `O_TRUNC`.
 
 With `--buffered`, reads, seeks and `getattr` see staged bytes and lengths.
-Other mutations, sync, close and a clean unmount flush the batch. `O_SYNC`,
-`O_DSYNC`, `O_DIRECT` and synchronous inodes still publish immediately.
+New names, renames, removals and attributes [join the same batch](../../docs/TRANSACTIONS.md#publication-and-buffering).
+`O_SYNC`, `O_DSYNC`, `O_DIRECT` and synchronous inodes still publish
+immediately, and closing a file doesn't publish anything.
 
 ### Kernel writeback
 
@@ -241,8 +244,8 @@ Because Linux owns the cache, a few things behave differently:
 
 **Syncing.** Linux requests a file sync for `O_SYNC` and `O_DSYNC`. For shared
 mappings, check `msync(MS_SYNC)`, because closing a descriptor doesn't prevent
-later mapped writes. The server flushes the data it has received on sync,
-flush, final release and clean unmount.
+later mapped writes. The server publishes the data it has received on sync,
+every five seconds and on a clean unmount.
 
 But syncing a directory or another file can't force Linux to send all dirty
 pages. Free space and block counts can also lag behind writes.

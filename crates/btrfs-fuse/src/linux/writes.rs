@@ -154,15 +154,10 @@ impl Writes {
         guard.delayed(volume.sync().await)
     }
 
-    /// A mapping can outlive the descriptor's last FLUSH. Linux does not
-    /// return errors from RELEASE to the caller closing the descriptor.
+    /// Closing a file doesn't make it durable. Linux does not return errors
+    /// from RELEASE to the caller closing the descriptor, so keep them for sync.
     pub(super) async fn release(&self, volume: &Mount, id: InodeId) -> Result<(), WriteError> {
         let guard = self.enter().await?;
-        if self.writeback()
-            && let Err(error) = volume.sync().await
-        {
-            return guard.delayed(Err(error));
-        }
         guard.delayed(volume.release_file(id).await)
     }
 }

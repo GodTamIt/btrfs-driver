@@ -42,8 +42,12 @@ cargo test --locked --release -p btrfs-fskit --test workload -- --ignored --noca
 
 ### What each trial does
 
-Each trial uses two fresh copies of `populated.img`. One mounts with the
-adapter's default write policy, and the other publishes each write before
+Each trial first runs the work in an ordinary directory, which shows what the
+host's own filesystem (NTFS or APFS) achieves on the same storage. Compare the
+mounts with this `mode=native` arm.
+
+The trial then uses two fresh copies of `populated.img`. One mounts with the
+adapter's default write policy, and the other publishes each change before
 replying. The order reverses on even trials. `BTRFS_BENCH_TRIALS` accepts
 1–20 and defaults to 2.
 
@@ -64,6 +68,7 @@ Use results only if the run ends with `VERIFIED winfsp-workload` or
 `VERIFIED fskit-workload`. The client checks names, metadata and bytes
 through the mount, and again through the Rust reader after unmount.
 
+- **`mode`** is `native`, `default` or `sync`.
 - **`seconds`** includes open, transfers, explicit syncs and close.
 - **`sync_seconds`** is part of that total.
 - **`bytes`** counts a copy once.

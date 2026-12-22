@@ -214,9 +214,9 @@ reported numeric UIDs, GIDs and permission bits, excluding set-ID bits. Use
 
 ### Buffering and synchronization
 
-By default, `-W` batches ordinary writes, and `-B` (`--buffered`) selects this
-default explicitly. If you want each write published before its reply, use
-`-W,-Y` instead. `-B` and `-Y` conflict. To limit the staged file data per
+By default, `-W` [batches file data, names and attributes](../../docs/TRANSACTIONS.md#publication-and-buffering),
+and `-B` (`--buffered`) selects this default explicitly. If you want each
+change published before its reply, use `-W,-Y` instead. `-B` and `-Y` conflict. To limit the staged file data per
 transaction, set `-T=N` to a positive integer in MiB (default 8).
 
 Reads and attributes see staged bytes and lengths, while data timestamps
@@ -226,7 +226,11 @@ writeback and direct read-ahead](#caching-and-writeback).
 
 **Check synchronization before unmounting.**
 
-- A crash can lose unsynchronized writes.
+- A crash can lose unsynchronized changes. The extension publishes pending ones
+  every five seconds.
+- The final close of a file that was open for writing publishes the batch. macOS
+  doesn't document whether `fsync` reaches an FSKit volume, so don't rely on
+  `fsync` alone while the file stays open.
 - Space, quota and I/O errors can surface at sync or at final close.
 - The extension drains calls and syncs at unmount. FSKit's `unmount` reply
   can't return errors, so a failed final sync is logged and reported on

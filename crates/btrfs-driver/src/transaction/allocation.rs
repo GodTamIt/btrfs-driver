@@ -311,6 +311,29 @@ impl Allocation {
         Ok(ranges)
     }
 
+    /// Whole free tree blocks of `size` bytes in existing chunks.
+    pub(super) fn free_blocks(&self, size: u64) -> u64 {
+        self.available
+            .iter()
+            .filter(|(class, _)| class & AllocationType::METADATA.bits() != 0)
+            .map(|(_, gap)| (gap.end / size).saturating_sub(gap.start.div_ceil(size)))
+            .sum()
+    }
+
+    /// Data bytes that any sequence of reservations of up to `run` bytes can
+    /// claim. First-fit placement strands less than one run in each gap.
+    pub(super) fn free_runs(&self, run: u64) -> u64 {
+        self.data_gaps()
+            .map(|gap| (gap.end - gap.start).saturating_sub(run))
+            .sum()
+    }
+
+    /// Whether some chunks hold both file data and tree blocks.
+    pub(super) fn is_mixed(&self) -> bool {
+        let both = (AllocationType::DATA | AllocationType::METADATA).bits();
+        self.available.iter().any(|(class, _)| class & both == both)
+    }
+
     /// Free logical bytes in existing data chunks, counting replicas only once.
     pub(super) fn free_data(&self) -> u64 {
         let mut bytes = self.data_gaps().map(|gap| gap.end - gap.start).sum();

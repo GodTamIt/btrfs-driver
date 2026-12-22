@@ -1,0 +1,282 @@
+//! Visibility, durability and failure of changes a mount acknowledges early.
+#![cfg(target_os = "linux")]
+
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use btrfs_driver::{
+    CreateOptions, Error, FileFlags, Kind, Mount, OpenOptions, SeekKind, SetAttributes, Volume,
+    WriteError, WritePosition, XattrEdit, XattrMode,
+};
+
+fn fixture(dir: &Path, size: u64, args: &[&str]) -> PathBuf {
+    let path = dir.join("test.img");
+    let root = dir.join("seed");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("old"), b"old").unwrap();
+    File::create_new(&path).unwrap().set_len(size).unwrap();
+    let status = Command::new("mkfs.btrfs")
+        .args(["-q", "--rootdir"])
+        .arg(root)
+        .args(args)
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    path
+}
+
+async fn mount(path: &Path) -> Mount {
+    let options = OpenOptions::new().batch_changes();
+    options.open_writable_images([path]).await.unwrap()
+}
+
+/// The last durable generation, whatever the mount has acknowledged since.
+/// A copy avoids the mount's exclusive lock.
+async fn on_disk(path: &Path) -> Volume {
+    let copy = path.with_extension("copy");
+    fs::copy(path, &copy).unwrap();
+    Volume::open_image(copy).await.unwrap()
+}
+
+fn check(path: &Path) {
+    let output = Command::new("btrfs")
+        .args(["check", "--readonly", "--check-data-csum"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[tokio::test]
+async fn a_batch_is_visible_at_once_and_durable_only_as_a_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &[]);
+    let before = fs::read(&path).unwrap();
+    let mount = mount(&path).await;
+    let root = mount.root();
+    let old = mount.lookup(root, b"old").await.unwrap();
+
+    let docs = mount.create_dir(root, b"docs", 1, 2, 0o755).await.unwrap();
+    let new = mount
+        .create_file(docs, b"draft", 1, 2, 0o600)
+        .await
+        .unwrap();
+    // An empty new file has no staged contents, and the volume can't resolve it.
+    assert_eq!(mount.read_bytes(new, 0, 8).await.unwrap().len(), 0);
+    assert_eq!(mount.seek(new, 0, SeekKind::Data).await.unwrap(), None);
+    mount
+        .write_buffered(new, WritePosition::Offset(0), b"contents")
+        .await
+        .unwrap();
+    mount
+        .set_xattr(new, b"user.note", b"x", XattrMode::Create)
+        .await
+        .unwrap();
+    mount
+        .rename(docs, b"draft", root, b"report", false)
+        .await
+        .unwrap();
+    let link = mount
+        .symlink(docs, b"link", b"../report", 1, 2)
+        .await
+        .unwrap();
+    mount.unlink(root, b"old").await.unwrap();
+
+    // The published volume still resolves both of these names.
+    assert_eq!(mount.lookup(root, b"old").await, Err(Error::NotFound));
+    assert_eq!(mount.metadata(old).await.err(), Some(Error::NotFound));
+    assert_eq!(mount.lookup(docs, b"draft").await, Err(Error::NotFound));
+    assert_eq!(mount.lookup(root, b"report").await, Ok(new));
+    assert_eq!(mount.metadata(new).await.unwrap().size, 8);
+    assert_eq!(&mount.read_bytes(new, 0, 8).await.unwrap()[..], b"contents");
+    assert_eq!(mount.read_link(link).await.unwrap(), b"../report");
+    assert_eq!(
+        mount.get_xattr(new, b"user.note").await.unwrap().as_deref(),
+        Some(&b"x"[..])
+    );
+    let names = |entries: Vec<btrfs_driver::Entry>| -> Vec<_> {
+        entries.into_iter().map(|entry| entry.name).collect()
+    };
+    let expected: [&[u8]; 2] = [b"docs", b"report"];
+    assert_eq!(names(mount.entries(root).await.unwrap()), expected);
+    assert!(fs::read(&path).unwrap() == before, "wrote before the sync");
+
+    mount.sync().await.unwrap();
+    let view = on_disk(&path).await;
+    assert_eq!(names(view.entries(view.root()).await.unwrap()), expected);
+    let report = view.lookup(view.root(), b"report").await.unwrap();
+    assert_eq!(
+        &view.read_bytes(report, 0, 8).await.unwrap()[..],
+        b"contents"
+    );
+    assert_eq!(mount.lookup(root, b"report").await, Ok(new));
+    drop(mount);
+    check(&path);
+}
+
+#[tokio::test]
+async fn a_refused_change_keeps_the_batch_and_its_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &[]);
+    let mount = mount(&path).await;
+    let root = mount.root();
+    let docs = mount.create_dir(root, b"docs", 1, 2, 0o755).await.unwrap();
+    let file = mount.create_file(docs, b"a", 1, 2, 0o600).await.unwrap();
+    assert_eq!(
+        mount.create_file(docs, b"a", 1, 2, 0o600).await,
+        Err(WriteError::Exists)
+    );
+    assert_eq!(
+        mount.remove_dir(root, b"docs").await,
+        Err(WriteError::NotEmpty)
+    );
+    assert_eq!(
+        mount.rename(docs, b"a", root, b"old", false).await,
+        Err(WriteError::Exists)
+    );
+    // This fails after its first step, which must not discard the batch.
+    let edit = XattrEdit {
+        name: b"user.note",
+        value: Some(b"x"),
+    };
+    let missing_birth = SetAttributes {
+        created: Some(Default::default()),
+        ..Default::default()
+    };
+    assert!(
+        mount
+            .set_times_and_xattrs(file, missing_birth, &[edit])
+            .await
+            .is_err()
+    );
+    assert_eq!(mount.get_xattr(file, b"user.note").await, Ok(None));
+    assert_eq!(mount.lookup(docs, b"a").await, Ok(file));
+    mount.sync().await.unwrap();
+    drop(mount);
+    check(&path);
+}
+
+#[tokio::test]
+async fn an_open_file_outlives_its_name_within_and_across_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &[]);
+    let mount = mount(&path).await;
+    let root = mount.root();
+    let mut open = Vec::new();
+    for name in [&b"brief"[..], b"long"] {
+        let id = mount
+            .create_open_file_masked(root, name, 1, 2, 0o600, 0)
+            .await
+            .unwrap();
+        mount
+            .write_buffered(id, WritePosition::Offset(0), name)
+            .await
+            .unwrap();
+        mount.unlink(root, name).await.unwrap();
+        assert_eq!(mount.metadata(id).await.unwrap().nlink, 0);
+        assert_eq!(&mount.read_bytes(id, 0, 8).await.unwrap()[..], name);
+        // A new open must not find it.
+        assert_eq!(
+            mount.retain_file(id).await,
+            Err(WriteError::Base(Error::NotFound))
+        );
+        open.push(id);
+    }
+    mount.release_file(open[0]).await.unwrap();
+    assert_eq!(mount.metadata(open[0]).await.err(), Some(Error::NotFound));
+    mount.sync().await.unwrap();
+    assert_eq!(&mount.read_bytes(open[1], 0, 8).await.unwrap()[..], b"long");
+    mount.release_file(open[1]).await.unwrap();
+    mount.sync().await.unwrap();
+    drop(mount);
+    let view = on_disk(&path).await;
+    assert_eq!(view.entries(view.root()).await.unwrap().len(), 1);
+    check(&path);
+}
+
+#[tokio::test]
+async fn a_synchronous_directory_publishes_its_changes_before_returning() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &[]);
+    let mount = mount(&path).await;
+    let root = mount.root();
+    let docs = mount.create_dir(root, b"docs", 1, 2, 0o755).await.unwrap();
+    mount
+        .set_file_flags(docs, FileFlags::DIR_SYNC, None)
+        .await
+        .unwrap();
+    mount.create_file(docs, b"a", 1, 2, 0o600).await.unwrap();
+    let view = on_disk(&path).await;
+    let docs = view.lookup(view.root(), b"docs").await.unwrap();
+    assert!(view.lookup(docs, b"a").await.is_ok());
+}
+
+/// Acknowledged names can't be taken back. Running out of space must refuse
+/// the change that doesn't fit, not the batch before it.
+#[tokio::test]
+async fn a_full_filesystem_refuses_a_change_without_losing_earlier_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 80 << 20, &["--mixed", "-n", "4096"]);
+    // Admission allows for a full staging budget, so keep that small too.
+    let options = OpenOptions::new().batch_changes();
+    let options = options.staging_bytes(1 << 20).unwrap();
+    let mount = options.open_writable_images([&path]).await.unwrap();
+    let root = mount.root();
+    let ballast = mount
+        .create_file(root, b"ballast", 1, 2, 0o600)
+        .await
+        .unwrap();
+    // File data and tree blocks share these chunks. Leave no device space to
+    // grow into, then release just enough for a few batches of names.
+    let mut end = 0;
+    let mut step = 32 << 20;
+    while step >= 1 << 20 {
+        match mount.preallocate(ballast, end, step, true).await {
+            Ok(()) => end += step,
+            Err(WriteError::NoSpace) => step /= 2,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    mount
+        .punch_hole(ballast, end - (1 << 20), 1 << 20)
+        .await
+        .unwrap();
+    mount.sync().await.unwrap();
+    let value = [0x5a; 3000];
+    let edits = [XattrEdit {
+        name: b"user.fill",
+        value: Some(&value),
+    }];
+    let options = CreateOptions {
+        xattrs: &edits,
+        ..CreateOptions::new(1, 2, 0o600)
+    };
+    let mut names = Vec::new();
+    let error = loop {
+        let name = format!("file-{}", names.len()).into_bytes();
+        match mount.create_with(root, &name, Kind::File, options).await {
+            Ok(id) => names.push((name, id)),
+            Err(error) => break error,
+        }
+        assert!(names.len() < 1000);
+    };
+    assert_eq!(error, WriteError::NoSpace);
+    for (name, id) in &names {
+        assert_eq!(mount.lookup(root, name).await, Ok(*id));
+    }
+    // The mount still accepts changes that release space.
+    let (last, _) = names.pop().unwrap();
+    mount.unlink(root, &last).await.unwrap();
+    mount.sync().await.unwrap();
+    drop(mount);
+    let view = on_disk(&path).await;
+    assert_eq!(
+        view.entries(view.root()).await.unwrap().len(),
+        names.len() + 2
+    );
+    check(&path);
+}

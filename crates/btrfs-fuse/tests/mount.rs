@@ -509,6 +509,8 @@ fn edit_and_remount(image: &Path, driver_only: bool) -> Result<()> {
         reader.read_exact_at(&mut buf, (1 << 30) - 5)?;
         assert_eq!(buf, [0; 5]);
         file.set_len(8)?;
+        // A pending inline file counts as a whole sector until it commits.
+        file.sync_data()?;
         let sparse = root.join("sparse-write");
         let data = File::create_new(&sparse)?;
         let free = statvfs(root)?.f_bavail;
@@ -533,9 +535,9 @@ fn edit_and_remount(image: &Path, driver_only: bool) -> Result<()> {
         if driver_only {
             assert_eq!(seek(&cursor, SeekFrom::Data(0))?, first);
             assert_eq!(seek(&cursor, SeekFrom::Hole(first + 1))?, first + 12288);
-        } else {
-            data.sync_data()?;
         }
+        // Sectors punched in the batch that reserved them are never allocated.
+        data.sync_data()?;
         fallocate(
             &data,
             FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,

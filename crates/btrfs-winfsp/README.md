@@ -141,7 +141,7 @@ reach the disk:
 | `--write` with `--ignore-case`, `--act-as` or `--identity-map` | Driver buffering only unless you add `--sync`. |
 | `--write --writeback` | Explicit Windows writeback. Conflicts with `--ignore-case` and permission policies. |
 | `--write --buffered` | [Driver buffering only](#buffered-writes), without the Windows file cache. |
-| `--write --sync` | Bypass both buffers and publish before replying. |
+| `--write --sync` | Bypass both buffers and publish each change, including names, before replying. |
 
 Choose at most one of `--writeback`, `--buffered` and `--sync`.
 
@@ -151,7 +151,9 @@ To limit staged file data per transaction, including on parity arrays, set
 ### Flush and unmount safely
 
 **Call `FlushFileBuffers` on the file and check the result.** A successful
-write can still be in memory.
+write, rename or deletion can still be in memory. As on NTFS, closing a handle
+doesn't flush it. The adapter publishes pending changes every five seconds, so
+a crash can lose the changes since then.
 
 - Close files and mappings before pressing Enter or closing stdin.
 - The host drains pending requests and checks for commit failures before
@@ -298,13 +300,12 @@ Directories, supersede and overwrite of existing files reject this flag.
 
 ### Buffered writes
 
-`--buffered` batches writes and EOF changes without Windows file caching.
-Reads and file queries through any alias see staged data and lengths, and
-timestamps become final at commit.
+`--buffered` [batches data, names and attributes](../../docs/TRANSACTIONS.md#publication-and-buffering)
+without Windows file caching. Reads and file queries through any alias see
+staged data and lengths, and timestamps become final at commit.
 
-- Other mutations, flushes and buffered handle cleanup drain pending changes.
-- Process exit can lose unflushed data.
-- A failed cleanup flush disables further I/O and fails unmount.
+- Process exit can lose unflushed changes.
+- A failed periodic flush disables further I/O and fails unmount.
 
 Write-through and unbuffered handles and synchronous inodes bypass both
 buffers and commit each write, even under Windows writeback.

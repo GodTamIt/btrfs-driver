@@ -38,7 +38,9 @@ pub enum Policy {
 
 /// Runs paired trials on private copies of `BTRFS_FIXTURES/populated.img`.
 ///
-/// Set `BTRFS_BENCH_TRIALS` to 1 through 20 (default 2). Even trials run
+/// Set `BTRFS_BENCH_TRIALS` to 1 through 20 (default 2). Every trial starts with
+/// the same work on the host's own filesystem, in the directory that holds the
+/// images, and reports it as `mode=native`. Even trials then run
 /// [`Policy::Sync`] first. For each image, `mount` must call [`measure`] once
 /// on the mounted root and unmount before returning, including on error.
 /// `backend` is a single word identifying the adapter in `BENCH` records.
@@ -65,6 +67,8 @@ pub fn compare(
     let fixture = Fixture::Populated;
     let mut arms = [(Policy::Default, "default"), (Policy::Sync, "sync")];
     for trial in 1..=trials {
+        let reference = scratch()?;
+        measure(reference.path())?.report(backend, trial, "native", 0);
         for (index, (policy, mode)) in arms.into_iter().enumerate() {
             let mut temp = scratch()?;
             fixture.with_copy(&dir, &mut temp, |image, manifest| {

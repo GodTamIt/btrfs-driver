@@ -755,11 +755,31 @@ use a shared transaction guard to see staged ranges and EOF, and only a
 successful handoff clears the flag. A publication guard fences the mount on
 failure, uncertain completion or cancellation during publication.
 
-A data batch can't change names or user attributes. On a writable mount,
-lookups, directory scans and attribute queries can use the verified catalog of
-the selected tree. If publication holds the transaction lock, clean reads use
-the published volume instead of waiting. Nested trees and read-only mounts use
-the volume reader.
+On a writable mount, lookups, directory scans and attribute queries can use the
+verified catalog of the selected tree. What happens when publication holds the
+transaction lock depends on the batch:
+
+- With only file data pending, clean reads use the published volume instead of
+  waiting.
+- With names or attributes pending, readers wait. The catalog's answer is final
+  for every handle in its tree, because the published volume can still resolve
+  a removed name.
+
+Nested trees and read-only mounts use the volume reader.
+
+### Batching changes
+
+`OpenOptions::batch_changes` lets `Mount` acknowledge a staged change before it
+publishes. Policy lives in three places:
+
+- **`Mount`** decides whether to defer each change, and retries one on a clean
+  transaction if the open batch can't accept it.
+- **`Transaction::can_defer`** proves that the batch still fits. It
+  compares an upper bound on new blocks and data runs with the original free
+  pool, because placement never adds to that pool.
+- **Adapters** own the deadline. Each one runs a `Flusher` thread that calls
+  `Mount::sync` under the adapter's own locks, and drops it before the final
+  sync, because cancelling a publication fences the mount.
 
 ### Handle lifetime
 

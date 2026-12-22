@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
-use btrfs_driver::{Credentials, InodeId, Kind, Mount, Special, Volume};
+use btrfs_driver::{Credentials, Flusher, InodeId, Kind, Mount, Special};
 use futures_lite::future::block_on;
 
 use super::{Bytes, Changes, Entry, ItemKind, Metadata, Status, policy::Policy};
@@ -26,8 +26,10 @@ impl From<Result<()>> for Status {
 /// The mutex protects only in-memory state. Never wait for the mount while
 /// holding it: a reader publishing a lookup can still pin the old generation.
 pub(super) struct Session {
-    pub(super) mount: Mount,
-    /// File data can remain staged until sync or final close.
+    /// Publishes batched changes that no caller synchronizes.
+    pub(super) flusher: Option<Flusher>,
+    pub(super) mount: Arc<Mount>,
+    /// Changes can remain staged until sync, a deadline or a writer's close.
     pub(super) buffered: bool,
     pub(super) policy: Policy,
     namespace: Mutex<Namespace>,
@@ -149,7 +151,17 @@ struct Victim {
 
 impl Session {
     pub(super) fn new(mount: Mount, buffered: bool, user: Option<Credentials>) -> Self {
+        let mount = Arc::new(mount);
+        let flusher = buffered.then(|| {
+            let mount = mount.clone();
+            // A failure fences the mount, so later requests report it.
+            Flusher::spawn(Flusher::INTERVAL, move || {
+                let _ = block_on(mount.sync());
+            })
+        });
         Self {
+            // Without a thread, sync and close still publish every change.
+            flusher: flusher.and_then(std::io::Result::ok),
             mount,
             buffered,
             policy: Policy::new(user),
@@ -345,16 +357,18 @@ impl Session {
             Some(OpenItem {
                 kind: Kind::File,
                 temporary,
-                ..
+                writer,
             }) => {
-                // A failed flush still consumes this last open reference.
-                let sync = if let Some(range) = temporary {
-                    block_on(self.mount.release_tail(id, range))
-                } else if self.buffered {
-                    block_on(self.mount.sync())
+                let trimmed =
+                    temporary.map_or(Ok(()), |range| block_on(self.mount.release_tail(id, range)));
+                // FSKit doesn't promise that fsync reaches the volume, so the
+                // close of a written file is its last chance to report errors.
+                let sync = if self.buffered && writer {
+                    trimmed.and(block_on(self.mount.sync()))
                 } else {
-                    Ok(())
+                    trimmed
                 };
+                // A failed flush still consumes this last open reference.
                 sync.and(block_on(self.mount.release_file(id)))?;
             }
             Some(OpenItem {
@@ -480,15 +494,16 @@ impl Session {
     }
 
     /// Never remove a different object that reused a name since FSKit's lookup.
-    fn check_name(view: &Volume, id: InodeId, parent: InodeId, name: &[u8]) -> Result<()> {
-        if block_on(view.lookup(parent, name))? != id {
+    /// The caller's reservation keeps both answers current until it is dropped.
+    fn check_name(&self, id: InodeId, parent: InodeId, name: &[u8]) -> Result<()> {
+        if block_on(self.mount.lookup(parent, name))? != id {
             return Err(Status::NotFound);
         }
         Ok(())
     }
 
-    fn victim(&self, view: &Volume, id: InodeId) -> Result<Victim> {
-        let metadata = block_on(view.metadata(id))?;
+    fn victim(&self, id: InodeId) -> Result<Victim> {
+        let metadata = block_on(self.mount.metadata(id))?;
         let directory = metadata.kind == Kind::Directory;
         let last = directory || metadata.nlink == 1;
         if last
@@ -504,11 +519,8 @@ impl Session {
         let check = self.policy.check(&self.mount)?;
         let _edit = self.writable([Names(parent), Names(id), Access(id)])?;
         check.edit(parent, Some(id))?;
-        let victim = {
-            let view = block_on(self.mount.pin())?;
-            Self::check_name(&view, id, parent, name)?;
-            self.victim(&view, id)?
-        };
+        self.check_name(id, parent, name)?;
+        let victim = self.victim(id)?;
         if victim.directory {
             block_on(self.mount.remove_dir(parent, name))?;
         } else {
@@ -557,14 +569,11 @@ impl Session {
         }
         let same_name = parent == destination && name == new_name;
         let mut victim = None;
-        {
-            let view = block_on(self.mount.pin())?;
-            Self::check_name(&view, id, parent, name)?;
-            if let Some(old) = over {
-                Self::check_name(&view, old, destination, new_name)?;
-                if old != id && !matches!(operation, Rename::Swap(_)) {
-                    victim = Some((old, self.victim(&view, old)?));
-                }
+        self.check_name(id, parent, name)?;
+        if let Some(old) = over {
+            self.check_name(old, destination, new_name)?;
+            if old != id && !matches!(operation, Rename::Swap(_)) {
+                victim = Some((old, self.victim(old)?));
             }
         }
         if matches!(operation, Rename::Swap(_)) {

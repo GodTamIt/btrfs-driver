@@ -52,6 +52,8 @@ pub struct OpenOptions {
     /// Upper bound on resident replacement runs in a single edit batch.
     pub(crate) staging: usize,
     pub(crate) discard: bool,
+    /// Acknowledge mounted edits before publication.
+    pub(crate) batch: bool,
     /// Allow file writes to update parity protecting the committed generation.
     pub(crate) partial_stripe_writes: bool,
     codecs: crate::compression::Codecs,
@@ -70,6 +72,7 @@ impl Default for OpenOptions {
             capacity: 32 << 20,
             staging: 8 << 20,
             discard: false,
+            batch: false,
             partial_stripe_writes: true,
             codecs: Default::default(),
         }
@@ -415,6 +418,41 @@ impl OpenOptions {
     #[must_use]
     pub fn discard(mut self) -> Self {
         self.discard = true;
+        self
+    }
+
+    /// Batches ordinary changes on writable mounts, as disk filesystems do. A
+    /// new name, removal, move or attribute edit is visible to every reader
+    /// when the call returns, but durable only after [`crate::Mount::sync`].
+    /// Buffered writes join the same batch, and a batch publishes as one
+    /// generation. After a crash, the filesystem holds all of it or none.
+    ///
+    /// Without this option each change is durable before it returns. These
+    /// always are: [`crate::Mount::write`], [`crate::Mount::set_len`], reflinks,
+    /// labels, quotas, subvolume changes and edits to synchronous inodes.
+    ///
+    /// The mount publishes on its own only when a batch is full. Call `sync`
+    /// on a timer to bound what a crash can lose, and check its result before
+    /// dropping the mount. A failed publication fences the mount. To keep a full
+    /// filesystem from causing one, changes stop batching when free metadata
+    /// space runs low, and quota accounting disables batching.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let options = btrfs_driver::OpenOptions::new().batch_changes();
+    /// let mount = options.open_writable_images(["disposable.img"]).await?;
+    /// let root = mount.root();
+    /// mount.create_file(root, b"draft", 1000, 100, 0o600).await?;
+    /// mount.rename(root, b"draft", root, b"report", true).await?;
+    /// assert!(mount.lookup(root, b"draft").await.is_err());
+    /// mount.sync().await?;
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn batch_changes(mut self) -> Self {
+        self.batch = true;
         self
     }
 

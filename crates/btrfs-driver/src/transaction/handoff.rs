@@ -119,6 +119,8 @@ impl Handoff {
         }
         base.data.store.finish_handoff();
         catalog.names.history = history;
+        catalog.urgent = false;
+        catalog.staged_attributes = 0;
         Ok(Transaction {
             devices,
             base: Arc::new(base),
@@ -126,6 +128,8 @@ impl Handoff {
             receiving: false,
             staging,
             edits: BTreeMap::new(),
+            deferred: 0,
+            room: Default::default(),
         })
     }
 }

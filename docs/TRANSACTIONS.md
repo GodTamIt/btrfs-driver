@@ -89,37 +89,56 @@ be a power of two no larger than 4 KiB.
 
 ### Publication and buffering
 
-Native mounts buffer ordinary writes by default, so **check file sync before
-relying on buffered data.** A single application write can span several
-requests, and a sequence of writes isn't atomic.
+Native mounts batch ordinary changes by default, as disk filesystems do. That
+covers file data, new names, renames, removals and attributes, so **check file
+sync before relying on any of them.** A single application write can span
+several requests, and a sequence of writes isn't atomic.
 
 | Policy | Linux and Windows | FSKit | Rust |
 | --- | --- | --- | --- |
-| Publish before replying | `--write --sync` | `-W -Y` | `Mount::write`, `Mount::write_owned` |
-| Buffer in the driver | `--write --buffered` | `-W` or `-W -B` | `Mount::write_buffered`, `Mount::write_buffered_owned`, `Mount::set_len_buffered` |
+| Publish before replying | `--write --sync` | `-W -Y` | The default for `Mount` |
+| Batch in the driver | `--write --buffered` | `-W` or `-W -B` | `OpenOptions::batch_changes`, with `Mount::write_buffered` and `Mount::set_len_buffered` for data |
 | Also allow host file writeback | `--write` on eligible mounts and handles | Not requested | Host-specific |
 
-Immediate writes return only after the new generation is published, flushed
-and verified. Synchronous inodes always publish immediately. Eligible data,
-attribute and namespace commits [continue in memory](ARCHITECTURE.md#offline-transactions),
-while other commits reassemble the volume.
+A batch publishes as one generation. After a crash the filesystem holds all of
+it or none of it. A batch becomes durable at the first of these:
 
-Buffered edits are visible before they publish:
+- a file or volume sync
+- five seconds after the previous periodic sync, on native mounts
+- a change that doesn't fit, or that always publishes before it returns
+- on FSKit, the final close of a file that was open for writing
+- unmount
+
+Closing a file doesn't otherwise make it durable.
+
+These changes always publish before they return, together with any batch
+before them: `Mount::write` and `Mount::set_len`, reflinks, labels, quotas,
+subvolume changes, moves of a nested subvolume and changes to synchronous
+inodes. Eligible commits [continue in memory](ARCHITECTURE.md#offline-transactions),
+while others reassemble the volume.
+
+A change that was acknowledged can't be refused later. The mount therefore
+batches one only while the data and metadata of the whole batch are certain to
+fit. When space runs low, each change publishes before it returns, and
+one that doesn't fit reports the error without affecting earlier ones. Volumes
+with quota accounting never batch names or attributes.
+
+Batched edits are visible before they publish:
 
 - Appends and constrained writes resolve EOF under the writer lock. Like reads,
   seeks and metadata queries, they see staged bytes and length through all hard
   links.
 - A resize can precede page writeback. Unwritten portions remain holes, and
   extending after truncation never restores discarded bytes.
+- Lookups, listings and attribute queries see batched names, and a removed name
+  stops resolving at once.
 
-Pending data publishes in these cases:
+Some operations end a batch early:
 
-- Data timestamps become final at commit. A resize, Unix attribute change, ACL
-  or user xattr edit can commit together with pending data. Kernel timestamps
-  settle before explicit metadata edits.
-- `Mount::sync`, `Mount::pin` and namespace changes publish pending writes
-  first.
-- If another write would exceed the staging budget, the mount publishes the
+- Data timestamps become final at commit. Kernel timestamps settle before
+  explicit metadata edits.
+- `Mount::pin` publishes the batch first.
+- If another change would exceed the staging budget, the mount publishes the
   batch and retries once.
 
 ### Host writeback

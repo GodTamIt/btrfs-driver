@@ -461,6 +461,11 @@ impl Names {
             .ok_or(Error::NotFound.into())
     }
 
+    /// Covers retired handles, which must not resolve anywhere else.
+    pub(super) fn owns(&self, id: InodeId) -> bool {
+        self.handles.contains_key(&id) || self.history.retired.contains(&id)
+    }
+
     pub(super) fn directory(&self, number: u64) -> Result<&Directory> {
         self.directories
             .get(&number)

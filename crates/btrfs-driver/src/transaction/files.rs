@@ -367,6 +367,12 @@ pub(super) fn inode_key(number: u64) -> (u64, u8, u64) {
     (number, KeyType::InodeItem as u8, 0)
 }
 
+/// Whether changes to this inode must be durable before they are acknowledged.
+pub(super) fn is_synchronous(inode: &InodeItem) -> bool {
+    let flags = InodeFlags::from_bits_retain(inode.flags.get());
+    flags.intersects(InodeFlags::SYNC | InodeFlags::DIR_SYNC)
+}
+
 pub(super) fn touch(inode: &mut InodeItem, time: Time, generation: u64) -> Result<()> {
     inode.sequence = inode
         .sequence

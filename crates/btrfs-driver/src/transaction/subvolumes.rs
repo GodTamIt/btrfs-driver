@@ -604,6 +604,8 @@ impl Catalog {
     /// Root references are keyed by the two tree IDs, not by the containing
     /// directory. Moving within this tree replaces both payloads in place.
     pub(super) fn link_root(&mut self, dir: u64, name: &[u8], id: u64, index: u64) {
+        // Readers resolve a nested root's parent through the published volume.
+        self.urgent = true;
         let mut reference = RootRef {
             dirid: dir.into(),
             sequence: index.into(),

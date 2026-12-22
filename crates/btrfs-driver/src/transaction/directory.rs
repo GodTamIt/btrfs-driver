@@ -112,6 +112,7 @@ impl Catalog {
     }
 
     pub(super) fn save(&mut self, number: u64, inode: InodeItem) {
+        self.urgent |= super::files::is_synchronous(&inode);
         self.files
             .insert(inode_key(number), inode.as_bytes().to_vec());
         self.dirty = true;
@@ -283,9 +284,9 @@ impl Transaction {
 
     /// Capture the parent and every verified directory edge under one mount
     /// guard. Handles outside the selected tree require the volume reader.
-    pub(crate) fn directory_snapshot(&self, id: InodeId) -> Option<(InodeId, Vec<(Entry, Kind)>)> {
+    pub(crate) fn directory_snapshot(&self, id: InodeId) -> Result<(InodeId, Vec<(Entry, Kind)>)> {
         let names = &self.catalog.names;
-        let dir = names.directory(names.number(id).ok()?).ok()?;
+        let dir = names.directory(names.number(id)?)?;
         let entries = dir
             .entries
             .iter()
@@ -299,7 +300,7 @@ impl Transaction {
                 )
             })
             .collect();
-        Some((names.id(dir.parent), entries))
+        Ok((names.id(dir.parent), entries))
     }
 
     /// Returns staged ownership, mode, length and link count. For dirty files
@@ -719,6 +720,7 @@ impl Transaction {
         }
         if names.history.open.release(id)? {
             names.retire(number);
+            self.edits.remove(&number);
             self.catalog.dirty = true;
         }
         Ok(())

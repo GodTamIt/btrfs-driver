@@ -13,8 +13,10 @@ use std::{
 use async_lock::RwLock;
 
 mod buffered;
+mod flusher;
 mod windows;
 use buffered::Placement;
+pub use flusher::Flusher;
 
 use crate::{
     AclKind, Credentials, Entry, Error, InodeId, Kind, Metadata, OpenOptions, Permissions, Result,
@@ -94,13 +96,17 @@ impl XattrMode {
 /// [`Transaction`]. Keep all other software off the device. Use disposable
 /// media only. Writable access is privileged and uses no translated identity.
 ///
-/// Each read holds one committed generation until it returns. Except for
-/// buffered writes, a successful mutation is durable before
-/// returning. Subsequent reads see it through existing handles. Removing the last name invalidates
-/// the handle unless a retained file is still open. Use [`Self::retain_file`]
-/// and [`Self::retain_directory`] to order opens against removal. An uncertain
-/// commit, a failure to load the published generation or cancellation disables I/O
-/// until the mount is dropped. Inspect the device before reopening it.
+/// Each read holds one committed generation until it returns. A successful
+/// mutation is durable before returning, except for buffered writes and on a
+/// mount that [batches changes](OpenOptions::batch_changes). There, methods
+/// documented to commit or publish only join the open batch.
+///
+/// Subsequent reads see a change through existing handles. Removing the last
+/// name invalidates the handle unless a retained file is still open. Use
+/// [`Self::retain_file`] and [`Self::retain_directory`] to order opens against
+/// removal. An uncertain commit, a failure to load the published generation or
+/// cancellation disables I/O until the mount is dropped. Inspect the device
+/// before reopening it.
 ///
 /// # Examples
 ///
@@ -131,6 +137,9 @@ struct Writer {
     space: std::sync::Mutex<Space>,
     /// Set after accepting a buffered write, cleared only after handoff.
     pending: AtomicBool,
+    /// Set while names or attributes, not only file data, await publication.
+    /// Changes only under the transaction lock.
+    staged: AtomicBool,
     discard_error: std::sync::OnceLock<WriteError>,
     transaction: RwLock<Option<Box<Transaction>>>,
     // The old published volume pins every lease except an incoming member.
@@ -154,6 +163,16 @@ impl Writer {
         self.space
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Whether an edit with `bytes` of file data can wait for a later publication.
+    fn can_defer(
+        &self,
+        state: &Option<Box<Transaction>>,
+        bytes: u64,
+    ) -> std::result::Result<bool, WriteError> {
+        let tx = state.as_ref().ok_or(WriteError::Indeterminate)?;
+        Ok(self.options.batch && tx.can_defer(bytes))
     }
 
     fn available(&self, growth: u64) -> u64 {
@@ -238,6 +257,20 @@ macro_rules! readers {
         #[doc = "\n# Errors\nPropagates reader errors. Returns [`Error::Io`] after an uncertain commit."]
         pub async fn $name(&self, $($arg: $ty),*) -> Result<$out> {
             self.published().await?.$name($($arg),*).await
+        }
+    )*};
+}
+
+macro_rules! staged_readers {
+    ($($name:ident($id:ident: InodeId $(, $arg:ident: $ty:ty)*) -> $out:ty;)*) => {$(
+        #[doc = concat!("Calls [`Volume::", stringify!($name), "`] on the current tree, including")]
+        #[doc = "changes that are not yet durable."]
+        #[doc = "\n# Errors\nPropagates reader errors. Returns [`Error::Io`] after an uncertain commit."]
+        pub async fn $name(&self, $id: InodeId, $($arg: $ty),*) -> Result<$out> {
+            if let Some(value) = self.catalog($id, |tx| tx.$name($id, $($arg),*)).await? {
+                return Ok(value);
+            }
+            self.published().await?.$name($id, $($arg),*).await
         }
     )*};
 }
@@ -357,6 +390,7 @@ impl Mount {
                     pending: 0,
                 }),
                 pending: AtomicBool::new(false),
+                staged: AtomicBool::new(false),
                 discard_error: std::sync::OnceLock::new(),
                 open: tx.handle_history().open.clone(),
                 removal: RwLock::new(()),
@@ -441,7 +475,7 @@ impl Mount {
             return Err(WriteError::Unsupported);
         }
         device.check_blank().await?;
-        self.change(async move |tx| tx.add_member(device).await)
+        self.commit(async move |tx| tx.add_member(device).await)
             .await
     }
 
@@ -515,7 +549,7 @@ impl Mount {
     /// # Errors
     /// See [`Transaction::set_label`] and [`Transaction::commit`].
     pub async fn set_label(&self, label: &str) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.set_label(label)).await
+        self.commit(async |tx| tx.set_label(label)).await
     }
     /// Returns the filesystem UUID.
     pub fn uuid(&self) -> [u8; 16] {
@@ -559,26 +593,34 @@ impl Mount {
     readers! {
         quotas() -> Option<crate::Quotas>;
         subvolumes() -> Vec<crate::Subvolume>;
-        read_link(id: InodeId) -> Vec<u8>;
         measure_verity(id: InodeId) -> Option<crate::VerityDigest>;
-        compression_property(id: InodeId) -> Option<crate::CompressionProperty>;
-        acl(id: InodeId, kind: AclKind) -> Option<Vec<u8>>;
-        checked_acl(id: InodeId, kind: AclKind) -> Option<Vec<u8>>;
-        permissions(id: InodeId, user: &Credentials) -> Permissions;
         check_read(id: InodeId) -> ();
         check_search(id: InodeId) -> ();
     }
 
-    /// Writable opens verify and register the entire selected tree. Reuse
-    /// that graph without delaying readers behind a publication. Nested
-    /// trees and contended lookups still use the published volume.
-    fn catalog<T>(&self, query: impl FnOnce(&Transaction) -> Option<T>) -> Option<T> {
-        let writer = self.writer.as_ref()?;
-        let state = writer.transaction.try_read()?;
-        if self.fenced.load(Ordering::Acquire) {
-            return None;
+    staged_readers! {
+        read_link(id: InodeId) -> Vec<u8>;
+        compression_property(id: InodeId) -> Option<crate::CompressionProperty>;
+        acl(id: InodeId, kind: AclKind) -> Option<Vec<u8>>;
+        permissions(id: InodeId, user: &Credentials) -> Permissions;
+    }
+
+    /// Calls [`Volume::checked_acl`] on the current tree, including changes
+    /// that are not yet durable.
+    ///
+    /// # Errors
+    /// See [`Volume::checked_acl`]. A fenced mount returns [`Error::Io`].
+    pub async fn checked_acl(&self, id: InodeId, kind: AclKind) -> Result<Option<Vec<u8>>> {
+        let staged = self
+            .catalog(id, |tx| Ok((tx.acl(id, kind)?, tx.metadata(id)?)))
+            .await?;
+        let Some((acl, meta)) = staged else {
+            return self.published().await?.checked_acl(id, kind).await;
+        };
+        if let Some(bytes) = &acl {
+            kind.check(bytes, &meta)?;
         }
-        query(state.as_deref()?)
+        Ok(acl)
     }
 
     /// Resolves a single name without following symbolic links.
@@ -586,7 +628,7 @@ impl Mount {
     /// # Errors
     /// See [`Volume::lookup`]. A fenced mount returns [`Error::Io`].
     pub async fn lookup(&self, parent: InodeId, name: &[u8]) -> Result<InodeId> {
-        if let Some(id) = self.catalog(|tx| tx.lookup(parent, name).ok()) {
+        if let Some(id) = self.catalog(parent, |tx| tx.lookup(parent, name)).await? {
             return Ok(id);
         }
         self.published().await?.lookup(parent, name).await
@@ -597,7 +639,7 @@ impl Mount {
     /// # Errors
     /// See [`Volume::entries`]. A fenced mount returns [`Error::Io`].
     pub async fn entries(&self, parent: InodeId) -> Result<Vec<Entry>> {
-        if let Some(entries) = self.catalog(|tx| tx.entries(parent).ok()) {
+        if let Some(entries) = self.catalog(parent, |tx| tx.entries(parent)).await? {
             return Ok(entries);
         }
         self.published().await?.entries(parent).await
@@ -608,7 +650,7 @@ impl Mount {
     /// # Errors
     /// See [`Volume::get_xattr`]. A fenced mount returns [`Error::Io`].
     pub async fn get_xattr(&self, id: InodeId, name: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(value) = self.catalog(|tx| tx.get_xattr(id, name).ok()) {
+        if let Some(value) = self.catalog(id, |tx| tx.get_xattr(id, name)).await? {
             return Ok(value);
         }
         self.published().await?.get_xattr(id, name).await
@@ -619,10 +661,8 @@ impl Mount {
     /// # Errors
     /// See [`Volume::list_xattrs`]. A fenced mount returns [`Error::Io`].
     pub async fn list_xattrs(&self, id: InodeId) -> Result<Vec<Vec<u8>>> {
-        if let Some(attrs) = self.catalog(|tx| {
-            tx.mounted_xattrs(id, crate::namespace::Attributes::Names)
-                .ok()
-        }) {
+        let names = crate::namespace::Attributes::Names;
+        if let Some(attrs) = self.catalog(id, |tx| tx.mounted_xattrs(id, names)).await? {
             return Ok(attrs.into_keys().collect());
         }
         self.published().await?.list_xattrs(id).await
@@ -633,10 +673,8 @@ impl Mount {
     /// # Errors
     /// See [`Volume::user_xattrs`]. A fenced mount returns [`Error::Io`].
     pub async fn user_xattrs(&self, id: InodeId) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
-        if let Some(attrs) = self.catalog(|tx| {
-            tx.mounted_xattrs(id, crate::namespace::Attributes::User)
-                .ok()
-        }) {
+        let user = crate::namespace::Attributes::User;
+        if let Some(attrs) = self.catalog(id, |tx| tx.mounted_xattrs(id, user)).await? {
             return Ok(attrs);
         }
         self.published().await?.user_xattrs(id).await
@@ -654,13 +692,20 @@ impl Mount {
         name: &[u8],
     ) -> Result<(InodeId, Metadata)> {
         if self.is_writable() {
-            if let Some(pair) = self.catalog(|tx| {
-                let id = tx.lookup(parent, name).ok()?;
-                Some((id, tx.metadata(id).ok()?))
-            }) {
-                return Ok(pair);
+            let found = self
+                .catalog(parent, |tx| {
+                    let id = tx.lookup(parent, name)?;
+                    // The published volume describes a nested tree's root.
+                    Ok((id, tx.owns(id).then(|| tx.metadata(id)).transpose()?))
+                })
+                .await?;
+            if let Some((id, Some(meta))) = found {
+                return Ok((id, meta));
             }
-            let id = self.lookup(parent, name).await?;
+            let id = match found {
+                Some((id, None)) => id,
+                _ => self.lookup(parent, name).await?,
+            };
             return Ok((id, self.metadata(id).await?));
         }
         let view = self.published().await?;
@@ -695,7 +740,7 @@ impl Mount {
     /// # Errors
     /// See [`Self::lookup`] and [`Self::entries`].
     pub async fn directory_snapshot(&self, id: InodeId) -> Result<(InodeId, Vec<(Entry, Kind)>)> {
-        if let Some(snapshot) = self.catalog(|tx| tx.directory_snapshot(id)) {
+        if let Some(snapshot) = self.catalog(id, |tx| tx.directory_snapshot(id)).await? {
             return Ok(snapshot);
         }
         let generation = self.published().await?;
@@ -841,6 +886,24 @@ impl Mount {
             .metadata(id)
     }
 
+    /// Before a batch could outgrow the free space, publish it and return `true`
+    /// to have the next data edit report its own failure. A mount that doesn't
+    /// batch changes has no acknowledged names to protect.
+    async fn make_room(
+        &self,
+        writer: &Writer,
+        state: &mut Option<Box<Transaction>>,
+        bytes: usize,
+    ) -> std::result::Result<bool, WriteError> {
+        if !writer.options.batch || writer.can_defer(state, bytes as u64)? {
+            return Ok(false);
+        }
+        if writer.pending.load(Ordering::Relaxed) {
+            self.publish(writer, state).await?;
+        }
+        Ok(true)
+    }
+
     async fn buffer(
         &self,
         id: InodeId,
@@ -849,8 +912,9 @@ impl Mount {
     ) -> std::result::Result<usize, WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let mut state = writer.transaction.write().await;
+        let urgent = self.make_room(writer, &mut state, bytes.len()).await?;
         let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
-        let sync = tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
+        let sync = urgent || tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
         let count = if tx.is_dirty() {
             // Borrow until we know whether this request fits alongside the
             // accepted writes. Never discard the batch to retry a request.
@@ -879,10 +943,10 @@ impl Mount {
         state: &mut Option<Box<Transaction>>,
         sync: bool,
     ) -> std::result::Result<(), WriteError> {
-        if sync {
+        let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
+        if !tx.defer() || sync {
             return self.publish(writer, state).await;
         }
-        let tx = state.as_ref().ok_or(WriteError::Indeterminate)?;
         writer.space().pending = tx.data_charge();
         writer.pending.store(true, Ordering::Release);
         Ok(())
@@ -894,7 +958,7 @@ impl Mount {
         position: WritePosition,
         bytes: Cow<'_, [u8]>,
     ) -> std::result::Result<usize, WriteError> {
-        self.change(async move |tx| Self::place(tx, id, position, bytes).await)
+        self.commit(async move |tx| Self::place(tx, id, position, bytes).await)
             .await
     }
 
@@ -959,8 +1023,9 @@ impl Mount {
     ) -> std::result::Result<(), WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let mut state = writer.transaction.write().await;
+        let urgent = self.make_room(writer, &mut state, 0).await?;
         let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
-        let sync = immediate || tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
+        let sync = immediate || urgent || tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
         let retry = tx.is_dirty();
         match tx.set_len(id, len).await {
             Err(WriteError::NoSpace) if retry => {
@@ -987,8 +1052,10 @@ impl Mount {
         allocation: u64,
         attributes: &[crate::XattrEdit<'_>],
     ) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.overwrite_file(id, allocation, attributes))
-            .await
+        self.reserve(allocation, async |tx| {
+            tx.overwrite_file(id, allocation, attributes)
+        })
+        .await
     }
 
     /// Reserves unwritten space for holes, preserving EOF when `keep_size` is true.
@@ -1002,8 +1069,10 @@ impl Mount {
         len: u64,
         keep_size: bool,
     ) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.preallocate(id, offset, len, keep_size).await)
-            .await
+        self.reserve(len, async |tx| {
+            tx.preallocate(id, offset, len, keep_size).await
+        })
+        .await
     }
 
     /// Appends at least `len` unwritten bytes after the last allocated file
@@ -1019,7 +1088,7 @@ impl Mount {
         id: InodeId,
         len: u64,
     ) -> std::result::Result<std::ops::Range<u64>, WriteError> {
-        self.change(async |tx| {
+        self.reserve(len, async |tx| {
             let range = tx.tail_range(id, len)?;
             tx.preallocate(id, range.start, range.end - range.start, true)
                 .await?;
@@ -1063,8 +1132,10 @@ impl Mount {
         len: u64,
         keep_size: bool,
     ) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.zero_range(id, offset, len, keep_size).await)
-            .await
+        self.reserve(len, async |tx| {
+            tx.zero_range(id, offset, len, keep_size).await
+        })
+        .await
     }
 
     /// Commits a hole without changing the file length.
@@ -1091,7 +1162,9 @@ impl Mount {
         id: InodeId,
         range: std::ops::Range<u64>,
     ) -> std::result::Result<Option<std::ops::Range<u64>>, WriteError> {
-        self.change(async |tx| tx.defragment_range(id, range).await)
+        // A pass rewrites at most one staging budget.
+        let len = range.end.saturating_sub(range.start);
+        self.reserve(len, async |tx| tx.defragment_range(id, range.clone()).await)
             .await
     }
 
@@ -1168,8 +1241,10 @@ impl Mount {
         kind: Kind,
         options: crate::CreateOptions<'_>,
     ) -> std::result::Result<InodeId, WriteError> {
-        self.change(async |tx| tx.create_with(parent, name, kind, options))
-            .await
+        self.reserve(options.allocation_size, async |tx| {
+            tx.create_with(parent, name, kind, options)
+        })
+        .await
     }
 
     /// Publishes a new file, directory or symlink together with its initial
@@ -1254,7 +1329,7 @@ impl Mount {
         gid: u32,
         mode: u32,
     ) -> std::result::Result<u64, WriteError> {
-        self.change(async |tx| tx.create_subvolume(parent, name, uid, gid, mode))
+        self.commit(async |tx| tx.create_subvolume(parent, name, uid, gid, mode))
             .await
     }
 
@@ -1269,7 +1344,7 @@ impl Mount {
         name: &[u8],
         read_only: bool,
     ) -> std::result::Result<u64, WriteError> {
-        self.change(async |tx| tx.snapshot(source, parent, name, read_only))
+        self.commit(async |tx| tx.snapshot(source, parent, name, read_only))
             .await
     }
 
@@ -1283,7 +1358,7 @@ impl Mount {
         name: &[u8],
     ) -> std::result::Result<(), WriteError> {
         let _removal = self.removal().await?;
-        self.change(async |tx| tx.delete_subvolume(parent, name))
+        self.commit(async |tx| tx.delete_subvolume(parent, name))
             .await
     }
 
@@ -1302,7 +1377,7 @@ impl Mount {
         };
         // A refusal stages nothing. Return it through the success path so
         // that only filesystem errors reach the publication logic.
-        self.change(async |tx| match edit.stage(tx, owner).await {
+        self.commit(async |tx| match edit.stage(tx, owner).await {
             Ok(report) => {
                 let generation = tx.generation() + u64::from(tx.is_dirty());
                 Ok(Ok(format!("{report}generation {generation}\n")))
@@ -1318,7 +1393,7 @@ impl Mount {
     /// # Errors
     /// See [`Transaction::set_quotas_enabled`] and [`Transaction::commit`].
     pub async fn set_quotas_enabled(&self, enabled: bool) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.set_quotas_enabled(enabled)).await
+        self.commit(async |tx| tx.set_quotas_enabled(enabled)).await
     }
 
     /// Enables simple quota accounting for new allocations only.
@@ -1326,7 +1401,7 @@ impl Mount {
     /// # Errors
     /// See [`Transaction::enable_simple_quotas`] and [`Transaction::commit`].
     pub async fn enable_simple_quotas(&self) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.enable_simple_quotas()).await
+        self.commit(async |tx| tx.enable_simple_quotas()).await
     }
 
     /// Creates a higher-level quota group.
@@ -1334,7 +1409,7 @@ impl Mount {
     /// # Errors
     /// See [`Transaction::create_qgroup`] and [`Transaction::commit`].
     pub async fn create_qgroup(&self, id: crate::QgroupId) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.create_qgroup(id)).await
+        self.commit(async |tx| tx.create_qgroup(id)).await
     }
 
     /// Removes an empty higher-level group or a stale simple quota holder.
@@ -1342,7 +1417,7 @@ impl Mount {
     /// # Errors
     /// See [`Transaction::remove_qgroup`] and [`Transaction::commit`].
     pub async fn remove_qgroup(&self, id: crate::QgroupId) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.remove_qgroup(id)).await
+        self.commit(async |tx| tx.remove_qgroup(id)).await
     }
 
     /// Changes one membership and recomputes the affected quota counters.
@@ -1355,7 +1430,7 @@ impl Mount {
         parent: crate::QgroupId,
         assigned: bool,
     ) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.set_qgroup_parent(child, parent, assigned))
+        self.commit(async |tx| tx.set_qgroup_parent(child, parent, assigned))
             .await
     }
 
@@ -1369,7 +1444,7 @@ impl Mount {
         referenced: Option<u64>,
         exclusive: Option<u64>,
     ) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.set_quota_limits(id, referenced, exclusive))
+        self.commit(async |tx| tx.set_quota_limits(id, referenced, exclusive))
             .await
     }
 
@@ -1378,7 +1453,7 @@ impl Mount {
     /// # Errors
     /// See [`Transaction::set_default_subvolume`] and [`Transaction::commit`].
     pub async fn set_default_subvolume(&self, id: u64) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.set_default_subvolume(id)).await
+        self.commit(async |tx| tx.set_default_subvolume(id)).await
     }
 
     /// Changes another tree's read-only flag without changing its contents.
@@ -1390,7 +1465,7 @@ impl Mount {
         id: u64,
         read_only: bool,
     ) -> std::result::Result<(), WriteError> {
-        self.change(async |tx| tx.set_subvolume_read_only(id, read_only))
+        self.commit(async |tx| tx.set_subvolume_read_only(id, read_only))
             .await
     }
 
@@ -1437,7 +1512,7 @@ impl Mount {
         destination: InodeId,
         limit: u64,
     ) -> std::result::Result<u64, WriteError> {
-        self.change(async |tx| {
+        self.commit(async |tx| {
             let size = tx.clone_size(source)?;
             if size > limit {
                 return Err(WriteError::Unsupported);
@@ -1462,7 +1537,7 @@ impl Mount {
         destination_offset: u64,
         len: u64,
     ) -> std::result::Result<u64, WriteError> {
-        self.change(async |tx| {
+        self.commit(async |tx| {
             let size = tx.clone_size(source)?;
             tx.writable_file(destination)?;
             let count = len.min(size.saturating_sub(source_offset));
@@ -1493,7 +1568,7 @@ impl Mount {
         destination_offset: u64,
         len: u64,
     ) -> std::result::Result<bool, WriteError> {
-        self.change(async |tx| {
+        self.commit(async |tx| {
             tx.deduplicate_range(source, source_offset, destination, destination_offset, len)
                 .await
         })
@@ -1510,19 +1585,28 @@ impl Mount {
     async fn retain(&self, id: InodeId, kind: Kind) -> std::result::Result<(), WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let _opening = writer.removal.read().await;
-        let view = self.published().await?;
-        let object = view.namespace.object(id)?;
-        if object.kind != kind {
+        let (found, orphan) = self.object(id).await?;
+        if found != kind {
             return Err(if kind == Kind::Directory {
                 Error::NotDirectory.into()
             } else {
                 WriteError::InvalidInput
             });
         }
-        if object.orphan {
+        if orphan {
             return Err(Error::NotFound.into());
         }
         writer.open.retain(id)
+    }
+
+    /// The type of a live inode, and whether it has lost its last name.
+    async fn object(&self, id: InodeId) -> Result<(Kind, bool)> {
+        if let Some(object) = self.catalog(id, |tx| tx.kind(id)).await? {
+            return Ok(object);
+        }
+        let view = self.published().await?;
+        let object = view.namespace.object(id)?;
+        Ok((object.kind, object.orphan))
     }
 
     /// Keeps a regular file alive across unlink and rename replacement on a
@@ -1545,14 +1629,10 @@ impl Mount {
     pub async fn release_file(&self, id: InodeId) -> std::result::Result<(), WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let _closing = writer.removal.read().await;
-        let orphan = {
-            let view = self.published().await?;
-            let object = view.namespace.object(id)?;
-            if object.kind != Kind::File {
-                return Err(WriteError::InvalidInput);
-            }
-            object.orphan
-        };
+        let (kind, orphan) = self.object(id).await?;
+        if kind != Kind::File {
+            return Err(WriteError::InvalidInput);
+        }
         if orphan {
             self.change(async |tx| tx.release_file(id)).await
         } else {
@@ -1576,8 +1656,7 @@ impl Mount {
     pub async fn release_directory(&self, id: InodeId) -> std::result::Result<(), WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let _closing = writer.removal.read().await;
-        let view = self.published().await?;
-        if view.namespace.object(id)?.kind != Kind::Directory {
+        if self.object(id).await?.0 != Kind::Directory {
             return Err(Error::NotDirectory.into());
         }
         writer.open.release(id).map(drop)
@@ -1892,6 +1971,9 @@ impl Mount {
         if tx.has_writeback_times() {
             self.publish(writer, &mut state).await?;
         }
+        if writer.options.batch {
+            return self.edit(writer, &mut state, 0, stage).await;
+        }
         let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
         let retry = tx.is_dirty();
         match stage(tx).await {
@@ -1907,9 +1989,73 @@ impl Mount {
         Ok(())
     }
 
-    /// Stage one atomic operation. The closure must leave the transaction
-    /// unchanged on failure or cancellation and never suspend after an edit.
+    /// Stage one atomic operation and leave it to a later publication if this
+    /// mount batches changes. The closure must leave the transaction unchanged
+    /// on failure or cancellation and never suspend after an edit.
     async fn change<T>(
+        &self,
+        stage: impl AsyncFn(&mut Transaction) -> std::result::Result<T, WriteError>,
+    ) -> std::result::Result<T, WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let mut state = writer.transaction.write().await;
+        self.edit(writer, &mut state, 0, stage).await
+    }
+
+    /// Like [`Self::change`], for an edit that also reserves up to `bytes` of
+    /// file data. The batch must hold the space before it acknowledges one.
+    async fn reserve<T>(
+        &self,
+        bytes: u64,
+        stage: impl AsyncFn(&mut Transaction) -> std::result::Result<T, WriteError>,
+    ) -> std::result::Result<T, WriteError> {
+        let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
+        let mut state = writer.transaction.write().await;
+        self.edit(writer, &mut state, bytes, stage).await
+    }
+
+    async fn edit<T>(
+        &self,
+        writer: &Writer,
+        state: &mut Option<Box<Transaction>>,
+        bytes: u64,
+        stage: impl AsyncFn(&mut Transaction) -> std::result::Result<T, WriteError>,
+    ) -> std::result::Result<T, WriteError> {
+        let defer = writer.can_defer(state, bytes)?;
+        if !defer && writer.pending.load(Ordering::Relaxed) {
+            self.publish(writer, state).await?;
+        }
+        let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
+        let retry = tx.is_dirty();
+        let value = match stage(tx).await {
+            // The batch may be full, or hold edits this request can't join.
+            Err(WriteError::NoSpace | WriteError::Unsupported) if retry => {
+                self.publish(writer, state).await?;
+                stage(state.as_mut().ok_or(WriteError::Indeterminate)?).await?
+            }
+            result => result?,
+        };
+        self.settle(writer, state, defer).await?;
+        Ok(value)
+    }
+
+    /// Acknowledge a staged change, or make it durable first.
+    async fn settle(
+        &self,
+        writer: &Writer,
+        state: &mut Option<Box<Transaction>>,
+        defer: bool,
+    ) -> std::result::Result<(), WriteError> {
+        if !state.as_ref().ok_or(WriteError::Indeterminate)?.is_dirty() {
+            return Ok(());
+        }
+        // A publication clears both flags before it releases the lock.
+        writer.staged.store(true, Ordering::Release);
+        self.accept(writer, state, !defer).await
+    }
+
+    /// Stage and publish one atomic operation after any earlier ones. See
+    /// [`Self::change`] for the requirements on the closure.
+    async fn commit<T>(
         &self,
         stage: impl AsyncFnOnce(&mut Transaction) -> std::result::Result<T, WriteError>,
     ) -> std::result::Result<T, WriteError> {
@@ -1986,6 +2132,7 @@ impl Mount {
         };
         *state = Some(Box::new(next));
         writer.pending.store(false, Ordering::Release);
+        writer.staged.store(false, Ordering::Release);
         publication.installed = true;
         if adding {
             joining().take();

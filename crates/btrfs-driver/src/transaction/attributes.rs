@@ -91,6 +91,7 @@ impl Bucket {
     /// Applies one prepared bucket without further validation or I/O.
     pub(super) fn apply(self, catalog: &mut Catalog) {
         catalog.attribute_keys.insert(self.key);
+        catalog.staged_attributes += self.bytes.len();
         if self.bytes.is_empty() {
             catalog.files.remove(&self.key);
         } else {
@@ -117,6 +118,7 @@ impl Catalog {
     fn save_attributes(&mut self, number: u64, inode: btrfs_diskformat::InodeItem) {
         let key = super::files::inode_key(number);
         self.attribute_keys.insert(key);
+        self.urgent |= super::files::is_synchronous(&inode);
         self.files.insert(key, inode.as_bytes().to_vec());
     }
 

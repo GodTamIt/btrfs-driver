@@ -12,8 +12,8 @@ use std::{
 };
 
 use btrfs_driver::{
-    AclKind, CompressionProperty, Entry, Error, InodeId, Kind, Metadata, Mount, OpenOptions,
-    SeekKind, SetAttributes, Timestamp, WriteError, XattrMode,
+    AclKind, CompressionProperty, Entry, Error, Flusher, InodeId, Kind, Metadata, Mount,
+    OpenOptions, SeekKind, SetAttributes, Timestamp, WriteError, XattrMode,
     priority::{self, Priority},
 };
 use fuser::{
@@ -40,7 +40,11 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let writes = Writes::new(args.policy());
     let mountpoint = &args.mountpoint;
     let members = std::iter::once(&args.image).chain(&args.member);
+    let batched = args.policy() != super::Policy::Immediate;
     let mut options = OpenOptions::new();
+    if batched {
+        options = options.batch_changes();
+    }
     if args.replay_log {
         options = options.replay_log();
     }
@@ -107,6 +111,19 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let volume = Arc::new(volume);
     let control = serve(mountpoint, &volume, runtime.handle())
         .inspect_err(|e| eprintln!("btrfs-fuse: btrfs-admin --mount is unavailable: {e}"));
+    let flusher = batched
+        .then(|| {
+            let (volume, writes) = (volume.clone(), writes.clone());
+            let runtime = runtime.handle().clone();
+            Flusher::spawn(Flusher::INTERVAL, move || {
+                // A failure fences the mount and later syncs report it.
+                if let Err(error) = runtime.block_on(writes.sync(&volume)) {
+                    eprintln!("btrfs-fuse: periodic flush: {error}");
+                }
+            })
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let reads = Arc::new(ReadQueue::new(slots.clone()));
     let admission = runtime.spawn(Read::dispatch(reads.clone(), volume.clone()));
     let filesystem = Image {
@@ -141,6 +158,7 @@ pub(super) fn mount(args: super::Args) -> Result<(), String> {
     let result = fuser::mount(filesystem, mountpoint, &config);
     // Finish the current command before the final sync, and accept no more.
     drop(control);
+    drop(flusher);
     // Queued reads don't hold slots yet. Hand them off before waiting for
     // all slots, or the drain itself can get ahead of outstanding replies.
     reads.close();
@@ -1248,15 +1266,18 @@ impl Filesystem for Image {
         reply_empty(reply, result.map_err(write_errno));
     }
 
+    /// Runs on every close. Report a delayed failure while the caller can
+    /// still see it, but leave durability to FSYNC.
     fn flush(
         &self,
-        req: &Request,
+        _req: &Request,
         _ino: INodeNo,
         _fh: FileHandle,
         _owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        self.sync(req, reply);
+        let failed = self.volume.is_writable().then(|| self.mutation());
+        reply_empty(reply, failed.transpose().map(drop));
     }
 
     fn fsync(

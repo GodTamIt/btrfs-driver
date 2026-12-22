@@ -523,6 +523,9 @@ impl Options {
         if self.subvolume != 0 {
             options = options.subvolume(self.subvolume);
         }
+        if self.buffered {
+            options = options.batch_changes();
+        }
         if self.replay_log {
             options = options.replay_log();
         }
@@ -960,7 +963,9 @@ fn describe(session: Session, pending_log: bool, degraded: bool, out: &mut Info)
 unsafe extern "C" fn btrfs_fskit_close(handle: *mut Session) -> Status {
     // SAFETY: Swift returns the Box::into_raw handle once after its last
     // operation and all uses of the borrowed label.
-    let session = unsafe { Box::from_raw(handle) };
+    let mut session = unsafe { Box::from_raw(handle) };
+    // Let a flush in progress finish, so the final one reports its own result.
+    session.flusher.take();
     if session.buffered {
         btrfs_fskit_sync(&session)
     } else {
@@ -1123,9 +1128,8 @@ extern "C" fn btrfs_fskit_list_xattrs(volume: &Session, inode: u64, out: &mut By
     let id = InodeId(inode);
     let result = volume.policy.check(&volume.mount).and_then(|check| {
         check.read(id)?;
-        let view = block_on(volume.mount.pin())?;
-        let mut names = block_on(view.list_xattrs(id))?;
-        if block_on(view.compression_property(id))?.is_some() {
+        let mut names = block_on(volume.mount.list_xattrs(id))?;
+        if block_on(volume.mount.compression_property(id))?.is_some() {
             names.push(CompressionProperty::NAME.to_vec());
         }
         Ok(names)

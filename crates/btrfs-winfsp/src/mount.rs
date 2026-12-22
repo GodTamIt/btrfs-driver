@@ -1,8 +1,8 @@
 use std::{ffi::c_void, io, sync::Arc};
 
 use btrfs_driver::{
-    Error, FileFlags, InodeId, Kind, Metadata, Mount, OpenOptions, Timestamp, WritePosition,
-    priority,
+    Error, FileFlags, Flusher, InodeId, Kind, Metadata, Mount, OpenOptions, Timestamp,
+    WritePosition, priority,
 };
 use tokio::{
     runtime::{self, Runtime},
@@ -121,7 +121,11 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .as_deref()
         .map(Mappings::load)
         .transpose()?;
+    let buffered = matches!(mode, Some(WriteMode::Buffered | WriteMode::Writeback));
     let mut options = OpenOptions::new();
+    if buffered {
+        options = options.batch_changes();
+    }
     if args.replay_log {
         options = options.replay_log();
     }
@@ -265,7 +269,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         lookups: (cache != ReadCache::Off).then(Lookups::default),
         folded: args.ignore_case.then(case::Directories::default),
         host_cache,
-        buffered: matches!(mode, Some(WriteMode::Buffered | WriteMode::Writeback)),
+        buffered,
         writeback: writeback.clone(),
         creation: args.creation,
     };
@@ -280,6 +284,9 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
     host.start()?;
     let control = serve(point, &volume, &mutation, runtime.handle(), owner)
         .inspect_err(|e| eprintln!("btrfs-winfsp: btrfs-admin --mount is unavailable: {e}"));
+    let flusher = buffered
+        .then(|| flush_periodically(&volume, &mutation, runtime.handle()))
+        .transpose()?;
     eprintln!(
         "Mounted {} at {}. Press Enter to unmount.",
         if volume.is_writable() {
@@ -292,6 +299,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
     let input = io::stdin().read_line(&mut String::new());
     // Finish the current command before the final flush, and accept no more.
     drop(control);
+    drop(flusher);
     // Stopping the dispatcher cancels paging requests. Flush while it can
     // still answer them, then exclude new file opens and wait for the final
     // Close (not Cleanup) of every file object, including mapped views.
@@ -326,6 +334,26 @@ fn serve(
             let _state = mutation.write().await;
             btrfs_driver::control::respond(&volume, &request, owner).await
         })
+    })
+}
+
+/// Bounds what a crash can lose when no application flushes. Holds the mutation
+/// lock like every other publication, and reports a failure at the next flush.
+fn flush_periodically(
+    volume: &Arc<Mount>,
+    mutation: &Arc<RwLock<State>>,
+    runtime: &runtime::Handle,
+) -> io::Result<Flusher> {
+    let (volume, mutation) = (volume.clone(), mutation.clone());
+    let runtime = runtime.clone();
+    Flusher::spawn(Flusher::INTERVAL, move || {
+        runtime.block_on(async {
+            let mut state = mutation.write().await;
+            if let Err(error) = volume.sync().await {
+                eprintln!("btrfs-winfsp: periodic flush: {error}");
+                state.cleanup_error();
+            }
+        });
     })
 }
 
@@ -938,10 +966,10 @@ impl FileSystemContext for Btrfs {
 
     fn cleanup(&self, handle: &Handle, path: Option<&U16CStr>, flags: u32) {
         let delete = FspCleanupFlags::FspCleanupDelete.is_flagged(flags);
-        // With writeback the final non-deleting cleanup can flush a dirty
-        // section through a reader, not necessarily the original writer.
-        let sync = handle.buffered || handle.lease.is_some();
-        if !self.volume.is_writable() || !(delete || sync) {
+        // Like NTFS, closing a handle doesn't make its file durable. Only
+        // FlushFileBuffers does. WinFsp has already sent the cached pages.
+        let cached = handle.buffered || handle.lease.is_some();
+        if !self.volume.is_writable() || !(delete || cached) {
             return;
         }
         let mut state = self.mutation.blocking_write();
@@ -952,13 +980,10 @@ impl FileSystemContext for Btrfs {
         {
             state.end_open(handle.node.id, token);
         }
+        if !delete {
+            return;
+        }
         let result = self.runtime.block_on(async {
-            if sync {
-                self.volume.sync().await.map_err(write_status)?;
-            }
-            if !delete {
-                return Ok(());
-            }
             let name = match path {
                 Some(path) => self.lookup_name(path)?,
                 None => state.path(handle)?.to_owned(),

@@ -9,7 +9,7 @@ fn input(bytes: &[u8]) -> Bytes {
     }
 }
 
-fn attributes(mode: u32) -> Changes {
+pub(super) fn attributes(mode: u32) -> Changes {
     Changes {
         uid: 12,
         gid: 34,
@@ -21,7 +21,7 @@ fn attributes(mode: u32) -> Changes {
     }
 }
 
-fn create(
+pub(super) fn create(
     volume: &Session,
     parent: u64,
     name: &[u8],
@@ -61,12 +61,12 @@ fn lookup(volume: &Session, parent: u64, name: &[u8]) -> Result<u64, Status> {
     }
 }
 
-fn remove(volume: &Session, id: u64, parent: u64, name: &[u8]) -> Status {
+pub(super) fn remove(volume: &Session, id: u64, parent: u64, name: &[u8]) -> Status {
     // SAFETY: The name is live until return.
     unsafe { btrfs_fskit_remove(volume, id, parent, input(name)) }
 }
 
-fn rename(
+pub(super) fn rename(
     volume: &Session,
     id: u64,
     from: (u64, &[u8]),

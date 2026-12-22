@@ -1,4 +1,4 @@
-//! Reads of an acknowledged data batch need not publish unrelated writes.
+//! Reads of an acknowledged batch, without publishing it.
 
 use async_lock::RwLockReadGuard;
 use bytes::Bytes;
@@ -75,8 +75,8 @@ impl Mount {
         self.accept(writer, &mut state, sync).await
     }
 
-    /// A data batch cannot add, move or retire an inode. A missing edit (including
-    /// a handle in a nested tree) can still use the immutable reader's caches.
+    /// An inode without staged contents (including one in a nested tree) can
+    /// still use the immutable reader's caches, once that reader knows it.
     async fn pending_file(
         &self,
         id: InodeId,
@@ -89,7 +89,36 @@ impl Mount {
         }
         let state = writer.transaction.read().await;
         let tx = state.as_ref().ok_or(Error::Io)?;
-        Ok(tx.has_data_edit(id).then_some(state))
+        Ok((tx.has_data_edit(id) || tx.is_unpublished(id)).then_some(state))
+    }
+
+    /// Queries the writer's verified tree. With names or attributes pending,
+    /// its answer for a handle it owns is final: the published volume can still
+    /// resolve a removed name. Otherwise a failed or contended query returns
+    /// `None`, so that readers of an unchanged tree never wait for a publication.
+    pub(super) async fn catalog<T>(
+        &self,
+        id: InodeId,
+        query: impl FnOnce(&Transaction) -> std::result::Result<T, WriteError>,
+    ) -> Result<Option<T>> {
+        let Some(writer) = &self.writer else {
+            return Ok(None);
+        };
+        let state = match writer.transaction.try_read() {
+            Some(state) => state,
+            None if writer.staged.load(Ordering::Acquire) => writer.transaction.read().await,
+            None => return Ok(None),
+        };
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        let tx = state.as_ref().ok_or(Error::Io)?;
+        if !writer.staged.load(Ordering::Acquire) {
+            return Ok(query(tx).ok());
+        }
+        tx.owns(id)
+            .then(|| query(tx).map_err(read_error))
+            .transpose()
     }
 
     /// Returns the staged size and allocation of a dirty file. Data timestamps
@@ -98,7 +127,7 @@ impl Mount {
     /// # Errors
     /// See [`crate::Volume::metadata`]. A fenced mount returns [`Error::Io`].
     pub async fn metadata(&self, id: InodeId) -> Result<Metadata> {
-        if let Some(metadata) = self.catalog(|tx| tx.metadata(id).ok()) {
+        if let Some(metadata) = self.catalog(id, |tx| tx.metadata(id)).await? {
             return Ok(metadata);
         }
         if let Some(state) = self.pending_file(id).await? {

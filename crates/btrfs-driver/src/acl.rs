@@ -85,7 +85,11 @@ impl Permissions {
         }
     }
 
-    fn evaluate(meta: &Metadata, user: &Credentials, acl: Option<&[u8]>) -> Result<Self> {
+    pub(crate) fn evaluate(
+        meta: &Metadata,
+        user: &Credentials,
+        acl: Option<&[u8]>,
+    ) -> Result<Self> {
         let member = |gid| user.gid == gid || user.groups.contains(&gid);
         let mode = meta.mode;
         let Some(bytes) = acl else {
@@ -230,6 +234,18 @@ impl AclKind {
             Self::Default => b"system.posix_acl_default",
         }
     }
+
+    /// Checks a stored record against the inode attributes it represents.
+    pub(crate) fn check(self, bytes: &[u8], meta: &Metadata) -> Result<()> {
+        let acl = AccessAcl::parse(bytes)?;
+        if match self {
+            Self::Access => acl.mode() != meta.mode & 0o777 || meta.kind == crate::Kind::Symlink,
+            Self::Default => meta.kind != crate::Kind::Directory,
+        } {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
 }
 
 impl Volume {
@@ -255,14 +271,7 @@ impl Volume {
         let Some(bytes) = self.acl(id, kind).await? else {
             return Ok(None);
         };
-        let acl = AccessAcl::parse(&bytes)?;
-        let meta = self.metadata(id).await?;
-        if match kind {
-            AclKind::Access => acl.mode() != meta.mode & 0o777 || meta.kind == crate::Kind::Symlink,
-            AclKind::Default => meta.kind != crate::Kind::Directory,
-        } {
-            return Err(Error::Corrupt);
-        }
+        kind.check(&bytes, &self.metadata(id).await?)?;
         Ok(Some(bytes))
     }
 

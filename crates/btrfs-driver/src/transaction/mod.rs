@@ -3,6 +3,7 @@
 mod allocation;
 mod attributes;
 mod balance;
+mod batch;
 mod checksums;
 mod commit;
 mod directory;
@@ -191,6 +192,9 @@ pub struct Transaction {
     receiving: bool,
     staging: usize,
     edits: BTreeMap<u64, files::Edit>,
+    /// Edits a mount has acknowledged before publication.
+    deferred: u64,
+    room: std::sync::OnceLock<batch::Room>,
 }
 
 enum Change<'a> {
@@ -322,6 +326,8 @@ impl Transaction {
             receiving: false,
             staging,
             edits: BTreeMap::new(),
+            deferred: 0,
+            room: Default::default(),
         })
     }
 
@@ -413,8 +419,14 @@ impl Transaction {
         let sector = self.base.data.store.sector;
         self.edits
             .values()
-            .flat_map(|edit| edit.runs.values())
-            .map(|bytes| (bytes.len() as u64).next_multiple_of(sector))
+            .map(|edit| {
+                let written = edit.runs.values().map(|run| run.len() as u64);
+                let reserved = edit.unwritten.iter().map(|range| range.end - range.start);
+                written
+                    .map(|len| len.next_multiple_of(sector))
+                    .chain(reserved)
+                    .sum::<u64>()
+            })
             .sum()
     }
 
@@ -446,7 +458,11 @@ impl Transaction {
         kind: crate::SeekKind,
     ) -> crate::Result<Option<u64>> {
         let number = self.number(id).map_err(|_| Error::NotFound)?;
-        let edit = self.edits.get(&number).ok_or(Error::Corrupt)?;
+        let Some(edit) = self.edits.get(&number) else {
+            // Only a new inode gets here, and one without data is a single hole.
+            let size = self.metadata(id).map_err(|_| Error::Corrupt)?.size;
+            return Ok((kind == crate::SeekKind::Hole && offset < size).then_some(offset));
+        };
         if offset >= edit.size {
             return Ok(None);
         }

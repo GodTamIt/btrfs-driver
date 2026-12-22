@@ -49,6 +49,10 @@ pub(super) struct Catalog {
     pub(super) dirty: bool,
     /// Inode and xattr keys changed independently of data replacement.
     pub(super) attribute_keys: BTreeSet<Order>,
+    /// An edit whose caller can't wait for a later publication.
+    pub(super) urgent: bool,
+    /// Attribute record bytes written since the last commit, replaced or not.
+    pub(super) staged_attributes: usize,
     pub(super) attr_limit: usize,
     pub(super) attr_bytes: usize,
     pub(super) checksums: Checksums,
@@ -545,6 +549,8 @@ impl Catalog {
             names,
             dirty: false,
             attribute_keys: BTreeSet::new(),
+            urgent: false,
+            staged_attributes: 0,
             attr_limit: usize::try_from(sb.total_bytes.get()).unwrap_or(usize::MAX),
             attr_bytes,
             checksums,

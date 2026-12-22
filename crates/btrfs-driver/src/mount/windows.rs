@@ -28,7 +28,7 @@ impl Mount {
         {
             return Err(WriteError::InvalidInput);
         }
-        self.compound(async |tx| {
+        self.compound(0, async |tx| {
             tx.edit_xattrs(id, edits)?;
             tx.set_attributes(id, times).await
         })
@@ -48,7 +48,7 @@ impl Mount {
         options: CreateOptions<'_>,
     ) -> Result<InodeId> {
         let _removal = self.removal().await?;
-        self.compound(async |tx| {
+        self.compound(options.allocation_size, async |tx| {
             if tx.lookup(parent, name)? != expected || tx.metadata(expected)?.kind != Kind::File {
                 return Err(Error::NotFound.into());
             }
@@ -73,7 +73,7 @@ impl Mount {
         target: &[u8],
     ) -> Result<InodeId> {
         let _removal = self.removal().await?;
-        self.compound(async |tx| {
+        self.compound(0, async |tx| {
             let meta = remove_placeholder(tx, parent, name, expected, None)?;
             tx.symlink(parent, name, target, meta.uid, meta.gid)
         })
@@ -97,7 +97,7 @@ impl Mount {
         consume: Option<(&[u8], &[u8])>,
     ) -> Result<InodeId> {
         let _removal = self.removal().await?;
-        self.compound(async |tx| {
+        self.compound(0, async |tx| {
             if mode & !0o170000 != 0 || tx.metadata(expected)?.kind != Kind::File {
                 return Err(WriteError::InvalidInput);
             }
@@ -119,10 +119,12 @@ impl Mount {
     /// failure. Cancellation while it is detached must fence the mount.
     async fn compound<T>(
         &self,
+        bytes: u64,
         stage: impl AsyncFnOnce(&mut Transaction) -> Result<T>,
     ) -> Result<T> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let mut state = writer.transaction.write().await;
+        let defer = writer.can_defer(&state, bytes)?;
         if writer.pending.load(Ordering::Relaxed) {
             self.publish(writer, &mut state).await?;
         }
@@ -132,7 +134,6 @@ impl Mount {
             installed: false,
         };
         let result = stage(&mut tx).await;
-        let publish = result.is_ok() && tx.is_dirty();
         if result.is_err() && tx.is_dirty() {
             // Reassemble the already published generation, with no speculative
             // blocks or successor catalog from the abandoned editor.
@@ -160,8 +161,8 @@ impl Mount {
         }
         *state = Some(tx);
         guard.installed = true;
-        if publish {
-            self.publish(writer, &mut state).await?;
+        if result.is_ok() {
+            self.settle(writer, &mut state, defer).await?;
         }
         result
     }
