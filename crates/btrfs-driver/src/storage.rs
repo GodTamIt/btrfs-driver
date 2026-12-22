@@ -15,6 +15,7 @@ use btrfs_diskformat::{
     constants::FIRST_CHUNK_TREE_OBJECTID,
 };
 pub(crate) use parity::{ParityCheck, ParityRows, StripeWrites};
+pub(crate) use tails::Policy;
 use zerocopy::FromBytes;
 
 use crate::{

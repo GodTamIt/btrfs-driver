@@ -17,7 +17,7 @@ use super::{
 use crate::{
     Error,
     members::DeviceId,
-    storage::Logical,
+    storage::{Logical, Policy},
     tree::{Order, Store},
 };
 
@@ -40,7 +40,7 @@ impl Index {
         store: &Store,
         sb: &SuperBlock,
         class: AllocationType,
-        template_only: bool,
+        policy: Policy,
     ) -> Result<(Logical, u64)> {
         // The replacement map includes reservations made by earlier appends.
         if self.relocation.is_some() {
@@ -51,7 +51,7 @@ impl Index {
         let store = previous.as_deref().unwrap_or(store);
         let placement = store
             .storage
-            .placement(class, template_only)
+            .placement(class, policy)
             .map_err(|error| match error {
                 Error::Unsupported => WriteError::Unsupported,
                 other => other.into(),
@@ -238,16 +238,17 @@ impl Index {
             }
             return Ok(Some((Logical(start), len)));
         }
-        // Older writers always reused the template's devices. Accept only
-        // a complete replay of one policy, never a mixture chosen per chunk.
-        let mut trial = self.trial();
-        if trial.verify_growth(store, sb, new, false).is_ok() {
-            trial.blocks = std::mem::take(&mut self.blocks);
-            *self = trial;
-        } else {
-            self.verify_growth(store, sb, new, true)?;
+        // Accept only a complete replay of one policy, never a mixture chosen
+        // per chunk.
+        for policy in [Policy::Scaled, Policy::Small, Policy::Template] {
+            let mut trial = self.trial();
+            if trial.verify_growth(store, sb, new, policy).is_ok() {
+                trial.blocks = std::mem::take(&mut self.blocks);
+                *self = trial;
+                return Ok(None);
+            }
         }
-        Ok(None)
+        Err(Error::Corrupt.into())
     }
 
     fn verify_growth(
@@ -255,7 +256,7 @@ impl Index {
         store: &Store,
         sb: &SuperBlock,
         new: &Index,
-        template_only: bool,
+        policy: Policy,
     ) -> Result<()> {
         use std::ops::Bound::{Excluded, Unbounded};
         let (&last, _) = self.chunks.last_key_value().ok_or(Error::Corrupt)?;
@@ -275,7 +276,7 @@ impl Index {
                 metadata = true;
                 AllocationType::METADATA
             };
-            let (start, _) = self.append(store, sb, class, template_only)?;
+            let (start, _) = self.append(store, sb, class, policy)?;
             if start.0 != offset {
                 return Err(Error::Corrupt.into());
             }
@@ -294,7 +295,7 @@ impl Index {
         class: AllocationType,
     ) -> Result<()> {
         let sb = SuperBlock::try_read_from_bytes(primary).map_err(|_| Error::Corrupt)?;
-        let (start, len) = self.append(store, &sb, class, false)?;
+        let (start, len) = self.append(store, &sb, class, Policy::Scaled)?;
         let next = self.replacement.as_deref().ok_or(Error::Corrupt)?;
         // Preserve the reservation cursors of earlier writes in this plan.
         let free = Records::from([((start.0, KeyType::FreeSpaceExtent as u8, len), Vec::new())]);

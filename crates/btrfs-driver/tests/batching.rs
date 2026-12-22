@@ -8,7 +8,10 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -223,6 +226,85 @@ async fn a_synchronous_directory_publishes_its_changes_before_returning() {
     let view = on_disk(&path).await;
     let docs = view.lookup(view.root(), b"docs").await.unwrap();
     assert!(view.lookup(docs, b"a").await.is_ok());
+}
+
+/// A batch that outgrows its chunk needs one publication and a new chunk, not
+/// a publication for each change until the old chunk is full.
+#[tokio::test]
+async fn a_full_chunk_does_not_end_batching() {
+    static PUBLISHED: AtomicUsize = AtomicUsize::new(0);
+    let dir = tempfile::tempdir().unwrap();
+    // The formatter starts with 8 MiB each for file data and tree blocks.
+    let path = fixture(dir.path(), 256 << 20, &["-m", "single"]);
+    let mount = mount(&path).await.on_publication(|_| {
+        PUBLISHED.fetch_add(1, Ordering::Relaxed);
+    });
+    let root = mount.root();
+    let file = mount.create_file(root, b"data", 1, 2, 0o600).await.unwrap();
+    // Leave less than one batch in the chunk, then write a little more than that.
+    mount.preallocate(file, 0, 7 << 20, true).await.unwrap();
+    for block in 56..80 {
+        let at = WritePosition::Offset(block << 17);
+        mount.write_buffered(file, at, &[7; 1 << 17]).await.unwrap();
+    }
+    mount.sync().await.unwrap();
+    // The batch that no longer fit, and the sync.
+    assert_eq!(PUBLISHED.swap(0, Ordering::Relaxed), 2);
+
+    let value = [0x5a; 3000];
+    let edits = [XattrEdit {
+        name: b"user.fill",
+        value: Some(&value),
+    }];
+    let options = CreateOptions {
+        xattrs: &edits,
+        ..CreateOptions::new(1, 2, 0o600)
+    };
+    for index in 0..4000 {
+        let name = format!("file-{index}").into_bytes();
+        let file = mount.create_with(root, &name, Kind::File, options).await;
+        file.unwrap();
+    }
+    mount.sync().await.unwrap();
+    let names = PUBLISHED.swap(0, Ordering::Relaxed);
+    assert!(names <= 10, "{names} publications for 4000 names");
+    drop(mount);
+    check(&path);
+}
+
+/// Growth loads the whole filesystem again, so large volumes need large chunks.
+#[tokio::test]
+async fn new_chunks_follow_the_size_of_the_volume() {
+    for (size, chunk) in [
+        (300 << 20, 32 << 20),
+        (4 << 30, 409 << 20),
+        (64 << 30, 1 << 30),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), size, &["-m", "single"]);
+        let mut tx = Transaction::open_image(&path).await.unwrap();
+        let ranges = tx.base().dedicated_data_ranges();
+        let used: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+        let file = tx.create_file(tx.base().root(), b"file", 1, 2, 0o600);
+        let file = file.await.unwrap();
+        tx.preallocate(file, 0, used + (1 << 20), true)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let view = Volume::open_image(&path).await.unwrap();
+        let ranges = view.dedicated_data_ranges();
+        let grown = ranges
+            .iter()
+            .map(|range| range.end - range.start)
+            .sum::<u64>()
+            - used;
+        // The ranges leave out the stripes that hold a superblock.
+        assert!(
+            (chunk - (1 << 20)..=chunk).contains(&grown),
+            "{size}: {grown}"
+        );
+        check(&path);
+    }
 }
 
 /// Acknowledged names can't be taken back. Running out of space must refuse

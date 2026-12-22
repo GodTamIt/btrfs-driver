@@ -178,7 +178,7 @@ async fn repack_into_blank_image_preserves_source_and_written_and_reserved_range
 async fn growth_reuses_the_physical_hole_left_by_an_interior_group() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("holes.img");
-    File::create_new(&path).unwrap().set_len(512 << 20).unwrap();
+    File::create_new(&path).unwrap().set_len(320 << 20).unwrap();
     assert!(
         Command::new("mkfs.btrfs")
             .args(["-q", "-d", "single"])
@@ -287,7 +287,7 @@ async fn balance_moves_shared_reservations_without_staging_unwritten_bytes() {
     use btrfs_driver::SeekKind;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("reserved.img");
-    File::create_new(&path).unwrap().set_len(512 << 20).unwrap();
+    File::create_new(&path).unwrap().set_len(320 << 20).unwrap();
     assert!(
         Command::new("mkfs.btrfs")
             .args(["-q", "-s", "4096", "-d", "single"])
@@ -357,7 +357,7 @@ async fn evacuate_shared_data_then_recover_a_stale_device_counter() {
         .write(true)
         .open(&image)
         .unwrap();
-    disk.set_len(512 << 20).unwrap();
+    disk.set_len(320 << 20).unwrap();
     assert!(
         Command::new("mkfs.btrfs")
             .args(["-q", "-m", "dup", "-d", "single"])

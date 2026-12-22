@@ -827,8 +827,8 @@ the formatted capacity separately.
   copies together. Other profiles use distinct members.
 - Each member uses the first aligned gap between physical extents or at the
   end of the device that fits the chosen span. DUP needs two adjacent spans.
-- The target is at most 32 MiB of logical space, or 1 MiB per data column on
-  wider arrays.
+- The target is a tenth of the filesystem, between 32 MiB and 1 GiB for data or
+  256 MiB for metadata. Very wide arrays get at least 1 MiB per data column.
 - The smallest of the participating members' largest gaps limits one group.
 
 Data grows first. For metadata, the planner retries placement with each new
@@ -836,6 +836,10 @@ group added to the same pool. The new chunk tree must fit existing system
 groups. The planner verifies the expanded map and device extent index before
 placing data, and if any write or reservation can't fit, planning fails before
 transfer.
+
+A mount that [batches changes](#write-policies) grows earlier: when a change
+no longer fits the open batch, the publication that empties the batch adds a
+chunk of the class that ran short.
 
 Readers keep the old map until publication. `Mount::available_data_bytes`
 counts only committed groups, so projected capacity doesn't guarantee growth.

@@ -3,7 +3,7 @@
 //! An acknowledged edit can't be refused later, so a mount defers one only
 //! while the data and metadata of the whole batch are certain to fit.
 
-use btrfs_diskformat::constants::CSUM_SIZE;
+use btrfs_diskformat::{AllocationType, constants::CSUM_SIZE};
 
 use super::{Result, Transaction, files};
 use crate::{Credentials, InodeId, Kind, Permissions, acl::AclKind};
@@ -34,8 +34,10 @@ impl Transaction {
 
     /// Whether an edit that stores or reserves `bytes` of file data can be
     /// acknowledged before publication. Quota limits are only known at commit,
-    /// so accounting requires immediate ones.
-    pub(crate) fn can_defer(&self, bytes: u64) -> bool {
+    /// so accounting requires immediate ones. If the current chunks are too
+    /// full, the next commit tries to add one.
+    pub(crate) fn can_defer(&mut self, bytes: u64) -> bool {
+        self.catalog.shortage = None;
         if self.catalog.quotas.is_some() {
             return false;
         }
@@ -55,6 +57,7 @@ impl Transaction {
             .saturating_add(bytes)
             .saturating_add(Self::EDGES);
         if data > room.data {
+            self.catalog.shortage = Some(AllocationType::DATA);
             return false;
         }
         let edits = self.deferred + 1;
@@ -67,7 +70,11 @@ impl Transaction {
             + (2 * added).div_ceil(node)
             + Self::FIXED
             + if room.mixed { data.div_ceil(node) } else { 0 };
-        blocks <= room.blocks
+        if blocks > room.blocks {
+            self.catalog.shortage = Some(AllocationType::METADATA);
+            return false;
+        }
+        true
     }
 
     /// Counts an acknowledged edit. Returns `false` if it must publish now:
