@@ -529,6 +529,16 @@ impl Catalog {
             }
             self.replace(store, &mut plan, number, data, time)?;
         }
+        // Fails without a change if no device has room for a group.
+        if let Some(class) = self.shortage.take()
+            && self.physical.replacement.is_none()
+            && let Err(error) =
+                self.physical
+                    .grow(store, &self.primary, &mut self.allocation, class)
+            && !matches!(error, WriteError::NoSpace | WriteError::Unsupported)
+        {
+            return Err(error);
+        }
         if !self.no_holes {
             super::holes::complete(&mut self.files, store.sector, generation)?;
         }

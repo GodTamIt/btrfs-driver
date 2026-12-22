@@ -12,6 +12,18 @@ use crate::{Error, Result, SuperblockLocation};
 
 const MIB: u64 = 1 << 20;
 
+/// How a new group chooses its size and devices. Mirror repair replays an
+/// interrupted growth, so it also has to know the policies of older versions.
+#[derive(Clone, Copy)]
+pub(crate) enum Policy {
+    /// A tenth of the volume, within limits, on the devices with most room.
+    Scaled,
+    /// At most 32 MiB, on the devices with most room.
+    Small,
+    /// At most 32 MiB, on the devices of the template.
+    Template,
+}
+
 /// A new logical group backed by disjoint physical gaps with the template's width.
 pub(crate) struct Placement {
     /// Logical address of the group supplying the stripe order.
@@ -70,23 +82,39 @@ impl Storage {
 
     /// Logical free bytes outside existing groups under the growth policy.
     pub(crate) fn data_growth(&self) -> Result<u64> {
-        *self
-            .chunks
-            .growth
-            .get_or_init(|| match self.placement(AllocationType::DATA, false) {
+        *self.chunks.growth.get_or_init(|| {
+            match self.placement(AllocationType::DATA, Policy::Scaled) {
                 Ok(Some(placement)) => Ok(placement.capacity),
                 Ok(None) | Err(Error::Unsupported) => Ok(0),
                 Err(error) => Err(error),
-            })
+            }
+        })
+    }
+
+    /// The largest new group with these allocation bits, in logical MiB. Each
+    /// growth has to load the whole filesystem again, so follow the volume's
+    /// size like Linux does. Small volumes still need room for the other class.
+    fn target(&self, flags: u64, policy: Policy) -> u64 {
+        let least = 32;
+        if !matches!(policy, Policy::Scaled) {
+            return least;
+        }
+        let most = if flags & AllocationType::DATA.bits() != 0 {
+            1024
+        } else {
+            256
+        };
+        let items = self.members.all();
+        let total: u64 = items.map(|(_, item)| item.total_bytes.get() / MIB).sum();
+        (total / 10).clamp(least, most)
     }
 
     /// Choose the first gap on each device that fits a common stripe length.
     /// Total free space can exceed the largest contiguous placement.
-    /// `template_only` reproduces pre-hotplug placement for mirror repair.
     pub(crate) fn placement(
         &self,
         class: AllocationType,
-        template_only: bool,
+        policy: Policy,
     ) -> Result<Option<Placement>> {
         let mut logical = 0;
         let mut source = None;
@@ -99,7 +127,7 @@ impl Storage {
                 source = Some((start, flags));
             }
         }
-        let Some((template, _)) = source else {
+        let Some((template, flags)) = source else {
             return Ok(None);
         };
         let Some(start) = logical.checked_next_multiple_of(MIB) else {
@@ -109,11 +137,11 @@ impl Storage {
         let width = self.chunks.ranges[&template].layout.data as u64;
         let sources: BTreeSet<_> = stripes.iter().map(|s| s.device).collect();
         let limit = (u64::MAX - start) / width / MIB;
-        let mut units = limit.min((32 / width).max(1));
+        let mut units = limit.min((self.target(flags, policy) / width).max(1));
         let count = (stripes.len() / sources.len()) as u64;
         let mut candidates = Vec::new();
         for (id, _) in self.members.items() {
-            if template_only && !sources.contains(&id) {
+            if matches!(policy, Policy::Template) && !sources.contains(&id) {
                 continue;
             }
             let mut exclusions = 0;

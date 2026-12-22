@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use btrfs_diskformat::{
-    BackrefRevision, CompatRoFlags, DevExtent, Header, IncompatFlags, Item, Key, KeyPointer,
-    KeyType, SuperBlock, constants::*,
+    AllocationType, BackrefRevision, CompatRoFlags, DevExtent, Header, IncompatFlags, Item, Key,
+    KeyPointer, KeyType, SuperBlock, constants::*,
 };
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
@@ -55,6 +55,9 @@ pub(super) struct Catalog {
     pub(super) attribute_keys: BTreeSet<Order>,
     /// An edit whose caller can't wait for a later publication.
     pub(super) urgent: bool,
+    /// Groups too full for another batch, so that each edit would publish on
+    /// its own until the last block is gone.
+    pub(super) shortage: Option<AllocationType>,
     /// Attribute record bytes written since the last commit, replaced or not.
     pub(super) staged_attributes: usize,
     pub(super) attr_limit: usize,
@@ -568,6 +571,7 @@ impl Catalog {
             renamed: false,
             attribute_keys: BTreeSet::new(),
             urgent: false,
+            shortage: None,
             staged_attributes: 0,
             attr_limit: usize::try_from(sb.total_bytes.get()).unwrap_or(usize::MAX),
             attr_bytes,

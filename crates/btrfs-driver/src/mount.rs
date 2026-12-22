@@ -168,10 +168,10 @@ impl Writer {
     /// Whether an edit with `bytes` of file data can wait for a later publication.
     fn can_defer(
         &self,
-        state: &Option<Box<Transaction>>,
+        state: &mut Option<Box<Transaction>>,
         bytes: u64,
     ) -> std::result::Result<bool, WriteError> {
-        let tx = state.as_ref().ok_or(WriteError::Indeterminate)?;
+        let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
         Ok(self.options.batch && tx.can_defer(bytes))
     }
 
@@ -886,22 +886,21 @@ impl Mount {
             .metadata(id)
     }
 
-    /// Before a batch could outgrow the free space, publish it and return `true`
-    /// to have the next data edit report its own failure. A mount that doesn't
-    /// batch changes has no acknowledged names to protect.
-    async fn make_room(
+    /// Returns whether a change that stores up to `bytes` of file data can join
+    /// a batch. Publishes the open one if it can't join that, which also makes
+    /// room for the next batch while the devices have any.
+    async fn admit(
         &self,
         writer: &Writer,
         state: &mut Option<Box<Transaction>>,
-        bytes: usize,
+        bytes: u64,
     ) -> std::result::Result<bool, WriteError> {
-        if !writer.options.batch || writer.can_defer(state, bytes as u64)? {
-            return Ok(false);
+        let admitted = writer.can_defer(state, bytes)?;
+        if admitted || !writer.pending.load(Ordering::Relaxed) {
+            return Ok(admitted);
         }
-        if writer.pending.load(Ordering::Relaxed) {
-            self.publish(writer, state).await?;
-        }
-        Ok(true)
+        self.publish(writer, state).await?;
+        writer.can_defer(state, bytes)
     }
 
     async fn buffer(
@@ -912,7 +911,10 @@ impl Mount {
     ) -> std::result::Result<usize, WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let mut state = writer.transaction.write().await;
-        let urgent = self.make_room(writer, &mut state, bytes.len()).await?;
+        // Without batches there are no acknowledged names to protect, and the
+        // next data edit reports its own failure.
+        let urgent =
+            writer.options.batch && !self.admit(writer, &mut state, bytes.len() as u64).await?;
         let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
         let sync = urgent || tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
         let count = if tx.is_dirty() {
@@ -1023,7 +1025,7 @@ impl Mount {
     ) -> std::result::Result<(), WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let mut state = writer.transaction.write().await;
-        let urgent = self.make_room(writer, &mut state, 0).await?;
+        let urgent = writer.options.batch && !self.admit(writer, &mut state, 0).await?;
         let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
         let sync = immediate || urgent || tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
         let retry = tx.is_dirty();
@@ -2045,10 +2047,7 @@ impl Mount {
         bytes: u64,
         stage: impl AsyncFn(&mut Transaction) -> std::result::Result<T, WriteError>,
     ) -> std::result::Result<T, WriteError> {
-        let defer = writer.can_defer(state, bytes)?;
-        if !defer && writer.pending.load(Ordering::Relaxed) {
-            self.publish(writer, state).await?;
-        }
+        let defer = self.admit(writer, state, bytes).await?;
         let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
         let retry = tx.is_dirty();
         let value = match stage(tx).await {
