@@ -352,7 +352,7 @@ impl Transaction {
             files,
             blocks: Vec::new(),
         };
-        Ok((branch, changes.extents, staged))
+        Ok((branch, changes.extents.into_records(), staged))
     }
 
     fn add_root(&mut self, parent: InodeId, name: &[u8], origin: Origin) -> Result<u64> {

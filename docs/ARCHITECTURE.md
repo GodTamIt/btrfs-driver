@@ -736,7 +736,14 @@ reads new nodes and reuses the leaves the editor already holds.
   checks each active root by its exact tree ID and selector before reusing
   paths.
 
-Allocation planning and path checks still scale with metadata size.
+Allocation planning applies only the extents that changed to the committed
+block group usage, free ranges and extent leaves. It starts from all extents
+instead after chunk growth, with quotas, or if the disk holds the same facts in
+another form, such as keyed references. If a patched layout runs out of tree
+blocks, it also compares every item, which needs the fewest new ones.
+
+Path checks still scale with metadata size, and so do free-space records with
+fragmentation.
 
 ## Writable mounts
 

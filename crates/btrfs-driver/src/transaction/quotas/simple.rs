@@ -72,7 +72,7 @@ impl Owners {
         generation: u64,
         selected: u64,
     ) -> Result<()> {
-        for (&key, bytes) in &mut live.extents {
+        for (&key, bytes) in live.extents.iter_mut() {
             if key.1 != KeyType::ExtentItem as u8 {
                 continue;
             }

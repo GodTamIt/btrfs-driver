@@ -243,21 +243,31 @@ impl Layout {
                 })
                 .collect::<Vec<_>>()
         };
+        let clear = |trees: &mut BTreeMap<Slot, Vec<Leaf>>| {
+            for (slot, leaves) in trees {
+                if indexes.contains(&slot.owner) {
+                    leaves.clear();
+                }
+            }
+        };
         let pack = |slot: Slot, records: &Records| {
             let old = original.get(&slot).map_or(&[][..], Vec::as_slice);
             TreeImage::changed(records, node, old)
         };
         // Most extent indexes are already in their on-disk form. Don't copy
-        // every file backreference on every pass through the fixed point.
-        let direct = match store.active_indexes() {
-            &[selector]
-                if format.all_skinny()
-                    && !super::reflink::keyed::needs_encoding(&base.extents, node) =>
-            {
-                Some(Slot::root(EXTENT_TREE_OBJECTID, selector))
-            }
+        // every file backreference on every pass through the fixed point, or
+        // even visit them if only the changed ones matter.
+        let limit = super::reflink::keyed::inline_limit(node);
+        let mut direct = match store.active_indexes() {
+            &[selector] if format.all_skinny() => Some(Slot::root(EXTENT_TREE_OBJECTID, selector)),
             _ => None,
         };
+        let tracked = direct
+            .and_then(|slot| original.get(&slot))
+            .filter(|old| !old.is_empty() && base.extents.is_tracked(limit));
+        if tracked.is_none() && super::reflink::keyed::needs_encoding(&base.extents, node) {
+            direct = None;
+        }
         for _ in 0..16 {
             let shape_before = shape(trees);
             if !seen.insert(shape_before.clone()) {
@@ -265,6 +275,7 @@ impl Layout {
             }
             let mut allocation = base.tree_trial();
             let mut reservations = BTreeMap::new();
+            let mut kept = Vec::new();
             for (&slot, leaves) in trees.iter() {
                 let owner = slot.owner;
                 let class = if owner == CHUNK_TREE_OBJECTID {
@@ -282,10 +293,14 @@ impl Layout {
                             _ => parents.get(&(level, i)),
                         };
                         let (addr, written) = if let Some(pointer) = retained {
-                            (
-                                Logical(pointer.block_pointer.get()),
-                                pointer.generation.get(),
-                            )
+                            let addr = Logical(pointer.block_pointer.get());
+                            if tracked.is_some() {
+                                let kind = KeyType::MetadataItem as u8;
+                                kept.push((addr.0, kind, level as u64));
+                                addresses.push(addr);
+                                continue;
+                            }
+                            (addr, pointer.generation.get())
                         } else {
                             let addr = match allocation.reserve(
                                 AllocationType::from_bits_retain(class),
@@ -293,7 +308,17 @@ impl Layout {
                                 node as u64,
                             ) {
                                 Err(WriteError::NoSpace) if owner != CHUNK_TREE_OBJECTID => {
-                                    return Ok(None);
+                                    if tracked.is_none() {
+                                        return Ok(None);
+                                    }
+                                    // Patching rewrites some clean leaves to
+                                    // keep them full. A complete comparison
+                                    // needs the fewest new blocks.
+                                    base.extents.forget();
+                                    clear(trees);
+                                    return Self::solve(
+                                        base, format, store, generation, trees, original, carry,
+                                    );
                                 }
                                 result => result?,
                             };
@@ -307,54 +332,77 @@ impl Layout {
             }
             // Only a failed reservation can return Ok(None) to the growth
             // loop. After that point an error discards the whole catalog.
-            let mut trial = Vec::with_capacity(allocation.extents.len());
-            for (key, record) in allocation.extents {
-                if base.extents.insert(key, record).is_some() {
-                    return Err(Error::Corrupt.into());
-                }
-                trial.push(key);
-            }
-            let (groups, free, used) = base.account(store)?;
+            let blocks = allocation.extents.into_records();
             let group_tree = Slot::primary(BLOCK_GROUP_TREE_OBJECTID);
-            if let Some(leaves) = trees.get_mut(&group_tree) {
-                *leaves = pack(group_tree, &groups)?;
-            } else {
-                trial.extend(groups.keys().copied());
-                base.extents.extend(groups);
-            }
-            if let Some(slot) = direct {
-                trees.insert(slot, pack(slot, &base.extents)?);
-            } else {
-                let mut records = base.extents.clone();
-                super::reflink::keyed::encode(&mut records, node)?;
-                let records = format.encode(records, node)?;
-                for (slot, records) in partition(store, EXTENT_TREE_OBJECTID, records)? {
-                    trees.insert(slot, pack(slot, &records)?);
+            let accounts = if let (Some(slot), Some(old)) = (direct, tracked) {
+                let (accounts, mut changes) = base.extents.changes(store, &mut kept, &blocks)?;
+                if !trees.contains_key(&group_tree) {
+                    base.extents.group_changes(&accounts, &mut changes);
                 }
-            }
-            for key in trial {
-                base.extents.remove(&key).ok_or(Error::Corrupt)?;
-            }
-            // Only the fixed point may lend its newly freed space to the next
-            // generation. Never extend the pool used for these reservations.
-            let next = if carry {
-                let mut pool = Allocation::default();
-                pool.initialize(&store.storage, &free)?;
-                Some(pool)
+                let leaves = TreeImage::patch(old, &changes.items, &changes.ranges, node)?;
+                trees.insert(slot, leaves);
+                kept.extend(blocks.keys());
+                accounts
             } else {
-                None
+                kept.extend(blocks.keys());
+                for (key, record) in blocks {
+                    if base.extents.insert(key, record).is_some() {
+                        return Err(Error::Corrupt.into());
+                    }
+                }
+                let accounts = base.account(store)?;
+                let mut trial = kept.clone();
+                if !trees.contains_key(&group_tree) {
+                    trial.extend(accounts.groups.keys());
+                    base.extents.extend(accounts.groups.clone());
+                }
+                if let Some(slot) = direct {
+                    trees.insert(slot, pack(slot, &base.extents)?);
+                } else {
+                    let mut records = base.extents.clone();
+                    super::reflink::keyed::encode(&mut records, node)?;
+                    let records = format.encode(records, node)?;
+                    for (slot, records) in partition(store, EXTENT_TREE_OBJECTID, records)? {
+                        trees.insert(slot, pack(slot, &records)?);
+                    }
+                }
+                for key in trial {
+                    base.extents.remove(&key).ok_or(Error::Corrupt)?;
+                }
+                accounts
             };
+            if let Some(leaves) = trees.get_mut(&group_tree) {
+                *leaves = pack(group_tree, &accounts.groups)?;
+            }
             if trees
                 .keys()
                 .any(|slot| slot.owner == FREE_SPACE_TREE_OBJECTID)
             {
-                let space = super::space::encode(free, store.sector, None)?;
+                let space = super::space::encode(accounts.free.clone(), store.sector, None)?;
                 for (slot, records) in partition(store, FREE_SPACE_TREE_OBJECTID, space)? {
                     trees.insert(slot, pack(slot, &records)?);
                 }
             }
             if shape(trees) == shape_before {
                 format.finish(trees, &reservations, node)?;
+                #[cfg(debug_assertions)]
+                if let (Some(slot), Some(old)) = (direct, tracked) {
+                    let packed = TreeImage::unpack(&trees[&slot], old)?;
+                    base.extents.check(store, &kept, packed, &accounts)?;
+                }
+                let used = accounts.used;
+                // Only the fixed point may lend its newly freed space to the next
+                // generation. Never extend the pool used for these reservations.
+                let next = if carry {
+                    let mut pool = Allocation::default();
+                    pool.initialize(&store.storage, &accounts.free)?;
+                    if direct.is_some() {
+                        pool.extents.track(accounts, kept.into_iter());
+                    }
+                    Some(pool)
+                } else {
+                    None
+                };
                 return Ok(Some(Self {
                     reservations,
                     used,
@@ -368,11 +416,7 @@ impl Layout {
             .iter()
             .any(|(slot, leaves)| indexes.contains(&slot.owner) && !leaves.is_empty())
         {
-            for (slot, leaves) in trees.iter_mut() {
-                if indexes.contains(&slot.owner) {
-                    leaves.clear();
-                }
-            }
+            clear(trees);
             return Self::solve(
                 base,
                 format,
@@ -617,6 +661,8 @@ impl Catalog {
             for key in std::mem::take(&mut self.physical.blocks) {
                 self.allocation.extents.remove(&key).ok_or(Error::Corrupt)?;
             }
+            // The committed accounts don't cover a changed set of chunks.
+            self.allocation.extents.forget();
             let mut grow = self.physical.replacement.is_none();
             loop {
                 // A data append can itself require a larger metadata index.
@@ -780,7 +826,7 @@ impl Catalog {
             if self.allocation.partial.is_some() {
                 pool.allow_partial(&self.checksums)?;
             }
-            pool.extents = self.allocation.extents;
+            pool.extents.inherit(self.allocation.extents);
             self.allocation = pool;
             self.primary = plan.superblocks.first().ok_or(Error::Corrupt)?.1.clone();
             self.generation = generation;

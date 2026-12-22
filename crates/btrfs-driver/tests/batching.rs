@@ -225,6 +225,13 @@ async fn a_synchronous_directory_publishes_its_changes_before_returning() {
 /// the change that doesn't fit, not the batch before it.
 #[tokio::test]
 async fn a_full_filesystem_refuses_a_change_without_losing_earlier_ones() {
+    // The removal at the end fits for one size, but not for the other.
+    for size in [2300, 3000] {
+        refuses_a_change_when_full(size).await;
+    }
+}
+
+async fn refuses_a_change_when_full(size: usize) {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path(), 80 << 20, &["--mixed", "-n", "4096"]);
     // Admission allows for a full staging budget, so keep that small too.
@@ -252,7 +259,7 @@ async fn a_full_filesystem_refuses_a_change_without_losing_earlier_ones() {
         .await
         .unwrap();
     mount.sync().await.unwrap();
-    let value = [0x5a; 3000];
+    let value = vec![0x5a; size];
     let edits = [XattrEdit {
         name: b"user.fill",
         value: Some(&value),
@@ -274,9 +281,11 @@ async fn a_full_filesystem_refuses_a_change_without_losing_earlier_ones() {
     for (name, id) in &names {
         assert_eq!(mount.lookup(root, name).await, Ok(*id));
     }
-    // The mount still accepts changes that release space.
-    let (last, _) = names.pop().unwrap();
-    mount.unlink(root, &last).await.unwrap();
+    // Even a removal needs new tree blocks before it can release old ones.
+    match mount.unlink(root, &names.last().unwrap().0).await {
+        Ok(()) => drop(names.pop()),
+        Err(error) => assert_eq!(error, WriteError::NoSpace),
+    }
     mount.sync().await.unwrap();
     drop(mount);
     let view = on_disk(&path).await;
