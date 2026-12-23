@@ -575,9 +575,11 @@ and device indexes.
 Allocation indexes describe their own blocks. The planner reserves a candidate
 layout from the original free pool, rebuilds the extent, group and free-space
 trees, and checks block counts, retained leaf positions and addresses against
-the plan. A leaf can describe its own retirement. If choices oscillate, the
-planner repacks the indexes from scratch. Failure to stabilize within the
-iteration budget aborts before writing.
+the plan. A leaf can describe its own retirement, and one more block can change
+how many leaves an index needs, so choices can oscillate. The planner then stops
+undoing them: a leaf it has replaced stays replaced, and an index that needs
+fewer leaves than before gets some that are only partly full. Failure to
+stabilize within the iteration budget aborts before writing.
 
 A failed data or metadata reservation can trigger
 [chunk growth](TRANSACTIONS.md#chunk-growth). The new usage counters and chunk

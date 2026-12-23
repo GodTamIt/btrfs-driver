@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use btrfs_diskformat::{
     AllocationType, Header, Item, KeyType, RootBackup, RootItem, SuperBlock, constants::*,
@@ -203,6 +203,18 @@ struct Layout {
     next: Option<Allocation>,
 }
 
+/// What attempts at a layout have needed of one index, once they alternate.
+/// All of it only grows, so that the attempts reach a fixed point.
+#[derive(Default)]
+struct Settling {
+    /// Original leaves that can't be retained.
+    stale: BTreeSet<usize>,
+    /// How many leaves precede each retained one, by its address.
+    positions: BTreeMap<u64, usize>,
+    /// The number of leaves in total.
+    count: usize,
+}
+
 impl Layout {
     /// Allocating an extent-tree leaf adds its own backreference and can
     /// split a free-space item. Start each attempt from the same free pool.
@@ -218,7 +230,7 @@ impl Layout {
         carry: bool,
     ) -> Result<Option<Self>> {
         let node = store.node_size as usize;
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         let indexes = [
             EXTENT_TREE_OBJECTID,
             BLOCK_GROUP_TREE_OBJECTID,
@@ -234,10 +246,7 @@ impl Layout {
                     let retained = leaves
                         .iter()
                         .enumerate()
-                        .filter_map(|(i, leaf)| match leaf {
-                            Leaf::Retained(child) => Some((i, child.pointer.block_pointer.get())),
-                            Leaf::New(_) => None,
-                        })
+                        .filter_map(|(i, leaf)| Some((i, leaf.address()?)))
                         .collect::<Vec<_>>();
                     (slot, leaves.len().max(1), retained)
                 })
@@ -250,10 +259,9 @@ impl Layout {
                 }
             }
         };
-        let pack = |slot: Slot, records: &Records| {
-            let old = original.get(&slot).map_or(&[][..], Vec::as_slice);
-            TreeImage::changed(records, node, old)
-        };
+        let old = |slot: &Slot| original.get(slot).map_or(&[][..], Vec::as_slice);
+        let mut settling: Option<BTreeMap<Slot, Settling>> = None;
+        let none = BTreeSet::new();
         // Most extent indexes are already in their on-disk form. Don't copy
         // every file backreference on every pass through the fixed point, or
         // even visit them if only the changed ones matter.
@@ -268,11 +276,39 @@ impl Layout {
         if tracked.is_none() && super::reflink::keyed::needs_encoding(&base.extents, node) {
             direct = None;
         }
-        for _ in 0..16 {
+        for _ in 0..32 {
             let shape_before = shape(trees);
             if !seen.insert(shape_before.clone()) {
-                break;
+                // Attempts can alternate, because a retained leaf can describe
+                // its own retirement and an added block can use up a free range
+                // that needed a leaf. From here on, neither can be undone.
+                if settling.is_some() {
+                    break;
+                }
+                settling = Some(BTreeMap::new());
+                seen = BTreeSet::from([shape_before.clone()]);
             }
+            if let Some(settling) = &mut settling {
+                for (slot, leaves) in trees.iter() {
+                    if indexes.contains(&slot.owner) {
+                        let index = settling.entry(*slot).or_default();
+                        index.stale.extend(TreeImage::replaced(leaves, old(slot)));
+                        for (position, leaf) in leaves.iter().enumerate() {
+                            if let Some(address) = leaf.address() {
+                                index.positions.insert(address, position);
+                            }
+                        }
+                        index.count = leaves.len();
+                    }
+                }
+            }
+            let stale = |slot: &Slot| {
+                let index = settling.as_ref().and_then(|slots| slots.get(slot));
+                index.map_or(&none, |index| &index.stale)
+            };
+            let pack = |slot: Slot, records: &Records| {
+                TreeImage::changed_except(records, node, old(&slot), stale(&slot))
+            };
             let mut plans = Vec::with_capacity(trees.len());
             let mut count = 0;
             for (&slot, leaves) in trees.iter() {
@@ -348,7 +384,8 @@ impl Layout {
                 if !trees.contains_key(&group_tree) {
                     base.extents.group_changes(&accounts, &mut changes);
                 }
-                let leaves = TreeImage::patch(old, &changes.items, &changes.ranges, node)?;
+                let stale = stale(&slot);
+                let leaves = TreeImage::patch(old, &changes.items, &changes.ranges, node, stale)?;
                 trees.insert(slot, leaves);
                 kept.extend(blocks.keys());
                 accounts
@@ -392,6 +429,11 @@ impl Layout {
                     trees.insert(slot, pack(slot, &records)?);
                 }
             }
+            for (slot, index) in settling.iter().flatten() {
+                let leaves = trees.get_mut(slot).ok_or(Error::Corrupt)?;
+                let packed = std::mem::take(leaves);
+                *leaves = TreeImage::spread(packed, &index.positions, index.count, node)?;
+            }
             if shape(trees) == shape_before {
                 format.finish(trees, &reservations, node)?;
                 #[cfg(debug_assertions)]
@@ -419,8 +461,8 @@ impl Layout {
                 }));
             }
         }
-        // A retained leaf can describe its own retirement. If that choice
-        // oscillates, retry once with a fully repacked set of indexes.
+        // Too few items to split leaves. Retry once with a fully repacked set of
+        // indexes.
         if original
             .iter()
             .any(|(slot, leaves)| indexes.contains(&slot.owner) && !leaves.is_empty())
@@ -550,7 +592,8 @@ impl Catalog {
         let sums = self.checksums.records(max_sum);
         let files = if patch {
             let original = &self.original[&Slot::primary(selected)];
-            let leaves = TreeImage::patch(original, &self.files, &ranges, node)?;
+            let none = BTreeSet::new();
+            let leaves = TreeImage::patch(original, &self.files, &ranges, node, &none)?;
             for key in &names {
                 self.files.remove(key);
             }
@@ -754,14 +797,10 @@ impl Catalog {
             }
         }
         let roots = TreeImage::changed(&self.roots, node, original_roots)?;
-        let retained = |leaf: &Leaf| match leaf {
-            Leaf::Retained(child) => Some(child.pointer.block_pointer.get()),
-            Leaf::New(_) => None,
-        };
         if !planned_roots
             .iter()
-            .map(retained)
-            .eq(roots.iter().map(retained))
+            .map(Leaf::address)
+            .eq(roots.iter().map(Leaf::address))
         {
             return Err(Error::Corrupt.into());
         }

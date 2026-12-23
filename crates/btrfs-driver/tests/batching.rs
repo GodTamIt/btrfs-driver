@@ -431,6 +431,42 @@ impl WriteDevice for Volatile {
     }
 }
 
+/// The extent tree describes the blocks of every tree, its own included, so
+/// placing them takes several attempts. None may end in rewriting all of it.
+#[tokio::test]
+async fn a_small_commit_never_rewrites_a_whole_index() {
+    const EXTENTS: u64 = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &["-m", "single", "-n", "4096"]);
+    let log = Arc::new(Mutex::new(Log::default()));
+    let device = Volatile {
+        file: File::options().read(true).write(true).open(&path).unwrap(),
+        log: log.clone(),
+    };
+    let options = OpenOptions::new().batch_changes();
+    let mount = options.open_writable_device(device).await.unwrap();
+    let file = mount.lookup(mount.root(), b"old").await.unwrap();
+    let write = async |i: u64| {
+        let at = WritePosition::Offset(i % EXTENTS * 8192);
+        mount.write_buffered(file, at, &[1; 4096]).await.unwrap();
+    };
+    for i in 0..EXTENTS {
+        write(i).await;
+    }
+    mount.sync().await.unwrap();
+    let mut most = 0;
+    for i in 0..400 {
+        log.lock().unwrap().windows.clear();
+        write(i * 7919).await;
+        mount.sync().await.unwrap();
+        let log = log.lock().unwrap();
+        let written: usize = log.windows.iter().flatten().map(|(_, b)| b.len()).sum();
+        most = most.max(written / 4096);
+    }
+    // The extent tree alone has 40 leaves.
+    assert!(most < 30, "one commit wrote {most} blocks");
+}
+
 /// Cuts power inside every barrier interval of several synced commits and
 /// persists different parts of the disk's cache. Each outcome must accept a
 /// writable open, hold every synced file and survive another commit.
