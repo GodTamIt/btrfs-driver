@@ -920,6 +920,44 @@ fn directory_streams_resume_independently() -> Result<()> {
     })
 }
 
+/// Linux doesn't wait for a directory's release, so holding one against removal
+/// would make a program that lists it and removes it fail at random.
+#[test]
+#[ignore = "requires mkfs.btrfs, /dev/fuse and fusermount3"]
+fn open_directories_do_not_block_their_removal() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let image = temp.path().join("open.img");
+    empty_image(&image)?;
+    with_options(&image, ["--write"], |root| {
+        let (first, second) = (root.join("first"), root.join("second"));
+        fs::create_dir(&first)?;
+        fs::write(first.join("file"), b"x")?;
+        let listed = fs::read_dir(&first)?;
+        let mut unread = rustix::fs::Dir::new(File::open(&first)?)?;
+        assert_eq!(
+            fs::remove_dir(&first).unwrap_err().raw_os_error(),
+            Some(libc::ENOTEMPTY)
+        );
+        fs::remove_file(first.join("file"))?;
+        fs::remove_dir(&first)?;
+        assert!(!first.try_exists()?);
+        assert!(unread.read().is_none());
+        // The name is free, and the old handles don't refer to its new owner.
+        fs::create_dir(&first)?;
+        fs::write(first.join("new"), b"x")?;
+        assert!(
+            listed
+                .map(|entry| entry.unwrap().file_name())
+                .all(|n| n != "new")
+        );
+        fs::create_dir(&second)?;
+        let _replaced = File::open(&second)?;
+        fs::rename(&first, &second)?;
+        assert!(second.join("new").try_exists()?);
+        Ok(())
+    })
+}
+
 #[test]
 #[ignore = "requires mkfs.btrfs, /dev/fuse and fusermount3"]
 fn linux_preserves_non_utf8_names_and_errno() -> Result<()> {

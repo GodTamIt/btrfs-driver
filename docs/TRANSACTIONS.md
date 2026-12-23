@@ -57,8 +57,8 @@ What each adapter supports beyond the basics:
 - **FUSE:** hard and symbolic links, rename with or without replacement,
   exchange, unlink, empty directory removal, Unix metadata, POSIX ACLs and
   `user.*` edits. Attribute and rename conditions are checked under the writer
-  lock. Open regular files survive unlink or replacement, but open directories
-  can't be removed or replaced.
+  lock. Open regular files survive unlink or replacement. Open directories can
+  be removed or replaced, and their handles then report a missing directory.
 - **WinFsp:** select a writable subvolume by ID or use the default. Set
   access, last-write, creation and change times together. Writable EAs map to
   `user.*`. You can cancel a pending deletion until final cleanup removes the

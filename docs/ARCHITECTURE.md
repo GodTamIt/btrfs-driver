@@ -819,7 +819,9 @@ lock, and only orphan close needs the transaction lock.
 Reopen registers an orphan only while the mount holds an open reference. A
 fresh mount hides abandoned orphans and retires them on the next mutation.
 
-Open directories can't be removed or replaced. Directory streams retain names
+A directory that an adapter retains can't be removed or replaced. FSKit and
+WinFsp retain open ones. FUSE doesn't, because Linux can send a removal before
+the release of a handle that is already closed. Directory streams retain names
 and types from one generation, not backing blocks. FUSE tracks cookies and
 snapshots, not open counts.
 

@@ -175,11 +175,13 @@ retrying it.
   compatible entries, unlink files and remove empty directories.
   `RENAME_NOREPLACE` and `RENAME_EXCHANGE` work, but whiteout doesn't.
 - **Open handles:** open regular files stay readable and writable after
-  unlink or replacement until their final release. Removing or replacing an
-  open directory returns `EBUSY`. Directory streams keep the names and types
-  from their first read.
+  unlink or replacement until their final release. An open directory can be
+  removed or replaced once it is empty. Directory streams keep the names and
+  types from their first read, and a stream that starts after the removal
+  fails with `ENOENT`.
 
-Writable mounts request immediate attribute expiry.
+Writable mounts let Linux reuse names and attributes for a second with kernel
+writeback, and not at all without it.
 
 ### Attributes, flags and labels
 
