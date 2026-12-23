@@ -551,6 +551,13 @@ impl Mount {
     pub async fn set_label(&self, label: &str) -> std::result::Result<(), WriteError> {
         self.commit(async |tx| tx.set_label(label)).await
     }
+    /// Returns whether a failed or interrupted publication has fenced this
+    /// mount. Every later operation then fails, and a new mount recovers the
+    /// last durable generation. A host that reports success for a close can
+    /// check this first, since the failure may precede the request.
+    pub fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::Acquire)
+    }
     /// Returns the filesystem UUID.
     pub fn uuid(&self) -> [u8; 16] {
         self.uuid
@@ -628,7 +635,10 @@ impl Mount {
     /// # Errors
     /// See [`Volume::lookup`]. A fenced mount returns [`Error::Io`].
     pub async fn lookup(&self, parent: InodeId, name: &[u8]) -> Result<InodeId> {
-        if let Some(id) = self.catalog(parent, |tx| tx.lookup(parent, name)).await? {
+        if let Some(id) = self
+            .catalog(parent, |tx| buffered::find(tx, parent, name))
+            .await?
+        {
             return Ok(id);
         }
         self.published().await?.lookup(parent, name).await
@@ -650,7 +660,12 @@ impl Mount {
     /// # Errors
     /// See [`Volume::get_xattr`]. A fenced mount returns [`Error::Io`].
     pub async fn get_xattr(&self, id: InodeId, name: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(value) = self.catalog(id, |tx| tx.get_xattr(id, name)).await? {
+        // The editor rejects names that this only reports as absent.
+        let query = |tx: &Transaction| match tx.get_xattr(id, name) {
+            Err(WriteError::InvalidInput) => Ok(None),
+            result => result,
+        };
+        if let Some(value) = self.catalog(id, query).await? {
             return Ok(value);
         }
         self.published().await?.get_xattr(id, name).await
@@ -694,7 +709,7 @@ impl Mount {
         if self.is_writable() {
             let found = self
                 .catalog(parent, |tx| {
-                    let id = tx.lookup(parent, name)?;
+                    let id = buffered::find(tx, parent, name)?;
                     // The published volume describes a nested tree's root.
                     Ok((id, tx.owns(id).then(|| tx.metadata(id)).transpose()?))
                 })
@@ -871,7 +886,7 @@ impl Mount {
     }
 
     /// Reports the writer's current length and planned allocation without
-    /// flushing a buffered write. Data timestamps are finalized at commit.
+    /// flushing a buffered write.
     /// Use [`Self::pin`] to force publication before reading attributes.
     ///
     /// # Errors
@@ -913,16 +928,17 @@ impl Mount {
         let mut state = writer.transaction.write().await;
         // Without batches there are no acknowledged names to protect, and the
         // next data edit reports its own failure.
-        let urgent =
-            writer.options.batch && !self.admit(writer, &mut state, bytes.len() as u64).await?;
+        let len = bytes.len() as u64;
+        let mut urgent = writer.options.batch && !self.admit(writer, &mut state, len).await?;
         let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
-        let sync = urgent || tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
+        let sync = tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
         let count = if tx.is_dirty() {
             // Borrow until we know whether this request fits alongside the
             // accepted writes. Never discard the batch to retry a request.
             match position.stage(tx, id, Cow::Borrowed(&bytes)).await {
                 Err(WriteError::NoSpace) => {
                     self.publish(writer, &mut state).await?;
+                    urgent = writer.options.batch && !writer.can_defer(&mut state, len)?;
                     let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
                     position.stage(tx, id, bytes).await?
                 }
@@ -932,7 +948,7 @@ impl Mount {
             position.stage(tx, id, bytes).await?
         };
         if count != 0 {
-            self.accept(writer, &mut state, sync).await?;
+            self.accept(writer, &mut state, sync || urgent).await?;
         }
         Ok(count)
     }
@@ -1025,13 +1041,14 @@ impl Mount {
     ) -> std::result::Result<(), WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let mut state = writer.transaction.write().await;
-        let urgent = writer.options.batch && !self.admit(writer, &mut state, 0).await?;
+        let mut urgent = writer.options.batch && !self.admit(writer, &mut state, 0).await?;
         let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
-        let sync = immediate || urgent || tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
+        let sync = immediate || tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
         let retry = tx.is_dirty();
         match tx.set_len(id, len).await {
             Err(WriteError::NoSpace) if retry => {
                 self.publish(writer, &mut state).await?;
+                urgent = writer.options.batch && !writer.can_defer(&mut state, 0)?;
                 state
                     .as_mut()
                     .ok_or(WriteError::Indeterminate)?
@@ -1040,7 +1057,7 @@ impl Mount {
             }
             result => result?,
         }
-        self.accept(writer, &mut state, sync).await
+        self.accept(writer, &mut state, sync || urgent).await
     }
 
     /// Commits a truncate, replacement reservation and user attribute edits
@@ -1947,12 +1964,14 @@ impl Mount {
         if state.as_ref().ok_or(WriteError::Indeterminate)?.is_dirty() {
             self.publish(writer, &mut state).await?;
         }
+        // Detach the editor so that no later change can follow a failure.
+        let mut tx = state.take().ok_or(WriteError::Indeterminate)?;
         let mut guard = Publication {
             fenced: &self.fenced,
             installed: false,
         };
-        let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
         tx.settle().await?;
+        *state = Some(tx);
         guard.installed = true;
         Ok(())
     }
@@ -1986,18 +2005,13 @@ impl Mount {
     }
 
     /// Attributes that do not change the data policy can commit together with
-    /// ordinary buffered writes. A timestamp from a host-owned dirty page must
-    /// settle first so it cannot overwrite an explicit metadata change.
+    /// ordinary buffered writes.
     async fn change_attributes(
         &self,
         stage: impl AsyncFn(&mut Transaction) -> std::result::Result<(), WriteError>,
     ) -> std::result::Result<(), WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let mut state = writer.transaction.write().await;
-        let tx = state.as_ref().ok_or(WriteError::Indeterminate)?;
-        if tx.has_writeback_times() {
-            self.publish(writer, &mut state).await?;
-        }
         if writer.options.batch {
             return self.edit(writer, &mut state, 0, stage).await;
         }
@@ -2047,13 +2061,14 @@ impl Mount {
         bytes: u64,
         stage: impl AsyncFn(&mut Transaction) -> std::result::Result<T, WriteError>,
     ) -> std::result::Result<T, WriteError> {
-        let defer = self.admit(writer, state, bytes).await?;
+        let mut defer = self.admit(writer, state, bytes).await?;
         let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
         let retry = tx.is_dirty();
         let value = match stage(tx).await {
             // The batch may be full, or hold edits this request can't join.
             Err(WriteError::NoSpace | WriteError::Unsupported) if retry => {
                 self.publish(writer, state).await?;
+                defer = writer.can_defer(state, bytes)?;
                 stage(state.as_mut().ok_or(WriteError::Indeterminate)?).await?
             }
             result => result?,

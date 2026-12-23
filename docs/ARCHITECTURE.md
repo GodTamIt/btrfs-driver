@@ -802,7 +802,8 @@ publishes. Policy lives in three places:
   transaction if the open batch can't accept it.
 - **`Transaction::can_defer`** proves that the batch still fits. It
   compares an upper bound on new blocks and data runs with the original free
-  pool, because placement never adds to that pool.
+  pool, because placement never adds to that pool. An edit that removes extents
+  adds the index leaves that describe them, before it changes anything.
 - **Adapters** own the deadline. Each one runs a `Flusher` thread that calls
   `Mount::checkpoint` under the adapter's own locks, and drops it before the
   final one, because cancelling a publication fences the mount.

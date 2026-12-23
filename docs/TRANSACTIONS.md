@@ -124,6 +124,11 @@ fit. When space runs low, each change publishes before it returns, and
 one that doesn't fit reports the error without affecting earlier ones. Volumes
 with quota accounting never batch names or attributes.
 
+Removing or shortening a file counts the metadata that describes its extents.
+If that could be too much for the space left, the change publishes on its own,
+so a heavily fragmented file can take one commit to remove. The first change to
+a filesystem whose snapshots share metadata also publishes on its own.
+
 Batched edits are visible before they publish:
 
 - Appends and constrained writes resolve EOF under the writer lock. Like reads,
@@ -133,11 +138,11 @@ Batched edits are visible before they publish:
   extending after truncation never restores discarded bytes.
 - Lookups, listings and attribute queries see batched names, and a removed name
   stops resolving at once.
+- Each change sets a file's timestamps when it is staged. Publishing the batch
+  later doesn't move them.
 
 Some operations end a batch early:
 
-- Data timestamps become final at commit. Kernel timestamps settle before
-  explicit metadata edits.
 - `Mount::pin` publishes the batch first.
 - If another change would exceed the staging budget, the mount publishes the
   batch and retries once.
@@ -150,8 +155,8 @@ dirty pages are still held above the driver, and only a host file sync can
 request them before the device barriers.
 
 - **Linux** negotiates writeback and atomic truncation together, and falls back
-  to driver buffering if either is unavailable. It stages inode times with
-  dirty pages even if the timestamp arrives first.
+  to driver buffering if either is unavailable. It supplies inode times
+  separately from dirty pages, which leave them unchanged.
 - **Windows** bypasses host caching for case-insensitive mounts and ineligible
   handles.
 - **FSKit** `-W` can defer cached metadata writes until the resource barrier,

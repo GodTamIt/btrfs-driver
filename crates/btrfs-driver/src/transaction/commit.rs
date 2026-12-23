@@ -569,7 +569,7 @@ impl Catalog {
                     ranges.push((first, extent(window.end)));
                 }
             }
-            self.replace(store, &mut plan, number, data, time)?;
+            self.replace(store, &mut plan, number, data)?;
         }
         // Fails without a change if no device has room for a group.
         if let Some(class) = self.shortage.take()

@@ -185,21 +185,19 @@ impl Catalog {
 }
 
 impl Transaction {
-    /// Keep kernel writeback times with the data, including when the kernel
-    /// reports the dirty inode before submitting the first page.
+    /// Records times from a host that owns the file's dirty pages. Those pages
+    /// can arrive before or after this.
     pub(crate) fn writeback_times(
         &mut self,
         id: InodeId,
         modified: Timestamp,
         changed: Timestamp,
     ) -> Result<()> {
-        let meta = self.writable_file(id)?;
-        let times = (disk_time(modified)?, disk_time(changed)?);
+        self.writable_file(id)?;
         let number = self.number(id)?;
-        self.edits
-            .entry(number)
-            .or_insert_with(|| super::files::Edit::timestamps(meta))
-            .writeback = Some(times);
+        let mut inode = self.catalog.changed(number, disk_time(changed)?)?;
+        inode.mtime = disk_time(modified)?;
+        self.catalog.save_attributes(number, inode);
         Ok(())
     }
 
@@ -246,12 +244,9 @@ impl Transaction {
         attrs.apply_times(&mut inode)?;
         if let Some(size) = attrs.size {
             self.set_len(id, size).await?;
-        }
-        if let Some(edit) = self.edits.get_mut(&number) {
-            if attrs.modified.is_some() {
-                edit.modified = Some(inode.mtime);
+            if attrs.modified.is_none() {
+                inode.mtime = self.catalog.inode(number)?.mtime;
             }
-            edit.preserve_ctime = attrs.changed.is_some();
         }
         if let Some(bucket) = acl {
             bucket.apply(&mut self.catalog);

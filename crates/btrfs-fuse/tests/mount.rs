@@ -386,41 +386,45 @@ fn writeback_mappings_share_pages_and_survive_remount() -> Result<()> {
 
 #[test]
 #[ignore = "requires mkfs.btrfs, Python 3, /dev/fuse and fusermount3"]
-fn failed_writeback_reaches_sync_close_mutation_and_server_exit() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let image = temp.path().join("full.img");
-    empty_image(&image)?;
-    with_options(&image, ["--write"], |root| {
-        fs::write(root.join("file"), [1; 4096])?;
-        Ok(())
-    })?;
-    // RLIMIT_FSIZE also applies to stderr when the test log is a file.
-    let (diagnostic, stderr) = std::io::pipe()?;
-    let log = thread::spawn(move || std::io::read_to_string(diagnostic));
-    let mut server = writeback_probe("limit");
-    server.arg(env!("CARGO_BIN_EXE_btrfs-fuse")).stderr(stderr);
-    let status = with_server(server, &image, ["--write"], |root| {
-        let result = writeback_probe("failed").arg(root.join("file")).status()?;
-        assert!(result.success(), "delayed errors: {result}");
-        assert_eq!(
-            File::create_new(root.join("other"))
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::EIO)
+fn failed_writes_reach_sync_close_mutation_and_server_exit() -> Result<()> {
+    // Only the kernel's own dirty pages have a fence outside the driver.
+    for options in [&["--write"][..], &["--write", "--buffered"]] {
+        let temp = tempfile::tempdir()?;
+        let image = temp.path().join("full.img");
+        empty_image(&image)?;
+        with_options(&image, ["--write"], |root| {
+            fs::write(root.join("file"), [1; 4096])?;
+            Ok(())
+        })?;
+        // RLIMIT_FSIZE also applies to stderr when the test log is a file.
+        let (diagnostic, stderr) = std::io::pipe()?;
+        let log = thread::spawn(move || std::io::read_to_string(diagnostic));
+        let mut server = writeback_probe("limit");
+        server.arg(env!("CARGO_BIN_EXE_btrfs-fuse")).stderr(stderr);
+        let status = with_server(server, &image, options, |root| {
+            let result = writeback_probe("failed").arg(root.join("file")).status()?;
+            assert!(result.success(), "delayed errors: {result}");
+            assert_eq!(
+                File::create_new(root.join("other"))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EIO)
+            );
+            Ok(())
+        })?;
+        let diagnostic = log.join().unwrap()?;
+        assert_eq!(status.code(), Some(1), "{diagnostic}");
+        assert!(
+            diagnostic.contains("btrfs-fuse: final sync:"),
+            "{diagnostic}"
         );
-        Ok(())
-    })?;
-    let diagnostic = log.join().unwrap()?;
-    assert_eq!(status.code(), Some(1), "{diagnostic}");
-    assert!(
-        diagnostic.contains("btrfs-fuse: final sync:"),
-        "{diagnostic}"
-    );
-    with_mount(&image, None, |root| {
-        assert!(fs::read(root.join("file"))? == [1; 4096]);
-        assert!(!root.join("other").try_exists()?);
-        Ok(())
-    })
+        with_mount(&image, None, |root| {
+            assert!(fs::read(root.join("file"))? == [1; 4096]);
+            assert!(!root.join("other").try_exists()?);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

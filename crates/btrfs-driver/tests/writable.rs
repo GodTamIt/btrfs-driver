@@ -1009,6 +1009,7 @@ async fn page_writeback_into_a_staged_extension_preserves_the_sparse_tail() {
     assert_eq!(mount.metadata(file).await.unwrap().modified, stamp(1));
     assert_eq!(&mount.read_bytes(file, 0, 8).await.unwrap()[..], b"old");
     mount.set_len_buffered(file, size).await.unwrap();
+    let resized = mount.metadata(file).await.unwrap().changed;
     let mut expected = vec![0; size as usize];
     for (index, page) in expected
         .as_chunks_mut::<4096>()
@@ -1020,12 +1021,12 @@ async fn page_writeback_into_a_staged_extension_preserves_the_sparse_tail() {
         page.fill((index + 1) as u8);
         let at = index as u64 * 4096;
         mount
-            .write_buffered(file, WritePosition::Offset(at), page)
+            .writeback_page_owned(file, at, page.to_vec())
             .await
             .unwrap();
     }
     let tail = 99 * 4096;
-    assert_eq!(mount.metadata(file).await.unwrap().changed, stamp(2));
+    assert_eq!(mount.metadata(file).await.unwrap().changed, resized);
     mount
         .set_writeback_times(file, stamp(3), stamp(4))
         .await

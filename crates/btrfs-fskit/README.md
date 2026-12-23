@@ -219,8 +219,7 @@ and `-B` (`--buffered`) selects this default explicitly. If you want each
 change published before its reply, use `-W,-Y` instead. `-B` and `-Y` conflict. To limit the staged file data per
 transaction, set `-T=N` to a positive integer in MiB (default 8).
 
-Reads and attributes see staged bytes and lengths, while data timestamps
-become final at publication. A conflicting mutation, a synchronous inode or a
+Reads and attributes see staged bytes, lengths and timestamps. A conflicting mutation, a synchronous inode or a
 full batch can force an earlier commit. Buffered mounts also use [block
 writeback and direct read-ahead](#caching-and-writeback).
 

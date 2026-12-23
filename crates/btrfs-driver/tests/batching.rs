@@ -17,8 +17,8 @@ use std::{
 
 use btrfs_driver::{
     CreateOptions, Error, FileFlags, InodeId, Kind, Mount, OpenOptions, ReadDevice, SeekKind,
-    SetAttributes, SuperblockLocation, Transaction, Volume, WriteDevice, WriteError, WritePosition,
-    XattrEdit, XattrMode,
+    SetAttributes, SuperblockLocation, Timestamp, Transaction, Volume, WriteDevice, WriteError,
+    WritePosition, XattrEdit, XattrMode,
 };
 
 /// Superblock positions on devices of less than 256 GiB.
@@ -173,6 +173,141 @@ async fn a_refused_change_keeps_the_batch_and_its_error() {
     check(&path);
 }
 
+/// The editor and the published volume disagree about what is an error. A
+/// pending change to one file must not change the answers about another.
+#[tokio::test]
+async fn pending_changes_do_not_change_other_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &[]);
+    let mount = mount(&path).await;
+    let root = mount.root();
+    let old = mount.lookup(root, b"old").await.unwrap();
+    let long = [b'x'; 300];
+    for pending in [false, true] {
+        if pending {
+            mount.create_file(root, b"new", 1, 2, 0o600).await.unwrap();
+        }
+        assert_eq!(mount.lookup(root, &long).await, Err(Error::NotFound));
+        assert_eq!(mount.lookup(root, b"a/b").await, Err(Error::NotFound));
+        for name in [&b"security.selinux"[..], b"user.", &long] {
+            assert_eq!(mount.get_xattr(old, name).await, Ok(None), "{pending}");
+        }
+        assert_eq!(mount.read_link(old).await, Err(Error::Unsupported));
+        assert_eq!(mount.lookup(old, b"x").await, Err(Error::NotDirectory));
+    }
+    let docs = mount.create_dir(root, b"docs", 1, 2, 0o755).await.unwrap();
+    let link = mount.symlink(root, b"link", b"old", 1, 2).await.unwrap();
+    for (id, error) in [(docs, Error::IsDirectory), (link, Error::Unsupported)] {
+        assert_eq!(mount.read_bytes(id, 0, 1).await, Err(error));
+        assert_eq!(mount.seek(id, 0, SeekKind::Hole).await, Err(error));
+    }
+}
+
+#[tokio::test]
+async fn a_new_sparse_file_can_be_searched_before_it_is_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &[]);
+    let mount = mount(&path).await;
+    let attrs = SetAttributes {
+        size: Some(1 << 20),
+        uid: Some(1),
+        gid: Some(2),
+        mode: Some(0o600),
+        ..Default::default()
+    };
+    let id = mount
+        .create_with_attributes(mount.root(), b"sparse", Kind::File, None, attrs)
+        .await
+        .unwrap();
+    let middle = 512 << 10;
+    mount
+        .write_buffered(id, WritePosition::Offset(middle), &[1; 4096])
+        .await
+        .unwrap();
+    for published in [false, true] {
+        if published {
+            mount.sync().await.unwrap();
+        }
+        for (from, data, hole) in [
+            (0, Some(middle), Some(0)),
+            (middle, Some(middle), Some(middle + 4096)),
+            (middle + 4096, None, Some(middle + 4096)),
+        ] {
+            let found = mount.seek(id, from, SeekKind::Data).await;
+            assert_eq!(found, Ok(data), "{published} {from}");
+            let found = mount.seek(id, from, SeekKind::Hole).await;
+            assert_eq!(found, Ok(hole), "{published} {from}");
+        }
+    }
+}
+
+/// Each change sets a file's times as it happens, so publishing a batch later
+/// moves none of them and the last change wins.
+#[tokio::test]
+async fn times_follow_the_changes_and_not_their_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &[]);
+    let mount = mount(&path).await;
+    let root = mount.root();
+    let id = mount.lookup(root, b"old").await.unwrap();
+    let times = async || {
+        let meta = mount.metadata(id).await.unwrap();
+        (meta.modified, meta.changed)
+    };
+    let write = WritePosition::Offset(0);
+    let (first, _) = times().await;
+    mount.write_buffered(id, write, b"new").await.unwrap();
+    let written = times().await;
+    assert!(written.0 > first);
+    assert_eq!(written.0, written.1);
+    mount.sync().await.unwrap();
+    assert_eq!(times().await, written);
+
+    // A host page arrives with no time of its own.
+    mount
+        .writeback_page_owned(id, 0, b"PAG".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(times().await, written);
+    mount
+        .rename(root, b"old", root, b"moved", false)
+        .await
+        .unwrap();
+    let moved = times().await;
+    assert_eq!(moved.0, written.0);
+    assert!(moved.1 > written.1);
+    let host = Timestamp {
+        seconds: 1_000_000_000,
+        nanos: 5,
+    };
+    mount.set_writeback_times(id, host, host).await.unwrap();
+    assert_eq!(times().await, (host, host));
+    mount.sync().await.unwrap();
+    assert_eq!(times().await, (host, host));
+
+    // An explicit time survives a page, but not a write.
+    let explicit = SetAttributes {
+        modified: Some(host),
+        ..Default::default()
+    };
+    mount.set_attributes(id, explicit).await.unwrap();
+    mount
+        .writeback_page_owned(id, 0, b"pag".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(times().await.0, host);
+    mount.write_buffered(id, write, b"end").await.unwrap();
+    let last = times().await;
+    assert!(last.0 > moved.0);
+    mount.sync().await.unwrap();
+    assert_eq!(times().await, last);
+    drop(mount);
+    let view = on_disk(&path).await;
+    let moved = view.lookup(view.root(), b"moved").await.unwrap();
+    let meta = view.metadata(moved).await.unwrap();
+    assert_eq!((meta.modified, meta.changed), last);
+}
+
 #[tokio::test]
 async fn an_open_file_outlives_its_name_within_and_across_batches() {
     let dir = tempfile::tempdir().unwrap();
@@ -317,6 +452,27 @@ async fn a_full_filesystem_refuses_a_change_without_losing_earlier_ones() {
     }
 }
 
+/// Reserves everything the devices have, in steps down to `step` bytes, and
+/// then releases `gap` bytes.
+async fn fill(mount: &Mount, gap: u64, step: u64) {
+    let root = mount.root();
+    let ballast = mount
+        .create_file(root, b"ballast", 1, 2, 0o600)
+        .await
+        .unwrap();
+    let mut end = 0;
+    let mut next = 32 << 20;
+    while next >= step {
+        match mount.preallocate(ballast, end, next, true).await {
+            Ok(()) => end += next,
+            Err(WriteError::NoSpace) => next /= 2,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    mount.punch_hole(ballast, end - gap, gap).await.unwrap();
+    mount.sync().await.unwrap();
+}
+
 async fn refuses_a_change_when_full(size: usize) {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path(), 80 << 20, &["--mixed", "-n", "4096"]);
@@ -325,26 +481,9 @@ async fn refuses_a_change_when_full(size: usize) {
     let options = options.staging_bytes(1 << 20).unwrap();
     let mount = options.open_writable_images([&path]).await.unwrap();
     let root = mount.root();
-    let ballast = mount
-        .create_file(root, b"ballast", 1, 2, 0o600)
-        .await
-        .unwrap();
-    // File data and tree blocks share these chunks. Leave no device space to
-    // grow into, then release just enough for a few batches of names.
-    let mut end = 0;
-    let mut step = 32 << 20;
-    while step >= 1 << 20 {
-        match mount.preallocate(ballast, end, step, true).await {
-            Ok(()) => end += step,
-            Err(WriteError::NoSpace) => step /= 2,
-            Err(error) => panic!("{error}"),
-        }
-    }
-    mount
-        .punch_hole(ballast, end - (1 << 20), 1 << 20)
-        .await
-        .unwrap();
-    mount.sync().await.unwrap();
+    // File data and tree blocks share these chunks. Leave just enough for a
+    // few batches of names.
+    fill(&mount, 1 << 20, 1 << 20).await;
     let value = vec![0x5a; size];
     let edits = [XattrEdit {
         name: b"user.fill",
@@ -380,6 +519,66 @@ async fn refuses_a_change_when_full(size: usize) {
         names.len() + 2
     );
     check(&path);
+}
+
+/// Removing one file can rewrite most of the extent tree, far more than any
+/// other small change. It is refused before it joins a batch it could sink.
+#[tokio::test]
+async fn removing_scattered_extents_never_costs_an_acknowledged_change() {
+    const EXTENTS: u64 = 10_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 128 << 20, &["--mixed", "-n", "4096"]);
+    let builder = mount(&path).await;
+    let root = builder.root();
+    let old = builder.create_file(root, b"scattered", 1, 2, 0o600);
+    let old = old.await.unwrap();
+    for i in 0..EXTENTS {
+        let at = WritePosition::Offset(i * 8192);
+        builder.write_buffered(old, at, &[1; 4096]).await.unwrap();
+        if i % 1000 == 0 {
+            builder.sync().await.unwrap();
+        }
+    }
+    builder.sync().await.unwrap();
+    drop(builder);
+    // Every record in the extent tree grows with each clone. One commit leaves
+    // no gaps that tree blocks could use later.
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    for i in 0..7 {
+        let name = format!("clone-{i}").into_bytes();
+        let clone = tx.create_file(root, &name, 1, 2, 0o600).await.unwrap();
+        tx.clone_file(old, clone).unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    for shrink in [false, true] {
+        let copy = dir.path().join("full.img");
+        fs::copy(&path, &copy).unwrap();
+        let options = OpenOptions::new().batch_changes();
+        let options = options.staging_bytes(1 << 20).unwrap();
+        let mount = options.open_writable_images([&copy]).await.unwrap();
+        // Room for a batch of small changes, but not for this removal.
+        fill(&mount, 1350 << 10, 64 << 10).await;
+        let new = mount.create_file(root, b"new", 1, 2, 0o600).await.unwrap();
+        let before = on_disk(&copy).await;
+        let durable = before.lookup(root, b"new").await;
+        assert_eq!(durable, Err(Error::NotFound), "nothing left to lose");
+        let removed = if shrink {
+            mount.set_len_buffered(old, 4096).await
+        } else {
+            mount.unlink(root, b"scattered").await
+        };
+        assert_eq!(removed, Err(WriteError::NoSpace));
+        mount.sync().await.unwrap();
+        assert_eq!(mount.lookup(root, b"new").await, Ok(new));
+        drop(mount);
+        let view = on_disk(&copy).await;
+        view.lookup(root, b"new").await.unwrap();
+        let old = view.lookup(root, b"scattered").await.unwrap();
+        let size = view.metadata(old).await.unwrap().size;
+        assert_eq!(size, EXTENTS * 8192 - 4096);
+        check(&copy);
+    }
 }
 
 /// A disk with a volatile cache. Transfers reach the image only at a barrier.
@@ -607,6 +806,32 @@ async fn a_failed_barrier_costs_no_backup() {
     let backup = windows.iter().position(|window| wrote(window, BACKUP));
     let primary = windows.iter().position(|window| wrote(window, PRIMARY));
     assert!(backup.unwrap() < primary.unwrap());
+}
+
+/// Backups can fail after their primary is durable. Nothing may be accepted on
+/// top of that, even if the disk recovers.
+#[tokio::test]
+async fn a_failed_checkpoint_ends_the_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &[]);
+    let log = Arc::new(Mutex::new(Log::default()));
+    let device = Volatile {
+        file: File::options().read(true).write(true).open(&path).unwrap(),
+        log: log.clone(),
+    };
+    let options = OpenOptions::new().batch_changes();
+    let mount = options.open_writable_device(device).await.unwrap();
+    let root = mount.root();
+    mount.create_file(root, b"new", 1, 2, 0o600).await.unwrap();
+    mount.sync().await.unwrap();
+    log.lock().unwrap().fail = true;
+    assert!(!mount.is_fenced());
+    assert_eq!(mount.checkpoint().await, Err(WriteError::Io));
+    assert!(mount.is_fenced());
+    assert!(mount.sync().await.is_err());
+    assert!(mount.checkpoint().await.is_err());
+    let later = mount.create_file(root, b"later", 1, 2, 0o600).await;
+    assert_eq!(later.err(), Some(WriteError::Indeterminate));
 }
 
 /// Each member's backup waits for a barrier of its own, so any of them can
