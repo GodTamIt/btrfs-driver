@@ -1521,7 +1521,7 @@ mod tests {
         let store = &tx.base.data.store;
         let mut plan = tx
             .catalog
-            .plan(store, tx.edits, Default::default())
+            .plan(store, tx.edits.into_files(), Default::default())
             .unwrap();
         let mut cut = Cut {
             file: File::open(&paths[0]).unwrap(),
@@ -1578,7 +1578,11 @@ mod tests {
         tx.preallocate(new, 1 << 20, 10 << 20, true).await.unwrap();
         let plan = tx
             .catalog
-            .plan(&tx.base.data.store, tx.edits, Default::default())
+            .plan(
+                &tx.base.data.store,
+                tx.edits.into_files(),
+                Default::default(),
+            )
             .unwrap();
         let published = SuperBlock::try_read_from_bytes(&plan.superblocks[0].1).unwrap();
         assert_eq!(published.chunk_root_generation.get(), plan.generation);

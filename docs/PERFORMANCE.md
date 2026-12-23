@@ -168,25 +168,25 @@ for the FUSE column immediately to its right.
 - With a sync after every block, all three FUSE policies delivered
   50–62 MiB/s.
 
-These are from one verified pair with the default policy, on the same host and
-kernel. Use them for the shape of the gap, not for exact ratios.
+These are medians of three verified pairs with the default policy, on the same
+host and kernel.
 
 | Operation | Unit | Kernel | Default |
 | --- | --- | ---: | ---: |
-| `stream-read` | MiB/s | 714 | 1,157 |
-| `parallel-read` | MiB/s | 962 | 1,402 |
-| `stream-write` | MiB/s | 786 | 233 |
-| `random-read` | pages/s | 7,364 | 5,920 |
-| `random-write` | pages/s | 17,195 | 5,062 |
-| `create` | files/s | 12,572 | 4,103 |
-| `create-sync` | files/s | 733 | 333 |
-| `rename` | files/s | 60,079 | 3,828 |
-| `unlink` | files/s | 61,453 | 37,162 |
-| `list-cold` | files/s | 103,877 | 56,900 |
-| `list-warm` | files/s | 2,191,277 | 1,138,983 |
-| `stat-warm` | calls/s | 1,854,559 | 1,770,624 |
-| `read-files-cold` | files/s | 6,707 | 15,593 |
-| `read-files-warm` | files/s | 374,177 | 30,394 |
+| `stream-read` | MiB/s | 712 | 1,081 |
+| `parallel-read` | MiB/s | 956 | 1,524 |
+| `stream-write` | MiB/s | 871 | 193 |
+| `random-read` | pages/s | 7,484 | 5,961 |
+| `random-write` | pages/s | 17,226 | 4,725 |
+| `create` | files/s | 11,968 | 9,973 |
+| `create-sync` | files/s | 724 | 307 |
+| `rename` | files/s | 59,313 | 10,016 |
+| `unlink` | files/s | 55,015 | 37,281 |
+| `list-cold` | files/s | 124,616 | 56,400 |
+| `list-warm` | files/s | 2,115,234 | 1,196,062 |
+| `stat-warm` | calls/s | 2,060,531 | 1,760,977 |
+| `read-files-cold` | files/s | 7,302 | 14,515 |
+| `read-files-warm` | files/s | 374,543 | 31,812 |
 
 With writeback, the kernel can reuse names and attributes for a second. Renames
 and opening warm files always go to the server.
