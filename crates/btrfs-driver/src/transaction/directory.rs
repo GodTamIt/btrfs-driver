@@ -721,7 +721,7 @@ impl Transaction {
         if inode.nlink.get() == 0 {
             if !held {
                 names.retire(number);
-                self.edits.remove(&number);
+                self.edits.remove(number);
                 return;
             }
             names.orphan(number);
@@ -739,7 +739,7 @@ impl Transaction {
         let names = &mut self.catalog.names;
         if names.history.open.release(id)? {
             names.retire(number);
-            self.edits.remove(&number);
+            self.edits.remove(number);
             self.catalog.renamed = true;
         }
         Ok(())

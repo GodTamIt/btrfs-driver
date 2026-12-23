@@ -194,7 +194,7 @@ pub struct Transaction {
     /// destination's child creation policy. Only a consuming receive sets this.
     receiving: bool,
     staging: usize,
-    edits: BTreeMap<u64, files::Edit>,
+    edits: files::Edits,
     batch: batch::Batch,
     backups: Backups,
     /// Handle changes the published volume needs before it serves readers.
@@ -361,7 +361,7 @@ impl Transaction {
         }
         Ok(Self {
             devices: ids.into_iter().zip(images).collect(),
-            edits: BTreeMap::new(),
+            edits: files::Edits::new(base.data.store.sector),
             base: std::sync::Arc::new(base),
             catalog,
             receiving: false,
@@ -496,18 +496,7 @@ impl Transaction {
     /// Estimate the pending charge without predicting compression,
     /// reservation reuse or reclamation of overwritten allocations.
     pub(crate) fn data_charge(&self) -> u64 {
-        let sector = self.base.data.store.sector;
-        self.edits
-            .values()
-            .map(|edit| {
-                let written = edit.runs.values().map(|run| run.len() as u64);
-                let reserved = edit.unwritten.iter().map(|range| range.end - range.start);
-                written
-                    .map(|len| len.next_multiple_of(sector))
-                    .chain(reserved)
-                    .sum::<u64>()
-            })
-            .sum()
+        self.edits.totals().charge
     }
 
     /// Whether a buffered read needs the replacement rather than the base mapping.
@@ -635,10 +624,8 @@ impl Transaction {
             additional,
             self.catalog.files.len(),
             self.catalog.names.items(),
-        ]
-        .into_iter()
-        .chain(self.edits.values().map(files::Edit::items))
-        {
+            self.edits.totals().items,
+        ] {
             remaining = remaining.checked_sub(count).ok_or(WriteError::NoSpace)?;
         }
         Ok(())
@@ -769,8 +756,7 @@ impl Transaction {
         }
         if let Change::Write(bytes) = &change
             && size == meta.size
-            && let Some(prior) = self.edits.get_mut(&number)
-            && prior.patch(at.clone(), bytes)
+            && self.edits.patch(number, at.clone(), bytes)
         {
             self.catalog.stamp(number, inode);
             return Ok(());
@@ -871,13 +857,8 @@ impl Transaction {
             }
             _ => None,
         };
-        let other: usize = self
-            .edits
-            .iter()
-            .filter(|(n, _)| **n != number)
-            .flat_map(|(_, edit)| edit.runs.values())
-            .map(Vec::capacity)
-            .sum();
+        let own = previous.map_or(0, |edit| edit.totals(sector).capacity);
+        let other = self.edits.totals().capacity - own;
         let mut available = self.staging.saturating_sub(other);
         let regions = files::regions(data, size, sector, clear.clone());
         edit.reserve(
@@ -931,28 +912,30 @@ impl Transaction {
             };
             let separate = bytes.len() - join;
             self.check_items(separate.div_ceil(files::RUN))?;
-            let prior = self.edits.get_mut(&number).ok_or(Error::Corrupt)?;
-            if join != 0 {
-                let mut entry = prior.runs.last_entry().ok_or(Error::Corrupt)?;
-                let tail = entry.get_mut();
-                let required = tail.len() + join;
-                let target = required
-                    .next_power_of_two()
-                    .min(required.next_multiple_of(files::RUN))
-                    .min(tail.capacity() + remaining - separate);
-                tail.try_reserve_exact(target - tail.len())
-                    .map_err(|_| WriteError::NoSpace)?;
-                tail.extend_from_slice(&bytes[..join]);
-            }
-            if separate != 0 {
-                let bytes = match bytes {
-                    Cow::Owned(bytes) if join == 0 && bytes.capacity() <= remaining => bytes,
-                    bytes => bytes[join..].to_vec(),
-                };
-                prior.runs.insert(at.start + join as u64, bytes);
-            }
-            edit.runs = std::mem::take(&mut prior.runs);
-            *prior = edit;
+            self.edits.change(number, |prior| {
+                if join != 0 {
+                    let mut entry = prior.runs.last_entry().ok_or(Error::Corrupt)?;
+                    let tail = entry.get_mut();
+                    let required = tail.len() + join;
+                    let target = required
+                        .next_power_of_two()
+                        .min(required.next_multiple_of(files::RUN))
+                        .min(tail.capacity() + remaining - separate);
+                    tail.try_reserve_exact(target - tail.len())
+                        .map_err(|_| WriteError::NoSpace)?;
+                    tail.extend_from_slice(&bytes[..join]);
+                }
+                if separate != 0 {
+                    let bytes = match bytes {
+                        Cow::Owned(bytes) if join == 0 && bytes.capacity() <= remaining => bytes,
+                        bytes => bytes[join..].to_vec(),
+                    };
+                    prior.runs.insert(at.start + join as u64, bytes);
+                }
+                edit.runs = std::mem::take(&mut prior.runs);
+                *prior = edit;
+                Ok(())
+            })?;
             self.catalog.stamp(number, inode);
             return Ok(());
         }
@@ -1044,13 +1027,10 @@ impl Transaction {
         // Keep the previous batch intact through every fallible read and
         // capacity check. No await or failed edit can consume its buffers.
         if !reuse.is_empty()
-            && let Some(prior) = self.edits.get_mut(&number)
+            && let Some(mut prior) = self.edits.remove(number)
         {
-            edit.runs.extend(
-                prior
-                    .runs
-                    .extract_if(.., |key, _| reuse.binary_search(key).is_ok()),
-            );
+            let reused = |key: &u64, _: &mut _| reuse.binary_search(key).is_ok();
+            edit.runs.extend(prior.runs.extract_if(.., reused));
         }
         self.edits.insert(number, edit);
         self.catalog.stamp(number, inode);
@@ -1384,7 +1364,7 @@ impl Transaction {
                     (staged, Instant::now())
                 });
                 let store = &self.base.data.store;
-                let plan = self.catalog.plan(store, self.edits, written)?;
+                let plan = self.catalog.plan(store, self.edits.into_files(), written)?;
                 Ok::<_, WriteError>((plan, timing))
             })
             .await??;

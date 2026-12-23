@@ -125,7 +125,7 @@ impl Handoff {
         catalog.staged_attributes = 0;
         Ok(Transaction {
             devices,
-            edits: BTreeMap::new(),
+            edits: super::files::Edits::new(base.data.store.sector),
             base: Arc::new(base),
             catalog: *catalog,
             receiving: false,

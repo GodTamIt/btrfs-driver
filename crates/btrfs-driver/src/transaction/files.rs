@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::BTreeMap,
+    ops::{Deref, Range},
+};
 
 use btrfs_diskformat::{
     AllocationType, CompressionType, ExtentItem, FileExtentItem, FileExtentItemHeader,
@@ -74,6 +77,94 @@ pub(super) struct Edit {
     /// Whole sectors reserved without storing data or checksums.
     pub(super) unwritten: Vec<Range<u64>>,
     force_regular: bool,
+}
+
+/// Staged data by inode number, with running totals: a batch can hold thousands
+/// of small files, and every change to one checks what all of them need.
+pub(super) struct Edits {
+    files: BTreeMap<u64, Edit>,
+    sector: u64,
+    totals: Totals,
+}
+
+/// What some edits need.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Totals {
+    /// Whole sectors of data to write or reserve, in bytes.
+    pub(super) charge: u64,
+    /// Memory allocated for contents.
+    pub(super) capacity: usize,
+    /// File extent items.
+    pub(super) items: usize,
+}
+
+impl Edits {
+    pub(super) fn new(sector: u64) -> Self {
+        Self {
+            files: BTreeMap::new(),
+            sector,
+            totals: Totals::default(),
+        }
+    }
+
+    pub(super) fn totals(&self) -> Totals {
+        self.totals
+    }
+
+    pub(super) fn insert(&mut self, number: u64, edit: Edit) {
+        self.remove(number);
+        self.count(&edit);
+        self.files.insert(number, edit);
+    }
+
+    pub(super) fn remove(&mut self, number: u64) -> Option<Edit> {
+        let edit = self.files.remove(&number)?;
+        self.discount(&edit);
+        Some(edit)
+    }
+
+    /// Lends an existing edit to `change`, which may alter it even on failure.
+    pub(super) fn change<T>(
+        &mut self,
+        number: u64,
+        change: impl FnOnce(&mut Edit) -> Result<T>,
+    ) -> Result<T> {
+        let mut edit = self.remove(number).ok_or(Error::Corrupt)?;
+        let result = change(&mut edit);
+        self.insert(number, edit);
+        result
+    }
+
+    /// Overwrites bytes that an edit already holds. See [`Edit::patch`].
+    pub(super) fn patch(&mut self, number: u64, at: Range<u64>, input: &[u8]) -> bool {
+        let edit = self.files.get_mut(&number);
+        edit.is_some_and(|edit| edit.patch(at, input))
+    }
+
+    pub(super) fn into_files(self) -> BTreeMap<u64, Edit> {
+        self.files
+    }
+
+    fn count(&mut self, edit: &Edit) {
+        let added = edit.totals(self.sector);
+        self.totals.charge += added.charge;
+        self.totals.capacity += added.capacity;
+        self.totals.items += added.items;
+    }
+
+    fn discount(&mut self, edit: &Edit) {
+        let removed = edit.totals(self.sector);
+        self.totals.charge -= removed.charge;
+        self.totals.capacity -= removed.capacity;
+        self.totals.items -= removed.items;
+    }
+}
+
+impl Deref for Edits {
+    type Target = BTreeMap<u64, Edit>;
+    fn deref(&self) -> &Self::Target {
+        &self.files
+    }
 }
 
 /// Only complete, retired unwritten allocations enter this map. They read
@@ -168,10 +259,23 @@ impl Edit {
         })
     }
 
+    pub(super) fn totals(&self, sector: u64) -> Totals {
+        let written = self.runs.values().map(|run| run.len() as u64);
+        let reserved = self.unwritten.iter().map(|range| range.end - range.start);
+        Totals {
+            charge: written
+                .map(|len| len.next_multiple_of(sector))
+                .chain(reserved)
+                .sum(),
+            capacity: self.runs.values().map(Vec::capacity).sum(),
+            items: self.items(),
+        }
+    }
+
     /// Overwrite only bytes already owned by this edit. Check coverage
     /// before touching the first byte: a gap needs ordinary staging, which
     /// can still fail while verifying an untouched sector.
-    pub(super) fn patch(&mut self, at: Range<u64>, input: &[u8]) -> bool {
+    fn patch(&mut self, at: Range<u64>, input: &[u8]) -> bool {
         let Some((&first, _)) = self.runs.range(..=at.start).next_back() else {
             return false;
         };
