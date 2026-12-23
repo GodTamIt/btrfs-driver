@@ -6,8 +6,8 @@ explains how to run the benchmark yourself and read its log.
 In short:
 
 - Reads, page updates and renames run at about the speed of NTFS on the same
-  machine. Large writes take about one and a half times as long, and copies
-  twice as long.
+  machine. Large writes take one and a half to two times as long, and copies
+  two to three times.
 - Creating, listing, reading and replacing small files takes three to six times
   as long. Each request makes a round trip to the server. A new file causes about
   twenty of them, because a filter driver such as Windows Defender's opens the
@@ -50,7 +50,10 @@ the mount and after detaching the image.
 These short, cached runs describe one hosted VM, not a physical drive. Compare
 the columns with each other rather than with another run: the same operations
 on NTFS vary by a factor of two between hosted VMs, and their disk can stall for
-seconds.
+seconds. On [another VM](https://github.com/GodTamIt/btrfs-driver/actions/runs/51246363907)
+whose disk took half as long again to flush, the 4 MiB write took 2.1 times as
+long as on NTFS and the copy 2.9 times, while the other ratios stayed close to
+these.
 
 ## Read, write and metadata rates
 
