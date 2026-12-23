@@ -661,6 +661,16 @@ pub(super) enum Leaf {
     New(Vec<u8>),
 }
 
+impl Leaf {
+    /// The address of a retained leaf.
+    pub(super) fn address(&self) -> Option<u64> {
+        match self {
+            Self::Retained(child) => Some(child.pointer.block_pointer.get()),
+            Self::New(_) => None,
+        }
+    }
+}
+
 /// A new root and only the child blocks that require a physical write.
 pub(super) struct TreeImage {
     pub(super) root: Logical,
@@ -672,32 +682,35 @@ impl TreeImage {
     /// Replace only the specified inclusive key ranges. Route insertions by
     /// the original separators, never by the first key after a deletion.
     /// Adjacent dirty leaves may split or merge without moving clean records.
+    /// Never retains the leaves in `stale`, which holds indexes into `original`.
     pub(super) fn patch(
         original: &[OriginalLeaf],
         records: &Records,
         ranges: &[(Order, Order)],
         node: usize,
+        stale: &BTreeSet<usize>,
     ) -> Result<Vec<Leaf>> {
         let locate = |key| {
             original
                 .partition_point(|leaf| leaf.first() <= key)
                 .saturating_sub(1)
         };
+        let load = |index| -> Result<Records> {
+            let leaf: &OriginalLeaf = original.get(index).ok_or(Error::Corrupt)?;
+            let items = leaf.items()?.map(|(key, bytes)| (key, bytes.to_vec()));
+            Ok(items.collect())
+        };
         let mut changed = BTreeMap::<usize, Records>::new();
+        for &index in stale {
+            changed.insert(index, load(index)?);
+        }
         for &(start, end) in ranges {
             let first = locate(start);
             let last = locate(end);
             for index in first..=last {
                 let entry = match changed.entry(index) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let leaf = original.get(index).ok_or(Error::Corrupt)?;
-                        entry.insert(
-                            leaf.items()?
-                                .map(|(key, bytes)| (key, bytes.to_vec()))
-                                .collect(),
-                        )
-                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(load(index)?),
                 };
                 entry.extract_if(start..=end, |_, _| true).for_each(drop);
             }
@@ -715,7 +728,7 @@ impl TreeImage {
         for (index, leaf) in original.iter().enumerate() {
             let replacement = changed
                 .remove(&index)
-                .filter(|items| !leaf.matches(items.iter()));
+                .filter(|items| stale.contains(&index) || !leaf.matches(items.iter()));
             if let Some(items) = replacement {
                 size += items
                     .values()
@@ -764,26 +777,96 @@ impl TreeImage {
                         .ok_or(Error::Corrupt)?;
                     records.extend(kept.items()?.map(|(key, bytes)| (key, bytes.to_vec())));
                 }
-                Leaf::New(bytes) => {
-                    let (header, body) =
-                        Header::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
-                    for index in 0..header.num_items.get() as usize {
-                        let (item, _) = Item::read_from_prefix(&body[index * size_of::<Item>()..])
-                            .map_err(|_| Error::Corrupt)?;
-                        let start = item.offset.get() as usize;
-                        records.insert(
-                            (
-                                item.key.objectid.get(),
-                                item.key.key_type,
-                                item.key.offset.get(),
-                            ),
-                            body[start..start + item.size.get() as usize].to_vec(),
-                        );
-                    }
-                }
+                Leaf::New(bytes) => records.extend(Self::records(bytes)?),
             }
         }
         Ok(records)
+    }
+
+    /// Decodes a leaf that [`Self::pack`] built.
+    fn records(leaf: &[u8]) -> Result<Records> {
+        let (header, body) = Header::try_read_from_prefix(leaf).map_err(|_| Error::Corrupt)?;
+        (0..header.num_items.get() as usize)
+            .map(|index| {
+                let (item, _) = Item::read_from_prefix(&body[index * size_of::<Item>()..])
+                    .map_err(|_| Error::Corrupt)?;
+                let start = item.offset.get() as usize;
+                Ok((
+                    (
+                        item.key.objectid.get(),
+                        item.key.key_type,
+                        item.key.offset.get(),
+                    ),
+                    body[start..start + item.size.get() as usize].to_vec(),
+                ))
+            })
+            .collect()
+    }
+
+    /// Divides new leaves until every retained one, by address, has at least
+    /// as many before it as `positions` says and there are at least `count`.
+    /// Does less where too few items remain.
+    pub(super) fn spread(
+        leaves: Vec<Leaf>,
+        positions: &BTreeMap<u64, usize>,
+        count: usize,
+        node: usize,
+    ) -> Result<Vec<Leaf>> {
+        let mut result = Vec::with_capacity(count);
+        let mut run = Vec::new();
+        for leaf in leaves {
+            let Some(address) = leaf.address() else {
+                run.push(leaf);
+                continue;
+            };
+            let position = positions.get(&address).copied().unwrap_or(0);
+            Self::divide(&mut run, position.saturating_sub(result.len()), node)?;
+            result.append(&mut run);
+            result.push(leaf);
+        }
+        Self::divide(&mut run, count.saturating_sub(result.len()), node)?;
+        result.append(&mut run);
+        Ok(result)
+    }
+
+    /// Halves the fullest of these new leaves until there are `count`.
+    fn divide(leaves: &mut Vec<Leaf>, count: usize, node: usize) -> Result<()> {
+        while leaves.len() < count {
+            let mut fullest = (0, Records::new());
+            for (index, leaf) in leaves.iter().enumerate() {
+                if let Leaf::New(bytes) = leaf {
+                    let records = Self::records(bytes)?;
+                    if records.len() > fullest.1.len() {
+                        fullest = (index, records);
+                    }
+                }
+            }
+            let (index, mut records) = fullest;
+            let Some(&middle) = records.keys().nth(records.len() / 2) else {
+                break;
+            };
+            let tail = records.split_off(&middle);
+            if records.is_empty() {
+                break;
+            }
+            let halves = [Self::pack(records, node)?, Self::pack(tail, node)?];
+            leaves.splice(index..=index, halves.into_iter().flatten());
+        }
+        Ok(())
+    }
+
+    /// Finds the leaves that a new form of the tree doesn't retain, as indexes
+    /// into `original`.
+    pub(super) fn replaced(leaves: &[Leaf], original: &[OriginalLeaf]) -> BTreeSet<usize> {
+        let mut retained = leaves.iter().filter_map(Leaf::address).peekable();
+        let original = original.iter().enumerate();
+        original
+            .filter(|(_, leaf)| {
+                let address = leaf.child.pointer.block_pointer.get();
+                retained.next_if_eq(&address).is_none()
+            })
+            .map(|(index, _)| index)
+            .collect()
     }
 
     /// Preserve unchanged leaves even when inserts or deletes shift the
@@ -792,6 +875,16 @@ impl TreeImage {
         records: &Records<T>,
         node: usize,
         original: &[OriginalLeaf],
+    ) -> Result<Vec<Leaf>> {
+        Self::changed_except(records, node, original, &BTreeSet::new())
+    }
+
+    /// Like [`Self::changed`], but never retains the leaves in `stale`.
+    pub(super) fn changed_except<T: AsRef<[u8]>>(
+        records: &Records<T>,
+        node: usize,
+        original: &[OriginalLeaf],
+        stale: &BTreeSet<usize>,
     ) -> Result<Vec<Leaf>> {
         use std::ops::Bound::{Excluded, Included, Unbounded};
         let mut leaves = Vec::new();
@@ -807,7 +900,9 @@ impl TreeImage {
                 .map_or(Unbounded, |next| Excluded(next.first()));
             // A sole surviving leaf becomes the new root and must carry the
             // new generation, even when every item compares equal.
-            if leaf.items()?.len() >= records.len() || !leaf.matches(records.range((lower, upper)))
+            if stale.contains(&i)
+                || leaf.items()?.len() >= records.len()
+                || !leaf.matches(records.range((lower, upper)))
             {
                 continue;
             }
