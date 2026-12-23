@@ -226,8 +226,10 @@ impl Read {
     }
 }
 
-/// Only directory cookies and snapshots are local to FUSE. The mount
-/// orders file and directory opens against unlink and replacement.
+/// Only directory cookies and snapshots are local to FUSE. The mount orders
+/// file opens against unlink and replacement, but not directory opens: Linux
+/// reports their release without waiting for it, so a program that lists a
+/// directory and then removes it would sometimes find its own handle in the way.
 #[derive(Default)]
 struct Handles {
     last: u64,
@@ -651,25 +653,17 @@ impl Filesystem for Image {
         let id = self.inode(ino);
         let result = self.wait(req, async {
             if self.volume.is_writable() {
-                self.volume
-                    .retain_directory(id)
-                    .await
-                    .map_err(write_errno)?;
+                let metadata = self.volume.metadata(id).await.map_err(errno)?;
+                if metadata.kind != Kind::Directory {
+                    return Err(Errno::ENOTDIR);
+                }
             } else {
                 self.volume.check_read(id).await.map_err(errno)?;
             }
-            let result = self
-                .handles
+            self.handles
                 .lock()
                 .map_err(|_| Errno::EIO)
-                .and_then(|mut dirs| dirs.open(id));
-            if result.is_err() && self.volume.is_writable() {
-                self.volume
-                    .release_directory(id)
-                    .await
-                    .map_err(write_errno)?;
-            }
-            result
+                .and_then(|mut dirs| dirs.open(id))
         });
         match result {
             Ok(handle) => reply.opened(handle, FopenFlags::empty()),
@@ -710,10 +704,9 @@ impl Filesystem for Image {
                 Ok(snapshot)
             });
         let result = result.and_then(|snapshot| {
-            if self.volume.is_writable() {
-                self.wait(req, self.volume.release_directory(self.inode(ino)))
-                    .map_err(write_errno)?;
-            } else if let Some(listing) = snapshot.get() {
+            if !self.volume.is_writable()
+                && let Some(listing) = snapshot.get()
+            {
                 let unpinned = listing.entries.iter().map(|(entry, _)| (entry.id, 0));
                 self.wait(req, self.volume.forget_lookups(unpinned))
                     .map_err(errno)?;
