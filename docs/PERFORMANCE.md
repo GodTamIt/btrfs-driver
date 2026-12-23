@@ -127,7 +127,7 @@ The guest drops page and inode caches before mounting each disk. QEMU uses
 
 ### What the client measures
 
-The [client](../crates/btrfs-conformance/examples/mount-bench.rs) times
+The [client](../crates/btrfs-conformance/examples/mount-bench/linux.rs) times
 128 KiB transfers and requested `fsync` calls. Opens, seeks, closes and
 comparisons are excluded.
 
