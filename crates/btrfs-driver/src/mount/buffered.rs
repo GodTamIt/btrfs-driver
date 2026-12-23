@@ -3,13 +3,29 @@
 use async_lock::RwLockReadGuard;
 use bytes::Bytes;
 
-use super::{Error, InodeId, Metadata, Mount, Ordering, Result, SeekKind, Transaction, WriteError};
+use super::{
+    Error, InodeId, Kind, Metadata, Mount, Ordering, Result, SeekKind, Transaction, WriteError,
+};
 use crate::storage::ReadMode;
 
+/// Gives staged queries the same errors as [`crate::Volume`].
 fn read_error(error: WriteError) -> Error {
     match error {
         WriteError::Base(error) => error,
+        WriteError::Unsupported => Error::Unsupported,
         _ => Error::Io,
+    }
+}
+
+/// Finds a staged name. One that can't be stored is merely absent.
+pub(super) fn find(
+    tx: &Transaction,
+    parent: InodeId,
+    name: &[u8],
+) -> std::result::Result<InodeId, WriteError> {
+    match tx.lookup(parent, name) {
+        Err(WriteError::InvalidInput) => Err(Error::NotFound.into()),
+        result => result,
     }
 }
 
@@ -54,9 +70,9 @@ impl Mount {
     }
 
     /// Records kernel-owned modification and change times for a regular file.
-    /// The host may deliver dirty pages before or after this update. The last
-    /// timestamps supplied in the batch take precedence over publication time.
-    /// Call [`Self::sync`] to publish them, even when no dirty pages follow.
+    /// The host may deliver dirty pages before or after this update. A later
+    /// ordinary write or attribute change replaces these times. Call
+    /// [`Self::sync`] to publish them, even when no dirty pages follow.
     ///
     /// # Errors
     /// Rejects invalid timestamps, protected files and non-writable mounts.
@@ -69,14 +85,16 @@ impl Mount {
     ) -> std::result::Result<(), WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let mut state = writer.transaction.write().await;
+        let urgent = writer.options.batch && !self.admit(writer, &mut state, 0).await?;
         let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
         let sync = tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
         tx.writeback_times(id, modified, changed)?;
-        self.accept(writer, &mut state, sync).await
+        self.accept(writer, &mut state, sync || urgent).await
     }
 
     /// An inode without staged contents (including one in a nested tree) can
     /// still use the immutable reader's caches, once that reader knows it.
+    /// Until then, rejects anything other than a regular file.
     async fn pending_file(
         &self,
         id: InodeId,
@@ -89,7 +107,16 @@ impl Mount {
         }
         let state = writer.transaction.read().await;
         let tx = state.as_ref().ok_or(Error::Io)?;
-        Ok((tx.has_data_edit(id) || tx.is_unpublished(id)).then_some(state))
+        if tx.is_unpublished(id) {
+            match tx.kind(id).map_err(read_error)?.0 {
+                Kind::File => (),
+                Kind::Directory => return Err(Error::IsDirectory),
+                Kind::Symlink | Kind::Special(_) => return Err(Error::Unsupported),
+            }
+        } else if !tx.has_data_edit(id) {
+            return Ok(None);
+        }
+        Ok(Some(state))
     }
 
     /// Queries the writer's verified tree. With names or attributes pending,
@@ -121,8 +148,8 @@ impl Mount {
             .transpose()
     }
 
-    /// Returns the staged size and allocation of a dirty file. Data timestamps
-    /// are finalized at publication. Clean inodes use the committed attributes.
+    /// Returns the staged size, allocation and timestamps of a dirty file.
+    /// Clean inodes use the committed attributes.
     ///
     /// # Errors
     /// See [`crate::Volume::metadata`]. A fenced mount returns [`Error::Io`].

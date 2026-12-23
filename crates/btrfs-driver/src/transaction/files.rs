@@ -74,12 +74,6 @@ pub(super) struct Edit {
     /// Whole sectors reserved without storing data or checksums.
     pub(super) unwritten: Vec<Range<u64>>,
     force_regular: bool,
-    /// Explicit mtime supplied with or after the most recent data change.
-    pub(super) modified: Option<Time>,
-    /// A host restored ctime with or after the latest data edit.
-    pub(super) preserve_ctime: bool,
-    /// Host-owned mtime and ctime can arrive before the dirty pages they describe.
-    pub(super) writeback: Option<(Time, Time)>,
 }
 
 /// Only complete, retired unwritten allocations enter this map. They read
@@ -112,16 +106,6 @@ impl Reservations {
 pub(super) const RUN: usize = 128 << 10;
 
 impl Edit {
-    /// Retain the old data and charges until the host writes back a page.
-    pub(super) fn timestamps(meta: Metadata) -> Self {
-        Self {
-            size: meta.size,
-            allocated: meta.allocated,
-            retained: meta.allocated,
-            ..Self::default()
-        }
-    }
-
     /// A new inode has no extents to read or retire. Prepare KEEP_SIZE
     /// before the caller makes its first directory entry visible.
     pub(super) fn initial(store: &Store, size: u64) -> Result<Option<Self>> {
@@ -207,8 +191,6 @@ impl Edit {
             bytes[(from - offset) as usize..(to - offset) as usize]
                 .copy_from_slice(&input[(from - at.start) as usize..(to - at.start) as usize]);
         }
-        self.modified = None;
-        self.preserve_ctime = false;
         true
     }
 
@@ -421,6 +403,13 @@ impl Catalog {
     pub(super) fn inode(&self, number: u64) -> Result<InodeItem> {
         InodeItem::read_from_bytes(self.files.get(&inode_key(number)).ok_or(Error::Corrupt)?)
             .map_err(|_| Error::Corrupt.into())
+    }
+
+    /// Replaces the inode item of a file with a staged data edit. That edit
+    /// already makes the next commit write the item.
+    pub(super) fn stamp(&mut self, number: u64, inode: InodeItem) {
+        self.files
+            .insert(inode_key(number), inode.as_bytes().to_vec());
     }
 
     /// Reads unchanged extents by inode, independently of the current names.
@@ -899,9 +888,6 @@ impl Catalog {
                 retained,
                 size,
                 allocated: retained,
-                writeback: None,
-                modified: None,
-                preserve_ctime: false,
                 force_regular: retained != 0 || previous.is_some_and(|prior| prior.force_regular),
                 runs: BTreeMap::new(),
                 unwritten,
@@ -1067,7 +1053,6 @@ impl Catalog {
         plan: &mut Plan,
         number: u64,
         edit: Edit,
-        time: Time,
     ) -> Result<()> {
         let inline = edit.inline();
         let mut reservations = Reservations::default();
@@ -1079,18 +1064,10 @@ impl Catalog {
         let extent = |offset| (number, KeyType::ExtentData as u8, offset);
         let generation = self.generation() + 1;
         let mut inode = self.inode(number)?;
-        let ctime = inode.ctime;
-        touch(&mut inode, time, generation)?;
-        if edit.preserve_ctime {
-            inode.ctime = ctime;
-        }
-        if let Some(mtime) = edit.modified {
-            inode.mtime = mtime;
-        }
-        if let Some((modified, changed)) = edit.writeback {
-            inode.mtime = modified;
-            inode.ctime = changed;
-        }
+        // Staging recorded both times, in order with other changes to them.
+        let (modified, changed) = (inode.mtime, inode.ctime);
+        touch(&mut inode, changed, generation)?;
+        inode.mtime = modified;
         inode.size = edit.size.into();
         inode.nbytes = edit.allocated.into();
         let compress = inode.flags.get() & InodeFlags::COMPRESS.bits() != 0;

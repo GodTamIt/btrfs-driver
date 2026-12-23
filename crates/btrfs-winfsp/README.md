@@ -302,7 +302,7 @@ Directories, supersede and overwrite of existing files reject this flag.
 
 `--buffered` [batches data, names and attributes](../../docs/TRANSACTIONS.md#publication-and-buffering)
 without Windows file caching. Reads and file queries through any alias see
-staged data and lengths, and timestamps become final at commit.
+staged data, lengths and timestamps.
 
 - Process exit can lose unflushed changes.
 - A failed periodic flush disables further I/O and fails unmount.

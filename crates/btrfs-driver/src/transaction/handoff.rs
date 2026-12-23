@@ -125,13 +125,12 @@ impl Handoff {
         catalog.staged_attributes = 0;
         Ok(Transaction {
             devices,
+            edits: BTreeMap::new(),
             base: Arc::new(base),
             catalog: *catalog,
             receiving: false,
             staging,
-            edits: BTreeMap::new(),
-            deferred: 0,
-            room: Default::default(),
+            batch: Default::default(),
             backups: Default::default(),
             relinked,
         })

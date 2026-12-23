@@ -40,7 +40,7 @@ use std::{
     path::Path,
 };
 
-use btrfs_diskformat::Time;
+use btrfs_diskformat::{KeyType, Time};
 
 use self::trees::Catalog;
 pub use self::{
@@ -195,9 +195,7 @@ pub struct Transaction {
     receiving: bool,
     staging: usize,
     edits: BTreeMap<u64, files::Edit>,
-    /// Edits a mount has acknowledged before publication.
-    deferred: u64,
-    room: std::sync::OnceLock<batch::Room>,
+    batch: batch::Batch,
     backups: Backups,
     /// Handle changes the published volume needs before it serves readers.
     relinked: Vec<crate::namespace::Relink>,
@@ -363,13 +361,12 @@ impl Transaction {
         }
         Ok(Self {
             devices: ids.into_iter().zip(images).collect(),
+            edits: BTreeMap::new(),
             base: std::sync::Arc::new(base),
             catalog,
             receiving: false,
             staging,
-            edits: BTreeMap::new(),
-            deferred: 0,
-            room: Default::default(),
+            batch: Default::default(),
             backups,
             relinked: Vec::new(),
         })
@@ -533,7 +530,6 @@ impl Transaction {
     }
 
     /// Search committed and staged spans in file order.
-    /// Only data edits to existing handles can be pending on a mount.
     pub(crate) async fn seek_edit(
         &self,
         id: InodeId,
@@ -549,6 +545,7 @@ impl Transaction {
         if offset >= edit.size {
             return Ok(None);
         }
+        let published = !self.is_unpublished(id);
         // A search of a dense file can reach EOF. Reuse that answer until
         // a replacement has consumed it rather than rescanning each suffix.
         let mut next = None;
@@ -557,7 +554,9 @@ impl Transaction {
                 let hit = match next {
                     Some(Some(found)) if found >= span.start => Some(found),
                     Some(None) => None,
-                    _ => self.base.seek(id, span.start, kind).await?,
+                    _ if published => self.base.seek(id, span.start, kind).await?,
+                    // Outside its edit, a new file is a hole.
+                    _ => (kind == crate::SeekKind::Hole).then_some(span.start),
                 };
                 next = Some(hit);
                 if let Some(found) = hit
@@ -763,18 +762,19 @@ impl Transaction {
         if size > i64::MAX as u64 {
             return Err(WriteError::NoSpace);
         }
+        let mut inode = self.catalog.inode(number)?;
+        inode.ctime = now()?;
+        if !matches!(change, Change::Defragment) {
+            inode.mtime = inode.ctime;
+        }
         if let Change::Write(bytes) = &change
             && size == meta.size
             && let Some(prior) = self.edits.get_mut(&number)
             && prior.patch(at.clone(), bytes)
         {
+            self.catalog.stamp(number, inode);
             return Ok(());
         }
-        let previous = self.edits.get(&number);
-        let writeback = previous.and_then(|edit| edit.writeback);
-        // A timestamp-only edit owns no part of the file. Including its empty
-        // range would expand a distant page write all the way back to byte zero.
-        let previous = previous.filter(|edit| edit.writeback.is_none() || !edit.ranges.is_empty());
         let shrink = matches!(change, Change::Resize) && size < meta.size;
         // A shrinking truncate also retires reservations beyond the old EOF.
         let end = if shrink {
@@ -798,10 +798,18 @@ impl Transaction {
         } else {
             at.start.min(meta.size)
         };
+        let extent = |offset| (number, KeyType::ExtentData as u8, offset);
+        let first = self
+            .catalog
+            .files
+            .range(extent(0)..=extent(start))
+            .next_back()
+            .map_or(extent(start), |(&key, _)| key);
+        self.charge_removal(first..=extent(end))?;
+        let previous = self.edits.get(&number);
         let (mut edit, mut data) =
             self.catalog
                 .replacement(number, start..end, size, sector, previous)?;
-        edit.writeback = writeback;
         if let Change::Preallocate { zero, .. } = change {
             // A receive can repeat KEEP_SIZE on a snapshot's inherited
             // reservations. Do not privatize these already reserved sectors.
@@ -819,9 +827,6 @@ impl Transaction {
                 }
             }
             edit.unwritten.push(at.clone());
-        }
-        if matches!(change, Change::Defragment) {
-            edit.modified = Some(self.catalog.inode(number)?.mtime);
         }
         let punched = matches!(change, Change::Punch);
         if punched
@@ -948,6 +953,7 @@ impl Transaction {
             }
             edit.runs = std::mem::take(&mut prior.runs);
             *prior = edit;
+            self.catalog.stamp(number, inode);
             return Ok(());
         }
         let mut reuse = Vec::new();
@@ -1047,6 +1053,7 @@ impl Transaction {
             );
         }
         self.edits.insert(number, edit);
+        self.catalog.stamp(number, inode);
         Ok(())
     }
 
@@ -1082,9 +1089,8 @@ impl Transaction {
         self.stage(id, offset..end, Change::Append(bytes)).await
     }
 
-    /// A page can arrive long after the metadata change that dirtied it.
-    /// Preserve a newer change time (for instance from a rename), not an old
-    /// cached timestamp indexed only by handle.
+    /// A page can arrive long after the write that dirtied it, so it leaves
+    /// both times alone. The host supplies them separately.
     pub(crate) async fn writeback_page(
         &mut self,
         id: InodeId,
@@ -1096,9 +1102,7 @@ impl Transaction {
         let inode = self.catalog.inode(number)?;
         let len = bytes.len();
         self.write_input(id, offset, bytes).await?;
-        if let Some(edit) = self.edits.get_mut(&number) {
-            edit.writeback.get_or_insert((inode.mtime, inode.ctime));
-        }
+        self.catalog.stamp(number, inode);
         Ok(len)
     }
 
@@ -1152,8 +1156,14 @@ impl Transaction {
             edit.items()
                 .saturating_sub(self.edits.get(&number).map_or(0, files::Edit::items)),
         )?;
+        let extent = |offset| (number, KeyType::ExtentData as u8, offset);
+        self.charge_removal(extent(0)..=extent(u64::MAX))?;
+        let time = now()?;
         self.edit_xattrs(id, attributes)?;
+        let mut inode = self.catalog.inode(number)?;
+        (inode.mtime, inode.ctime) = (time, time);
         self.edits.insert(number, edit);
+        self.catalog.stamp(number, inode);
         Ok(())
     }
 
@@ -1260,11 +1270,6 @@ impl Transaction {
 
     /// Discards every reservation and staged edit without writing to the image.
     pub fn abort(self) {}
-
-    /// A cache-driven publication has its own ordering for host metadata.
-    pub(crate) fn has_writeback_times(&self) -> bool {
-        self.edits.values().any(|edit| edit.writeback.is_some())
-    }
 
     /// Whether publication would require a new generation.
     pub(crate) fn is_dirty(&self) -> bool {

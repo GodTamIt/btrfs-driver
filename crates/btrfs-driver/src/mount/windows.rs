@@ -124,10 +124,10 @@ impl Mount {
     ) -> Result<T> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let mut state = writer.transaction.write().await;
-        let defer = self.admit(writer, &mut state, bytes).await?;
         if writer.pending.load(Ordering::Relaxed) {
             self.publish(writer, &mut state).await?;
         }
+        let defer = writer.can_defer(&mut state, bytes)?;
         let mut tx = state.take().ok_or(WriteError::Indeterminate)?;
         let mut guard = Publication {
             fenced: &self.fenced,

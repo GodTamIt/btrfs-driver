@@ -315,8 +315,8 @@ impl Transaction {
         Ok((names.id(dir.parent), entries))
     }
 
-    /// Returns staged ownership, mode, length and link count. For dirty files
-    /// allocation is the planned charge; data timestamps are finalized at commit.
+    /// Returns staged ownership, mode, length, link count and timestamps. For
+    /// dirty files allocation is the planned charge.
     ///
     /// # Errors
     /// Rejects an unknown or retired handle and invalid inode data.
@@ -331,10 +331,6 @@ impl Transaction {
         if let Some(edit) = self.edits.get(&number) {
             meta.size = edit.size;
             meta.allocated = edit.allocated;
-            if let Some((modified, changed)) = edit.writeback {
-                meta.modified = modified.try_into()?;
-                meta.changed = changed.try_into()?;
-            }
         }
         Ok(meta)
     }
@@ -705,9 +701,18 @@ impl Transaction {
         let time = now()?;
         let updated = self.catalog.parent_update(parent, name.len(), 0, time)?;
         let victim = self.catalog.decrement(link, time)?;
+        self.charge_link(link.number, &victim)?;
         self.catalog.names.detach(parent, name);
         self.catalog.save_entry(parent, updated);
         self.drop_link(link.number, victim);
+        Ok(())
+    }
+
+    /// Accounts for the contents of an inode that loses its last link.
+    fn charge_link(&mut self, number: u64, (inode, held): &(InodeItem, bool)) -> Result<()> {
+        if inode.nlink.get() == 0 && !held {
+            self.charge_inode(number)?;
+        }
         Ok(())
     }
 
@@ -726,11 +731,12 @@ impl Transaction {
 
     /// Only an orphan's final close needs a publication.
     pub(crate) fn release_file(&mut self, id: InodeId) -> Result<()> {
-        let names = &mut self.catalog.names;
-        let number = names.number(id)?;
-        if !names.orphans.contains(&number) {
+        let number = self.number(id)?;
+        if !self.catalog.names.orphans.contains(&number) {
             return Err(WriteError::InvalidInput);
         }
+        self.charge_inode(number)?;
+        let names = &mut self.catalog.names;
         if names.history.open.release(id)? {
             names.retire(number);
             self.edits.remove(&number);
@@ -889,6 +895,9 @@ impl Transaction {
             new_name.len(),
             time,
         )?;
+        if let Some((number, victim)) = &victim {
+            self.charge_link(*number, victim)?;
+        }
         if from != to {
             let original = self.catalog.parent_update(from, old_name.len(), 0, time)?;
             self.catalog.save_entry(from, original);

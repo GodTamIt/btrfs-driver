@@ -1292,7 +1292,11 @@ impl Filesystem for Image {
         reply: ReplyEmpty,
     ) {
         let failed = self.volume.is_writable().then(|| self.mutation());
-        reply_empty(reply, failed.transpose().map(drop));
+        let result = match failed.transpose() {
+            Ok(_) if self.volume.is_fenced() => Err(Errno::EIO),
+            result => result.map(drop),
+        };
+        reply_empty(reply, result);
     }
 
     fn fsync(

@@ -299,13 +299,14 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
     let input = io::stdin().read_line(&mut String::new());
     // Finish the current command before the final flush, and accept no more.
     drop(control);
-    drop(flusher);
     // Stopping the dispatcher cancels paging requests. Flush while it can
     // still answer them, then exclude new file opens and wait for the final
     // Close (not Cleanup) of every file object, including mapped views.
     let flushed = writeback.as_ref().map(|_| flush_root(point));
     let _drained = writeback.as_ref().map(|gate| gate.blocking_write());
     drop(host);
+    // Files can stay open and keep changing for as long as the gate waits.
+    drop(flusher);
     if volume.is_writable() {
         runtime.block_on(volume.checkpoint())?;
         mutation.blocking_read().check_cleanup()?;
