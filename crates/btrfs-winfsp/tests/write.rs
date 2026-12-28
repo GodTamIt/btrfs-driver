@@ -24,7 +24,9 @@ use windows::{
         NtSetEaFile,
     },
     Win32::{
-        Foundation::{HANDLE, HLOCAL, NTSTATUS, STATUS_EA_TOO_LARGE, STATUS_SUCCESS},
+        Foundation::{
+            ERROR_FILE_NOT_FOUND, HANDLE, HLOCAL, NTSTATUS, STATUS_EA_TOO_LARGE, STATUS_SUCCESS,
+        },
         Security::{
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -36,8 +38,8 @@ use windows::{
             FILE_ATTRIBUTE_HIDDEN, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_NO_BUFFERING,
             FILE_FLAG_WRITE_THROUGH, FILE_SHARE_MODE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-            FILE_WRITE_EA, FileBasicInfo, FileDispositionInfo, GetFileInformationByHandleEx,
-            SetFileInformationByHandle,
+            FILE_WRITE_EA, FileBasicInfo, FileDispositionInfo, FindClose, FindFirstFileW,
+            GetFileInformationByHandleEx, SetFileInformationByHandle, WIN32_FIND_DATAW,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -101,6 +103,8 @@ fn folded_edits_preserve_spelling_and_never_choose_an_ambiguous_name() -> Result
             drop(file);
             fs::rename(parent.join("résumé"), root.join("records").join("Final"))?;
             assert_eq!(fs::read(parent.join("final"))?, b"original edited");
+            assert_eq!(find(&parent.join("FINAL"))?, ("Final".into(), 15));
+            assert!(find(&root.join("Ambiguous")).is_err());
             fs::write(parent.join("Temp"), b"remove")?;
             fs::remove_file(parent.join("TEMP"))?;
             assert_eq!(fs::read_dir(parent)?.count(), 1);
@@ -417,6 +421,14 @@ fn edit(root: &Path) -> Result<()> {
         .find(|e| e.file_name() == "hello.txt")
         .ok_or("missing file")?;
     assert_eq!(listed.metadata()?.len(), EXPECTED.len() as u64);
+    assert_eq!(find(&path)?, ("hello.txt".into(), EXPECTED.len() as u64));
+    assert_eq!(find(&root.join("empty"))?.0, "empty");
+    for name in ["absent", "HELLO.TXT", r"empty\absent"] {
+        assert_eq!(
+            find(&root.join(name)).unwrap_err().code(),
+            ERROR_FILE_NOT_FOUND.to_hresult()
+        );
+    }
     edit_metadata(&path, &root.join("alias"))?;
     edit_metadata(&root.join("empty"), &root.join("empty"))?;
 
@@ -602,6 +614,27 @@ fn create_security(path: &Path, sddl: &str, allowed: bool) -> Result<()> {
     }
     assert_eq!(path.try_exists()?, allowed);
     Ok(())
+}
+
+/// Asks for one literal name, as Windows does before it creates a file.
+fn find(path: &Path) -> windows::core::Result<(String, u64)> {
+    let mut entry = WIN32_FIND_DATAW::default();
+    // SAFETY: The path and entry live through the synchronous calls, and the
+    // search handle is closed once.
+    #[allow(unsafe_code)]
+    unsafe {
+        FindClose(FindFirstFileW(
+            &HSTRING::from(path.as_os_str()),
+            &mut entry,
+        )?)?;
+    }
+    let name = entry
+        .cFileName
+        .split(|unit| *unit == 0)
+        .next()
+        .unwrap_or_default();
+    let size = u64::from(entry.nFileSizeHigh) << 32 | u64::from(entry.nFileSizeLow);
+    Ok((String::from_utf16_lossy(name), size))
 }
 
 /// Request one entry at a time and explicitly control restart on the same handle.

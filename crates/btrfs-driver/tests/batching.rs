@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io,
     os::unix::fs::FileExt,
@@ -20,6 +20,7 @@ use btrfs_driver::{
     SetAttributes, SuperblockLocation, Timestamp, Transaction, Volume, WriteDevice, WriteError,
     WritePosition, XattrEdit, XattrMode,
 };
+use rscrypto::{Checksum as _, Crc32C};
 
 /// Superblock positions on devices of less than 256 GiB.
 const PRIMARY: u64 = 64 << 10;
@@ -407,6 +408,54 @@ async fn a_full_chunk_does_not_end_batching() {
     check(&path);
 }
 
+/// The commit that leaves a chunk nearly full adds the next one, so that it
+/// doesn't cut the following batch in two.
+#[tokio::test]
+async fn a_nearly_full_chunk_does_not_split_the_next_batch() {
+    static PUBLISHED: AtomicUsize = AtomicUsize::new(0);
+    let dir = tempfile::tempdir().unwrap();
+    // The formatter starts with 8 MiB for file data.
+    let path = fixture(dir.path(), 256 << 20, &["-m", "single"]);
+    let mount = mount(&path).await.on_publication(|_| {
+        PUBLISHED.fetch_add(1, Ordering::Relaxed);
+    });
+    let root = mount.root();
+    for name in [b"first".as_slice(), b"second"] {
+        let file = mount.create_file(root, name, 1, 2, 0o600).await.unwrap();
+        for block in 0..40 {
+            let at = WritePosition::Offset(block << 17);
+            mount.write_buffered(file, at, &[7; 1 << 17]).await.unwrap();
+        }
+        mount.sync().await.unwrap();
+        assert_eq!(PUBLISHED.swap(0, Ordering::Relaxed), 1);
+    }
+    drop(mount);
+    check(&path);
+}
+
+/// Growing early must leave space that tree blocks can still claim, however
+/// large the staging budget is.
+#[tokio::test]
+async fn small_batches_do_not_claim_space_for_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 1 << 30, &["-m", "single"]);
+    let options = OpenOptions::new().batch_changes();
+    let options = options.staging_bytes(256 << 20).unwrap();
+    let mount = options.open_writable_images([&path]).await.unwrap();
+    let file = mount.create_file(mount.root(), b"file", 1, 2, 0o600);
+    let file = file.await.unwrap();
+    for _ in 0..5 {
+        let at = WritePosition::Offset(0);
+        mount.write_buffered(file, at, &[7; 4096]).await.unwrap();
+        mount.sync().await.unwrap();
+    }
+    drop(mount);
+    let view = Volume::open_image(&path).await.unwrap();
+    let ranges = view.dedicated_data_ranges();
+    let data: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+    assert_eq!(data, 8 << 20);
+}
+
 /// Growth loads the whole filesystem again, so large volumes need large chunks.
 #[tokio::test]
 async fn new_chunks_follow_the_size_of_the_volume() {
@@ -550,15 +599,18 @@ async fn removing_scattered_extents_never_costs_an_acknowledged_change() {
         tx.clone_file(old, clone).unwrap();
     }
     tx.commit().await.unwrap();
+    let options = OpenOptions::new().batch_changes();
+    let options = options.staging_bytes(1 << 20).unwrap();
+    // Room for a batch of small changes, but not for this removal.
+    let mount = options.clone().open_writable_images([&path]).await.unwrap();
+    fill(&mount, 1350 << 10, 64 << 10).await;
+    drop(mount);
 
     for shrink in [false, true] {
         let copy = dir.path().join("full.img");
         fs::copy(&path, &copy).unwrap();
-        let options = OpenOptions::new().batch_changes();
-        let options = options.staging_bytes(1 << 20).unwrap();
+        let options = options.clone();
         let mount = options.open_writable_images([&copy]).await.unwrap();
-        // Room for a batch of small changes, but not for this removal.
-        fill(&mount, 1350 << 10, 64 << 10).await;
         let new = mount.create_file(root, b"new", 1, 2, 0o600).await.unwrap();
         let before = on_disk(&copy).await;
         let durable = before.lookup(root, b"new").await;
@@ -1209,6 +1261,205 @@ async fn random_name_edits_match_a_model_across_generations() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path(), 256 << 20, &["-n", "4096", "-m", "single"]);
     random_name_edits_match_a_model(&path, 5).await;
+}
+
+/// Scattered writes join an edit without planning the rest of the file. Check
+/// that against the contents and allocation of a model, before and after the
+/// batch is published.
+async fn random_data_edits_match_a_model(args: &[&str]) {
+    const SECTOR: usize = 4096;
+    const SECTORS: usize = 768;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, args);
+    let mount = mount(&path).await;
+    let file = mount.create_file(mount.root(), b"file", 1, 2, 0o600);
+    let file = file.await.unwrap();
+    let mut contents = vec![1; 256 * SECTOR];
+    let mut held: BTreeSet<usize> = (0..256).collect();
+    let start = WritePosition::Offset(0);
+    mount.write_buffered(file, start, &contents).await.unwrap();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as usize % bound
+    };
+    for step in 0..2500 {
+        let size = contents.len();
+        // Mostly short runs of whole sectors, as a host cache writes them.
+        let mut at = random(SECTORS) * SECTOR;
+        let longest = if random(8) == 0 { 48 } else { 4 };
+        let mut end = at + (1 + random(longest)) * SECTOR;
+        let action = random(24);
+        if action >= 20 {
+            at += random(SECTOR);
+            end = at + 1 + random(3 * SECTOR);
+        }
+        match action {
+            0 => {
+                let len = 4 * SECTOR + random(SECTORS * SECTOR);
+                mount.set_len_buffered(file, len as u64).await.unwrap();
+                contents.resize(len, 0);
+                held.split_off(&len.div_ceil(SECTOR));
+            }
+            1 | 20 => {
+                let len = (end - at) as u64;
+                mount.punch_hole(file, at as u64, len).await.unwrap();
+                end = end.min(size);
+                if at < end {
+                    contents[at..end].fill(0);
+                    let last = if end == size {
+                        size.div_ceil(SECTOR)
+                    } else {
+                        end / SECTOR
+                    };
+                    held.retain(|sector| !(at.div_ceil(SECTOR)..last).contains(sector));
+                }
+            }
+            2 => {
+                let len = (end - at) as u64;
+                mount
+                    .preallocate(file, at as u64, len, false)
+                    .await
+                    .unwrap();
+                contents.resize(size.max(end), 0);
+                held.extend(at / SECTOR..end.div_ceil(SECTOR));
+            }
+            3 => mount.sync().await.unwrap(),
+            _ => {
+                if at < size && random(4) != 0 {
+                    end = end.min(size);
+                }
+                let bytes = vec![step as u8 | 1; end - at];
+                contents.resize(size.max(end), 0);
+                contents[at..end].copy_from_slice(&bytes);
+                held.extend(at / SECTOR..end.div_ceil(SECTOR));
+                let at = WritePosition::Offset(at as u64);
+                if random(2) == 0 {
+                    mount.write_buffered_owned(file, at, bytes).await.unwrap();
+                } else {
+                    mount.write_buffered(file, at, &bytes).await.unwrap();
+                }
+            }
+        }
+        let meta = mount.staged_metadata(file).await.unwrap();
+        assert_eq!(meta.size, contents.len() as u64, "step {step}");
+        assert_eq!(meta.allocated, (held.len() * SECTOR) as u64, "step {step}");
+        let from = random(contents.len());
+        let mut bytes = vec![0; (contents.len() - from).min(1 + random(40 * SECTOR))];
+        mount.read(file, from as u64, &mut bytes).await.unwrap();
+        assert!(bytes == contents[from..][..bytes.len()], "step {step}");
+    }
+    mount.sync().await.unwrap();
+    drop(mount);
+    let view = Volume::open_image(&path).await.unwrap();
+    let file = view.lookup(view.root(), b"file").await.unwrap();
+    let meta = view.metadata(file).await.unwrap();
+    assert_eq!(meta.allocated, (held.len() * SECTOR) as u64);
+    let stored = view.read_bytes(file, 0, contents.len()).await.unwrap();
+    assert!(stored == contents);
+    check(&path);
+}
+
+#[tokio::test]
+async fn random_data_edits_match_a_model_across_generations() {
+    random_data_edits_match_a_model(&["-m", "single"]).await;
+}
+
+/// Holes then have extent items of their own.
+#[tokio::test]
+async fn random_data_edits_match_a_model_with_stored_holes() {
+    random_data_edits_match_a_model(&["-m", "single", "-O", "^no-holes"]).await;
+}
+
+/// Pages can arrive in any order, but should not end up in an extent each.
+#[tokio::test]
+async fn neighboring_pages_share_extents_whatever_their_order() {
+    const PAGES: u64 = 256;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &["-m", "single"]);
+    let mount = mount(&path).await;
+    let root = mount.root();
+    let backwards: Vec<u64> = (0..PAGES).rev().collect();
+    let evens = (0..PAGES).step_by(2);
+    let interleaved = evens.chain((1..PAGES).step_by(2)).collect();
+    for (name, pages) in [(b"1", backwards), (b"2", interleaved)] {
+        let file = mount.create_file(root, name, 1, 2, 0o600).await.unwrap();
+        mount.set_len_buffered(file, PAGES * 4096).await.unwrap();
+        for page in pages {
+            let at = WritePosition::Offset(page * 4096);
+            let bytes = vec![page as u8; 4096];
+            mount.write_buffered_owned(file, at, bytes).await.unwrap();
+        }
+        mount.sync().await.unwrap();
+        let bytes = mount.read_bytes(file, 0, PAGES as usize * 4096).await;
+        let bytes = bytes.unwrap();
+        assert!((0..PAGES as usize).all(|page| bytes[page * 4096..][..4096] == [page as u8; 4096]));
+    }
+    drop(mount);
+    check(&path);
+    let tree = Command::new("btrfs")
+        .args(["inspect-internal", "dump-tree", "-t", "5"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    // One for each 128 KiB.
+    assert_eq!(tree.matches("extent data disk byte").count(), 2 * 8);
+}
+
+/// Older tools can leave inline data in front of a hole. If it has 32 bytes, its
+/// item is as long as that of any other extent and must not be read as one.
+#[tokio::test]
+async fn replacing_an_inline_prefix_releases_its_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), 256 << 20, &["-m", "single"]);
+    let mut tx = Transaction::open_image(&path).await.unwrap();
+    let root = tx.base().root();
+    let file = tx.create_file(root, b"file", 1, 2, 0o600).await.unwrap();
+    // The last field of an extent would be a length of zero.
+    let mut contents = [7; 32];
+    contents[24..].fill(0);
+    tx.write(file, 0, &contents).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut image = fs::read(&path).unwrap();
+    let mut extended = 0;
+    for block in image.chunks_mut(16384) {
+        let number = |block: &[u8], at: usize| {
+            u32::from_le_bytes(block[at..at + 4].try_into().unwrap()) as usize
+        };
+        // Leaves of the filesystem tree. Their items follow a 101-byte header.
+        if block[88..96] != 5u64.to_le_bytes() || block[100] != 0 {
+            continue;
+        }
+        for item in (0..number(block, 96).min(500)).map(|index| 101 + index * 25) {
+            let at = 101 + number(block, item + 17);
+            let size = 32u64.to_le_bytes();
+            // The size and allocation of an inode.
+            if block[item + 8] == 1 && block[at + 16..at + 32] == [size, size].concat() {
+                block[at + 16..at + 24].copy_from_slice(&(1u64 << 20).to_le_bytes());
+                extended += 1;
+            }
+        }
+        let checksum = Crc32C::checksum(&block[32..]);
+        block[..4].copy_from_slice(&checksum.to_le_bytes());
+    }
+    assert_ne!(extended, 0);
+    fs::write(&path, image).unwrap();
+    check(&path);
+
+    let mount = mount(&path).await;
+    let file = mount.lookup(root, b"file").await.unwrap();
+    for (offset, byte) in [(8192, 1), (0, 2)] {
+        let at = WritePosition::Offset(offset);
+        mount.write_buffered(file, at, &[byte; 4096]).await.unwrap();
+    }
+    let meta = mount.staged_metadata(file).await.unwrap();
+    assert_eq!(meta.allocated, 8192);
+    mount.sync().await.unwrap();
+    drop(mount);
+    check(&path);
 }
 
 /// Other subvolumes stay in memory between commits. They must survive edits to

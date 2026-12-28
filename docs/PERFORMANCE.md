@@ -150,43 +150,45 @@ A single application write can span multiple FUSE requests.
 
 ### Results
 
-These are median MiB/s over four verified pairs per policy, from release
-build `0ddd6cb` on Linux `7.3.6-xanmod1`. Policy order varied between rounds,
-and other test VMs ran on the same host. Each kernel column is the control
+These are median MiB/s over three verified pairs per policy, from release
+build `f60a81c` on Linux `7.3.6-xanmod1`. Each kernel column is the control
 for the FUSE column immediately to its right.
 
 | Operation | Kernel | Default | Kernel | `--buffered` | Kernel | `--sync` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| First read | 688 | 1,258 | 692 | 1,051 | 609 | 1,020 |
-| Repeat read | 13,849 | 12,163 | 14,337 | 1,235 | 14,402 | 1,243 |
-| Batch overwrite | 291 | 242 | 275 | 268 | 253 | 53 |
-| Synced overwrite | 82 | 57 | 82 | 54 | 81 | 55 |
+| First read | 692 | 1,196 | 699 | 997 | 683 | 1,021 |
+| Repeat read | 13,994 | 12,934 | 13,121 | 1,258 | 13,279 | 1,245 |
+| Batch overwrite | 177 | 306 | 180 | 403 | 179 | 30 |
+| Synced overwrite | 67 | 33 | 68 | 40 | 71 | 32 |
 
 - The default serves repeated reads from the kernel page cache.
-- Driver-only buffering was faster for batched overwrites (249–291 MiB/s
-  versus 225–243 MiB/s).
-- With a sync after every block, all three FUSE policies delivered
-  50–62 MiB/s.
+- With a sync after every block, all three FUSE policies reach about half the
+  rate of the kernel driver. It writes a small log for each sync, while every
+  sync here is a complete commit. That also writes the tree nodes above each
+  changed leaf, so syncs take longer as the filesystem gains files.
 
-These are medians of three verified pairs with the default policy, on the same
-host and kernel.
+These are the other operations from the same runs with the default policy.
 
 | Operation | Unit | Kernel | Default |
 | --- | --- | ---: | ---: |
-| `stream-read` | MiB/s | 712 | 1,081 |
-| `parallel-read` | MiB/s | 956 | 1,524 |
-| `stream-write` | MiB/s | 871 | 193 |
-| `random-read` | pages/s | 7,484 | 5,961 |
-| `random-write` | pages/s | 17,226 | 4,725 |
-| `create` | files/s | 11,968 | 9,973 |
-| `create-sync` | files/s | 724 | 307 |
-| `rename` | files/s | 59,313 | 10,016 |
-| `unlink` | files/s | 55,015 | 37,281 |
-| `list-cold` | files/s | 124,616 | 56,400 |
-| `list-warm` | files/s | 2,115,234 | 1,196,062 |
-| `stat-warm` | calls/s | 2,060,531 | 1,760,977 |
-| `read-files-cold` | files/s | 7,302 | 14,515 |
-| `read-files-warm` | files/s | 374,543 | 31,812 |
+| `stream-read` | MiB/s | 711 | 1,070 |
+| `parallel-read` | MiB/s | 942 | 1,538 |
+| `stream-write` | MiB/s | 837 | 226 |
+| `random-read` | pages/s | 7,375 | 5,884 |
+| `random-write` | pages/s | 16,344 | 34,193 |
+| `create` | files/s | 11,212 | 10,488 |
+| `create-sync` | files/s | 654 | 278 |
+| `rename` | files/s | 60,895 | 10,054 |
+| `unlink` | files/s | 58,122 | 36,582 |
+| `list-cold` | files/s | 115,566 | 58,485 |
+| `list-warm` | files/s | 2,029,804 | 1,142,281 |
+| `stat-warm` | calls/s | 1,995,661 | 1,733,935 |
+| `read-files-cold` | files/s | 6,566 | 15,347 |
+| `read-files-warm` | files/s | 345,427 | 31,166 |
+
+The default holds each dirty page both in the kernel's cache and in the server,
+and this guest has little memory. With `--buffered`, `stream-write` reaches
+481 MiB/s.
 
 With writeback, the kernel can reuse names and attributes for a second. Renames
 and opening warm files always go to the server.

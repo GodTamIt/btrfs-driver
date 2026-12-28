@@ -263,7 +263,7 @@ impl Pending {
         if let Some((id, start, bytes)) = self.run.take() {
             // Spare geometric growth must not consume another file's budget.
             let bytes = bytes.into_boxed_slice().into_vec();
-            tx.write_input(id, start, Cow::Owned(bytes)).await?;
+            tx.write_input(id, start, &mut Cow::Owned(bytes)).await?;
             futures_lite::future::yield_now().await;
         }
         Ok(())
@@ -584,7 +584,9 @@ impl Transaction {
                     .read_bytes(&self.base.data.editor(), offset, len)
                     .await
                     .map_err(WriteError::from)?;
-                return Ok(self.write_input(dst, to, Cow::Owned(bytes.into())).await?);
+                return Ok(self
+                    .write_input(dst, to, &mut Cow::Owned(bytes.into()))
+                    .await?);
             }
             Err(error) => return Err(error.into()),
         }
@@ -777,7 +779,7 @@ impl Transaction {
                     if self.read(src, from, &mut bytes).await? != bytes.len() {
                         return Err(InvalidStream);
                     }
-                    self.write_input(dst, to, Cow::Owned(bytes)).await?;
+                    self.write_input(dst, to, &mut Cow::Owned(bytes)).await?;
                 } else if let Some((tree, source)) = sources.parent
                     && source == identity
                 {

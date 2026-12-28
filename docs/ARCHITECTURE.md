@@ -648,9 +648,13 @@ Regular data runs share immutable staged slices across stripe fragments and
 mirrors, and only the final run needs sector padding.
 
 - FUSE copies its borrowed request once before deferred dispatch.
-- `Mount::write_owned` can move that buffer through staging and publication
-  for a full replacement window.
-- Partial edits merge with verified old bytes.
+- `Mount::write_owned` and its buffered counterparts can move that buffer
+  through staging and publication for a full replacement window. A failed call
+  leaves it to the mount, which can publish the batch and try again.
+- Partial edits merge with verified old bytes. Whole sectors replace the old
+  ones without a read.
+- A write of whole sectors that touches no other pending range joins the edit
+  directly, so its cost doesn't depend on how much of the file is pending.
 - Inline encoding, padding growth and raw alignment can require another
   allocation.
 

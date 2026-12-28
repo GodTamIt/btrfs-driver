@@ -237,9 +237,10 @@ impl Backups {
     }
 }
 
-enum Change<'a> {
-    Write(Cow<'a, [u8]>),
-    Append(Cow<'a, [u8]>),
+/// An owned payload is only taken by a change that succeeds.
+enum Change<'a, 'b> {
+    Write(&'a mut Cow<'b, [u8]>),
+    Append(&'a mut Cow<'b, [u8]>),
     Resize,
     Preallocate { keep_size: bool, zero: bool },
     Defragment,
@@ -704,7 +705,15 @@ impl Transaction {
 
     /// Plan the complete replacement before changing any staged bytes. A
     /// truncation can retire a large suffix without allocating its contents.
-    async fn stage(&mut self, id: InodeId, mut at: Range<u64>, change: Change<'_>) -> Result<()> {
+    ///
+    /// Reads are boxed: host callbacks poll this on stacks of 1 MiB, which debug
+    /// builds would otherwise exceed.
+    async fn stage(
+        &mut self,
+        id: InodeId,
+        mut at: Range<u64>,
+        mut change: Change<'_, '_>,
+    ) -> Result<()> {
         let number = self.number(id)?;
         let meta = if matches!(change, Change::Append(_)) {
             let meta = self.appendable_file(id)?;
@@ -792,6 +801,27 @@ impl Transaction {
             .next_back()
             .map_or(extent(start), |(&key, _)| key);
         self.charge_removal(first..=extent(end))?;
+        // Scattered writes must not each plan the whole file again.
+        let window = at.start..at.end.next_multiple_of(sector);
+        if let Change::Write(bytes) = &mut change
+            && size == meta.size
+            && at.start.is_multiple_of(sector)
+            && (at.end == size || at.end == window.end)
+            && let Some(vacancy) = self.edits.get(&number).and_then(|e| e.vacancy(&window))
+            && let Some(retired) = match vacancy {
+                files::Vacancy::Outside => self.catalog.divisible(number, &window)?,
+                files::Vacancy::Gap => Some(0),
+            }
+            && let Some(spare) = self
+                .staging
+                .checked_sub(self.edits.totals().capacity)
+                .filter(|spare| bytes.len() <= *spare)
+        {
+            self.check_items(bytes.len().div_ceil(files::RUN))?;
+            self.edits.splice(number, window, retired, bytes, spare)?;
+            self.catalog.stamp(number, inode);
+            return Ok(());
+        }
         let previous = self.edits.get(&number);
         let (mut edit, mut data) =
             self.catalog
@@ -840,16 +870,11 @@ impl Transaction {
                 let end = run.end.min(gap.end).min(meta.size);
                 while pos < end {
                     let len = (end - pos).min(128 << 10) as usize;
-                    self.catalog
-                        .verify_range(&self.base.data, number, pos, len)
-                        .await?;
+                    Box::pin(self.catalog.verify_range(&self.base.data, number, pos, len)).await?;
                     pos += len as u64;
                 }
             }
         }
-        let overwrites_data = data
-            .iter()
-            .any(|run| run.start < at.end && run.end > at.start);
         let mut input = match change {
             Change::Write(bytes) | Change::Append(bytes) => {
                 data.push(at.clone());
@@ -891,12 +916,6 @@ impl Transaction {
             } else {
                 at.end.next_multiple_of(sector)
             } - range.start;
-            let expected = meta.size.saturating_sub(at.start).min(bytes.len() as u64) as usize;
-            if overwrites_data && expected != 0 {
-                self.catalog
-                    .verify_range(&self.base.data, number, at.start, expected)
-                    .await?;
-            }
             edit.allocated = edit
                 .allocated
                 .checked_add(charge)
@@ -927,7 +946,9 @@ impl Transaction {
                 }
                 if separate != 0 {
                     let bytes = match bytes {
-                        Cow::Owned(bytes) if join == 0 && bytes.capacity() <= remaining => bytes,
+                        Cow::Owned(bytes) if join == 0 && bytes.capacity() <= remaining => {
+                            std::mem::take(bytes)
+                        }
                         bytes => bytes[join..].to_vec(),
                     };
                     prior.runs.insert(at.start + join as u64, bytes);
@@ -941,6 +962,8 @@ impl Transaction {
         }
         let mut reuse = Vec::new();
         let mut reused_items = 0;
+        let mut taken = None;
+        let single = regions.len() == 1;
         for range in regions {
             let len = usize::try_from(range.end - range.start).map_err(|_| WriteError::NoSpace)?;
             if len > available {
@@ -966,17 +989,14 @@ impl Transaction {
                 continue;
             }
             let expected = meta.size.saturating_sub(range.start).min(len as u64) as usize;
-            let mut bytes = if range == at && input.is_some() && previous.is_none() {
-                // Even a complete overwrite must not mask a replica mismatch.
-                if overwrites_data && expected != 0 {
-                    self.catalog
-                        .verify_range(&self.base.data, number, range.start, expected)
-                        .await?;
-                }
+            let mut bytes = if range == at && input.is_some() {
                 let bytes = input.take().ok_or(Error::Corrupt)?;
-                match bytes {
-                    Cow::Owned(v) if v.capacity() <= available => v,
-                    data => data.as_ref().to_vec(),
+                if single && matches!(bytes, Cow::Owned(v) if v.capacity() <= available) {
+                    let run = std::mem::take(bytes).into_owned();
+                    taken = Some((bytes, range.start));
+                    run
+                } else {
+                    bytes.to_vec()
                 }
             } else {
                 let mut bytes = Vec::new();
@@ -984,8 +1004,22 @@ impl Transaction {
                     .try_reserve_exact(len)
                     .map_err(|_| WriteError::NoSpace)?;
                 bytes.resize(expected, 0);
-                if expected != 0 && self.read(id, range.start, &mut bytes).await? != expected {
-                    return Err(Error::Corrupt.into());
+                // Sectors that the input replaces can hold anything.
+                let replaced = match &input {
+                    Some(data) if range.contains(&at.start) => {
+                        let from = (at.start - range.start) as usize;
+                        from.min(expected)..(from + data.len()).min(expected)
+                    }
+                    _ => expected..expected,
+                };
+                for kept in [0..replaced.start, replaced.end..expected] {
+                    let offset = range.start + kept.start as u64;
+                    let part = &mut bytes[kept];
+                    if !part.is_empty()
+                        && Box::pin(self.read(id, offset, part)).await? != part.len()
+                    {
+                        return Err(Error::Corrupt.into());
+                    }
                 }
                 if let Some(data) = &input
                     && range.contains(&at.start)
@@ -1019,11 +1053,16 @@ impl Transaction {
         if input.is_some() {
             return Err(Error::Corrupt.into());
         }
-        self.check_items(
-            edit.items()
-                .saturating_add(reused_items)
-                .saturating_sub(previous.map_or(0, files::Edit::items)),
-        )?;
+        let items = edit
+            .items()
+            .saturating_add(reused_items)
+            .saturating_sub(previous.map_or(0, files::Edit::items));
+        if let Err(error) = self.check_items(items) {
+            if let Some((input, start)) = taken {
+                *input = Cow::Owned(edit.runs.remove(&start).unwrap_or_default());
+            }
+            return Err(error);
+        }
         // Keep the previous batch intact through every fallible read and
         // capacity check. No await or failed edit can consume its buffers.
         if !reuse.is_empty()
@@ -1044,7 +1083,8 @@ impl Transaction {
     /// Rejects protected or non-regular files, overflowing ranges and edits
     /// beyond the staging limit. Propagates errors reading the original data.
     pub async fn write(&mut self, id: InodeId, offset: u64, bytes: &[u8]) -> Result<()> {
-        self.write_input(id, offset, Cow::Borrowed(bytes)).await
+        self.write_input(id, offset, &mut Cow::Borrowed(bytes))
+            .await
     }
 
     /// Appends at the staged EOF, including on append-only files. An explicit
@@ -1054,11 +1094,15 @@ impl Transaction {
     /// Rejects immutable or non-regular files. See [`Self::write`] for size
     /// and verification limits.
     pub async fn append(&mut self, id: InodeId, bytes: &[u8]) -> Result<()> {
-        self.append_input(id, Cow::Borrowed(bytes)).await
+        self.append_input(id, &mut Cow::Borrowed(bytes)).await
     }
 
-    /// Resolves the staged EOF and takes ownership when called by the mount.
-    pub(crate) async fn append_input(&mut self, id: InodeId, bytes: Cow<'_, [u8]>) -> Result<()> {
+    /// Resolves the staged EOF. Handles the payload like [`Self::write_input`].
+    pub(crate) async fn append_input(
+        &mut self,
+        id: InodeId,
+        bytes: &mut Cow<'_, [u8]>,
+    ) -> Result<()> {
         let offset = self.metadata(id)?.size;
         if bytes.is_empty() {
             return self.appendable_file(id).map(drop);
@@ -1075,7 +1119,7 @@ impl Transaction {
         &mut self,
         id: InodeId,
         offset: u64,
-        bytes: Cow<'_, [u8]>,
+        bytes: &mut Cow<'_, [u8]>,
     ) -> Result<usize> {
         let number = self.number(id)?;
         self.writable_file(id)?;
@@ -1086,12 +1130,14 @@ impl Transaction {
         Ok(len)
     }
 
-    /// Stages a borrowed or transferred payload with the same size and verification limits.
+    /// Stages a borrowed or transferred payload with the same size and
+    /// verification limits. A failed call leaves the payload to the caller,
+    /// which can make room and try again. A successful one may take it.
     pub(crate) async fn write_input(
         &mut self,
         id: InodeId,
         offset: u64,
-        bytes: Cow<'_, [u8]>,
+        bytes: &mut Cow<'_, [u8]>,
     ) -> Result<()> {
         if bytes.is_empty() {
             self.number(id)?;

@@ -42,7 +42,7 @@ impl Placement {
         self,
         tx: &mut Transaction,
         id: InodeId,
-        bytes: std::borrow::Cow<'_, [u8]>,
+        bytes: &mut std::borrow::Cow<'_, [u8]>,
     ) -> std::result::Result<usize, WriteError> {
         match self {
             Self::Write(position) => Mount::place(tx, id, position, bytes).await,

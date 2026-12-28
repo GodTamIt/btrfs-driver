@@ -1162,7 +1162,7 @@ async fn data_only_edits_split_and_collapse_extent_leaves_without_losing_links()
 }
 
 #[tokio::test]
-async fn mounted_reads_retry_a_bad_copy_but_overwriting_it_requires_agreement() {
+async fn reads_and_edits_check_the_copies_that_they_keep() {
     use std::os::unix::fs::FileExt;
 
     let (_dir, image) = fixture(&["-d", "dup", "-s", "4096", "-O", "no-holes"]);
@@ -1194,9 +1194,10 @@ async fn mounted_reads_retry_a_bad_copy_but_overwriting_it_requires_agreement() 
     assert_eq!(&range[..3], b"new");
     assert!(range[3..].iter().all(|&byte| byte == 7));
     mount.sync().await.unwrap();
+    // The rest of the sector would get a new checksum.
     assert_eq!(
         mount
-            .write(file, btrfs_driver::WritePosition::Offset(4096), &[9; 4096])
+            .write(file, btrfs_driver::WritePosition::Offset(5000), b"part")
             .await,
         Err(WriteError::Base(Error::Corrupt))
     );
@@ -1209,6 +1210,17 @@ async fn mounted_reads_retry_a_bad_copy_but_overwriting_it_requires_agreement() 
         Err(WriteError::Base(Error::Corrupt))
     );
     assert_eq!(tx.metadata(file).unwrap(), before);
+    drop(tx);
+    // Replacing all of it doesn't depend on what it held.
+    let mount = btrfs_driver::Mount::open_path(&image).await.unwrap();
+    let file = mount.lookup(mount.root(), b"large").await.unwrap();
+    mount
+        .write(file, btrfs_driver::WritePosition::Offset(4096), &[9; 4096])
+        .await
+        .unwrap();
+    assert_eq!(mount.read(file, 4096, &mut range).await, Ok(range.len()));
+    assert_eq!(range[..4096], [9; 4096]);
+    assert_eq!(range[4096..], [7; 4096]);
 }
 
 #[tokio::test]

@@ -1221,15 +1221,9 @@ impl Tree {
         limit: usize,
         previous: Vec<OriginalLeaf>,
     ) -> Result<Vec<OriginalLeaf>> {
-        let held: HashMap<_, _> = previous
-            .into_iter()
-            .map(|leaf| {
-                let pointer = &leaf.child.pointer;
-                let key = (pointer.block_pointer.get(), pointer.generation.get());
-                (key, leaf.block)
-            })
-            .collect();
-        let mut leaves = Vec::with_capacity(held.len());
+        let mut leaves = Vec::with_capacity(previous.len());
+        // Both trees are visited in key order.
+        let mut previous = previous.into_iter().peekable();
         let mut visited = 0;
         let mut pending = vec![(self.0.clone(), None::<Child>)];
         while let Some((expected, child)) = pending.pop() {
@@ -1240,15 +1234,23 @@ impl Tree {
                     limit,
                 }));
             }
-            let block = match held.get(&(expected.addr.0, expected.generation)) {
-                Some(block)
-                    if expected.level == 0
-                        && child.is_some()
-                        && expected.check(block, false).is_ok() =>
-                {
-                    block.clone()
-                }
-                _ => store.block(expected.clone()).await?,
+            let held = child
+                .as_ref()
+                .filter(|_| expected.level == 0)
+                .and_then(|child| {
+                    let first = |leaf: &OriginalLeaf| order(leaf.child.pointer.key);
+                    let key = order(child.pointer.key);
+                    while previous.next_if(|leaf| first(leaf) < key).is_some() {}
+                    previous.next_if(|leaf| {
+                        let pointer = &leaf.child.pointer;
+                        pointer.block_pointer.get() == expected.addr.0
+                            && pointer.generation.get() == expected.generation
+                    })
+                })
+                .filter(|leaf| expected.check(&leaf.block, false).is_ok());
+            let block = match held {
+                Some(leaf) => leaf.block,
+                None => store.block(expected.clone()).await?,
             };
             match (&*block, child) {
                 (Block::Node { pointers, .. }, child) => {

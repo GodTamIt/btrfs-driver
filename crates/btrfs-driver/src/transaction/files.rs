@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     ops::{Deref, Range},
 };
@@ -8,7 +9,7 @@ use btrfs_diskformat::{
     FileExtentType, IncompatFlags, InodeFlags, InodeItem, KeyType, Time,
     constants::{FIRST_FREE_OBJECTID, LAST_FREE_OBJECTID, ORPHAN_OBJECTID},
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use zerocopy::{FromBytes, IntoBytes, TryFromBytes};
 
 use super::{
@@ -79,6 +80,13 @@ pub(super) struct Edit {
     force_regular: bool,
 }
 
+/// Where new sectors can go without a plan for the rest of the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Vacancy {
+    Outside,
+    Gap,
+}
+
 /// Staged data by inode number, with running totals: a batch can hold thousands
 /// of small files, and every change to one checks what all of them need.
 pub(super) struct Edits {
@@ -139,6 +147,64 @@ impl Edits {
     pub(super) fn patch(&mut self, number: u64, at: Range<u64>, input: &[u8]) -> bool {
         let edit = self.files.get_mut(&number);
         edit.is_some_and(|edit| edit.patch(at, input))
+    }
+
+    /// Adds whole sectors that [`Edit::vacancy`] accepted, in place of
+    /// `retired` bytes of extents. Takes an owned input unless it joins the run
+    /// before it. The caller has checked that `spare` bytes of memory hold it.
+    pub(super) fn splice(
+        &mut self,
+        number: u64,
+        window: Range<u64>,
+        retired: u64,
+        input: &mut Cow<'_, [u8]>,
+        spare: usize,
+    ) -> Result<()> {
+        let edit = self.files.get_mut(&number).ok_or(Error::Corrupt)?;
+        let previous = edit.runs.range_mut(..window.start).next_back();
+        let added = if let Some((start, run)) = previous
+            && start + run.len() as u64 == window.start
+            && run.len() + input.len() <= RUN
+        {
+            let before = run.capacity();
+            let len = run.len() + input.len();
+            let target = len.next_power_of_two().min(before + spare);
+            run.try_reserve_exact(target - run.len())
+                .map_err(|_| WriteError::NoSpace)?;
+            run.extend_from_slice(input);
+            Totals {
+                capacity: run.capacity() - before,
+                ..Totals::default()
+            }
+        } else {
+            let run = match input {
+                Cow::Owned(bytes) if bytes.capacity() <= spare => std::mem::take(bytes),
+                bytes => bytes.to_vec(),
+            };
+            let added = Totals {
+                capacity: run.capacity(),
+                items: run.len().div_ceil(RUN),
+                ..Totals::default()
+            };
+            edit.runs.insert(window.start, run);
+            added
+        };
+        let len = window.end - window.start;
+        edit.retained -= retired;
+        edit.allocated = edit.allocated - retired + len;
+        let first = edit.ranges.partition_point(|r| r.end < window.start);
+        let touching = edit.ranges[first..]
+            .iter()
+            .take_while(|r| r.start <= window.end)
+            .count();
+        let merged = edit.ranges[first..first + touching]
+            .iter()
+            .fold(window, |all, r| all.start.min(r.start)..all.end.max(r.end));
+        edit.ranges.splice(first..first + touching, [merged]);
+        self.totals.charge += len;
+        self.totals.capacity += added.capacity;
+        self.totals.items += added.items;
+        Ok(())
     }
 
     pub(super) fn into_files(self) -> BTreeMap<u64, Edit> {
@@ -272,6 +338,26 @@ impl Edit {
         }
     }
 
+    /// Whether whole sectors can join this edit without changing any other
+    /// part of it. They either lie outside every window, and still have to
+    /// retire extents there, or in a gap that a window already cleared.
+    pub(super) fn vacancy(&self, window: &Range<u64>) -> Option<Vacancy> {
+        if self.inline() {
+            return None;
+        }
+        let next = self.ranges.partition_point(|r| r.end <= window.start);
+        let Some(range) = self.ranges.get(next).filter(|r| r.start < window.end) else {
+            return Some(Vacancy::Outside);
+        };
+        let overlaps = |start: u64, end: u64| start < window.end && window.start < end;
+        let run = self.runs.range(..window.end).next_back();
+        let free = range.start <= window.start
+            && window.end <= range.end
+            && run.is_none_or(|(start, run)| !overlaps(*start, start + run.len() as u64))
+            && !self.unwritten.iter().any(|r| overlaps(r.start, r.end));
+        free.then_some(Vacancy::Gap)
+    }
+
     /// Overwrite only bytes already owned by this edit. Check coverage
     /// before touching the first byte: a gap needs ordinary staging, which
     /// can still fail while verifying an untouched sector.
@@ -398,6 +484,38 @@ impl Edit {
         }
         out[filled..].fill(0);
     }
+}
+
+/// Joins adjacent runs up to what the encoder takes at once. Scattered writes
+/// can stage neighbors in any order, but each run becomes at least one extent.
+/// Copies only what completes a shorter run.
+fn joined(runs: BTreeMap<u64, Vec<u8>>) -> Vec<(u64, Bytes)> {
+    let mut result: Vec<(u64, Bytes)> = Vec::with_capacity(runs.len());
+    for (mut start, run) in runs {
+        let mut bytes = Bytes::from(run);
+        if let Some((from, last)) = result.last_mut()
+            && *from + last.len() as u64 == start
+            && !last.len().is_multiple_of(RUN)
+        {
+            let missing = RUN - last.len() % RUN;
+            let part = bytes.split_to(missing.min(bytes.len()));
+            let mut whole = into_mut(std::mem::take(last));
+            whole.extend_from_slice(&part);
+            *last = whole.freeze();
+            start += part.len() as u64;
+        }
+        if !bytes.is_empty() {
+            result.push((start, bytes));
+        }
+    }
+    result
+}
+
+/// Avoids a copy if nothing else refers to the bytes.
+fn into_mut(bytes: Bytes) -> BytesMut {
+    bytes
+        .try_into_mut()
+        .unwrap_or_else(|bytes| BytesMut::from(&*bytes))
 }
 
 /// Sectors omitted entirely from the replacement, including a partial
@@ -1000,6 +1118,41 @@ impl Catalog {
         ))
     }
 
+    /// Counts the bytes of a range that extents hold. Returns nothing if one of
+    /// them can't be cut at any sector, or is a reservation or a stored hole.
+    pub(super) fn divisible(&self, number: u64, range: &Range<u64>) -> Result<Option<u64>> {
+        let extent = |offset| (number, KeyType::ExtentData as u8, offset);
+        let first = self
+            .files
+            .range(extent(0)..extent(range.start))
+            .next_back()
+            .map_or(range.start, |(key, _)| key.2);
+        let mut held = 0;
+        for (&(_, _, start), bytes) in self.files.range(extent(first)..extent(range.end)) {
+            let (header, _) =
+                FileExtentItemHeader::try_read_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+            // Inline data can be as long as the fields of another extent.
+            if header.extent_type == FileExtentType::Inline {
+                return Ok(None);
+            }
+            let item = FileExtentItem::try_read_from_bytes(bytes).map_err(|_| Error::Corrupt)?;
+            let end = start
+                .checked_add(item.num_bytes.get())
+                .ok_or(Error::Corrupt)?;
+            if end <= range.start {
+                continue;
+            }
+            if header.extent_type != FileExtentType::Regular
+                || header.compression != CompressionType::None
+                || item.disk_bytenr.get() == 0
+            {
+                return Ok(None);
+            }
+            held += end.min(range.end) - start.max(range.start);
+        }
+        Ok(Some(held))
+    }
+
     /// Retires data only in the new allocation map. The old root still owns
     /// the data until publication, even after a last-link deletion.
     pub(super) fn retire_data(&mut self, number: u64, range: Range<u64>) -> Result<Reservations> {
@@ -1213,7 +1366,7 @@ impl Catalog {
             None
         };
         let mut encoder = None;
-        for (start, mut bytes) in edit.runs {
+        for (start, bytes) in joined(edit.runs) {
             if inline {
                 if start != 0 || bytes.len() as u64 != edit.size {
                     return Err(Error::Corrupt.into());
@@ -1233,11 +1386,13 @@ impl Catalog {
             // Only the final run needs padding. Keep all runs and replicas
             // backed by the staged allocation until the worker finishes.
             let padded = bytes.len().next_multiple_of(store.sector as usize);
-            bytes
-                .try_reserve_exact(padded - bytes.len())
-                .map_err(|_| WriteError::NoSpace)?;
-            bytes.resize(padded, 0);
-            let mut bytes = Bytes::from(bytes);
+            let mut bytes = if padded == bytes.len() {
+                bytes
+            } else {
+                let mut bytes = into_mut(bytes);
+                bytes.resize(padded, 0);
+                bytes.freeze()
+            };
             let mut offset = start;
             while !bytes.is_empty() {
                 let (mut decoded, mut reserved) = reservations.run(offset, bytes.len() as u64);

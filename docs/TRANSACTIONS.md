@@ -283,6 +283,10 @@ While the transaction is open, you see both the staged and the original state:
   last name.
 
 To discard all edits, call `tx.abort()` or drop the uncommitted transaction.
+An overwrite replaces whole sectors without reading what they held, even if
+their copies are damaged. A sector that it covers only in part must still pass
+verification, because the rest of it gets a new checksum.
+
 A failed staging operation leaves earlier successful edits intact, so if you
 want an all-or-nothing batch, propagate each error before `commit`. After
 commit, reopen and obtain new handles.
@@ -843,9 +847,12 @@ groups. The planner verifies the expanded map and device extent index before
 placing data, and if any write or reservation can't fit, planning fails before
 transfer.
 
-A mount that [batches changes](#write-policies) grows earlier: when a change
-no longer fits the open batch, the publication that empties the batch adds a
-chunk of the class that ran short.
+A mount that [batches changes](#write-policies) grows earlier. A publication
+adds a chunk if:
+
+- a change no longer fits the open batch. The chunk is of the class that ran
+  short.
+- it leaves less free space for data than it used.
 
 Readers keep the old map until publication. `Mount::available_data_bytes`
 counts only committed groups, so projected capacity doesn't guarantee growth.

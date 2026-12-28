@@ -83,7 +83,8 @@ impl Transaction {
     /// Whether an edit that stores or reserves `bytes` of file data can be
     /// acknowledged before publication. Quota limits are only known at commit,
     /// so accounting requires immediate ones. If the current chunks are too
-    /// full, the next commit tries to add one.
+    /// full for the batch, or for as much data again, the next commit tries to
+    /// add one.
     ///
     /// Staging can still find that the edit removes too much to be deferred.
     /// See [`Self::charge_removal`] and [`Self::defer`].
@@ -109,10 +110,8 @@ impl Transaction {
             }
         }
         self.batch.staged = Removals::default();
-        self.batch.data = self
-            .data_charge()
-            .saturating_add(bytes)
-            .saturating_add(Self::EDGES);
+        let charge = self.data_charge().saturating_add(bytes);
+        self.batch.data = charge.saturating_add(Self::EDGES);
         let Some(room) = &self.batch.room else {
             return false;
         };
@@ -123,6 +122,11 @@ impl Transaction {
         if !self.fits(room) {
             self.catalog.shortage = Some(AllocationType::METADATA);
             return false;
+        }
+        // Another batch like this one should not end early for want of a chunk
+        // that this commit could add.
+        if room.data - self.batch.data < charge {
+            self.catalog.shortage = Some(AllocationType::DATA);
         }
         true
     }

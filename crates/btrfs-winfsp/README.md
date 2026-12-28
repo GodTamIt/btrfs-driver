@@ -48,6 +48,9 @@ unused `X:`:
 Press Enter or close stdin to unmount.
 
 - **Mount point:** choose an unused drive letter or an empty NTFS directory.
+  Prefer a drive letter if you work with many small files: Windows takes
+  [about twice as long](../../docs/WINDOWS_PERFORMANCE.md) to create them in a
+  mounted directory.
 - **Subvolume:** omit the ID for the default subvolume, or give a numeric ID
   (`5` for the top level).
 - **Members:** repeat `--member PATH` for each additional member.

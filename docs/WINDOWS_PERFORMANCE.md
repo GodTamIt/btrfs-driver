@@ -5,15 +5,19 @@ explains how to run the benchmark yourself and read its log.
 
 In short:
 
-- Reads, page updates and renames run at about the speed of NTFS on the same
-  machine. Large writes take one and a half to two times as long, and copies
-  two to three times.
-- Creating, listing, reading and replacing small files takes three to six times
-  as long. Each request makes a round trip to the server. A new file causes about
-  twenty of them, because a filter driver such as Windows Defender's opens the
-  parent directory several times to look up the name.
+- Cached reads and renames run at about the speed of NTFS on the same machine.
+  Updating scattered pages takes up to a third longer.
+- Large writes, copies and replacing synced documents take two to three times
+  as long. A sync here is a complete commit, which issues about twice as many
+  requests to the disk.
+- Mount on a drive letter if you create many small files. That takes about twice
+  as long as on NTFS, and four times as long if the volume is mounted in a folder:
+  a filter driver such as Windows Defender's then opens the parent directory
+  several times to look up each new name.
+- Listing a directory takes four times as long and reading small files six
+  times, because each request makes a round trip to the server.
 - Use the default policy. With `--sync`, every change waits for storage: copies
-  take five times as long, and small files over thirty times.
+  take seven times as long, and small files over thirty times.
 
 ## Write policies compared
 
@@ -26,34 +30,32 @@ In short:
 
 ## Application workload
 
-These results come from [Windows Server 2025, WinFsp 2.1.25156, release build `6aae58c`](https://github.com/GodTamIt/btrfs-driver/actions/runs/51122764261).
+These results come from [Windows Server 2025, WinFsp 2.1.25156, release build `f60a81c`](https://github.com/GodTamIt/btrfs-driver/actions/runs/52233754067).
 Each column gives the median **elapsed milliseconds** for the whole operation
 over eight trials with alternating policy order. NTFS is an ordinary directory
-on the volume that holds the image. The
+on the volume that holds the image. The mounts use a drive letter unless the
+column says otherwise. The
 [shared client](PERFORMANCE.md#application-workload) checks the files through
 the mount and after detaching the image.
 
-| Operation | NTFS | Default | Default with `--direct-image` | `--sync` |
-| --- | ---: | ---: | ---: | ---: |
-| Write 4 MiB and sync | 44.2 | 68.0 | 63.3 | 445 |
-| Read back 4 MiB | 0.77 | 1.09 | 0.97 | 5.4 |
-| Copy 4 MiB and sync the destination | 42.8 | 85.2 | 74.8 | 440 |
-| Read 256 scattered pages | 0.83 | 0.99 | 0.98 | 21.1 |
-| Update 32 pages with four syncs | 42.9 | 48.8 | 58.1 | 379 |
-| Create 32 small files | 5.5 | 24.6 | 23.9 | 806 |
-| Scan 32 directory entries | 0.09 | 0.33 | 0.31 | 0.54 |
-| Read 32 small files | 0.51 | 3.2 | 3.0 | 10.8 |
-| Save eight documents by replacing the originals | 36.3 | 132 | 109 | 302 |
-| Rename eight files | 2.3 | 2.2 | 2.0 | 96.8 |
-| Delete eight files | 0.54 | 1.2 | 1.2 | 180 |
+| Operation | NTFS | Default | Default in a folder | Default with `--direct-image` | `--sync` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Write 4 MiB and sync | 26.9 | 71.0 | 60.1 | 81.0 | 411 |
+| Read back 4 MiB | 0.72 | 0.90 | 0.99 | 1.07 | 9.1 |
+| Copy 4 MiB and sync the destination | 26.4 | 59.8 | 49.2 | 57.6 | 421 |
+| Read 256 scattered pages | 1.08 | 1.23 | 1.33 | 1.29 | 43.1 |
+| Update 32 pages with four syncs | 36.4 | 48.7 | 46.4 | 44.9 | 352 |
+| Create 32 small files | 10.5 | 21.6 | 44.5 | 21.2 | 705 |
+| Scan 32 directory entries | 0.14 | 0.60 | 0.60 | 0.56 | 0.63 |
+| Read 32 small files | 0.96 | 6.0 | 6.8 | 6.0 | 16.8 |
+| Save eight documents by replacing the originals | 36.4 | 106 | 110 | 113 | 263 |
+| Rename eight files | 3.8 | 3.6 | 4.1 | 3.7 | 86.0 |
+| Delete eight files | 1.2 | 2.2 | 2.2 | 2.2 | 167 |
 
 These short, cached runs describe one hosted VM, not a physical drive. Compare
 the columns with each other rather than with another run: the same operations
 on NTFS vary by a factor of two between hosted VMs, and their disk can stall for
-seconds. On [another VM](https://github.com/GodTamIt/btrfs-driver/actions/runs/51246363907)
-whose disk took half as long again to flush, the 4 MiB write took 2.1 times as
-long as on NTFS and the copy 2.9 times, while the other ratios stayed close to
-these.
+seconds.
 
 ## Read, write and metadata rates
 
@@ -63,14 +65,14 @@ trials on the same VM.
 
 | Operation | Unit | Default | `--buffered` | `--sync` | Default with `--direct-image` |
 | --- | --- | ---: | ---: | ---: | ---: |
-| First read | MiB/s | 763 | 899 | 921 | 73 |
-| Repeated reads | MiB/s | 7,883 | 907 | 912 | 7,993 |
-| Reads after reopen | MiB/s | 7,945 | 904 | 902 | 8,363 |
-| Handle metadata | calls/s | 49,797 | 26,014 | 25,730 | 50,437 |
-| Open and close | pairs/s | 11,629 | 6,961 | 7,011 | 11,695 |
-| Directory enumeration | scans/s | 2,977 | 2,689 | 2,690 | 2,970 |
-| Overwrite 4 MiB, one final sync | MiB/s | 69.2 | 72.0 | 9.0 | 44.9 |
-| Overwrite 4 MiB, sync every 128 KiB | MiB/s | 9.7 | 10.3 | 9.0 | 9.7 |
+| First read | MiB/s | 403 | 459 | 456 | 80 |
+| Repeated reads | MiB/s | 6,909 | 461 | 461 | 6,800 |
+| Reads after reopen | MiB/s | 7,044 | 469 | 468 | 6,898 |
+| Handle metadata | calls/s | 28,889 | 14,490 | 13,864 | 28,846 |
+| Open and close | pairs/s | 4,941 | 3,305 | 3,248 | 4,861 |
+| Directory enumeration | scans/s | 1,495 | 1,309 | 1,326 | 1,455 |
+| Overwrite 4 MiB, one final sync | MiB/s | 87.2 | 76.1 | 9.0 | 78.3 |
+| Overwrite 4 MiB, sync every 128 KiB | MiB/s | 10.1 | 9.5 | 8.9 | 9.9 |
 
 Bypassing the image cache makes the first read much slower.
 
@@ -81,11 +83,11 @@ times were:
 
 | Phase | Median |
 | --- | ---: |
-| Planning | 0.18 ms |
-| Publication | 11.33 ms |
-| Handoff | 0.10 ms |
+| Planning | 0.31 ms |
+| Publication | 10.77 ms |
+| Handoff | 0.14 ms |
 
-Barriers accounted for 96.9% of the sum of these phases with a cached image,
+Barriers accounted for 93.7% of the sum of these phases with a cached image,
 excluding client, caching and dispatch time. With `--direct-image`, the
 transfers themselves take longer and the barriers less.
 
@@ -113,7 +115,8 @@ Alternatively, dispatch the [WinFsp benchmark](../.github/workflows/winfsp-bench
 workflow and download `winfsp-bench`.
 
 Either way, require both `VERIFIED winfsp-bench` and
-`VERIFIED winfsp-workload`. For noncached backing images, also check
+`VERIFIED winfsp-workload`. For mounts in a folder and noncached backing images,
+also check `VERIFIED winfsp-folder-workload` and
 `VERIFIED winfsp-direct-workload`.
 
 After a failure, confirm that the server has exited and the directory mount

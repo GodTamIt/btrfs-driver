@@ -30,7 +30,7 @@ use winfsp::{
         AsyncFileSystemContext, DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity,
         FileSystemContext, ModificationDescriptor, OpenFileInfo, VolumeInfo, WideNameInfo,
     },
-    host::{FileSystemHost, VolumeParams},
+    host::{FileSystemHost, FileSystemParams, VolumeParams},
 };
 
 mod cache;
@@ -246,6 +246,7 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         .wsl_features(true)
         .post_disposition_only_when_necessary(false)
         .post_cleanup_when_modified_only(false)
+        .pass_query_directory_filename(true)
         // Mapped opens must reach our per-request privilege check.
         .allow_open_in_kernel_mode(false)
         .persistent_acls(mappings.is_some())
@@ -278,7 +279,11 @@ pub(super) fn run(args: super::Args) -> std::result::Result<(), Box<dyn std::err
         context.creation.uid.unwrap_or(root.uid),
         context.creation.gid.unwrap_or(root.gid),
     );
-    let mut host = FileSystemHost::<Btrfs>::new_async(params, context)?;
+    let options = FileSystemParams {
+        use_dir_info_by_name: true,
+        ..FileSystemParams::default_params(params)
+    };
+    let mut host = FileSystemHost::<Btrfs>::new_with_options_async(options, context)?;
     host.mount(point)
         .map_err(|e| format!("{}: {e}", point.display()))?;
     host.start()?;
@@ -602,25 +607,88 @@ impl Btrfs {
         })
     }
 
+    /// A new scan must use the directory's depth after a move.
+    fn directory_depth(&self, state: &State, handle: &Handle) -> Result<usize> {
+        Ok(if self.volume.is_writable() {
+            state.path(handle)?.split_terminator('\\').count()
+        } else {
+            handle.node.depth
+        })
+    }
+
+    async fn parent_info(&self, state: &State, dir: InodeId) -> Result<FileInfo> {
+        let parent = self.volume.lookup(dir, b"..").await.map_err(status)?;
+        let mut info = self
+            .info(parent, self.volume.metadata(parent).await.map_err(status)?)
+            .await?;
+        info.ea_size = self.ea_size(parent, Some(state)).await?;
+        Ok(info)
+    }
+
+    /// Describes a directory entry, or returns nothing if a listing hides it.
+    async fn entry_info(
+        &self,
+        state: &State,
+        dir: InodeId,
+        depth: usize,
+        id: InodeId,
+    ) -> Result<Option<FileInfo>> {
+        let mut info = match self.node(id, dir, depth + 1).await {
+            Ok(node) => node.info,
+            Err(e) if e.to_ntstatus() == STATUS_REPARSE_POINT_NOT_RESOLVED.0 => return Ok(None),
+            Err(e) if e.to_ntstatus() == STATUS_ACCESS_DENIED.0 => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        info.index_number = state.index(id);
+        info.ea_size = self.ea_size(id, Some(state)).await?;
+        Ok(Some(info))
+    }
+
+    /// Answers a query for one name as a complete listing would. Windows sends
+    /// one for each new file, so this must not depend on the directory's size.
+    async fn find_entry(&self, handle: &Handle, name: &U16CStr) -> Result<(Vec<u16>, FileInfo)> {
+        let state = self.mutation.read().await;
+        let dir = handle.node.id;
+        let depth = self.directory_depth(&state, handle)?;
+        let name = name.to_string().map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
+        let dots = dir != self.volume.root();
+        let mut spelling: Vec<_> = name.encode_utf16().collect();
+        let info = match name.as_str() {
+            "." if dots => Some(self.current_info(handle, &state).await?),
+            ".." if dots => Some(self.parent_info(&state, dir).await?),
+            _ if !visible(&name) => None,
+            _ => {
+                let id = if let Some(dirs) = &self.folded {
+                    let index = self.case_index(dirs, dir).await?;
+                    // A listing hides names that differ only in case.
+                    index.find(&name).ok().flatten().map(|(id, stored)| {
+                        spelling = stored.to_vec();
+                        id
+                    })
+                } else {
+                    match self.volume.lookup(dir, name.as_bytes()).await {
+                        Err(Error::NotFound) => None,
+                        result => Some(result.map_err(status)?),
+                    }
+                };
+                match id {
+                    Some(id) => self.entry_info(&state, dir, depth, id).await?,
+                    None => None,
+                }
+            }
+        };
+        Ok((spelling, info.ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?))
+    }
+
     async fn fill_directory(&self, handle: &Handle) -> Result<()> {
         let state = self.mutation.read().await;
         let dir = &handle.node;
-        // A restarted scan must use the directory's depth after a move.
-        let depth = if self.volume.is_writable() {
-            state.path(handle)?.split_terminator('\\').count()
-        } else {
-            dir.depth
-        };
+        let depth = self.directory_depth(&state, handle)?;
         let entries = self.volume.entries(dir.id).await.map_err(status)?;
         let mut listing = Vec::with_capacity(entries.len() + 2);
         if dir.id != self.volume.root() {
-            let parent = self.volume.lookup(dir.id, b"..").await.map_err(status)?;
-            let mut info = self
-                .info(parent, self.volume.metadata(parent).await.map_err(status)?)
-                .await?;
-            info.ea_size = self.ea_size(parent, Some(&state)).await?;
             listing.push((".", self.current_info(handle, &state).await?));
-            listing.push(("..", info));
+            listing.push(("..", self.parent_info(&state, dir.id).await?));
         }
         let index = self.folded.as_ref().map(|_| case::Index::new(&entries));
         for entry in &entries {
@@ -632,15 +700,9 @@ impl Btrfs {
                 {
                     continue;
                 }
-                let mut info = match self.node(entry.id, dir.id, depth + 1).await {
-                    Ok(node) => node.info,
-                    Err(e) if e.to_ntstatus() == STATUS_REPARSE_POINT_NOT_RESOLVED.0 => continue,
-                    Err(e) if e.to_ntstatus() == STATUS_ACCESS_DENIED.0 => continue,
-                    Err(e) => return Err(e),
-                };
-                info.index_number = state.index(entry.id);
-                info.ea_size = self.ea_size(entry.id, Some(&state)).await?;
-                listing.push((name, info));
+                if let Some(info) = self.entry_info(&state, dir.id, depth, entry.id).await? {
+                    listing.push((name, info));
+                }
             }
         }
         drop(state);
@@ -834,6 +896,18 @@ impl FileSystemContext for Btrfs {
             *info = self.current_info(handle, &state).await?;
             Ok(())
         })
+    }
+
+    fn get_dir_info_by_name(
+        &self,
+        handle: &Handle,
+        name: &U16CStr,
+        entry: &mut DirInfo,
+    ) -> Result<()> {
+        let (name, info) = self.runtime.block_on(self.find_entry(handle, name))?;
+        entry.set_name_raw(name.as_slice())?;
+        *entry.file_info_mut() = info;
+        Ok(())
     }
 
     fn get_volume_info(&self, info: &mut VolumeInfo) -> Result<()> {

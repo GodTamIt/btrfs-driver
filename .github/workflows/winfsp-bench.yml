@@ -26,7 +26,7 @@ jobs:
   benchmark:
     needs: fixtures
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       BTRFS_FIXTURES: ${{ github.workspace }}/fixtures
       # A hosted disk can stall for seconds. Two trials can't absorb that.

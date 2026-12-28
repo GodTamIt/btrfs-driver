@@ -922,7 +922,7 @@ impl Mount {
         &self,
         id: InodeId,
         position: Placement,
-        bytes: Cow<'_, [u8]>,
+        mut bytes: Cow<'_, [u8]>,
     ) -> std::result::Result<usize, WriteError> {
         let writer = self.writer.as_ref().ok_or(WriteError::Unsupported)?;
         let mut state = writer.transaction.write().await;
@@ -932,20 +932,17 @@ impl Mount {
         let mut urgent = writer.options.batch && !self.admit(writer, &mut state, len).await?;
         let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
         let sync = tx.metadata(id)?.flags.contains(crate::FileFlags::SYNC);
-        let count = if tx.is_dirty() {
-            // Borrow until we know whether this request fits alongside the
-            // accepted writes. Never discard the batch to retry a request.
-            match position.stage(tx, id, Cow::Borrowed(&bytes)).await {
-                Err(WriteError::NoSpace) => {
-                    self.publish(writer, &mut state).await?;
-                    urgent = writer.options.batch && !writer.can_defer(&mut state, len)?;
-                    let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
-                    position.stage(tx, id, bytes).await?
-                }
-                result => result?,
+        let retry = tx.is_dirty();
+        let count = match position.stage(tx, id, &mut bytes).await {
+            // This request may not fit alongside the accepted writes. Never
+            // discard the batch to retry it.
+            Err(WriteError::NoSpace) if retry => {
+                self.publish(writer, &mut state).await?;
+                urgent = writer.options.batch && !writer.can_defer(&mut state, len)?;
+                let tx = state.as_mut().ok_or(WriteError::Indeterminate)?;
+                position.stage(tx, id, &mut bytes).await?
             }
-        } else {
-            position.stage(tx, id, bytes).await?
+            result => result?,
         };
         if count != 0 {
             self.accept(writer, &mut state, sync || urgent).await?;
@@ -974,9 +971,9 @@ impl Mount {
         &self,
         id: InodeId,
         position: WritePosition,
-        bytes: Cow<'_, [u8]>,
+        mut bytes: Cow<'_, [u8]>,
     ) -> std::result::Result<usize, WriteError> {
-        self.commit(async move |tx| Self::place(tx, id, position, bytes).await)
+        self.commit(async |tx| Self::place(tx, id, position, &mut bytes).await)
             .await
     }
 
@@ -984,7 +981,7 @@ impl Mount {
         tx: &mut Transaction,
         id: InodeId,
         position: WritePosition,
-        mut bytes: Cow<'_, [u8]>,
+        bytes: &mut Cow<'_, [u8]>,
     ) -> std::result::Result<usize, WriteError> {
         let offset = match position {
             WritePosition::Offset(offset) => {
@@ -999,7 +996,7 @@ impl Mount {
             WritePosition::Within(offset) => {
                 let meta = tx.writable_file(id)?;
                 let len = meta.size.saturating_sub(offset).min(bytes.len() as u64) as usize;
-                match &mut bytes {
+                match bytes {
                     Cow::Owned(data) => data.truncate(len),
                     Cow::Borrowed(data) => *data = &data[..len],
                 }
