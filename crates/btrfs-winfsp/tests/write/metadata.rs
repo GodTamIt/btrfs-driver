@@ -21,13 +21,13 @@ use windows::{
         IO_REPARSE_TAG_LX_FIFO, NtSetInformationFile,
     },
     Win32::{
-        Foundation::{HANDLE, STATUS_SUCCESS},
+        Foundation::{ERROR_DIR_NOT_EMPTY, HANDLE, STATUS_SUCCESS},
         Storage::FileSystem::{
             DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
             FILE_ATTRIBUTE_SYSTEM, FILE_DISPOSITION_FLAG_DELETE,
             FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
-            FILE_FLAG_OPEN_REPARSE_POINT, FileDispositionInfoEx, SetFileAttributesW,
-            SetFileInformationByHandle,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+            FileDispositionInfoEx, SetFileAttributesW, SetFileInformationByHandle,
         },
         System::{
             IO::{DeviceIoControl, IO_STATUS_BLOCK},
@@ -38,7 +38,7 @@ use windows::{
     core::HSTRING,
 };
 
-use super::{common, disposition, file_index, set_ea};
+use super::{common, disposition, file_index, next_entry, set_ea};
 
 #[test]
 #[ignore = "requires WinFsp, NTFS temporary storage and BTRFS_FIXTURES"]
@@ -90,7 +90,7 @@ fn attributes_and_posix_handles_survive_name_reuse() -> Result<()> {
             for replace in [false, true] {
                 reuse_name(root, replace)?;
             }
-            Ok(())
+            reuse_directory(root)
         })?;
         Runtime::new()?.block_on(async {
             let volume = Volume::open_image(image).await?;
@@ -174,6 +174,43 @@ fn reuse_name(root: &Path, replace: bool) -> Result<()> {
     assert_eq!(old, b"old");
     drop(reader);
     assert_eq!(fs::read(path)?, b"new");
+    Ok(())
+}
+
+fn reuse_directory(root: &Path) -> Result<()> {
+    let path = root.join("victim-dir");
+    fs::create_dir(&path)?;
+    let open = |access| {
+        fs::File::options()
+            .access_mode(access)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&path)
+    };
+    let listing = open(FILE_GENERIC_READ.0)?;
+    let deleter = open(DELETE.0)?;
+    let child = path.join("child");
+    fs::write(&child, b"old")?;
+    assert_eq!(
+        posix_delete(&deleter).unwrap_err().code(),
+        ERROR_DIR_NOT_EMPTY.to_hresult()
+    );
+    drop(deleter);
+    fs::remove_file(&child)?;
+    // WinFsp repeats a failed check on the same handle without asking again.
+    let deleter = open(DELETE.0)?;
+    posix_delete(&deleter)?;
+    assert!(fs::write(&child, b"late").is_err());
+    drop(deleter);
+    assert!(!path.try_exists()?);
+    fs::create_dir(&path)?;
+    fs::write(&child, b"new")?;
+    // The surviving handle belongs to the old directory, not to its name.
+    assert!(next_entry(&listing, true).is_err());
+    assert!(posix_delete(&listing).is_err());
+    drop(listing);
+    assert_eq!(fs::read(&child)?, b"new");
+    fs::remove_dir_all(&path)?;
+    assert!(!path.try_exists()?);
     Ok(())
 }
 

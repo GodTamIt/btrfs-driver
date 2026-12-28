@@ -628,7 +628,7 @@ fn next_entry(directory: &fs::File, restart: bool) -> Result<(String, u64)> {
             restart,
         )
     };
-    assert_eq!(status, STATUS_SUCCESS);
+    status.ok()?;
     let bytes = &record.0[..io.Information];
     let size = std::mem::offset_of!(FILE_DIRECTORY_INFORMATION, EndOfFile);
     let length = std::mem::offset_of!(FILE_DIRECTORY_INFORMATION, FileNameLength);

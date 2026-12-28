@@ -92,6 +92,16 @@ pub fn check_mount(root: &Path) -> Result<()> {
     let unused = dir.join("unused");
     File::create_new(&unused)?;
     fs::remove_file(unused)?;
+    let tree = dir.join("tree");
+    for path in [tree.clone(), tree.join("nested"), tree.join("nested/empty")] {
+        fs::create_dir(&path)?;
+        for name in ["first", "second"] {
+            fs::write(path.join(name), b"unwanted")?;
+        }
+    }
+    // A recursive removal keeps each directory open while it deletes it.
+    fs::remove_dir_all(&tree)
+        .map_err(|error| format!("remove {tree:?} with its contents: {error}"))?;
     check(&view)
 }
 
@@ -115,7 +125,11 @@ fn expected() -> Vec<u8> {
 
 fn check(view: &impl View) -> Result<()> {
     view.expect_directory("conformance", &["saved"])?;
-    for path in ["conformance/staging", "conformance/unused"] {
+    for path in [
+        "conformance/staging",
+        "conformance/unused",
+        "conformance/tree",
+    ] {
         if view.stat(path)?.is_some() {
             return Err(format!("removed name /{path} is still visible").into());
         }

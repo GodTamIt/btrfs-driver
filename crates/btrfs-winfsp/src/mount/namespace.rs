@@ -960,11 +960,6 @@ impl Btrfs {
                 .await
                 .map_err(write_status)?;
             if handle.node.kind == Kind::Directory {
-                // The core retains orphaned files, not directories. A POSIX
-                // cleanup could invalidate another directory stream early.
-                if Arc::strong_count(&binding.token) > 2 && posix {
-                    return Err(STATUS_SHARING_VIOLATION.into());
-                }
                 self.volume
                     .check_directory_write(id)
                     .await
@@ -973,7 +968,13 @@ impl Btrfs {
                     return Err(STATUS_DIRECTORY_NOT_EMPTY.into());
                 }
             } else {
-                if posix {
+                // The last Cleanup flushed a file that only the deleter has open,
+                // even if Close is still due. A mapping that outlived it can
+                // dirty more pages, but only another link would show them.
+                let closed = binding.active == 1
+                    && handle.access == Access::ReadOnly
+                    && self.volume.metadata(id).await.map_err(status)?.nlink == 1;
+                if posix && !closed {
                     binding.check_detach(self.writeback.is_some())?;
                 }
                 self.volume.check_write(id).await.map_err(write_status)?;
@@ -985,6 +986,8 @@ impl Btrfs {
 
     /// A POSIX cleanup can precede the other handles' final closes. Only the
     /// binding disappears; retained file objects keep the old inode alive.
+    /// An empty directory has nothing to keep. Its number is never reused
+    /// during a mount, so the other handles report that it was deleted.
     pub(super) async fn remove(
         &self,
         state: &mut State,

@@ -280,14 +280,19 @@ belongs to the file object that requested it; cancelling on another handle
 doesn't disarm it. Existing handles keep the previous inode until `Close`,
 even after the name is reused.
 
+A POSIX delete also removes an empty directory that is still open. Queries
+through its other handles then fail, even after the name is reused.
+
 With Windows writeback you can unlink or replace a file with open readers.
 If a handle on the victim name has had `FILE_WRITE_DATA` since the last
 file object closed, either operation can report access denied or a sharing
-violation while the file is open. A rename can replace a closed file as
-soon as its last cleanup flush completes, even if Windows defers Close. Even a direct writer can leave a dirty mapping on a reader's file
-object. WinFsp 2.1 can purge deleted pages without flushing them, and a
-displaced mapping can delay shutdown indefinitely. Close the handles and
-mappings first, or use `--buffered` or `--sync` for open writers.
+violation while the file is open. You can delete or replace a closed file as
+soon as its last cleanup flush completes, even if Windows defers Close. Only a
+POSIX delete of a file with other hard links still waits for Close. Even a
+direct writer can leave a dirty mapping on a reader's file object. WinFsp 2.1
+can purge deleted pages without flushing them, and a displaced mapping can
+delay shutdown indefinitely. Close the handles and mappings first, or use
+`--buffered` or `--sync` for open writers.
 
 Windows still enforces sharing rules. Cleanup can't return errors, so the
 adapter logs failures and reports them on subsequent flushes and unmount.

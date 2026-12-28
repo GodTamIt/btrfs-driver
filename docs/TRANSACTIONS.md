@@ -62,7 +62,8 @@ What each adapter supports beyond the basics:
 - **WinFsp:** select a writable subvolume by ID or use the default. Set
   access, last-write, creation and change times together. Writable EAs map to
   `user.*`. You can cancel a pending deletion until final cleanup removes the
-  name. Whole disks, spanned volumes, forced dismounts, explicit security
+  name. A POSIX delete removes an open file or empty directory at once. Whole
+  disks, spanned volumes, forced dismounts, explicit security
   descriptors and arbitrary reparse edits are unsupported. The adapter can
   create relative symbolic links and WSL special files on eligible placeholders.
 - **FSKit:** compound ownership, mode, size and time changes, binary `user.*`
